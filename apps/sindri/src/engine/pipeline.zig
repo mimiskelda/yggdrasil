@@ -198,6 +198,7 @@ pub const BuildOptions = struct {
     flaky_attempts: ?u32 = null,
     skip_incompatible: bool = false,
     run_steps: bool = false,
+    all_rules: bool = false,
 };
 
 pub const BuildSummary = struct {
@@ -205,6 +206,7 @@ pub const BuildSummary = struct {
     root_labels: []const []const u8,
     stats: ScheduleStats,
     rule_stats: rule_cache.CacheStats = .{},
+    rules_compiled: usize = 0,
     materialized_outputs: []const []const u8,
     root_outputs: []const []const []const u8,
     incompatible_roots: []const []const u8 = &.{},
@@ -435,6 +437,7 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
         .incompatible_roots = incompatible_roots.items,
         .stats = state.stats,
         .rule_stats = state.rule_stats,
+        .rules_compiled = state.rules_compiled,
         .materialized_outputs = materialized_outputs,
         .root_outputs = root_outputs,
         .remote_blobs_downloaded = if (remote_ptr) |re| re.client.stats.blobs_downloaded.load(.monotonic) else state.remote_cache.blobs_downloaded,
@@ -1153,6 +1156,7 @@ const HermeticState = struct {
     rule_outputs: std.StringHashMapUnmanaged(ir.RuleOutput),
     stats: ScheduleStats,
     rule_stats: rule_cache.CacheStats,
+    rules_compiled: usize = 0,
     toolchains: ToolchainSets,
     remote_cache: RemoteCacheCounters,
     target_deps: std.StringHashMapUnmanaged([]const []const u8),
@@ -1208,7 +1212,7 @@ fn executeHermeticPhase(
     if (remote_ptr) |r| try r.setPlatformProperties(if (toolchains.execution.chosen) |c| c.properties else &.{});
     const ws_config: *const workspace_mod.WorkspaceConfig = toolchains.ws_config;
 
-    if (opts.target_labels.len == 0) {
+    if (opts.target_labels.len == 0 and !opts.all_rules) {
         diagnostic.report(opts.diagnostic, "no targets to build", .{});
         return error.NoTargets;
     }
@@ -1218,7 +1222,10 @@ fn executeHermeticPhase(
     const t_load = nowNs(io);
     var loaded: ?graph_mod.ResolvedGraph = null;
     defer if (loaded) |*g| g.deinit();
-    const resolved: *const graph_mod.ResolvedGraph = if (opts.preloaded_graph) |g| g else blk: {
+    const resolved: *const graph_mod.ResolvedGraph = if (opts.preloaded_graph) |g| g else if (opts.target_labels.len == 0) blk: {
+        loaded = .{ .arena = .init(gpa), .root = "", .roots = &.{}, .workspace_root = opts.workspace_root, .targets = &.{}, .parsed_packages = &.{} };
+        break :blk &loaded.?;
+    } else blk: {
         loaded = graph_mod.loadTargetGraphRoots(io, gpa, opts.workspace_root, opts.target_labels, opts.config) catch |err| {
             if (opts.trace) |t| t.span("load_graph", .phase, t_load, nowNs(io), .{});
             return err;
@@ -1516,13 +1523,19 @@ fn executeHermeticPhase(
         }
         built_roots = tests.items;
     }
+    var rules_compiled: usize = 0;
     {
         const t_prefetch = nowNs(io);
-        const rule_paths = try usedRulePaths(a, &target_map, built_roots, opts.workspace_root, rules_dir);
+        const used_paths = try usedRulePaths(a, &target_map, built_roots, opts.workspace_root, rules_dir);
+        const rule_paths = if (opts.all_rules) try withAllRules(io, a, used_paths, opts.workspace_root, rules_dir, rules_dir_abs, opts.diagnostic) else used_paths;
         try engine.prefetchRemote(rule_paths);
         const t_compile = nowNs(io);
         if (opts.trace) |t| if (engine.remote != null) t.span("rule_prefetch", .phase, t_prefetch, t_compile, .{});
         try engine.compileRules(rule_paths);
+        if (opts.all_rules) {
+            for (rule_paths) |path| _ = try engine.compileRule(path, opts.diagnostic);
+            rules_compiled = rule_paths.len;
+        }
         const t_done = nowNs(io);
         if (opts.trace) |t| t.span("rule_compile_all", .phase, t_compile, t_done, .{});
         prof.rule_compile += t_done - t_prefetch;
@@ -1671,6 +1684,7 @@ fn executeHermeticPhase(
         .rule_outputs = rule_outputs,
         .stats = report.stats,
         .rule_stats = engine.stats,
+        .rules_compiled = rules_compiled,
         .toolchains = toolchains,
         .remote_cache = remote_cache,
         .target_deps = target_deps,
@@ -1796,6 +1810,43 @@ fn usedRulePaths(
         path.* = try Io.Dir.path.resolve(a, &.{ ws_root, try ruleSourceRel(a, rules_dir, rule) });
     }
     return paths;
+}
+
+fn withAllRules(
+    io: Io,
+    a: Allocator,
+    used: []const []const u8,
+    ws_root: []const u8,
+    rules_dir: []const u8,
+    rules_dir_abs: []const u8,
+    diag: ?*Diagnostic,
+) ![]const []const u8 {
+    var dir = Io.Dir.openDirAbsolute(io, rules_dir_abs, .{ .iterate = true }) catch |err| {
+        diagnostic.report(diag, "--all-rules: cannot list the rules directory {s}: {s}", .{ rules_dir_abs, @errorName(err) });
+        return err;
+    };
+    defer dir.close(io);
+    var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (used) |path| try paths.put(a, path, {});
+    for (try listRuleNames(io, a, dir)) |rule| {
+        try paths.put(a, try Io.Dir.path.resolve(a, &.{ ws_root, try ruleSourceRel(a, rules_dir, rule) }), {});
+    }
+    const sorted = try a.dupe([]const u8, paths.keys());
+    std.mem.sort([]const u8, sorted, {}, fs_mod.lessThanStr);
+    return sorted;
+}
+
+pub fn listRuleNames(io: Io, a: Allocator, rules_dir: Io.Dir) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = rules_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".roc")) continue;
+        try names.append(a, try a.dupe(u8, entry.name[0 .. entry.name.len - ".roc".len]));
+    }
+    std.mem.sort([]const u8, names.items, {}, fs_mod.lessThanStr);
+    return names.items;
 }
 
 pub fn ruleSourceRel(allocator: Allocator, rules_dir: []const u8, rule: []const u8) Allocator.Error![]u8 {
@@ -2090,4 +2141,20 @@ test "analysis gives every action and the run spec the target's runs_on, else th
     const overridden = state.rule_outputs.get("//pkg:overridden").?;
     try std.testing.expectEqual(ir.Exec.any, overridden.actions[0].exec);
     try std.testing.expectEqual(ir.Exec.any, overridden.run_spec.?.exec);
+}
+
+test "listRuleNames lists the top-level .roc rules sorted, skipping platform modules, dot-files and other files" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "platform");
+    try tmp.dir.createDirPath(io, "scripts.roc");
+    for ([_][]const u8{ "zig_test.roc", "genrule.roc", "bun_build.roc", "platform/Rule.roc", ".hidden.roc", "README.md", "rule.roc.bak", "scripts.roc/x.roc" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const names = try listRuleNames(io, arena.allocator(), tmp.dir);
+    try std.testing.expectEqual(@as(usize, 3), names.len);
+    for ([_][]const u8{ "bun_build", "genrule", "zig_test" }, names) |want, got| try std.testing.expectEqualStrings(want, got);
 }

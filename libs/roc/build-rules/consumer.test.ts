@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { type TestContext, test } from 'node:test';
+import { HOST_OBJECT, archive, buildHostObject, readSources } from './rules-archive.ts';
 
 const rulesDir = import.meta.dirname;
 const repo = path.resolve(rulesDir, '../../..');
@@ -27,7 +31,7 @@ function copyFixture(from: string, to: string): void {
   }
 }
 
-function consumer(t: TestContext): string {
+function consumer(t: TestContext, rules = `rules_dir ${JSON.stringify(rulesDir)}`): string {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-rules-consumer-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   copyFixture(fixture, root);
@@ -36,7 +40,7 @@ function consumer(t: TestContext): string {
     path.join(root, 'WORKSPACE.kdl'),
     [
       'workspace "consumer"',
-      `rules_dir ${JSON.stringify(rulesDir)}`,
+      rules,
       'bun_packages "bun_packages" lockfile="bun.lock"',
       pinnedNode(pins, 'toolchain', 'bun'),
       pinnedNode(pins, 'toolchain', 'buf'),
@@ -72,4 +76,92 @@ test("a consumer's stale generated code fails the packaged generator's check", {
   const check = sindri(root, ['build', '//proto:generate-check']);
   assert.notEqual(check.status, 0, check.output);
   assert.match(check.output, /out of date/);
+});
+
+function tempDir(t: TestContext, prefix: string): string {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+  t.after(() => {
+    spawnSync('chmod', ['-R', 'u+w', dir]);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return dir;
+}
+
+function zig(): string {
+  return process.env.SINDRI_ZIG || 'zig';
+}
+
+async function serve(t: TestContext, bytes: Uint8Array): Promise<{ url: string; sha256: string }> {
+  const server = http.createServer((_req, res) => res.end(bytes));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const { port } = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${port}/sindri-rules.tar.gz`, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
+function pinned(pin: { url: string; sha256: string }): string {
+  return `rules {\n    http_archive url=${JSON.stringify(pin.url)} sha256=${JSON.stringify(pin.sha256)}\n}`;
+}
+
+function sindriAsync(root: string, args: string[], extraEnv: Record<string, string>): Promise<{ status: number | null; output: string }> {
+  const launcherTools = new Set(['SINDRI_ROC', 'SINDRI_ZIG', 'SINDRI_BUN']);
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SINDRI_') || launcherTools.has(key))), ...extraEnv };
+  const [command, ...rest] = args;
+  return new Promise((resolve, reject) => {
+    const child = spawn(path.join(repo, 'sindri'), [command!, '--cwd', root, ...rest], { cwd: repo, env });
+    let output = '';
+    child.stdout.on('data', (d) => (output += d));
+    child.stderr.on('data', (d) => (output += d));
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, output }));
+  });
+}
+
+function ruleCompiles(profilePath: string): { misses: number; hits: number } {
+  const profile = JSON.parse(fs.readFileSync(profilePath, 'utf8'));
+  const counters = profile.counters ?? profile;
+  return { misses: counters.rule_compile_misses, hits: counters.rule_compile_hits + counters.rule_compile_remote_hits };
+}
+
+test('the shipped host object is the one an in-repo build links', () => {
+  const launched = sindri(repo, ['query', '//libs/roc/build-rules:archive']);
+  assert.equal(launched.status, 0, launched.output);
+  const inRepo = fs.readFileSync(path.join(rulesDir, HOST_OBJECT));
+  assert.deepEqual(buildHostObject(rulesDir, zig()), inRepo);
+});
+
+test('a workspace pinned to the rules archive builds with no local rules and compiles none the local tree compiled', { timeout: 15 * 60_000 }, async (t) => {
+  const store = tempDir(t, 'sindri-rules-store-');
+  const profiles = tempDir(t, 'sindri-rules-profile-');
+  const local = consumer(t);
+  const first = await sindriAsync(local, ['build', '//greet:bundle'], { SINDRI_CACHE_DIR: store });
+  assert.equal(first.status, 0, first.output);
+
+  const pin = await serve(t, archive(readSources(rulesDir), buildHostObject(rulesDir, zig())));
+  const root = consumer(t, pinned(pin));
+  const profile = path.join(profiles, 'archive.json');
+  const build = await sindriAsync(root, ['build', '//greet:bundle'], { SINDRI_CACHE_DIR: store, SINDRI_PROFILE_JSON: profile });
+  assert.equal(build.status, 0, build.output);
+  assert.ok(fs.existsSync(path.join(root, 'sindri-out', 'dist', 'greet', 'index.js')), build.output);
+  const compiles = ruleCompiles(profile);
+  assert.equal(compiles.misses, 0, build.output);
+  assert.ok(compiles.hits > 0, build.output);
+});
+
+test('rules archived for another rule protocol fail to load with both versions', { timeout: 5 * 60_000 }, async (t) => {
+  const sources = readSources(rulesDir);
+  const rule = sources.find((entry) => entry.path === 'platform/Rule.roc')!;
+  rule.data = Buffer.from(
+    Buffer.from(rule.data)
+      .toString('utf8')
+      .replace(/protocol_version = \d+/, 'protocol_version = 99'),
+  );
+  const pin = await serve(t, archive(sources, Buffer.from('not a host')));
+  const root = consumer(t, pinned(pin));
+  const build = await sindriAsync(root, ['build', '//greet:bundle'], { SINDRI_CACHE_DIR: tempDir(t, 'sindri-rules-store-') });
+  assert.notEqual(build.status, 0, build.output);
+  assert.match(build.output, /speak rule protocol 99; this Sindri speaks \d+( to \d+)?: update Sindri, or pin rules for protocol \d+/);
 });
