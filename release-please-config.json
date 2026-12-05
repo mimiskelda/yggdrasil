@@ -1,0 +1,45 @@
+{
+  "bootstrap-sha": "92b96aecd2e5edce5b7dffc31a6e982616afc2b0",
+  "packages": {
+    "apps/sindri": {
+      "component": "sindri",
+      "release-type": "simple"
+    },
+    "libs/roc/build-rules": {
+      "component": "build-rules",
+      "release-type": "simple"
+    },
+    "libs/rust/binary-fixture": {
+      "component": "rust-binary-fixture",
+      "release-type": "simple"
+    },
+    "libs/rust/cross-fixture": {
+      "component": "rust-cross-fixture",
+      "release-type": "simple"
+    },
+    "libs/rust/library-fixture": {
+      "component": "rust-library-fixture",
+      "release-type": "simple"
+    },
+    "libs/rust/staticlib-fixture": {
+      "component": "rust-staticlib-fixture",
+      "release-type": "simple"
+    },
+    "libs/zig/curl": {
+      "component": "curl",
+      "release-type": "simple"
+    },
+    "libs/zig/kdl": {
+      "component": "kdl",
+      "release-type": "simple"
+    },
+    "libs/zig/sync-rust": {
+      "component": "sync-rust",
+      "release-type": "simple"
+    },
+    "libs/zig/sync-typescript": {
+      "component": "sync-typescript",
+      "release-type": "simple"
+    }
+  }
+}

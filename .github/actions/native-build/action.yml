@@ -1,0 +1,62 @@
+name: Build and verify native binary
+description: >-
+  Resolve the release_asset target whose asset_name is the project with a
+  Sindri query and run it for the runner platform (it builds the binary, runs its
+  smoke tests, checks the executable format and CPU architecture, and writes
+  `<project>-<os>-<arch>` with a .sha256 sidecar), check in release mode that
+  the expected version is the source version (only for projects with a
+  package.json; Sindri embeds no version), and stage both files.
+inputs:
+  project:
+    description: Native project to build (the asset_name of its release_asset target, e.g. sindri).
+    required: false
+    default: sindri
+  os:
+    description: Asset OS label (linux or darwin).
+    required: true
+  arch:
+    description: Asset architecture label (x64 or arm64).
+    required: true
+  mode:
+    description: "'check' for read-only verification or 'release' for asset staging."
+    required: true
+  expected-version:
+    description: >-
+      Version the release must have; for a project with a package.json
+      it must equal the checked-out <package>/package.json version, which the smoke test ties to the
+      binary. Required in release mode; optional in check mode.
+    required: false
+    default: ''
+  asset-dir:
+    description: Directory to stage the named assets in (copied when set).
+    required: false
+    default: ''
+outputs:
+  asset-name:
+    description: Staged asset base name (<project>-<os>-<arch>).
+    value: ${{ steps.build.outputs.asset-name }}
+  asset-path:
+    description: Absolute path of the staged asset file.
+    value: ${{ steps.build.outputs.asset-path }}
+  version:
+    description: Source (and binary) version of the staged asset.
+    value: ${{ steps.build.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - name: Build and verify native binary
+      id: build
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        ASSET_PROJECT: ${{ inputs.project }}
+        ASSET_OS: ${{ inputs.os }}
+        ASSET_ARCH: ${{ inputs.arch }}
+        ASSET_MODE: ${{ inputs.mode }}
+        EXPECTED_VERSION: ${{ inputs.expected-version }}
+        ASSET_DIR: ${{ inputs.asset-dir }}
+      run: >-
+        bun .github/actions/native-build/native-build.mjs
+        --os "$ASSET_OS" --arch "$ASSET_ARCH" --mode "$ASSET_MODE"
+        --expected-version "$EXPECTED_VERSION" --asset-dir "$ASSET_DIR"
+        --project "$ASSET_PROJECT"

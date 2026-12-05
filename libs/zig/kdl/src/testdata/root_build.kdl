@@ -1,0 +1,58 @@
+// Repository workflow targets. Every JavaScript/TypeScript operation runs on
+// the mise-pinned Bun canary (see libs/roc/build-rules/README.md).
+
+bun_install "install" {
+    srcs "package.json" "bun.lock"
+}
+
+bun_lint "lint" {
+    srcs "bunfig.toml"
+    paths "apps/regent" "libs/ts" "scripts/release-config.ts" "scripts/release-config-generator.ts" "scripts/release-config.test.ts"
+}
+
+bun_fmt "fmt" {
+    srcs "bunfig.toml" ".prettierignore"
+}
+
+bun_fmt "fmt-check" {
+    srcs "bunfig.toml" ".prettierignore"
+    check #true
+}
+
+bun_check "check" {
+    srcs "package.json" "bun.lock" "tsconfig.json" "tsconfig.test.json"
+    tsconfigs "tsconfig.json" "tsconfig.test.json"
+}
+
+bun_test "test" {
+    srcs "package.json" "bun.lock" "tsconfig.json"
+}
+
+bun_test "test-actions" {
+    paths ".github/actions"
+}
+
+bun_test "test-build-rules" {
+    srcs "libs/roc/build-rules/release_asset.roc" "libs/roc/build-rules/release_asset.test.mjs"
+    paths "libs/roc/build-rules"
+}
+
+bun_test "test-scripts" {
+    // Listed rather than globbed: a root-package glob walks the whole tree.
+    srcs "package.json" "bun.lock" "bunfig.toml" \
+        "scripts/npm-package-checks.js" "scripts/npm-package-checks.test.js" \
+        "scripts/npm-publish.js" "scripts/npm-publish.test.js" \
+        "scripts/rc-versions.mjs" "scripts/rc-versions.test.cjs" \
+        "scripts/release-config.ts" "scripts/release-config-generator.ts" "scripts/release-config.test.ts"
+    paths "scripts"
+}
+
+bun_run "workflow-script" {
+    srcs "package.json"
+    pass_through_env "GITHUB_*" "GH_TOKEN" "NODE_AUTH_TOKEN" "RUNNER_*" "ASSET_*" "EXPECTED_VERSION" "RELEASE*" "DISPATCH" "RC_*" "NPM_PUBLISH_LOCK_DIR" "SINDRI_*"
+}
+
+release_config "release-config" {
+    srcs "scripts/release-config.ts" "scripts/release-config-generator.ts"
+    script "scripts/release-config.ts"
+}

@@ -1,0 +1,63 @@
+ts_library "regent" {
+    srcs "package.json" "tsconfig.json" "native/tsconfig.json" {
+        glob "*.ts" "native/*.ts"
+    }
+    deps "//libs/ts/exec-rpc:exec-rpc" "//libs/ts/logging:logging" "//libs/ts/regent:regent"
+}
+
+npm_package "package" {
+    deps ":regent"
+    package_name "@mimiskelda/regent-cli"
+}
+
+npm_publish "publish" {
+    deps ":regent"
+    package_name "@mimiskelda/regent-cli"
+}
+
+bun_compile "native" {
+    deps ":regent"
+    entry_point "native/cli.ts"
+    output_path "dist/regent"
+    package_name "@mimiskelda/regent-cli"
+}
+
+// Smoke tests of the native binary. Each runs `:native` first; chained into
+// `:release-asset`, the binary is built once and every test runs against it.
+smoke_test "smoke-version" {
+    deps ":native"
+    srcs "package.json"
+    args "--version"
+    expected_output_from "package.json"
+}
+
+smoke_test "smoke-help" {
+    deps ":native"
+    args "--help"
+    output_matches "USAGE"
+}
+
+smoke_test "smoke-inventory" {
+    deps ":native"
+    args "repo" "ls"
+    expected_output ""
+}
+
+// `dist/release-assets/regent-<os>-<arch>` and its `.sha256`, for the platform
+// selected by `--os`/`--arch` (the host by default), after every smoke test.
+release_asset "release-asset" {
+    deps ":smoke-version" ":smoke-help" ":smoke-inventory"
+    asset_name "regent"
+    os {
+        select {
+            os="linux" "linux"
+            os="macos" "darwin"
+        }
+    }
+    arch {
+        select {
+            arch="x86_64" "x64"
+            arch="aarch64" "arm64"
+        }
+    }
+}

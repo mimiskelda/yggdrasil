@@ -1,0 +1,55 @@
+#!/bin/sh
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+config=release-please-config.json
+if git diff --cached --quiet --no-ext-diff -- apps libs infra "$config" WORKSPACE.kdl BUILD.kdl scripts/release-config.ts scripts/release-config-generator.ts .gitignore; then
+    exit 0
+else
+    status=$?
+    [ "$status" -eq 1 ] || exit "$status"
+fi
+
+if [ ! -x "$repo_root/sindri" ]; then
+    echo 'pre-commit: missing the Sindri launcher at ./sindri; see README.md for setup.' >&2
+    exit 1
+fi
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 1' HUP INT TERM
+snapshot=$scratch/tree
+mkdir "$snapshot"
+# The worktree may contain edits or untracked projects that are not being committed.
+git checkout-index --all --ignore-skip-worktree-bits --prefix="$snapshot/"
+before=$scratch/before.json
+if [ -L "$snapshot/$config" ]; then
+    echo "pre-commit: $config must not be a symlink." >&2
+    exit 1
+fi
+if [ -f "$snapshot/$config" ]; then
+    cp "$snapshot/$config" "$before"
+fi
+"$repo_root/sindri" run //:release-config -- --root "$snapshot"
+
+if [ -f "$before" ] && cmp -s "$before" "$snapshot/$config"; then
+    exit 0
+fi
+
+# Never overwrite an unstaged edit or an untracked copy; never stage automatically.
+config_is_untouched() {
+    [ ! -L "$config" ] || return 1
+    if [ -f "$before" ]; then
+        [ -f "$config" ] && cmp -s "$before" "$config"
+    else
+        [ ! -e "$config" ]
+    fi
+}
+if config_is_untouched; then
+    cp "$snapshot/$config" "$config"
+    echo "pre-commit: regenerated $config from staged inputs. Review and stage it, then retry." >&2
+else
+    echo "pre-commit: $config is stale in the index and has working-tree changes. Reconcile them, run './sindri run //:release-config', and stage the intended result." >&2
+fi
+exit 1

@@ -1,0 +1,81 @@
+name: Build native binary
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Native project to build (the asset_name of its release_asset target, e.g. sindri).
+        required: false
+        type: string
+        default: sindri
+      mode:
+        description: "'check' for read-only verification or 'release' for asset staging."
+        required: true
+        type: string
+      expected-version:
+        description: >-
+          Release version (required for release). A project with a
+          package.json must have it as its version (in check mode it defaults
+          to the checked-out package.json version); Sindri embeds no version.
+        required: false
+        type: string
+        default: ''
+      source-ref:
+        type: string
+        required: false
+      platforms:
+        description: >-
+          JSON array of the platforms to build (linux-x64, linux-arm64,
+          darwin-arm64); empty builds all three.
+        required: false
+        type: string
+        default: ''
+      artifact-prefix:
+        description: >-
+          Prefix of the uploaded artifacts (<prefix>-<os>-<arch>); empty uses
+          <project>-binary. Two builds in one workflow run need distinct prefixes.
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms || '["linux-x64","linux-arm64","darwin-arm64"]') }}
+    runs-on: >-
+      ${{ matrix.platform == 'linux-x64' && 'ubuntu-24.04' ||
+      matrix.platform == 'linux-arm64' && 'ubuntu-24.04-arm' ||
+      matrix.platform == 'darwin-arm64' && 'macos-15' || 'unsupported-platform' }}
+    timeout-minutes: 30
+    env:
+      PLATFORM_OS: ${{ startsWith(matrix.platform, 'darwin-') && 'darwin' || 'linux' }}
+      PLATFORM_ARCH: ${{ endsWith(matrix.platform, '-arm64') && 'arm64' || 'x64' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source-ref || github.sha }}
+      - uses: ./.github/actions/setup-sindri
+        with:
+          # Building Sindri itself always needs its compile dependencies.
+          compile-deps: ${{ inputs.project == 'sindri' && 'always' || 'auto' }}
+      - uses: ./.github/actions/native-build
+        id: native
+        with:
+          project: ${{ inputs.project }}
+          os: ${{ env.PLATFORM_OS }}
+          arch: ${{ env.PLATFORM_ARCH }}
+          mode: ${{ inputs.mode }}
+          expected-version: ${{ inputs.expected-version }}
+          asset-dir: ${{ runner.temp }}/${{ inputs.project }}-assets
+      - uses: actions/upload-artifact@v7
+        if: inputs.mode == 'release'
+        with:
+          name: ${{ inputs.artifact-prefix || format('{0}-binary', inputs.project) }}-${{ matrix.platform }}
+          path: |
+            ${{ steps.native.outputs.asset-path }}
+            ${{ steps.native.outputs.asset-path }}.sha256
+          if-no-files-found: error

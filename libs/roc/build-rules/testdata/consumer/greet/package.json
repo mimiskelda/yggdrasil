@@ -1,0 +1,12 @@
+{
+  "name": "@acme/greet",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": "./dist/index.js",
+  "files": [
+    "dist/*.js"
+  ],
+  "scripts": {
+    "build": "bun build ./index.ts --outdir dist --target node"
+  }
+}

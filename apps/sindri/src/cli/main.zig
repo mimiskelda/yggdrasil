@@ -1,0 +1,2072 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const sindri = @import("sindri");
+
+pub const CliError = error{
+    MissingCommand,
+    UnknownCommand,
+    MissingTarget,
+    MissingFlagValue,
+    InvalidFlagValue,
+    UnknownFlag,
+};
+
+pub const Command = enum {
+    query,
+    build,
+    run,
+    check,
+    @"test",
+    sync,
+};
+
+pub const OutputFormat = enum {
+    label,
+    json,
+    graph,
+    dot,
+};
+
+pub const CliArgs = struct {
+    command: Command,
+    patterns: []const []const u8,
+    excludes: []const []const u8 = &.{},
+    tag_filters: []const []const u8 = &.{},
+    kinds: []const []const u8 = &.{},
+    providers: []const []const u8 = &.{},
+    affected: ?sindri.selection.AffectedRequest = null,
+    allow_empty: bool = false,
+    output: OutputFormat = .label,
+    os: []const u8,
+    arch: []const u8,
+    features: []const []const u8,
+    cwd: ?[]const u8 = null,
+    rules_dir: ?[]const u8 = null,
+    jobs: ?usize = null,
+    keep_going: bool = false,
+    flaky_attempts: ?u32 = null,
+    skip_incompatible: bool = false,
+    dry_run: bool = false,
+    remote_executor: ?[]const u8 = null,
+    remote_instance_name: []const u8 = "",
+    remote_platform: ?sindri.toolchains.Platform = null,
+    download_outputs: sindri.pipeline.DownloadOutputs = .toplevel,
+    ci_mode: bool = false,
+    remote_cache: ?[]const u8 = null,
+    no_remote_cache_upload: bool = false,
+    no_action_output: bool = false,
+    no_progress: bool = false,
+    remote_cache_wire: ?sindri.remote.grpc.Wire = null,
+    remote_cache_max_upload: ?u64 = null,
+    trace_path: ?[]const u8 = null,
+    check: bool = false,
+    run_args: []const []const u8,
+
+    pub fn deinit(self: *CliArgs, allocator: Allocator) void {
+        allocator.free(self.patterns);
+        allocator.free(self.excludes);
+        allocator.free(self.tag_filters);
+        allocator.free(self.kinds);
+        allocator.free(self.providers);
+        allocator.free(self.features);
+        allocator.free(self.run_args);
+        self.* = undefined;
+    }
+};
+
+pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
+    if (argv.len < 2) return error.MissingCommand;
+    const cmd: Command = if (std.mem.eql(u8, argv[1], "query"))
+        .query
+    else if (std.mem.eql(u8, argv[1], "build"))
+        .build
+    else if (std.mem.eql(u8, argv[1], "run"))
+        .run
+    else if (std.mem.eql(u8, argv[1], "test"))
+        .@"test"
+    else if (std.mem.eql(u8, argv[1], "check"))
+        .check
+    else if (std.mem.eql(u8, argv[1], "sync"))
+        .sync
+    else
+        return error.UnknownCommand;
+
+    var os: []const u8 = @tagName(builtin.os.tag);
+    var arch: []const u8 = @tagName(builtin.cpu.arch);
+    var cwd: ?[]const u8 = null;
+    var rules_dir: ?[]const u8 = null;
+    var jobs: ?usize = null;
+    var keep_going = false;
+    var skip_incompatible = false;
+    var dry_run = false;
+    var flaky_attempts: ?u32 = null;
+    var remote_executor: ?[]const u8 = null;
+    var remote_instance_name: []const u8 = "";
+    var remote_platform: ?sindri.toolchains.Platform = null;
+    var download_outputs: sindri.pipeline.DownloadOutputs = .toplevel;
+    var ci_mode: bool = false;
+    var remote_cache: ?[]const u8 = null;
+    var no_remote_cache_upload = false;
+    var no_action_output = false;
+    var no_progress = false;
+    var remote_cache_wire: ?sindri.remote.grpc.Wire = null;
+    var remote_cache_max_upload: ?u64 = null;
+    var trace_path: ?[]const u8 = null;
+    var allow_empty: bool = false;
+    var check = false;
+    var output: OutputFormat = .label;
+    var affected: ?sindri.selection.AffectedRequest = null;
+    var patterns: std.ArrayList([]const u8) = .empty;
+    errdefer patterns.deinit(allocator);
+    var excludes: std.ArrayList([]const u8) = .empty;
+    errdefer excludes.deinit(allocator);
+    var tag_filters: std.ArrayList([]const u8) = .empty;
+    errdefer tag_filters.deinit(allocator);
+    var kinds: std.ArrayList([]const u8) = .empty;
+    errdefer kinds.deinit(allocator);
+    var providers: std.ArrayList([]const u8) = .empty;
+    errdefer providers.deinit(allocator);
+    var features: std.ArrayList([]const u8) = .empty;
+    errdefer features.deinit(allocator);
+    var run_args: std.ArrayList([]const u8) = .empty;
+    errdefer run_args.deinit(allocator);
+
+    var i: usize = 2;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            if (cmd != .run and cmd != .@"test") return error.UnknownFlag;
+            try run_args.appendSlice(allocator, argv[i + 1 ..]);
+            break;
+        } else if (matchFlagValue(arg, "--os", argv, &i)) |v| {
+            os = v orelse return error.MissingFlagValue;
+        } else if (matchFlagValue(arg, "--arch", argv, &i)) |v| {
+            arch = v orelse return error.MissingFlagValue;
+        } else if (matchFlagValue(arg, "--feature", argv, &i)) |v| {
+            try features.append(allocator, v orelse return error.MissingFlagValue);
+        } else if (matchFlagValue(arg, "--cwd", argv, &i)) |v| {
+            cwd = v orelse return error.MissingFlagValue;
+        } else if (matchFlagValue(arg, "--rules-dir", argv, &i)) |v| {
+            rules_dir = v orelse return error.MissingFlagValue;
+            if (rules_dir.?.len == 0) return error.InvalidFlagValue;
+        } else if (matchFlagValue(arg, "--tags", argv, &i)) |v| {
+            const val = v orelse return error.MissingFlagValue;
+            if (val.len == 0) return error.InvalidFlagValue;
+            try tag_filters.append(allocator, val);
+        } else if (matchFlagValue(arg, "--kind", argv, &i)) |v| {
+            const val = v orelse return error.MissingFlagValue;
+            if (val.len == 0) return error.InvalidFlagValue;
+            try kinds.append(allocator, val);
+        } else if (matchFlagValue(arg, "--provides", argv, &i)) |v| {
+            const val = v orelse return error.MissingFlagValue;
+            if (val.len == 0) return error.InvalidFlagValue;
+            try providers.append(allocator, val);
+        } else if (matchFlagValue(arg, "--exclude", argv, &i)) |v| {
+            const val = v orelse return error.MissingFlagValue;
+            if (val.len == 0) return error.InvalidFlagValue;
+            try excludes.append(allocator, val);
+        } else if (std.mem.eql(u8, arg, "--affected")) {
+            affected = .{};
+        } else if (std.mem.startsWith(u8, arg, "--affected=")) {
+            const val = arg["--affected=".len..];
+            if (val.len == 0) return error.InvalidFlagValue;
+            affected = .{ .base_ref = val };
+        } else if (std.mem.eql(u8, arg, "--check")) {
+            if (cmd != .sync) return error.UnknownFlag;
+            check = true;
+        } else if (std.mem.eql(u8, arg, "--allow-empty")) {
+            allow_empty = true;
+        } else if (matchFlagValue(arg, "--output", argv, &i)) |v| {
+            if (cmd != .query) return error.UnknownFlag;
+            const val = v orelse return error.MissingFlagValue;
+            output = std.meta.stringToEnum(OutputFormat, val) orelse return error.InvalidFlagValue;
+        } else if (matchFlagValue(arg, "--remote-executor", argv, &i)) |v| {
+            if (cmd == .query) return error.UnknownFlag;
+            const val = v orelse return error.MissingFlagValue;
+            if (val.len == 0) return error.InvalidFlagValue;
+            remote_executor = val;
+        } else if (matchFlagValue(arg, "--remote-cache", argv, &i)) |v| {
+            if (cmd == .query) return error.UnknownFlag;
+            const val = v orelse return error.MissingFlagValue;
+            if (val.len == 0) return error.InvalidFlagValue;
+            remote_cache = val;
+        } else if (std.mem.eql(u8, arg, "--no-remote-cache-upload")) {
+            if (cmd == .query) return error.UnknownFlag;
+            no_remote_cache_upload = true;
+        } else if (std.mem.eql(u8, arg, "--no-progress")) {
+            no_progress = true;
+        } else if (std.mem.eql(u8, arg, "--no-action-output")) {
+            if (cmd == .query) return error.UnknownFlag;
+            no_action_output = true;
+        } else if (matchFlagValue(arg, "--remote-cache-transport", argv, &i)) |v| {
+            if (cmd == .query) return error.UnknownFlag;
+            const val = v orelse return error.MissingFlagValue;
+            remote_cache_wire = parseWire(val) orelse return error.InvalidFlagValue;
+        } else if (matchFlagValue(arg, "--remote-cache-max-upload", argv, &i)) |v| {
+            if (cmd == .query) return error.UnknownFlag;
+            const val = v orelse return error.MissingFlagValue;
+            remote_cache_max_upload = parseByteSize(val) orelse return error.InvalidFlagValue;
+        } else if (matchFlagValue(arg, "--remote-instance-name", argv, &i)) |v| {
+            if (cmd == .query) return error.UnknownFlag;
+            remote_instance_name = v orelse return error.MissingFlagValue;
+        } else if (matchFlagValue(arg, "--remote-platform", argv, &i)) |v| {
+            if (cmd == .query) return error.UnknownFlag;
+            const val = v orelse return error.MissingFlagValue;
+            remote_platform = sindri.toolchains.Platform.parse(val) orelse return error.InvalidFlagValue;
+        } else if (matchFlagValue(arg, "--download-outputs", argv, &i)) |v| {
+            if (cmd == .query) return error.UnknownFlag;
+            const val = v orelse return error.MissingFlagValue;
+            download_outputs = std.meta.stringToEnum(sindri.pipeline.DownloadOutputs, val) orelse return error.InvalidFlagValue;
+        } else if (matchFlagValue(arg, "--trace", argv, &i)) |v| {
+            const path = v orelse return error.MissingFlagValue;
+            if (path.len == 0) return error.InvalidFlagValue;
+            trace_path = path;
+        } else if (std.mem.eql(u8, arg, "--ci")) {
+            if (cmd == .query) return error.UnknownFlag;
+            ci_mode = true;
+        } else if (std.mem.eql(u8, arg, "-j") or std.mem.eql(u8, arg, "--jobs")) {
+            if (cmd == .query) return error.UnknownFlag;
+            i += 1;
+            if (i >= argv.len) return error.MissingFlagValue;
+            const parsed_j = std.fmt.parseInt(usize, argv[i], 10) catch return error.InvalidFlagValue;
+            if (parsed_j == 0) return error.InvalidFlagValue;
+            jobs = parsed_j;
+        } else if (std.mem.eql(u8, arg, "--dry-run")) {
+            if (cmd != .run) return error.UnknownFlag;
+            dry_run = true;
+        } else if (std.mem.eql(u8, arg, "-k") or std.mem.eql(u8, arg, "--keep-going")) {
+            if (cmd == .query or cmd == .sync) return error.UnknownFlag;
+            keep_going = true;
+        } else if (std.mem.eql(u8, arg, "--skip-incompatible")) {
+            if (cmd == .query or cmd == .sync) return error.UnknownFlag;
+            skip_incompatible = true;
+        } else if (matchFlagValue(arg, "--flaky-attempts", argv, &i)) |v| {
+            if (cmd != .@"test") return error.UnknownFlag;
+            const val = v orelse return error.MissingFlagValue;
+            flaky_attempts = sindri.attempts.parse(val) catch return error.InvalidFlagValue;
+        } else if (std.mem.startsWith(u8, arg, "--jobs=")) {
+            if (cmd == .query) return error.UnknownFlag;
+            const parsed_j = std.fmt.parseInt(usize, arg["--jobs=".len..], 10) catch return error.InvalidFlagValue;
+            if (parsed_j == 0) return error.InvalidFlagValue;
+            jobs = parsed_j;
+        } else if (std.mem.startsWith(u8, arg, "--")) {
+            return error.UnknownFlag;
+        } else if (isExclusionPattern(arg)) {
+            try patterns.append(allocator, arg);
+        } else if (cmd == .query and std.mem.eql(u8, arg, "-")) {
+            try patterns.append(allocator, arg);
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            return error.UnknownFlag;
+        } else {
+            try patterns.append(allocator, arg);
+        }
+    }
+
+    if (cmd == .sync) {
+        const selection_or_executor = tag_filters.items.len > 0 or kinds.items.len > 0 or providers.items.len > 0 or affected != null or
+            allow_empty or output != .label or remote_executor != null or remote_platform != null or
+            ci_mode or download_outputs != .toplevel or no_action_output;
+        if (selection_or_executor) return error.UnknownFlag;
+    }
+
+    const has_filter = tag_filters.items.len > 0 or kinds.items.len > 0 or providers.items.len > 0 or affected != null;
+    var has_include = false;
+    for (patterns.items) |p| {
+        if (!std.mem.startsWith(u8, p, "-")) has_include = true;
+    }
+    if (!has_include and !has_filter and cmd != .sync) return error.MissingTarget;
+    if (remote_executor != null and remote_cache != null) return error.ConflictingRemoteFlags;
+
+    const owned_patterns = try patterns.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_patterns);
+    const owned_excludes = try excludes.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_excludes);
+    const owned_tag_filters = try tag_filters.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_tag_filters);
+    const owned_kinds = try kinds.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_kinds);
+    const owned_providers = try providers.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_providers);
+    const owned_features = try features.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_features);
+    return .{
+        .command = cmd,
+        .patterns = owned_patterns,
+        .excludes = owned_excludes,
+        .tag_filters = owned_tag_filters,
+        .kinds = owned_kinds,
+        .providers = owned_providers,
+        .affected = affected,
+        .allow_empty = allow_empty,
+        .output = output,
+        .os = os,
+        .arch = arch,
+        .features = owned_features,
+        .cwd = cwd,
+        .rules_dir = rules_dir,
+        .jobs = jobs,
+        .keep_going = keep_going,
+        .skip_incompatible = skip_incompatible,
+        .dry_run = dry_run,
+        .flaky_attempts = flaky_attempts,
+        .remote_executor = remote_executor,
+        .remote_instance_name = remote_instance_name,
+        .remote_platform = remote_platform,
+        .download_outputs = download_outputs,
+        .ci_mode = ci_mode,
+        .remote_cache = remote_cache,
+        .no_remote_cache_upload = no_remote_cache_upload,
+        .no_action_output = no_action_output,
+        .no_progress = no_progress,
+        .remote_cache_wire = remote_cache_wire,
+        .remote_cache_max_upload = remote_cache_max_upload,
+        .trace_path = trace_path,
+        .check = check,
+        .run_args = try run_args.toOwnedSlice(allocator),
+    };
+}
+
+fn isExclusionPattern(arg: []const u8) bool {
+    if (arg.len < 3 or arg[0] != '-') return false;
+    const c = arg[1];
+    return c == '/' or c == ':' or c == '*' or c == '.' or c == '_' or std.ascii.isAlphanumeric(c);
+}
+
+fn parseWire(value: []const u8) ?sindri.remote.grpc.Wire {
+    if (std.mem.eql(u8, value, "grpc")) return .grpc;
+    if (std.mem.eql(u8, value, "grpc-web")) return .grpc_web;
+    return null;
+}
+
+pub fn parseByteSize(value: []const u8) ?u64 {
+    if (value.len == 0) return null;
+    const shift: u6 = switch (value[value.len - 1]) {
+        'K', 'k' => 10,
+        'M', 'm' => 20,
+        'G', 'g' => 30,
+        else => 0,
+    };
+    const digits = if (shift == 0) value else value[0 .. value.len - 1];
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return std.math.shlExact(u64, n, shift) catch null;
+}
+
+fn matchFlagValue(
+    arg: []const u8,
+    flag_name: []const u8,
+    argv: []const []const u8,
+    idx: *usize,
+) ??[]const u8 {
+    if (std.mem.eql(u8, arg, flag_name)) {
+        idx.* += 1;
+        if (idx.* >= argv.len) return @as(?[]const u8, null);
+        return @as(?[]const u8, argv[idx.*]);
+    }
+    if (arg.len > flag_name.len and std.mem.startsWith(u8, arg, flag_name) and arg[flag_name.len] == '=') {
+        return @as(?[]const u8, arg[flag_name.len + 1 ..]);
+    }
+    return null;
+}
+
+fn rulesResolver(
+    gpa: Allocator,
+    workspace_root: []const u8,
+    store_root: []const u8,
+    args: CliArgs,
+    env: *const std.process.Environ.Map,
+    notice: ?*Io.Writer,
+) sindri.rules_source.Resolver {
+    const override: ?sindri.rules_source.Override = .select(args.rules_dir, env.get(sindri.rules_source.override_env));
+    var r = sindri.rules_source.Resolver.init(gpa, workspace_root, store_root, override);
+    r.notice = notice;
+    return r;
+}
+
+const Context = struct {
+    gpa: Allocator,
+    workspace_root: []u8,
+    store_root: []u8,
+    rules: sindri.rules_source.Resolver,
+    cfg: sindri.BuildConfig,
+    selection: sindri.selection.Selection,
+
+    const Options = struct {
+        only: ?sindri.rule_decl.Behaviour = null,
+        notice: ?*Io.Writer = null,
+    };
+
+    fn initWith(
+        io: Io,
+        gpa: Allocator,
+        args: CliArgs,
+        env: *const std.process.Environ.Map,
+        diag: *sindri.Diagnostic,
+        trace: ?*sindri.trace.Trace,
+        opts: Options,
+    ) !*Context {
+        const t_select = if (trace != null) sindri.trace.now(io) else 0;
+        defer if (trace) |t| t.span("select", .phase, t_select, sindri.trace.now(io), .{});
+        const start_dir = args.cwd orelse ".";
+        const workspace_root = try sindri.fs.findWorkspaceRoot(io, gpa, start_dir);
+        errdefer gpa.free(workspace_root);
+        const cwd_abs = try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
+        defer gpa.free(cwd_abs);
+
+        const ctx = try gpa.create(Context);
+        errdefer gpa.destroy(ctx);
+        ctx.gpa = gpa;
+        ctx.workspace_root = workspace_root;
+        ctx.store_root = try sindri.cas.store_dir.resolve(gpa, workspace_root, .fromMap(env), args.ci_mode);
+        errdefer gpa.free(ctx.store_root);
+        ctx.rules = rulesResolver(gpa, workspace_root, ctx.store_root, args, env, opts.notice);
+        errdefer ctx.rules.deinit();
+        ctx.cfg = sindri.BuildConfig.init(gpa, args.os, args.arch);
+        errdefer ctx.cfg.deinit();
+        for (args.features) |feat| try ctx.cfg.addFeature(feat);
+
+        ctx.selection = try sindri.selection.select(io, gpa, workspace_root, cwd_abs, &ctx.cfg, env, .{
+            .patterns = args.patterns,
+            .excludes = args.excludes,
+            .tag_filters = args.tag_filters,
+            .kinds = args.kinds,
+            .providers = args.providers,
+            .only = opts.only,
+            .affected = args.affected,
+            .allow_empty = args.allow_empty,
+            .rules = &ctx.rules,
+        }, diag);
+        return ctx;
+    }
+
+    fn deinit(self: *Context) void {
+        const gpa = self.gpa;
+        self.selection.deinit();
+        self.cfg.deinit();
+        self.rules.deinit();
+        gpa.free(self.workspace_root);
+        gpa.free(self.store_root);
+        gpa.destroy(self);
+    }
+
+    fn preloaded(self: *const Context) ?*const sindri.ResolvedGraph {
+        return if (self.selection.graph) |*g| g else null;
+    }
+};
+
+pub fn runQuery(
+    io: Io,
+    gpa: Allocator,
+    args: CliArgs,
+    env: *const std.process.Environ.Map,
+    diag: *sindri.Diagnostic,
+    stdout_writer: *Io.Writer,
+    stderr_writer: *Io.Writer,
+    profile: sindri.profile.Sink,
+    trace: ?*sindri.trace.Trace,
+    progress: ?*sindri.progress.Tree,
+) !void {
+    defer if (progress) |p| p.stop();
+    if (progress) |p| p.setPhase(.load, 0);
+    if (sindri.query.isExpression(args.patterns)) {
+        if (progress) |p| p.stop();
+        return runQueryExpression(io, gpa, args, env, diag, stdout_writer, stderr_writer, profile, trace);
+    }
+    const t_select = Io.Timestamp.now(io, .awake).nanoseconds;
+    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer });
+    defer ctx.deinit();
+    const sel = &ctx.selection;
+    if (progress) |p| if (args.output == .label or args.output == .json) p.stop();
+    try printAffectedNotes(sel, stderr_writer);
+    const select_ns = Io.Timestamp.now(io, .awake).nanoseconds - t_select;
+
+    switch (args.output) {
+        .label => for (sel.labels) |l| try stdout_writer.print("{s}\n", .{l}),
+        .json => {
+            try writeSelectionJson(sel, stdout_writer);
+            try stdout_writer.writeByte('\n');
+        },
+        .graph => {
+            if (sel.labels.len == 0) {
+                if (progress) |p| p.stop();
+                try stdout_writer.writeAll("{\"root\":null,\"roots\":[],\"targets\":[]}\n");
+            } else {
+                const t_load = if (trace != null) sindri.trace.now(io) else 0;
+                var resolved = sindri.graph.loadTargetGraphRoots(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg) catch |err| {
+                    if (trace) |t| t.span("load_graph", .phase, t_load, sindri.trace.now(io), .{});
+                    return err;
+                };
+                defer resolved.deinit();
+                if (trace) |t| t.span("load_graph", .phase, t_load, sindri.trace.now(io), .{});
+                if (progress) |p| p.stop();
+                try resolved.writeJson(stdout_writer, .{ .whitespace = .indent_2 });
+                try stdout_writer.writeByte('\n');
+            }
+        },
+        .dot => {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var resolved: ?sindri.ResolvedGraph = if (sel.labels.len == 0) null else try sindri.graph.loadTargetGraphRootsWith(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg, .{ .check_visibility = false });
+            defer if (resolved) |*r| r.deinit();
+            const targets = if (resolved) |r| r.targets else &.{};
+            const nodes = try a.alloc(sindri.query_graph.Node, targets.len);
+            for (nodes, targets) |*n, t| n.* = .{ .label = t.label, .deps = t.deps };
+            const g = try sindri.query_graph.Graph.init(a, nodes);
+            if (progress) |p| p.stop();
+            try sindri.query_graph.writeDot(&g, try g.setOf(a, sel.labels), stdout_writer);
+        },
+    }
+    try stdout_writer.flush();
+    if (profile.enabled()) try sindri.profile.emit(profile, sindri.profile.QueryCounters{
+        .targets = sel.labels.len,
+        .packages_indexed = sel.stats.packages_indexed,
+        .universe_targets = sel.stats.universe_targets,
+        .packages_loaded = sel.stats.packages_loaded,
+        .rule_declarations_read = sel.stats.rule_declarations_read,
+    }, sindri.profile.QueryPhases{ .select = select_ns });
+}
+
+fn runQueryExpression(
+    io: Io,
+    gpa: Allocator,
+    args: CliArgs,
+    env: *const std.process.Environ.Map,
+    diag: *sindri.Diagnostic,
+    stdout_writer: *Io.Writer,
+    stderr_writer: *Io.Writer,
+    profile: sindri.profile.Sink,
+    trace: ?*sindri.trace.Trace,
+) !void {
+    const t_select = Io.Timestamp.now(io, .awake).nanoseconds;
+    const t_trace = if (trace != null) sindri.trace.now(io) else 0;
+    const start_dir = args.cwd orelse ".";
+    const workspace_root = try sindri.fs.findWorkspaceRoot(io, gpa, start_dir);
+    defer gpa.free(workspace_root);
+    const cwd_abs = try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
+    defer gpa.free(cwd_abs);
+    var cfg = sindri.BuildConfig.init(gpa, args.os, args.arch);
+    defer cfg.deinit();
+    for (args.features) |feat| try cfg.addFeature(feat);
+
+    const store_root = try sindri.cas.store_dir.resolve(gpa, workspace_root, .fromMap(env), args.ci_mode);
+    defer gpa.free(store_root);
+    var rules = rulesResolver(gpa, workspace_root, store_root, args, env, stderr_writer);
+    defer rules.deinit();
+
+    const expression = try std.mem.join(gpa, " ", args.patterns);
+    defer gpa.free(expression);
+    var result = sindri.query.run(io, gpa, workspace_root, cwd_abs, &cfg, env, .{
+        .rules = &rules,
+        .expression = expression,
+        .kinds = args.kinds,
+        .providers = args.providers,
+        .tag_filters = args.tag_filters,
+        .excludes = args.excludes,
+        .affected = args.affected,
+        .allow_empty = args.allow_empty,
+        .want_edges = args.output == .dot,
+    }, diag) catch |err| {
+        if (trace) |t| t.span("select", .phase, t_trace, sindri.trace.now(io), .{});
+        return err;
+    };
+    defer result.deinit();
+    if (trace) |t| t.span("select", .phase, t_trace, sindri.trace.now(io), .{});
+    const select_ns = Io.Timestamp.now(io, .awake).nanoseconds - t_select;
+
+    switch (args.output) {
+        .label => for (result.labels) |l| try stdout_writer.print("{s}\n", .{l}),
+        .json => {
+            var jws: std.json.Stringify = .{ .writer = stdout_writer, .options = .{ .whitespace = .indent_2 } };
+            try jws.write(.{ .targets = result.labels, .stats = result.stats });
+            try stdout_writer.writeByte('\n');
+        },
+        .graph => {
+            if (result.labels.len == 0) {
+                try stdout_writer.writeAll("{\"root\":null,\"roots\":[],\"targets\":[]}\n");
+            } else {
+                var resolved = try sindri.graph.loadTargetGraphRootsWith(io, gpa, workspace_root, result.labels, &cfg, .{ .check_visibility = false });
+                defer resolved.deinit();
+                try resolved.writeJson(stdout_writer, .{ .whitespace = .indent_2 });
+                try stdout_writer.writeByte('\n');
+            }
+        },
+        .dot => switch (result.value) {
+            .set => |s| try sindri.query_graph.writeDot(result.graph, s, stdout_writer),
+            .path => |p| try sindri.query_graph.writeDotPath(result.graph, p, stdout_writer),
+        },
+    }
+    try stdout_writer.flush();
+    if (profile.enabled()) try sindri.profile.emit(profile, sindri.profile.QueryCounters{
+        .targets = result.labels.len,
+        .packages_loaded = result.stats.packages_loaded,
+        .rule_declarations_read = result.stats.rule_declarations_read,
+    }, sindri.profile.QueryPhases{ .select = select_ns });
+}
+
+fn writeSelectionJson(sel: *const sindri.selection.Selection, writer: *Io.Writer) !void {
+    var jws: std.json.Stringify = .{ .writer = writer, .options = .{ .whitespace = .indent_2 } };
+    try jws.beginObject();
+    try jws.objectField("targets");
+    try jws.write(sel.labels);
+    try jws.objectField("stats");
+    try jws.write(sel.stats);
+    if (sel.affected) |aff| {
+        try jws.objectField("affected");
+        try jws.beginObject();
+        try jws.objectField("base_ref");
+        try jws.write(aff.base_ref);
+        try jws.objectField("merge_base");
+        try jws.write(aff.merge_base);
+        try jws.objectField("global_input");
+        try jws.write(aff.global_input);
+        try jws.objectField("bun_inputs");
+        try jws.write(aff.bun_inputs);
+        try jws.objectField("workspace_targets");
+        try jws.write(aff.workspace_targets);
+        try jws.objectField("changed_files");
+        try jws.beginArray();
+        for (aff.changed_files) |cf| {
+            try jws.beginObject();
+            try jws.objectField("path");
+            try jws.write(cf.path);
+            try jws.objectField("kind");
+            try jws.write(@tagName(cf.kind));
+            try jws.endObject();
+        }
+        try jws.endArray();
+        try jws.endObject();
+    }
+    try jws.endObject();
+}
+
+fn printAffectedNotes(sel: *const sindri.selection.Selection, writer: *Io.Writer) !void {
+    const aff = sel.affected orelse return;
+    for (aff.bun_inputs) |bi| {
+        if (bi.fallback) |why| {
+            try writer.print("note: --affected: {s}: {s}; treating it as a global input, so every target is affected\n", .{ bi.path, why });
+        } else if (bi.changed_packages.len == 0) {
+            try writer.print("note: --affected: {s}: no package's dependencies changed\n", .{bi.path});
+        } else {
+            try writer.print("note: --affected: {s}: dependencies changed for", .{bi.path});
+            for (bi.changed_packages) |p| try writer.print(" {s}", .{if (p.len == 0) "<root>" else p});
+            try writer.print(" ({d} target{s} directly affected)\n", .{ bi.targets.len, if (bi.targets.len == 1) "" else "s" });
+        }
+    }
+    try writer.flush();
+}
+
+pub fn resolveRocBin(env: *const std.process.Environ.Map) []const u8 {
+    if (env.get("SINDRI_ROC")) |v| {
+        if (v.len > 0) return v;
+    }
+    return "roc";
+}
+
+fn printError(writer: *Io.Writer, err: anyerror, diag: *const sindri.Diagnostic) !void {
+    try writer.print("error: {s}\n", .{diag.get() orelse @errorName(err)});
+    try writer.flush();
+}
+
+pub fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{InvalidRemoteCacheTransport}!sindri.pipeline.RemoteConfig {
+    const from_env = args.remote_executor == null;
+    const cache_endpoint: ?[]const u8 = args.remote_cache orelse if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE")) else null;
+    const token = nonEmpty(env.get("SINDRI_REMOTE_CACHE_TOKEN"));
+    const wire: sindri.remote.grpc.Wire = args.remote_cache_wire orelse wire: {
+        const v = (if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE_TRANSPORT")) else null) orelse break :wire .grpc;
+        break :wire parseWire(v) orelse {
+            diag.set("SINDRI_REMOTE_CACHE_TRANSPORT must be grpc or grpc-web", .{});
+            return error.InvalidRemoteCacheTransport;
+        };
+    };
+    const instance_name = if (args.remote_instance_name.len > 0 or !from_env)
+        args.remote_instance_name
+    else
+        nonEmpty(env.get("SINDRI_REMOTE_INSTANCE_NAME")) orelse "";
+    return .{
+        .endpoint = args.remote_executor,
+        .instance_name = instance_name,
+        .platform = args.remote_platform,
+        .download_outputs = args.download_outputs,
+        .ci_mode = args.ci_mode,
+        .cache = .{
+            .endpoint = cache_endpoint,
+            .wire = wire,
+            .token = token,
+            .upload = token != null and !args.no_remote_cache_upload,
+            .max_upload_blob_bytes = args.remote_cache_max_upload,
+        },
+    };
+}
+
+fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+    const s = v orelse return null;
+    return if (s.len > 0) s else null;
+}
+
+fn profileWriter(env: *const std.process.Environ.Map, stderr_writer: *Io.Writer) ?*Io.Writer {
+    const v = env.get("SINDRI_PROFILE") orelse return null;
+    return if (v.len > 0 and !std.mem.eql(u8, v, "0")) stderr_writer else null;
+}
+
+const ProfileJsonFile = struct {
+    file: ?Io.File = null,
+    buf: [4096]u8 = undefined,
+    file_writer: Io.File.Writer = undefined,
+
+    fn open(self: *ProfileJsonFile, io: Io, env: *const std.process.Environ.Map) !void {
+        const path = env.get("SINDRI_PROFILE_JSON") orelse return;
+        if (path.len == 0) return;
+        const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        self.file = file;
+        self.file_writer = .initStreaming(file, io, &self.buf);
+    }
+
+    fn writer(self: *ProfileJsonFile) ?*Io.Writer {
+        return if (self.file != null) &self.file_writer.interface else null;
+    }
+
+    fn close(self: *ProfileJsonFile, io: Io) void {
+        const file = self.file orelse return;
+        self.file_writer.interface.flush() catch {};
+        file.close(io);
+        self.file = null;
+    }
+};
+
+pub fn runBuild(
+    io: Io,
+    gpa: Allocator,
+    args: CliArgs,
+    env: *const std.process.Environ.Map,
+    roc_bin: []const u8,
+    diag: *sindri.Diagnostic,
+    stdout_writer: *Io.Writer,
+    stderr_writer: *Io.Writer,
+    shared_stderr: *Io.Writer,
+    profile: sindri.profile.Sink,
+    trace: ?*sindri.trace.Trace,
+    progress: ?*sindri.progress.Tree,
+) !?sindri.BuildSummary {
+    defer if (progress) |p| p.stop();
+    if (progress) |p| p.setPhase(.load, 0);
+    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer });
+    defer ctx.deinit();
+    try printAffectedNotes(&ctx.selection, stderr_writer);
+    if (ctx.selection.labels.len == 0) {
+        try stdout_writer.writeAll("no targets selected; nothing to build\n");
+        try stdout_writer.flush();
+        return null;
+    }
+
+    var summary = try sindri.pipeline.buildTarget(io, gpa, .{
+        .workspace_root = ctx.workspace_root,
+        .store_root = ctx.store_root,
+        .rules = &ctx.rules,
+        .target_labels = ctx.selection.labels,
+        .preloaded_graph = ctx.preloaded(),
+        .config = &ctx.cfg,
+        .max_jobs = args.jobs,
+        .roc_bin = roc_bin,
+        .diagnostic = diag,
+        .warn_writer = shared_stderr,
+        .action_output = if (args.no_action_output) null else shared_stderr,
+        .remote = try remoteConfig(args, env, diag),
+        .profile = profile,
+        .trace = trace,
+        .progress = progress,
+        .keep_going = args.keep_going,
+        .skip_incompatible = args.skip_incompatible,
+    });
+    errdefer summary.deinit();
+    try writeBuildSummary(stdout_writer, &summary);
+    for (summary.materialized_outputs) |out_path| {
+        try stdout_writer.print("  sindri-out/{s}\n", .{out_path});
+    }
+    try stdout_writer.flush();
+
+    return summary;
+}
+
+fn writeBuildSummary(w: *Io.Writer, summary: *const sindri.BuildSummary) Io.Writer.Error!void {
+    const single = summary.root_labels.len == 1;
+    for (summary.root_labels) |label| {
+        const skipped = for (summary.incompatible_roots) |r| {
+            if (std.mem.eql(u8, r, label)) break true;
+        } else false;
+        try w.print("{s} {s}{s}", .{ if (skipped) "incompatible" else "built", label, if (single) " " else "\n" });
+    }
+    if (!single) try w.print("{d} targets ", .{summary.root_labels.len});
+    const st = summary.stats;
+    try w.print("({d} actions: {d} executed, {d} cached", .{ st.total_actions, st.executed, st.cache_hits });
+    if (st.incompatible > 0) try w.print(", {d} incompatible", .{st.incompatible});
+    try w.writeAll(")\n");
+}
+
+pub fn runRun(
+    io: Io,
+    gpa: Allocator,
+    args: CliArgs,
+    host_env: *const std.process.Environ.Map,
+    roc_bin: []const u8,
+    diag: *sindri.Diagnostic,
+    stderr_writer: *Io.Writer,
+    shared_stderr: *Io.Writer,
+    capture_output: bool,
+    profile: sindri.profile.Sink,
+    trace: ?*sindri.trace.Trace,
+    progress: ?*sindri.progress.Tree,
+) !?sindri.RunSummary {
+    defer if (progress) |p| p.stop();
+    if (progress) |p| p.setPhase(.load, 0);
+    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = if (args.command == .check) .check else null, .notice = stderr_writer });
+    defer ctx.deinit();
+    try printAffectedNotes(&ctx.selection, stderr_writer);
+    if (ctx.selection.labels.len == 0 and args.dry_run) {
+        diag.set("--dry-run applies to publish targets (their rule declares PublishInfo), and the selection is empty", .{});
+        return error.NothingToDryRun;
+    }
+    if (ctx.selection.labels.len == 0) {
+        try stderr_writer.writeAll(if (args.command == .check) "no check targets selected; nothing to check\n" else "no targets selected; nothing to run\n");
+        try stderr_writer.flush();
+        return null;
+    }
+
+    return try sindri.pipeline.runTarget(io, gpa, .{
+        .workspace_root = ctx.workspace_root,
+        .store_root = ctx.store_root,
+        .rules = &ctx.rules,
+        .target_labels = ctx.selection.labels,
+        .preloaded_graph = ctx.preloaded(),
+        .config = &ctx.cfg,
+        .extra_args = args.run_args,
+        .host_env = host_env,
+        .max_jobs = args.jobs,
+        .roc_bin = roc_bin,
+        .diagnostic = diag,
+        .warn_writer = shared_stderr,
+        .action_output = if (args.no_action_output) null else shared_stderr,
+        .capture_output = capture_output,
+        .remote = try remoteConfig(args, host_env, diag),
+        .profile = profile,
+        .trace = trace,
+        .progress = progress,
+        .keep_going = args.keep_going,
+        .dry_run = args.dry_run,
+        .skip_incompatible = args.skip_incompatible,
+    });
+}
+
+pub fn runTest(
+    io: Io,
+    gpa: Allocator,
+    args: CliArgs,
+    host_env: *const std.process.Environ.Map,
+    roc_bin: []const u8,
+    diag: *sindri.Diagnostic,
+    stderr_writer: *Io.Writer,
+    shared_stderr: *Io.Writer,
+    profile: sindri.profile.Sink,
+    trace: ?*sindri.trace.Trace,
+    progress: ?*sindri.progress.Tree,
+) !?sindri.TestSummary {
+    defer if (progress) |p| p.stop();
+    if (progress) |p| p.setPhase(.load, 0);
+    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = .@"test", .notice = stderr_writer });
+    defer ctx.deinit();
+    try printAffectedNotes(&ctx.selection, stderr_writer);
+    if (ctx.selection.labels.len == 0) {
+        try stderr_writer.writeAll("no test targets selected; nothing to test\n");
+        try stderr_writer.flush();
+        if (profile.enabled()) try sindri.profile.emit(profile, sindri.profile.BuildCounters{}, sindri.profile.BuildPhases{});
+        return null;
+    }
+
+    const summary = try sindri.pipeline.runTests(io, gpa, .{
+        .workspace_root = ctx.workspace_root,
+        .store_root = ctx.store_root,
+        .rules = &ctx.rules,
+        .target_labels = ctx.selection.labels,
+        .preloaded_graph = ctx.preloaded(),
+        .config = &ctx.cfg,
+        .extra_args = args.run_args,
+        .host_env = host_env,
+        .max_jobs = args.jobs,
+        .roc_bin = roc_bin,
+        .diagnostic = diag,
+        .warn_writer = shared_stderr,
+        .remote = try remoteConfig(args, host_env, diag),
+        .profile = profile,
+        .trace = trace,
+        .progress = progress,
+        .action_output = if (args.no_action_output) null else shared_stderr,
+        .flaky_attempts = args.flaky_attempts,
+        .skip_incompatible = args.skip_incompatible,
+    });
+    return summary;
+}
+
+pub fn runSync(
+    io: Io,
+    gpa: Allocator,
+    args: CliArgs,
+    env: *const std.process.Environ.Map,
+    roc_bin: []const u8,
+    diag: *sindri.Diagnostic,
+    stdout_writer: *Io.Writer,
+    shared_stderr: *Io.Writer,
+    profile: sindri.profile.Sink,
+    trace: ?*sindri.trace.Trace,
+    progress: ?*sindri.progress.Tree,
+) !sindri.sync_runner.Summary {
+    defer if (progress) |p| p.stop();
+    if (progress) |p| p.setPhase(.sync, 0);
+    const start_dir = args.cwd orelse ".";
+    const workspace_root = try sindri.fs.findWorkspaceRoot(io, gpa, start_dir);
+    defer gpa.free(workspace_root);
+    const cwd_abs = try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
+    defer gpa.free(cwd_abs);
+    const cwd_package = try sindri.pattern.cwdPackage(gpa, workspace_root, cwd_abs);
+    defer if (cwd_package) |p| gpa.free(p);
+    const store_root = try sindri.cas.store_dir.resolve(gpa, workspace_root, .fromMap(env), args.ci_mode);
+    defer gpa.free(store_root);
+    var rules = rulesResolver(gpa, workspace_root, store_root, args, env, shared_stderr);
+    defer rules.deinit();
+
+    var patterns: std.ArrayList([]const u8) = .empty;
+    defer patterns.deinit(gpa);
+    try patterns.appendSlice(gpa, args.patterns);
+    defer for (patterns.items[args.patterns.len..]) |p| gpa.free(p);
+    for (args.excludes) |e| {
+        const negated = try std.fmt.allocPrint(gpa, "-{s}", .{e});
+        errdefer gpa.free(negated);
+        try patterns.append(gpa, negated);
+    }
+
+    var cfg = sindri.BuildConfig.init(gpa, args.os, args.arch);
+    defer cfg.deinit();
+    for (args.features) |feat| try cfg.addFeature(feat);
+    var builder: ResolverBuilder = .{
+        .io = io,
+        .gpa = gpa,
+        .workspace_root = workspace_root,
+        .store_root = store_root,
+        .rules = &rules,
+        .cfg = &cfg,
+        .jobs = args.jobs,
+        .roc_bin = roc_bin,
+        .warn_writer = shared_stderr,
+        .remote = try remoteConfig(args, env, diag),
+        .profile = profile,
+        .trace = trace,
+    };
+
+    const t_sync = if (trace != null) sindri.trace.now(io) else 0;
+    const summary = try sindri.sync_runner.run(io, gpa, .{
+        .workspace_root = workspace_root,
+        .store_root = store_root,
+        .patterns = patterns.items,
+        .cwd_package = cwd_package orelse "",
+        .check = args.check,
+        .module_builder = builder.moduleBuilder(),
+        .diagnostic = diag,
+        .out = stdout_writer,
+    });
+    if (trace) |t| t.span("sync", .phase, t_sync, sindri.trace.now(io), .{});
+    if (progress) |p| p.stop();
+    if (summary.files == 0) {
+        try stdout_writer.writeAll("sync: every BUILD.kdl is up to date\n");
+    } else if (args.check) {
+        try stdout_writer.print("sync: {d} BUILD.kdl file(s) out of date; run `sindri sync`\n", .{summary.files});
+    } else {
+        try stdout_writer.print("sync: updated {d} BUILD.kdl file(s)\n", .{summary.files});
+    }
+    try stdout_writer.flush();
+    return summary;
+}
+
+const ResolverBuilder = struct {
+    io: Io,
+    gpa: Allocator,
+    workspace_root: []const u8,
+    store_root: []const u8,
+    rules: *sindri.rules_source.Resolver,
+    cfg: *const sindri.BuildConfig,
+    jobs: ?usize,
+    roc_bin: []const u8,
+    warn_writer: *Io.Writer,
+    remote: sindri.pipeline.RemoteConfig,
+    profile: sindri.profile.Sink,
+    trace: ?*sindri.trace.Trace,
+
+    fn moduleBuilder(self: *ResolverBuilder) sindri.sync_runner.ModuleBuilder {
+        return .{ .ctx = self, .buildFn = build };
+    }
+
+    fn build(ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*sindri.Diagnostic) anyerror![]const []const u8 {
+        const self: *ResolverBuilder = @ptrCast(@alignCast(ctx));
+        var summary = try sindri.pipeline.buildTarget(self.io, self.gpa, .{
+            .workspace_root = self.workspace_root,
+            .store_root = self.store_root,
+            .rules = self.rules,
+            .target_labels = labels,
+            .config = self.cfg,
+            .max_jobs = self.jobs,
+            .roc_bin = self.roc_bin,
+            .diagnostic = diag,
+            .warn_writer = self.warn_writer,
+            .remote = self.remote,
+            .profile = self.profile,
+            .trace = self.trace,
+        });
+        defer summary.deinit();
+        const paths = try a.alloc([]const u8, labels.len);
+        for (labels, paths) |label, *path| {
+            const canonical = try sindri.label.Label.parseCanonical(label);
+            const root = for (summary.root_labels, 0..) |root_label, i| {
+                if (canonical.eql(try sindri.label.Label.parseCanonical(root_label))) break i;
+            } else {
+                sindri.diagnostic.report(diag, "{s} was not built", .{label});
+                return error.ResolverModuleMissing;
+            };
+            path.* = try wasmOutput(a, label, summary.root_outputs[root], diag);
+        }
+        return paths;
+    }
+
+    fn wasmOutput(a: Allocator, label: []const u8, outputs: []const []const u8, diag: ?*sindri.Diagnostic) ![]const u8 {
+        var wasm: ?[]const u8 = null;
+        for (outputs) |out| {
+            if (!std.mem.endsWith(u8, out, ".wasm")) continue;
+            if (wasm != null) {
+                sindri.diagnostic.report(diag, "{s} has more than one .wasm output", .{label});
+                return error.ResolverModuleMissing;
+            }
+            wasm = out;
+        }
+        const out = wasm orelse {
+            sindri.diagnostic.report(diag, "{s} has no .wasm output", .{label});
+            return error.ResolverModuleMissing;
+        };
+        return std.fmt.allocPrint(a, "sindri-out/{s}", .{out});
+    }
+};
+
+pub const kind_deprecation =
+    "warning: --kind is deprecated and will be removed; select by the providers a rule declares with --provides <Provider>" ++
+    " (--kind npm_publish: --provides PublishInfo 'provides(NpmPackageInfo, <patterns>)'; --kind release_asset: --provides ReleaseAssetInfo;" ++
+    " a test rule: --provides TestInfo, or sindri test)." ++
+    " The kind() query function stays.\n";
+
+pub const CacheArgs = struct {
+    action: enum { info, gc },
+    max_size: ?u64 = null,
+    cwd: ?[]const u8 = null,
+    ci_mode: bool = false,
+};
+
+pub fn parseCacheArgs(argv: []const []const u8) !CacheArgs {
+    if (argv.len == 0) return error.MissingCommand;
+    var out: CacheArgs = .{ .action = if (std.mem.eql(u8, argv[0], "info"))
+        .info
+    else if (std.mem.eql(u8, argv[0], "gc"))
+        .gc
+    else
+        return error.UnknownCommand };
+    var i: usize = 1;
+    while (i < argv.len) : (i += 1) {
+        const arg = argv[i];
+        if (matchFlagValue(arg, "--max-size", argv, &i)) |v| {
+            if (out.action != .gc) return error.UnknownFlag;
+            out.max_size = parseByteSize(v orelse return error.MissingFlagValue) orelse return error.InvalidFlagValue;
+        } else if (matchFlagValue(arg, "--cwd", argv, &i)) |v| {
+            out.cwd = v orelse return error.MissingFlagValue;
+        } else if (std.mem.eql(u8, arg, "--ci")) {
+            out.ci_mode = true;
+        } else return error.UnknownFlag;
+    }
+    if (out.action == .gc and out.max_size == null) return error.MissingFlagValue;
+    return out;
+}
+
+fn cacheStore(io: Io, gpa: Allocator, args: CacheArgs, env: *const std.process.Environ.Map) ![]u8 {
+    const start_dir = args.cwd orelse ".";
+    const ws_root = sindri.fs.findWorkspaceRoot(io, gpa, start_dir) catch try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
+    defer gpa.free(ws_root);
+    return sindri.cas.store_dir.resolve(gpa, ws_root, .fromMap(env), args.ci_mode);
+}
+
+fn runCache(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map, out: *Io.Writer, err_out: *Io.Writer) !u8 {
+    const store_dir = sindri.cas.store_dir;
+    const args = parseCacheArgs(argv) catch |err| {
+        try err_out.print("error: {s}\nusage: sindri cache info | sindri cache gc --max-size=<N>[K|M|G]\n", .{@errorName(err)});
+        return 2;
+    };
+    const store_path = try cacheStore(io, gpa, args, env);
+    defer gpa.free(store_path);
+    var store = Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            try out.print("store: {s} (empty)\n", .{store_path});
+            return 0;
+        },
+        else => return err,
+    };
+    defer store.close(io);
+
+    switch (args.action) {
+        .info => {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const entries = try store_dir.collect(io, arena.allocator(), store);
+            const totals = store_dir.totals(entries);
+            var sum: u64 = 0;
+            try out.print("store: {s}\n", .{store_path});
+            for (std.enums.values(store_dir.Area)) |area| {
+                const t = totals[@backingInt(area)];
+                sum += t.bytes;
+                try out.print("  {s}: {Bi:.1} in {d} entries\n", .{ area.label(), t.bytes, t.count });
+            }
+            try out.print("total: {Bi:.1}\n", .{sum});
+        },
+        .gc => {
+            const lock_file = try store_dir.openLockFile(io, store, store_dir.lock_name);
+            defer lock_file.close(io);
+            if (!try lock_file.tryLock(io, .exclusive)) {
+                try err_out.print("waiting for the Sindri processes using {s} to finish\n", .{store_path});
+                try err_out.flush();
+                try lock_file.lock(io, .exclusive);
+            }
+            const r = try store_dir.gc(io, gpa, store, args.max_size.?);
+            try out.print("store: {s}\nremoved {d} leftovers of interrupted runs and {d} entries ({Bi:.1}); {Bi:.1} left\n", .{ store_path, r.leftovers, r.deleted, r.freed_bytes, r.left_bytes });
+        },
+    }
+    return 0;
+}
+
+pub fn main(init: std.process.Init) !void {
+    sindri.process_group.installInterruptHandler();
+    const io = init.io;
+    const t_start = sindri.trace.now(io);
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
+
+    const argv = try init.minimal.args.toSlice(arena);
+
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_file_writer: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buf);
+    var stdout_writer = &stdout_file_writer.interface;
+
+    var stderr_buf: [1024]u8 = undefined;
+    var stderr_file_writer: Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buf);
+    var stderr_writer = &stderr_file_writer.interface;
+
+    if (argv.len >= 2 and (std.mem.eql(u8, argv[1], "-h") or std.mem.eql(u8, argv[1], "--help") or std.mem.eql(u8, argv[1], "help"))) {
+        try printUsage(stdout_writer);
+        try stdout_writer.flush();
+        return;
+    }
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "cache")) {
+        const code = runCache(io, gpa, argv[2..], init.environ_map, stdout_writer, stderr_writer) catch |err| blk: {
+            try stderr_writer.print("error: {s}\n", .{@errorName(err)});
+            break :blk 1;
+        };
+        try stdout_writer.flush();
+        try stderr_writer.flush();
+        if (code != 0) std.process.exit(code);
+        return;
+    }
+
+    var parsed = parseArgs(gpa, argv) catch |err| {
+        try stderr_writer.print("error: {s}\n", .{@errorName(err)});
+        try printUsage(stderr_writer);
+        try stderr_writer.flush();
+        std.process.exit(2);
+    };
+    defer parsed.deinit(gpa);
+    if (parsed.kinds.len > 0) {
+        try stderr_writer.writeAll(kind_deprecation);
+        try stderr_writer.flush();
+    }
+
+    var tree: sindri.progress.Tree = .{ .command = @tagName(parsed.command) };
+    defer tree.stop();
+    var locked_stdout_buf: [4096]u8 = undefined;
+    var locked_stdout: sindri.progress.LockedWriter = .init(io, .stdout(), &locked_stdout_buf);
+    var locked_stderr_buf: [64 * 1024]u8 = undefined;
+    var locked_stderr: sindri.progress.LockedWriter = .init(io, .stderr(), &locked_stderr_buf);
+    var locked_shared: sindri.progress.LockedWriter = .init(io, .stderr(), &.{});
+    const shared_stderr = &locked_shared.interface;
+    const progress: ?*sindri.progress.Tree = if (sindri.progress.wanted(parsed.no_progress, parsed.ci_mode, init.environ_map.get("SINDRI_NO_PROGRESS")) and
+        (Io.File.stderr().isTty(io) catch false))
+    blk: {
+        if (!tree.start(io)) break :blk null;
+        stdout_writer = &locked_stdout.interface;
+        stderr_writer = &locked_stderr.interface;
+        break :blk &tree;
+    } else null;
+
+    const roc_bin = resolveRocBin(init.environ_map);
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    var profile_json: ProfileJsonFile = .{};
+    profile_json.open(io, init.environ_map) catch |err| {
+        try stderr_writer.print("error: cannot create SINDRI_PROFILE_JSON file: {s}\n", .{@errorName(err)});
+        try stderr_writer.flush();
+        std.process.exit(1);
+    };
+    defer profile_json.close(io);
+    const profile: sindri.profile.Sink = .{
+        .line = profileWriter(init.environ_map, stderr_writer),
+        .json = profile_json.writer(),
+        .command = @tagName(parsed.command),
+    };
+
+    var trace: ?sindri.trace.Trace = if (parsed.trace_path != null) .init(gpa, t_start, @tagName(parsed.command)) else null;
+    defer if (trace) |*t| t.deinit();
+    const trace_ptr: ?*sindri.trace.Trace = if (trace) |*t| t else null;
+
+    const exit_code: u8 = switch (parsed.command) {
+        .query => blk: {
+            runQuery(io, gpa, parsed, init.environ_map, &diag, stdout_writer, stderr_writer, profile, trace_ptr, progress) catch |err| {
+                try printError(stderr_writer, err, &diag);
+                break :blk 1;
+            };
+            break :blk 0;
+        },
+        .build => blk: {
+            var summary = runBuild(io, gpa, parsed, init.environ_map, roc_bin, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+                try printError(stderr_writer, err, &diag);
+                break :blk 1;
+            };
+            if (summary) |*s| s.deinit();
+            break :blk 0;
+        },
+        .run, .check => blk: {
+            const maybe_summary = runRun(io, gpa, parsed, init.environ_map, roc_bin, &diag, stderr_writer, shared_stderr, false, profile, trace_ptr, progress) catch |err| {
+                try printError(stderr_writer, err, &diag);
+                break :blk 1;
+            };
+            var summary = maybe_summary orelse break :blk 0;
+            defer summary.deinit();
+            if (summary.exit_code == 0) break :blk 0;
+            if (parsed.keep_going) if (diag.get()) |msg| {
+                try stderr_writer.print("error: {s}\n", .{msg});
+                try stderr_writer.flush();
+            };
+            break :blk if (summary.exit_code > 0 and summary.exit_code <= 255) @intCast(summary.exit_code) else 1;
+        },
+        .@"test" => blk: {
+            const maybe_summary = runTest(io, gpa, parsed, init.environ_map, roc_bin, &diag, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+                try printError(stderr_writer, err, &diag);
+                break :blk 1;
+            };
+            var summary = maybe_summary orelse break :blk 0;
+            defer summary.deinit();
+            if (diag.get()) |msg| try stderr_writer.print("error: {s}\n", .{msg});
+            try sindri.test_report.writeFailureLogs(stderr_writer, summary.results, summary.dependency_failures);
+            try stderr_writer.flush();
+            try sindri.test_report.writeSummary(stdout_writer, summary.results);
+            try stdout_writer.flush();
+            break :blk if (summary.failed()) 1 else 0;
+        },
+        .sync => blk: {
+            const summary = runSync(io, gpa, parsed, init.environ_map, roc_bin, &diag, stdout_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+                try printError(stderr_writer, err, &diag);
+                break :blk 1;
+            };
+            break :blk if (parsed.check and summary.files > 0) 1 else 0;
+        },
+    };
+
+    if (trace_ptr) |t| writeTraceFile(io, gpa, parsed.trace_path.?, t) catch |err| {
+        try stderr_writer.print("error: cannot write --trace file {s}: {s}\n", .{ parsed.trace_path.?, @errorName(err) });
+        try stderr_writer.flush();
+        if (exit_code == 0) std.process.exit(1);
+    };
+    if (exit_code != 0) std.process.exit(exit_code);
+}
+
+fn writeTraceFile(io: Io, gpa: Allocator, path: []const u8, trace: *const sindri.trace.Trace) !void {
+    const file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    var buf: [64 * 1024]u8 = undefined;
+    var file_writer: Io.File.Writer = .initStreaming(file, io, &buf);
+    try trace.writeJson(gpa, &file_writer.interface);
+}
+
+fn printUsage(writer: *Io.Writer) !void {
+    try writer.writeAll(
+        \\Usage:
+        \\  sindri query [selectors... | expression] [--output=label|json|graph|dot] [config flags]
+        \\  sindri build [selectors...] [-j <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
+        \\  sindri run   [selectors...] [-j <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
+        \\  sindri check [selectors...] [-j <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
+        \\  sindri test  [selectors...] [-j <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
+        \\  sindri sync  [patterns...] [--check] [remote cache flags] [config flags]
+        \\  sindri cache info | gc --max-size=<N>[K|M|G]
+        \\
+        \\Selectors (patterns choose the universe; filters narrow it):
+        \\  //pkg:target            one target (`//pkg` is short for `//pkg:<basename>`)
+        \\  //pkg:all, //pkg:*      every target in a package
+        \\  //pkg/...               every target in pkg and all packages beneath it
+        \\  //a/*/b/...             `*` matches exactly one path segment
+        \\  :t, sub:t, sub/...      relative to --cwd (default: current directory)
+        \\  -<pattern>              exclude (also --exclude <pattern>); order does not matter
+        \\  --tags <filter>         `,` = AND, `!` = NOT, `|` = OR within a term, e.g.
+        \\                          --tags 'tier=1|2,owner=payments,!slow'; repeat to AND more
+        \\  --provides <provider>   keep targets whose rule declares the provider (repeatable = OR),
+        \\                          e.g. TestInfo, PublishInfo, ReleaseAssetInfo, ExecutableInfo
+        \\  --kind <rule>           deprecated: keep targets whose rule matches (glob, repeatable = OR)
+        \\  --affected[=<ref>]      keep targets whose sources, BUILD.kdl, or transitive deps
+        \\                          changed since merge-base(<ref>, HEAD), uncommitted included,
+        \\                          and every target whose rule declares WorkspaceInfo.
+        \\                          Default ref: origin/$GITHUB_BASE_REF (CI), else origin/main
+        \\  --allow-empty           an empty selection is not an error (exit 0, nothing to do)
+        \\  With filters but no pattern the universe is //... . Publish and serve targets
+        \\  (PublishInfo, ServeInfo) match only when named explicitly, unless --provides asks
+        \\  for them. Filters pick roots; their deps are always built.
+        \\
+        \\Query output:
+        \\  --output=label          matched labels, one per line (default)
+        \\  --output=json           {"targets":[...],"stats":{...},"affected":{...}}
+        \\  --output=graph          resolved graph JSON of the matched roots and their deps
+        \\  --output=dot            Graphviz DOT of the matched targets and the edges between them
+        \\
+        \\Query expressions (one quoted argument; --provides/--kind/--tags/--exclude/--affected filter
+        \\  the result):
+        \\  deps(x[, depth])  rdeps(universe, x[, depth])  somepath(a, b)  allpaths(a, b)
+        \\  owner(file, ...)  kind(rule-glob, x)  provides(provider, x)  tags('filter', x)
+        \\  attr(name, value-glob, x)
+        \\  affected([ref])   a + b, a union b   a ^ b, a intersect b   a - b, a except b
+        \\  e.g. sindri query "rdeps(//..., //libs/zig/kdl:kdl)" --provides TestInfo
+        \\
+        \\Run: all selected targets are built in one scheduler pass. Then every runnable
+        \\  dependency runs once (dependencies first, no args), then the selected targets run
+        \\  one after another in label order with the same `-- args`, stopping at the first
+        \\  non-zero exit. Every selected target must be runnable. A serve target (ServeInfo)
+        \\  runs alone. --dry-run passes SINDRI_DRY_RUN=1 to every publish target (PublishInfo),
+        \\  which then reports what it would do; it fails when no publish target is selected.
+        \\
+        \\Keep going (build, run): -k, --keep-going
+        \\  A failed or timed-out action no longer stops the build: actions that do not depend
+        \\  on it still run, the ones that do are skipped. With run, a target runs unless its
+        \\  build or a runnable target it depends on failed, and a failed run does not stop
+        \\  the others. Every failure is reported, then a summary of what failed and what was
+        \\  skipped; the exit code is non-zero. Without it, the first failure stops everything.
+        \\
+        \\Check: `run` of the selected targets whose rule declares CheckInfo (format, lint, type
+        \\  and drift checks), e.g. sindri check --affected; a selection without a check fails
+        \\  unless --allow-empty. Hermetic checks are cached actions that run in parallel.
+        \\
+        \\Test: builds and runs the selected targets whose rule declares TestInfo (bun_test,
+        \\  zig_test, rust_test, smoke_test), never evaluating the others. It keeps going
+        \\  after a failure like -k, prints the output of every failed test, then one line per
+        \\  test (PASSED, FAILED, TIMED OUT, or SKIPPED when a dependency failed; `(cached)` when
+        \\  nothing ran) and the totals; the exit code is 1 when any test did not pass.
+        \\  `-- args` go to every test's run step (a cached test then re-runs, uncached).
+        \\  A failed or timed-out test action or run step runs again, past every cache, up to
+        \\  the test's `flaky_attempts` (target child, else WORKSPACE.kdl per rule, else 1);
+        \\  --flaky-attempts=<N> overrides it. A test that passes after a failed attempt is
+        \\  FLAKY (exit 0), with each failed attempt's log under .sindri/logs/.
+        \\
+        \\Incompatible actions (build, run, check, test): an action that must run on the target
+        \\  platform (--os/--arch; its rule's `exec`, or the target's `runs_on "target"`) cannot
+        \\  when the build executes on another one (a remote executor that does not offer it).
+        \\  Run steps always run on the host, so for run, check and test a run step that must run on
+        \\  the target platform cannot when the target platform is not the host.
+        \\  The build then fails at the end of analysis, before anything runs, listing every such
+        \\  target. --skip-incompatible skips them and what depends on them instead, named
+        \\  targets included, with a notice; they are reported as incompatible (INCOMPATIBLE in
+        \\  the test summary) and do not change the exit code.
+        \\
+        \\Sync: runs the resolvers WORKSPACE.kdl declares in `sync { resolver ... }` and brings
+        \\  the deps of the targets they derive (default: //...) in line with the sources,
+        \\  creating missing targets; `(keep)` deps and `package { sync #false }` are left alone.
+        \\  --check writes nothing, prints what would change and exits 1 on drift. Resolvers
+        \\  named by a label are built first, together, through the remote cache if one is set.
+        \\
+        \\Cache: builds keep the CAS, action cache, rule caches and toolchains in one store that
+        \\  every worktree on the machine shares: $SINDRI_CACHE_DIR, else (outside CI)
+        \\  ${XDG_CACHE_HOME:-~/.cache}/sindri/store/v1; SINDRI_CACHE_DIR=workspace or CI=true keep
+        \\  it in <workspace>/.sindri. `cache info` prints its size; `cache gc` waits for running
+        \\  builds, then deletes least recently used entries until it fits in --max-size.
+        \\
+        \\Config flags:  --os <os>  --arch <arch>  --feature <name>  --cwd <dir>
+        \\Rules:         --rules-dir <dir> (or SINDRI_RULES_DIR) builds with a local rules checkout
+        \\               instead of WORKSPACE.kdl's rules_dir or pinned rules archive; relative
+        \\               to the workspace root. With it, --affected marks every target.
+        \\Diagnosis:     --trace <file>  write a Chrome trace (open in Perfetto) of phases and actions
+        \\Output:        build and run print the stdout and stderr of every successful action,
+        \\               executed or cached, on stderr; --no-action-output turns that off.
+        \\               On a terminal, a live progress tree shows the phase and the running
+        \\               actions; --no-progress, SINDRI_NO_PROGRESS=1 or --ci turn it off
+        \\Remote flags:  --remote-executor=<url>  --remote-instance-name=<name>  --remote-platform=<os>-<arch>
+        \\               --download-outputs=<toplevel|all|minimal> (build)  --ci
+        \\Remote cache:  --remote-cache=<url> (or SINDRI_REMOTE_CACHE)  --no-remote-cache-upload
+        \\               --remote-cache-transport=<grpc|grpc-web> (or SINDRI_REMOTE_CACHE_TRANSPORT)
+        \\               --remote-cache-max-upload=<size>
+        \\               actions run locally; results are reused from and uploaded to the cache.
+        \\               grpc-web sends blobs over 4 MiB as plain HTTP and, by default, skips
+        \\               uploading actions with an output over 95M (sizes take K, M or G).
+        \\               SINDRI_REMOTE_CACHE_TOKEN is the bearer token; uploads need it.
+        \\               SINDRI_REMOTE_INSTANCE_NAME stands in for --remote-instance-name.
+        \\               Exclusive with --remote-executor.
+        \\
+        \\Examples:
+        \\  sindri query //stacks/projects/*/aws/prod/...
+        \\  sindri build //stacks/projects/ledger/... -//stacks/projects/ledger/aws/sandbox/...
+        \\  sindri run //stacks/projects/ledger/aws/*/us-east-1:plan
+        \\  sindri test --affected=origin/main --allow-empty
+        \\  sindri query --provides PublishInfo //apps/...
+        \\
+    );
+}
+
+test "the --affected lockfile attribution appears in the JSON output and the stderr notes" {
+    const gpa = std.testing.allocator;
+    var sel: sindri.selection.Selection = .{ .arena = .init(gpa), .labels = &.{"//apps/a:test"} };
+    defer sel.deinit();
+    sel.affected = .{
+        .base_ref = "origin/main",
+        .merge_base = "abc",
+        .changed_files = &.{},
+        .global_input = "package.json",
+        .bun_inputs = &.{
+            .{ .path = "bun.lock", .changed_packages = &.{ "", "apps/a" }, .targets = &.{"//apps/a:test"} },
+            .{ .path = "tools/bun.lock" },
+            .{ .path = "package.json", .fallback = "it is not valid JSON" },
+        },
+        .workspace_targets = &.{"//:lint"},
+    };
+
+    var notes: Io.Writer.Allocating = .init(gpa);
+    defer notes.deinit();
+    try printAffectedNotes(&sel, &notes.writer);
+    try std.testing.expectEqualStrings(
+        \\note: --affected: bun.lock: dependencies changed for <root> apps/a (1 target directly affected)
+        \\note: --affected: tools/bun.lock: no package's dependencies changed
+        \\note: --affected: package.json: it is not valid JSON; treating it as a global input, so every target is affected
+        \\
+    , notes.written());
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeSelectionJson(&sel, &out.writer);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
+    defer parsed.deinit();
+    const inputs = parsed.value.object.get("affected").?.object.get("bun_inputs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), inputs.len);
+    try std.testing.expectEqualStrings("apps/a", inputs[0].object.get("changed_packages").?.array.items[1].string);
+    try std.testing.expectEqualStrings("//apps/a:test", inputs[0].object.get("targets").?.array.items[0].string);
+    try std.testing.expect(inputs[0].object.get("fallback").? == .null);
+    try std.testing.expectEqualStrings("//:lint", parsed.value.object.get("affected").?.object.get("workspace_targets").?.array.items[0].string);
+    try std.testing.expectEqualStrings("it is not valid JSON", inputs[2].object.get("fallback").?.string);
+}
+
+test "parseCacheArgs takes info, or gc with a byte size, plus --cwd and --ci" {
+    const info = try parseCacheArgs(&.{ "info", "--ci", "--cwd", "/ws" });
+    try std.testing.expectEqual(.info, info.action);
+    try std.testing.expect(info.ci_mode);
+    try std.testing.expectEqualStrings("/ws", info.cwd.?);
+    const gc = try parseCacheArgs(&.{ "gc", "--max-size=2G" });
+    try std.testing.expectEqual(@as(?u64, 2 << 30), gc.max_size);
+    try std.testing.expectError(error.MissingFlagValue, parseCacheArgs(&.{"gc"}));
+    try std.testing.expectError(error.UnknownFlag, parseCacheArgs(&.{ "info", "--max-size=1G" }));
+    try std.testing.expectError(error.UnknownCommand, parseCacheArgs(&.{"clean"}));
+}
+
+test "parseArgs accepts --trace <file> on every command and rejects an empty path" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "query", "build", "run" }) |cmd| {
+        const argv = [_][]const u8{ "sindri", cmd, "//a:b", "--trace", "out.json" };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqualStrings("out.json", args.trace_path.?);
+    }
+    {
+        const argv = [_][]const u8{ "sindri", "build", "//a:b", "--trace=t.json" };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqualStrings("t.json", args.trace_path.?);
+    }
+    try std.testing.expectError(error.MissingFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--trace" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--trace=" }));
+}
+
+test "parseArgs takes sync with no pattern, --check, --exclude, --trace and the remote cache flags, and rejects selection and executor flags" {
+    const gpa = std.testing.allocator;
+    {
+        const argv = [_][]const u8{ "sindri", "sync", "--check", "--exclude", "//libs/old/..." };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqual(Command.sync, args.command);
+        try std.testing.expect(args.check);
+        try std.testing.expectEqual(0, args.patterns.len);
+        try std.testing.expectEqualStrings("//libs/old/...", args.excludes[0]);
+    }
+    {
+        const argv = [_][]const u8{ "sindri", "sync", "--check", "--remote-cache=grpc://c", "--no-remote-cache-upload", "--remote-cache-transport=grpc-web", "--remote-instance-name=ci", "--trace", "t.json" };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqualStrings("grpc://c", args.remote_cache.?);
+        try std.testing.expect(args.no_remote_cache_upload);
+        try std.testing.expectEqual(sindri.remote.grpc.Wire.grpc_web, args.remote_cache_wire.?);
+        try std.testing.expectEqualStrings("ci", args.remote_instance_name);
+        try std.testing.expectEqualStrings("t.json", args.trace_path.?);
+    }
+    for ([_][]const u8{ "--tags=ci", "--affected", "--kind=ts_library", "--provides=TestInfo", "--remote-executor=grpc://e", "--remote-platform=linux-x64", "--ci", "--download-outputs=all", "--output=json", "--allow-empty" }) |flag| {
+        const argv = [_][]const u8{ "sindri", "sync", flag };
+        try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &argv));
+    }
+    const build_check = [_][]const u8{ "sindri", "build", "//a:b", "--check" };
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &build_check));
+}
+
+test "parseArgs parses query, build, and run commands with -j and -- trailing args" {
+    const gpa = std.testing.allocator;
+
+    {
+        const argv = [_][]const u8{
+            "sindri",
+            "query",
+            "//apps/api:server",
+            "--os",
+            "linux",
+            "--arch",
+            "x86_64",
+            "--feature",
+            "io_uring",
+            "--feature",
+            "tls",
+        };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqual(Command.query, args.command);
+        try std.testing.expectEqualStrings("//apps/api:server", args.patterns[0]);
+        try std.testing.expectEqualStrings("linux", args.os);
+        try std.testing.expectEqualStrings("x86_64", args.arch);
+        try std.testing.expectEqual(@as(usize, 2), args.features.len);
+        try std.testing.expectEqualStrings("io_uring", args.features[0]);
+        try std.testing.expectEqualStrings("tls", args.features[1]);
+    }
+
+    {
+        const argv = [_][]const u8{ "sindri", "build", "//apps/c:out", "-j", "4" };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqual(Command.build, args.command);
+        try std.testing.expectEqualStrings("//apps/c:out", args.patterns[0]);
+        try std.testing.expectEqual(@as(?usize, 4), args.jobs);
+    }
+
+    {
+        const argv = [_][]const u8{
+            "sindri",
+            "run",
+            "//stacks/demo:deploy",
+            "-j",
+            "2",
+            "--",
+            "preview",
+            "--diff",
+        };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqual(Command.run, args.command);
+        try std.testing.expectEqualStrings("//stacks/demo:deploy", args.patterns[0]);
+        try std.testing.expectEqual(@as(?usize, 2), args.jobs);
+        try std.testing.expectEqual(@as(usize, 2), args.run_args.len);
+        try std.testing.expectEqualStrings("preview", args.run_args[0]);
+        try std.testing.expectEqualStrings("--diff", args.run_args[1]);
+    }
+
+    {
+        const argv = [_][]const u8{
+            "sindri",
+            "build",
+            "//apps/c:out",
+            "--remote-executor=http://127.0.0.1:50051",
+            "--remote-instance-name=ci-prod",
+            "--remote-platform=linux-x86_64",
+            "--download-outputs=all",
+            "--ci",
+            "--jobs=8",
+        };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqual(Command.build, args.command);
+        try std.testing.expectEqualStrings("http://127.0.0.1:50051", args.remote_executor.?);
+        try std.testing.expectEqualStrings("ci-prod", args.remote_instance_name);
+        try std.testing.expectEqualStrings("linux", args.remote_platform.?.os);
+        try std.testing.expectEqualStrings("x86_64", args.remote_platform.?.arch);
+        try std.testing.expectEqual(sindri.pipeline.DownloadOutputs.all, args.download_outputs);
+        try std.testing.expect(args.ci_mode);
+        try std.testing.expectEqual(@as(?usize, 8), args.jobs);
+    }
+}
+
+test "parseArgs takes test with selectors, filters and trailing args, and rejects --check" {
+    const gpa = std.testing.allocator;
+    var args = try parseArgs(gpa, &.{ "sindri", "test", "//libs/...", "-//libs/zig/...", "--tags", "tier=1", "-j", "2", "--", "--filter", "x" });
+    defer args.deinit(gpa);
+    try std.testing.expectEqual(Command.@"test", args.command);
+    try std.testing.expectEqual(@as(usize, 2), args.patterns.len);
+    try std.testing.expectEqualStrings("tier=1", args.tag_filters[0]);
+    try std.testing.expectEqual(@as(?usize, 2), args.jobs);
+    try std.testing.expectEqual(@as(usize, 2), args.run_args.len);
+    try std.testing.expectEqualStrings("--filter", args.run_args[0]);
+    var filter_only = try parseArgs(gpa, &.{ "sindri", "test", "--affected" });
+    defer filter_only.deinit(gpa);
+    try std.testing.expect(filter_only.affected != null);
+    try std.testing.expectError(error.MissingTarget, parseArgs(gpa, &.{ "sindri", "test" }));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "test", "//a:b", "--check" }));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--", "x" }));
+}
+
+test "parseArgs takes repeated --provides as a filter that stands in for a pattern" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "query", "build", "run", "test" }) |cmd| {
+        var args = try parseArgs(gpa, &.{ "sindri", cmd, "--provides", "TestInfo", "--provides=PublishInfo" });
+        defer args.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 0), args.patterns.len);
+        try std.testing.expectEqualStrings("TestInfo", args.providers[0]);
+        try std.testing.expectEqualStrings("PublishInfo", args.providers[1]);
+    }
+    try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "query", "--provides=" }));
+    try std.testing.expectError(error.MissingFlagValue, parseArgs(gpa, &.{ "sindri", "query", "--provides" }));
+}
+
+test "parseArgs takes -k and --keep-going for build, run and test only" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "-k", "--keep-going" }) |flag| {
+        var build = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", flag });
+        defer build.deinit(gpa);
+        try std.testing.expect(build.keep_going);
+        var run = try parseArgs(gpa, &.{ "sindri", "run", flag, "//a:b", "--", "-k" });
+        defer run.deinit(gpa);
+        try std.testing.expect(run.keep_going);
+        try std.testing.expectEqualStrings("-k", run.run_args[0]);
+        var t = try parseArgs(gpa, &.{ "sindri", "test", "//a:b", flag });
+        defer t.deinit(gpa);
+        try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "query", "//a:b", flag }));
+        try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "sync", flag }));
+    }
+    var plain = try parseArgs(gpa, &.{ "sindri", "build", "//a:b" });
+    defer plain.deinit(gpa);
+    try std.testing.expect(!plain.keep_going);
+}
+
+test "parseArgs takes --skip-incompatible for build, run, check and test only" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "build", "run", "check", "test" }) |cmd| {
+        var args = try parseArgs(gpa, &.{ "sindri", cmd, "//a:b", "--skip-incompatible" });
+        defer args.deinit(gpa);
+        try std.testing.expect(args.skip_incompatible);
+        var plain = try parseArgs(gpa, &.{ "sindri", cmd, "//a:b" });
+        defer plain.deinit(gpa);
+        try std.testing.expect(!plain.skip_incompatible);
+    }
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "query", "//a:b", "--skip-incompatible" }));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "sync", "--skip-incompatible" }));
+}
+
+test "writeBuildSummary marks incompatible roots and counts their actions" {
+    var buf: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer buf.deinit();
+    var summary: sindri.BuildSummary = .{
+        .arena = .init(std.testing.allocator),
+        .root_labels = &.{ "//a:lib", "//n:native" },
+        .stats = .{ .total_actions = 3, .executed = 1, .incompatible = 2 },
+        .materialized_outputs = &.{},
+        .root_outputs = &.{},
+        .incompatible_roots = &.{"//n:native"},
+    };
+    defer summary.arena.deinit();
+    try writeBuildSummary(&buf.writer, &summary);
+    try std.testing.expectEqualStrings(
+        \\built //a:lib
+        \\incompatible //n:native
+        \\2 targets (3 actions: 1 executed, 0 cached, 2 incompatible)
+        \\
+    , buf.written());
+    buf.clearRetainingCapacity();
+    summary.root_labels = &.{"//a:lib"};
+    summary.incompatible_roots = &.{};
+    summary.stats = .{ .total_actions = 1, .cache_hits = 1 };
+    try writeBuildSummary(&buf.writer, &summary);
+    try std.testing.expectEqualStrings("built //a:lib (1 actions: 0 executed, 1 cached)\n", buf.written());
+}
+
+test "parseArgs takes --flaky-attempts on test only" {
+    const gpa = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "sindri", "test", "//a:b", "--flaky-attempts=3" },
+        &.{ "sindri", "test", "--flaky-attempts", "3", "//a:b" },
+    }) |argv| {
+        var args = try parseArgs(gpa, argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqual(@as(?u32, 3), args.flaky_attempts);
+    }
+    var default = try parseArgs(gpa, &.{ "sindri", "test", "//a:b" });
+    defer default.deinit(gpa);
+    try std.testing.expectEqual(@as(?u32, null), default.flaky_attempts);
+    for ([_][]const u8{ "0", "x", "-1", "101" }) |bad| {
+        const flag = try std.fmt.allocPrint(gpa, "--flaky-attempts={s}", .{bad});
+        defer gpa.free(flag);
+        try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "test", "//a:b", flag }));
+    }
+    for ([_][]const u8{ "build", "run" }) |cmd| {
+        try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", cmd, "//a:b", "--flaky-attempts=2" }));
+    }
+}
+
+test "parseArgs takes check like run, without trailing args or --dry-run" {
+    const gpa = std.testing.allocator;
+    var args = try parseArgs(gpa, &.{ "sindri", "check", "--affected", "-k", "-j", "4" });
+    defer args.deinit(gpa);
+    try std.testing.expectEqual(Command.check, args.command);
+    try std.testing.expect(args.keep_going);
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "check", "//a:b", "--", "-x" }));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "check", "//a:b", "--dry-run" }));
+    try std.testing.expectError(error.MissingTarget, parseArgs(gpa, &.{ "sindri", "check" }));
+}
+
+test "parseArgs takes --dry-run on run only" {
+    const gpa = std.testing.allocator;
+    var args = try parseArgs(gpa, &.{ "sindri", "run", "--dry-run", "//a:publish", "--", "--tag", "next" });
+    defer args.deinit(gpa);
+    try std.testing.expect(args.dry_run);
+    try std.testing.expectEqual(@as(usize, 2), args.run_args.len);
+    for ([_][]const u8{ "query", "build", "test", "sync" }) |cmd| {
+        try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", cmd, "//a:b", "--dry-run" }));
+    }
+}
+
+test "parseArgs takes --no-progress on every command" {
+    const gpa = std.testing.allocator;
+    for ([_][]const []const u8{
+        &.{ "sindri", "query", "//a:b", "--no-progress" },
+        &.{ "sindri", "build", "//a:b", "--no-progress" },
+        &.{ "sindri", "run", "//a:b", "--no-progress" },
+        &.{ "sindri", "test", "//a:b", "--no-progress" },
+        &.{ "sindri", "sync", "--no-progress" },
+    }) |argv| {
+        var args = try parseArgs(gpa, argv);
+        defer args.deinit(gpa);
+        try std.testing.expect(args.no_progress);
+    }
+    var default = try parseArgs(gpa, &.{ "sindri", "build", "//a:b" });
+    defer default.deinit(gpa);
+    try std.testing.expect(!default.no_progress);
+}
+
+test "parseArgs takes --no-action-output on build and run only" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "build", "run" }) |cmd| {
+        var args = try parseArgs(gpa, &.{ "sindri", cmd, "//a:b", "--no-action-output" });
+        defer args.deinit(gpa);
+        try std.testing.expect(args.no_action_output);
+    }
+    var default = try parseArgs(gpa, &.{ "sindri", "build", "//a:b" });
+    defer default.deinit(gpa);
+    try std.testing.expect(!default.no_action_output);
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "query", "//a:b", "--no-action-output" }));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "sync", "--no-action-output" }));
+}
+
+test "parseArgs takes --remote-cache and --no-remote-cache-upload and rejects them with --remote-executor" {
+    const gpa = std.testing.allocator;
+    var args = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache=http://cache:50051", "--no-remote-cache-upload" });
+    defer args.deinit(gpa);
+    try std.testing.expectEqualStrings("http://cache:50051", args.remote_cache.?);
+    try std.testing.expect(args.no_remote_cache_upload);
+
+    try std.testing.expectError(error.ConflictingRemoteFlags, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache=http://c", "--remote-executor=http://e" }));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "query", "//a:b", "--remote-cache=http://c" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache=" }));
+}
+
+test "parseArgs takes --remote-cache-transport and --remote-cache-max-upload" {
+    const gpa = std.testing.allocator;
+    var args = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache-transport=grpc-web", "--remote-cache-max-upload", "64M" });
+    defer args.deinit(gpa);
+    try std.testing.expectEqual(@as(?sindri.remote.grpc.Wire, .grpc_web), args.remote_cache_wire);
+    try std.testing.expectEqual(@as(?u64, 64 * 1024 * 1024), args.remote_cache_max_upload);
+
+    var default = try parseArgs(gpa, &.{ "sindri", "build", "//a:b" });
+    defer default.deinit(gpa);
+    try std.testing.expectEqual(@as(?sindri.remote.grpc.Wire, null), default.remote_cache_wire);
+    try std.testing.expectEqual(@as(?u64, null), default.remote_cache_max_upload);
+
+    try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache-transport=http" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache-max-upload=lots" }));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "query", "//a:b", "--remote-cache-transport=grpc" }));
+}
+
+test "parseByteSize reads plain and binary-suffixed sizes and rejects overflow" {
+    try std.testing.expectEqual(@as(?u64, 1000), parseByteSize("1000"));
+    try std.testing.expectEqual(@as(?u64, 512 * 1024), parseByteSize("512K"));
+    try std.testing.expectEqual(@as(?u64, 95 * 1024 * 1024), parseByteSize("95m"));
+    try std.testing.expectEqual(@as(?u64, 2 * 1024 * 1024 * 1024), parseByteSize("2G"));
+    try std.testing.expectEqual(@as(?u64, null), parseByteSize(""));
+    try std.testing.expectEqual(@as(?u64, null), parseByteSize("M"));
+    try std.testing.expectEqual(@as(?u64, null), parseByteSize("-1"));
+    try std.testing.expectEqual(@as(?u64, null), parseByteSize("17179869184G"));
+}
+
+test "remoteConfig: the flag wins over SINDRI_REMOTE_CACHE, and only a token enables uploads" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    var plain = try parseArgs(gpa, &.{ "sindri", "build", "//a:b" });
+    defer plain.deinit(gpa);
+    try std.testing.expect(!(try remoteConfig(plain, &env, &diag)).cache.enabled());
+
+    try env.put("SINDRI_REMOTE_CACHE", "http://from-env");
+    try std.testing.expectEqualStrings("http://from-env", (try remoteConfig(plain, &env, &diag)).cache.endpoint.?);
+    try std.testing.expect(!(try remoteConfig(plain, &env, &diag)).cache.upload);
+
+    var flag = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache=http://from-flag" });
+    defer flag.deinit(gpa);
+    try std.testing.expectEqualStrings("http://from-flag", (try remoteConfig(flag, &env, &diag)).cache.endpoint.?);
+
+    var exec = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-executor=http://exec" });
+    defer exec.deinit(gpa);
+    try std.testing.expect(!(try remoteConfig(exec, &env, &diag)).cache.enabled());
+
+    try std.testing.expectEqual(@as(?[]const u8, null), (try remoteConfig(plain, &env, &diag)).cache.token);
+    try env.put("SINDRI_REMOTE_CACHE_TOKEN", "secret");
+    try std.testing.expect((try remoteConfig(plain, &env, &diag)).cache.upload);
+    try std.testing.expectEqualStrings("secret", (try remoteConfig(plain, &env, &diag)).cache.token.?);
+    var no_upload = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--no-remote-cache-upload" });
+    defer no_upload.deinit(gpa);
+    try std.testing.expect(!(try remoteConfig(no_upload, &env, &diag)).cache.upload);
+}
+
+test "remoteConfig: transport and instance name come from the environment unless a flag or --remote-executor is given" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    var plain = try parseArgs(gpa, &.{ "sindri", "build", "//a:b" });
+    defer plain.deinit(gpa);
+    try std.testing.expectEqual(sindri.remote.grpc.Wire.grpc, (try remoteConfig(plain, &env, &diag)).cache.wire);
+    try std.testing.expectEqualStrings("", (try remoteConfig(plain, &env, &diag)).instance_name);
+
+    try env.put("SINDRI_REMOTE_CACHE_TRANSPORT", "grpc-web");
+    try env.put("SINDRI_REMOTE_INSTANCE_NAME", "main");
+    try std.testing.expectEqual(sindri.remote.grpc.Wire.grpc_web, (try remoteConfig(plain, &env, &diag)).cache.wire);
+    try std.testing.expectEqualStrings("main", (try remoteConfig(plain, &env, &diag)).instance_name);
+
+    var flags = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache-transport=grpc", "--remote-instance-name=other" });
+    defer flags.deinit(gpa);
+    try std.testing.expectEqual(sindri.remote.grpc.Wire.grpc, (try remoteConfig(flags, &env, &diag)).cache.wire);
+    try std.testing.expectEqualStrings("other", (try remoteConfig(flags, &env, &diag)).instance_name);
+
+    var exec = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-executor=http://exec" });
+    defer exec.deinit(gpa);
+    try std.testing.expectEqualStrings("", (try remoteConfig(exec, &env, &diag)).instance_name);
+
+    try env.put("SINDRI_REMOTE_CACHE_TRANSPORT", "http");
+    try std.testing.expectError(error.InvalidRemoteCacheTransport, remoteConfig(plain, &env, &diag));
+    try std.testing.expect(diag.get() != null);
+    try std.testing.expect((try remoteConfig(exec, &env, &diag)).endpoint != null);
+}
+
+test "resolveRocBin prefers a non-empty SINDRI_ROC over PATH roc" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try std.testing.expectEqualStrings("roc", resolveRocBin(&env));
+    try env.put("SINDRI_ROC", "");
+    try std.testing.expectEqualStrings("roc", resolveRocBin(&env));
+    try env.put("SINDRI_ROC", "/opt/roc/bin/roc");
+    try std.testing.expectEqualStrings("/opt/roc/bin/roc", resolveRocBin(&env));
+}
+
+test "runQuery discovers workspace root from nested subdir and writes deterministic JSON" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "WORKSPACE.kdl",
+        .data =
+        \\visibility {
+        \\    allow_deps from="libs/**" to="libs/**"
+        \\    allow_deps from="apps/**" to="libs/**"
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.createDirPath(io, "libs/zig/core/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "libs/zig/core/src/core.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "libs/zig/core/BUILD.kdl",
+        .data =
+        \\zig_library "core" {
+        \\    srcs "src/core.zig"
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.createDirPath(io, "apps/web/src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "apps/web/src/main.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "apps/web/BUILD.kdl",
+        .data =
+        \\zig_binary "web" {
+        \\    srcs "src/main.zig" {
+        \\        select {
+        \\            os="linux" "src/linux.zig"
+        \\            os="macos" "src/macos.zig"
+        \\        }
+        \\    }
+        \\    deps "//libs/zig/core:core"
+        \\}
+        \\
+        ,
+    });
+
+    const nested_cwd = try tmp.dir.realPathFileAlloc(io, "apps/web/src", gpa);
+    defer gpa.free(nested_cwd);
+
+    const argv = [_][]const u8{
+        "sindri",
+        "query",
+        "//apps/web:web",
+        "--os",
+        "macos",
+        "--arch",
+        "aarch64",
+        "--cwd",
+        nested_cwd,
+        "--output=graph",
+    };
+    var args = try parseArgs(gpa, &argv);
+    defer args.deinit(gpa);
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+    var trace: sindri.trace.Trace = .init(gpa, sindri.trace.now(io), "query");
+    defer trace.deinit();
+    var notes: Io.Writer.Allocating = .init(gpa);
+    defer notes.deinit();
+    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, &trace, null);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
+    defer parsed.deinit();
+
+    const trace_path = try Io.Dir.path.join(gpa, &.{ nested_cwd, "trace.json" });
+    defer gpa.free(trace_path);
+    try writeTraceFile(io, gpa, trace_path, &trace);
+    const trace_json = try Io.Dir.cwd().readFileAlloc(io, trace_path, gpa, .limited(1024 * 1024));
+    defer gpa.free(trace_json);
+    var trace_parsed = try std.json.parseFromSlice(std.json.Value, gpa, trace_json, .{});
+    defer trace_parsed.deinit();
+    var phases: [2][]const u8 = undefined;
+    var n_phases: usize = 0;
+    for (trace_parsed.value.object.get("traceEvents").?.array.items) |e| {
+        if (!std.mem.eql(u8, e.object.get("ph").?.string, "X")) continue;
+        try std.testing.expectEqualStrings("phase", e.object.get("cat").?.string);
+        phases[n_phases] = e.object.get("name").?.string;
+        n_phases += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), n_phases);
+    try std.testing.expectEqualStrings("select", phases[0]);
+    try std.testing.expectEqualStrings("load_graph", phases[1]);
+
+    try std.testing.expectEqualStrings("//apps/web:web", parsed.value.object.get("root").?.string);
+    const targets = parsed.value.object.get("targets").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("//apps/web:web", targets[0].object.get("label").?.string);
+    const web_srcs = targets[0].object.get("srcs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), web_srcs.len);
+    try std.testing.expectEqualStrings("src/main.zig", web_srcs[0].string);
+    try std.testing.expectEqualStrings("src/macos.zig", web_srcs[1].string);
+}
+
+test "runQuery reads an expression from the selectors and writes DOT for expressions and plain selectors" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const files = [_][2][]const u8{
+        .{ "WORKSPACE.kdl", "workspace \"t\"\n" },
+        .{ "libs/a/BUILD.kdl", "lib \"a\" {\n}\n" },
+        .{ "libs/b/BUILD.kdl", "lib \"b\" {\n    deps \"//libs/a:a\"\n}\n" },
+        .{ "apps/c/BUILD.kdl", "bin \"c\" {\n    deps \"//libs/b:b\" \"//libs/a:a\"\n}\n" },
+    };
+    for (files) |f| {
+        if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const cases = [_]struct { argv: []const []const u8, want: []const u8 }{
+        .{ .argv = &.{ "rdeps(//...,", "//libs/a:a)", "-", "//libs/a:a" }, .want = "//apps/c:c\n//libs/b:b\n" },
+        .{ .argv = &.{ "somepath(//apps/c:c, //libs/a:a)", "--output=dot" }, .want =
+        \\digraph sindri {
+        \\  "//apps/c:c";
+        \\  "//libs/a:a";
+        \\  "//apps/c:c" -> "//libs/a:a";
+        \\}
+        \\
+        },
+        .{ .argv = &.{ "//apps/...", "//libs/b:b", "--output=dot" }, .want =
+        \\digraph sindri {
+        \\  "//apps/c:c";
+        \\  "//libs/b:b";
+        \\  "//apps/c:c" -> "//libs/b:b";
+        \\}
+        \\
+        },
+    };
+    for (cases) |c| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "sindri", "query", "--cwd", root });
+        try argv.appendSlice(gpa, c.argv);
+        var args = try parseArgs(gpa, argv.items);
+        defer args.deinit(gpa);
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var notes: Io.Writer.Allocating = .init(gpa);
+        defer notes.deinit();
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        var diag = sindri.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+        try std.testing.expectEqualStrings(c.want, out.written());
+    }
+}
+
+fn parseAndFreeArgs(allocator: Allocator, argv: []const []const u8) !void {
+    var args = try parseArgs(allocator, argv);
+    args.deinit(allocator);
+}
+
+test "parseArgs frees every list it built when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, parseAndFreeArgs, .{@as([]const []const u8, &.{
+        "sindri",   "test",     "//libs/...", "--exclude", "//libs/old/...", "--tags", "tier=1",
+        "--kind",   "bun_test", "--provides", "TestInfo",  "--feature",      "fast",   "--",
+        "--filter", "x",
+    })});
+}

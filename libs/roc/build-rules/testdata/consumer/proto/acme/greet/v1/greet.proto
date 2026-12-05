@@ -1,0 +1,7 @@
+syntax = "proto3";
+
+package acme.greet.v1;
+
+message Greeting {
+  string text = 1;
+}

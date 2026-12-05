@@ -1,0 +1,1291 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const workspace_mod = @import("../loader/workspace.zig");
+const ir = @import("ir.zig");
+const local_cas = @import("../cas/local_cas.zig");
+const merkle = @import("../cas/merkle.zig");
+const digest_mod = @import("../cas/digest.zig");
+const diagnostic = @import("diagnostic.zig");
+const externals = @import("externals.zig");
+const bun_store = @import("bun_store.zig");
+const bun_lock = @import("bun_lock.zig");
+const cargo_store = @import("cargo_store.zig");
+const source_cache = @import("../cas/source_cache.zig");
+
+const Diagnostic = diagnostic.Diagnostic;
+const Digest = digest_mod.Digest;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+pub const ToolchainError = error{
+    UnknownToolchain,
+    ToolchainUnavailableForPlatform,
+    ToolchainHasSymlinks,
+    RuleScriptsMissing,
+};
+
+pub const mount_dir = "_toolchains";
+pub const sandbox_mount_root = "/sindri/toolchains";
+pub const store_dir = "toolchains";
+
+const key_domain = "sindri-toolchain-v1\x00";
+const key_domain_multi = "sindri-toolchain-multi-v1\x00";
+
+pub const Platform = struct {
+    os: []const u8,
+    arch: []const u8,
+
+    pub const host: Platform = .{ .os = @tagName(@import("builtin").os.tag), .arch = @tagName(@import("builtin").cpu.arch) };
+
+    pub fn parse(s: []const u8) ?Platform {
+        const dash = std.mem.findScalar(u8, s, '-') orelse return null;
+        if (dash == 0 or dash + 1 == s.len) return null;
+        return .{ .os = s[0..dash], .arch = s[dash + 1 ..] };
+    }
+};
+
+pub fn keyDigest(spec: workspace_mod.ToolchainSpec, plat: workspace_mod.ToolchainPlatform) [32]u8 {
+    var h = Sha256.init(.{});
+    const parts = [_][]const u8{ spec.name, spec.version, plat.os, plat.arch };
+    if (plat.archives.len == 1 and plat.archives[0].excludes.len == 0) {
+        h.update(key_domain);
+        for (parts) |p| hashStr(&h, p);
+        hashStr(&h, plat.archives[0].sha256);
+    } else {
+        h.update(key_domain_multi);
+        for (parts) |p| hashStr(&h, p);
+        hashLen(&h, plat.archives.len);
+        for (plat.archives) |ar| {
+            hashStr(&h, ar.sha256);
+            hashLen(&h, ar.excludes.len);
+            for (ar.excludes) |g| hashStr(&h, g);
+        }
+    }
+    var strip: [4]u8 = undefined;
+    std.mem.writeInt(u32, &strip, spec.strip_components, .little);
+    h.update(&strip);
+    hashLen(&h, spec.paths.len);
+    for (spec.paths) |p| hashStr(&h, p);
+    return h.finalResult();
+}
+
+fn hashLen(h: *Sha256, n: usize) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, n, .little);
+    h.update(&buf);
+}
+
+fn hashStr(h: *Sha256, s: []const u8) void {
+    hashLen(h, s.len);
+    h.update(s);
+}
+
+pub fn bunPackagesDigest(spec: workspace_mod.BunPackagesSpec, os: []const u8, arch: []const u8, lockfile_sha256: [32]u8) [32]u8 {
+    var h = Sha256.init(.{});
+    h.update(bun_key_domain);
+    const parts = [_][]const u8{ bun_store.layout_version, spec.name, os, arch, spec.registry, &lockfile_sha256 };
+    for (parts) |p| hashStr(&h, p);
+    return h.finalResult();
+}
+
+const bun_key_domain = "sindri-bun-packages-v1\x00";
+
+pub fn cargoCratesDigest(spec: workspace_mod.CargoCratesSpec, lockfile_sha256: [32]u8) [32]u8 {
+    var h = Sha256.init(.{});
+    h.update(cargo_key_domain);
+    const parts = [_][]const u8{ cargo_store.layout_version, spec.name, &lockfile_sha256 };
+    for (parts) |p| hashStr(&h, p);
+    return h.finalResult();
+}
+
+const cargo_key_domain = "sindri-cargo-crates-v1\x00";
+
+pub const rule_scripts = workspace_mod.rule_scripts_mount;
+const rule_scripts_index = std.math.maxInt(usize);
+const rule_scripts_key_domain = "sindri-rule-scripts-v1\x00";
+
+pub fn ruleScriptsDigest(tree: Digest) [32]u8 {
+    var h = Sha256.init(.{});
+    h.update(rule_scripts_key_domain);
+    h.update(&tree.hash);
+    hashLen(&h, tree.size_bytes);
+    return h.finalResult();
+}
+
+pub const RuleScripts = struct {
+    dir_abs: ?[]const u8 = null,
+    cache_prefix: []const u8 = "",
+    tree: ?Digest = null,
+
+    pub fn init(gpa: Allocator, ws_root: []const u8, scripts_abs: ?[]const u8) !RuleScripts {
+        const dir_abs = try gpa.dupe(u8, scripts_abs orelse return .{});
+        errdefer gpa.free(dir_abs);
+        const ws = std.mem.trimEnd(u8, ws_root, "/");
+        const inside = ws.len > 0 and dir_abs.len > ws.len + 1 and std.mem.startsWith(u8, dir_abs, ws) and dir_abs[ws.len] == '/';
+        return .{ .dir_abs = dir_abs, .cache_prefix = if (inside) dir_abs[ws.len + 1 ..] else dir_abs };
+    }
+
+    pub fn deinit(self: *RuleScripts, gpa: Allocator) void {
+        if (self.dir_abs) |d| gpa.free(d);
+        self.* = undefined;
+    }
+
+    pub fn resolve(
+        self: *RuleScripts,
+        io: Io,
+        gpa: Allocator,
+        cas: *local_cas.LocalCas,
+        sources: *source_cache.SourceCache,
+        ws_dir: Io.Dir,
+        requested_by: []const u8,
+        diag: ?*Diagnostic,
+    ) !Digest {
+        if (self.tree) |t| return t;
+        const dir_abs = self.dir_abs orelse {
+            diagnostic.report(diag, "rule for {s} requested toolchain '{s}', but the workspace has no rules root", .{ requested_by, rule_scripts });
+            return error.RuleScriptsMissing;
+        };
+        var dir = Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {
+                diagnostic.report(diag, "rule for {s} requested toolchain '{s}', but the rules root has no scripts directory {s}", .{ requested_by, rule_scripts, dir_abs });
+                return error.RuleScriptsMissing;
+            },
+            else => return err,
+        };
+        defer dir.close(io);
+        var walker = try dir.walk(gpa);
+        defer walker.deinit();
+        var entries: std.ArrayList(merkle.TreeEntry) = .empty;
+        defer {
+            for (entries.items) |e| gpa.free(e.path);
+            entries.deinit(gpa);
+        }
+        while (try walker.next(io)) |entry| switch (entry.kind) {
+            .directory => {},
+            .file => {
+                const key = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ self.cache_prefix, entry.path });
+                defer gpa.free(key);
+                const src = try sources.ingest(io, cas, ws_dir, key);
+                const path = try gpa.dupe(u8, entry.path);
+                errdefer gpa.free(path);
+                try entries.append(gpa, .{
+                    .path = path,
+                    .digest = src.digest,
+                    .is_executable = Io.File.Permissions.has_executable_bit and src.permissions.toMode() & 0o111 != 0,
+                });
+            },
+            else => {
+                diagnostic.report(diag, "{s} (toolchain '{s}', requested by {s}) contains '{s}', which is not a regular file or directory; symlinks and special files are not supported", .{ dir_abs, rule_scripts, requested_by, entry.path });
+                return error.ToolchainHasSymlinks;
+            },
+        };
+        const tree = try merkle.buildAndStoreTree(io, gpa, cas, entries.items);
+        self.tree = tree;
+        return tree;
+    }
+};
+
+pub const Lockfiles = struct {
+    bun: []const ?[32]u8 = &.{},
+    cargo: []const ?[32]u8 = &.{},
+};
+
+pub const CargoResolved = struct {
+    spec: workspace_mod.CargoCratesSpec,
+    lockfile_sha256: [32]u8,
+};
+
+pub const BunResolved = struct {
+    spec: workspace_mod.BunPackagesSpec,
+    lockfile_sha256: [32]u8,
+    os: []const u8,
+    cpu: []const u8,
+};
+
+pub const Resolved = struct {
+    spec: workspace_mod.ToolchainSpec,
+    platform: workspace_mod.ToolchainPlatform,
+    digest: [32]u8,
+    dir_rel: []const u8,
+    bun: ?BunResolved = null,
+    cargo: ?CargoResolved = null,
+
+    pub fn digestHex(self: *const Resolved) [64]u8 {
+        return std.fmt.bytesToHex(self.digest, .lower);
+    }
+};
+
+pub const Mount = struct {
+    name: []const u8,
+    digest: [32]u8,
+    paths: []const []const u8,
+    root_abs: []const u8,
+    set: *Set,
+    index: usize,
+
+    pub fn treeDigest(self: Mount, io: Io, diag: ?*Diagnostic) !Digest {
+        return self.set.treeDigest(io, self.index, diag);
+    }
+};
+
+pub fn applyEnv(
+    gpa: Allocator,
+    env: *std.process.Environ.Map,
+    mounts: []const Mount,
+    ctx: anytype,
+    comptime root_of: fn (@TypeOf(ctx), Mount, []u8) []const u8,
+) !void {
+    if (mounts.len == 0) return;
+    var path: std.ArrayList(u8) = .empty;
+    defer path.deinit(gpa);
+    var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    for (mounts) |m| {
+        const root = root_of(ctx, m, &root_buf);
+        for (m.paths) |p| {
+            if (path.items.len > 0) try path.append(gpa, ':');
+            try path.appendSlice(gpa, root);
+            if (!std.mem.eql(u8, p, ".")) {
+                try path.append(gpa, '/');
+                try path.appendSlice(gpa, p);
+            }
+        }
+        var var_buf: [128]u8 = undefined;
+        try env.put(try envVarName(&var_buf, m.name), root);
+    }
+    if (path.items.len == 0) return;
+    if (env.get("PATH")) |old| {
+        if (old.len > 0) {
+            try path.append(gpa, ':');
+            try path.appendSlice(gpa, old);
+        }
+    }
+    try env.put("PATH", path.items);
+}
+
+pub const remote_launcher_name = "sindri-toolchains";
+
+pub fn remoteLauncher(gpa: Allocator, mounts: []const Mount, env: []const ir.EnvVar) ![]u8 {
+    var inherit_path = false;
+    for (env) |kv| {
+        if (std.mem.eql(u8, kv.key, "PATH")) inherit_path = true;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var path: std.ArrayList(u8) = .empty;
+    defer path.deinit(gpa);
+    var var_buf: [128]u8 = undefined;
+    for (mounts) |m| {
+        try out.print(gpa, "export {s}=\"$PWD\"/", .{try envVarName(&var_buf, m.name)});
+        try appendShellQuoted(gpa, &out, &.{ mount_dir, "/", m.name });
+        try out.append(gpa, '\n');
+        for (m.paths) |p| {
+            if (path.items.len > 0) try path.append(gpa, ':');
+            try path.appendSlice(gpa, "\"$PWD\"/");
+            const sub: []const u8 = if (std.mem.eql(u8, p, ".")) "" else p;
+            try appendShellQuoted(gpa, &path, &.{ mount_dir, "/", m.name, if (sub.len > 0) "/" else "", sub });
+        }
+    }
+    if (path.items.len > 0) {
+        try out.print(gpa, "export PATH={s}{s}\n", .{ path.items, if (inherit_path) "${PATH:+:\"$PATH\"}" else "" });
+    }
+    try out.appendSlice(gpa, "exec");
+    var via_env = false;
+    for (env) |kv| {
+        if (isShellName(kv.key)) continue;
+        if (!via_env) try out.appendSlice(gpa, " /usr/bin/env");
+        via_env = true;
+        try out.append(gpa, ' ');
+        try appendShellQuoted(gpa, &out, &.{ kv.key, "=", kv.value });
+    }
+    try out.appendSlice(gpa, " \"$@\"");
+    return out.toOwnedSlice(gpa);
+}
+
+fn isShellName(name: []const u8) bool {
+    if (name.len == 0 or std.ascii.isDigit(name[0])) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    return true;
+}
+
+fn appendShellQuoted(gpa: Allocator, out: *std.ArrayList(u8), parts: []const []const u8) !void {
+    try out.append(gpa, '\'');
+    for (parts) |part| for (part) |c| {
+        if (c == '\'') try out.appendSlice(gpa, "'\\''") else try out.append(gpa, c);
+    };
+    try out.append(gpa, '\'');
+}
+
+pub fn envVarName(buf: []u8, name: []const u8) ![]const u8 {
+    const prefix = "SINDRI_TOOLCHAIN_";
+    if (prefix.len + name.len > buf.len) return error.NameTooLong;
+    @memcpy(buf[0..prefix.len], prefix);
+    for (name, 0..) |c, i| buf[prefix.len + i] = std.ascii.toUpper(c);
+    return buf[0 .. prefix.len + name.len];
+}
+
+pub fn resolveArgv0(io: Io, gpa: Allocator, env: *const std.process.Environ.Map, cwd_abs: []const u8, argv0: []const u8) !?[]u8 {
+    if (argv0.len == 0 or std.mem.findScalar(u8, argv0, '/') != null) return null;
+    const path = env.get("PATH") orelse return null;
+    var it = std.mem.splitScalar(u8, path, ':');
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        const cand = if (dir[0] == '/')
+            try Io.Dir.path.join(gpa, &.{ dir, argv0 })
+        else
+            try Io.Dir.path.join(gpa, &.{ cwd_abs, dir, argv0 });
+        const st = Io.Dir.cwd().statFile(io, cand, .{}) catch {
+            gpa.free(cand);
+            continue;
+        };
+        if (st.kind == .file and (!Io.File.Permissions.has_executable_bit or st.permissions.toMode() & 0o111 != 0)) return cand;
+        gpa.free(cand);
+    }
+    return null;
+}
+
+pub const Set = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    ws_config: *const workspace_mod.WorkspaceConfig,
+    platform: ?Platform,
+    resolved: []Resolved,
+    roots: []?[]const u8,
+    trees: []?Digest,
+    ws_root: []const u8 = "",
+    cas: ?*local_cas.LocalCas = null,
+    rule_scripts: ?*RuleScripts = null,
+    mutex: Io.Mutex = .init,
+
+    pub fn init(gpa: Allocator, ws_config: *const workspace_mod.WorkspaceConfig, platform_in: ?Platform) !Set {
+        return initWithLockfiles(gpa, ws_config, platform_in, .{});
+    }
+
+    pub fn initWithLockfiles(gpa: Allocator, ws_config: *const workspace_mod.WorkspaceConfig, platform_in: ?Platform, lockfiles: Lockfiles) !Set {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+        const platform: ?Platform = if (platform_in) |p| .{ .os = try a.dupe(u8, p.os), .arch = try a.dupe(u8, p.arch) } else null;
+        var list: std.ArrayList(Resolved) = .empty;
+        if (platform) |pl| for (ws_config.toolchains) |tc| {
+            const plat = tc.platformFor(pl.os, pl.arch) orelse continue;
+            const digest = keyDigest(tc, plat);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            try list.append(a, .{
+                .spec = tc,
+                .platform = plat,
+                .digest = digest,
+                .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
+            });
+        };
+        if (platform) |pl| for (ws_config.bun_packages, 0..) |b, i| {
+            const lock = (if (i < lockfiles.bun.len) lockfiles.bun[i] else null) orelse continue;
+            const os = bun_lock.npmOs(pl.os) orelse continue;
+            const cpu = bun_lock.npmCpu(pl.arch) orelse continue;
+            const digest = bunPackagesDigest(b, pl.os, pl.arch, lock);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            try list.append(a, .{
+                .spec = .{ .name = b.name, .version = "", .paths = &.{}, .platforms = &.{} },
+                .platform = .{ .os = pl.os, .arch = pl.arch, .archives = &.{} },
+                .digest = digest,
+                .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
+                .bun = .{ .spec = b, .lockfile_sha256 = lock, .os = os, .cpu = cpu },
+            });
+        };
+        for (ws_config.cargo_crates, 0..) |c, i| {
+            const lock = (if (i < lockfiles.cargo.len) lockfiles.cargo[i] else null) orelse continue;
+            const digest = cargoCratesDigest(c, lock);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            const pl = platform orelse Platform{ .os = "", .arch = "" };
+            try list.append(a, .{
+                .spec = .{ .name = c.name, .version = "", .paths = &.{}, .platforms = &.{} },
+                .platform = .{ .os = pl.os, .arch = pl.arch, .archives = &.{} },
+                .digest = digest,
+                .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
+                .cargo = .{ .spec = c, .lockfile_sha256 = lock },
+            });
+        }
+        const resolved = try list.toOwnedSlice(a);
+        const roots = try a.alloc(?[]const u8, resolved.len);
+        @memset(roots, null);
+        const trees = try a.alloc(?Digest, resolved.len);
+        @memset(trees, null);
+        return .{
+            .gpa = gpa,
+            .arena = arena,
+            .ws_config = ws_config,
+            .platform = platform,
+            .resolved = resolved,
+            .roots = roots,
+            .trees = trees,
+        };
+    }
+
+    pub fn deinit(self: *Set) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn attach(self: *Set, ws_root: []const u8, cas: *local_cas.LocalCas) void {
+        self.ws_root = ws_root;
+        self.cas = cas;
+    }
+
+    pub fn attachRuleScripts(self: *Set, rs: *RuleScripts) void {
+        self.rule_scripts = rs;
+    }
+
+    pub fn indexOf(self: *const Set, name: []const u8) ?usize {
+        for (self.resolved, 0..) |r, i| {
+            if (std.mem.eql(u8, r.spec.name, name)) return i;
+        }
+        return null;
+    }
+
+    pub fn check(self: *const Set, names: []const []const u8, requested_by: []const u8, diag: ?*Diagnostic) ToolchainError!void {
+        for (names) |name| {
+            if (self.indexOf(name) != null) continue;
+            if (std.mem.eql(u8, name, rule_scripts)) {
+                const rs = self.rule_scripts;
+                if (rs != null and rs.?.dir_abs != null) continue;
+                diagnostic.report(diag, "rule for {s} requested toolchain '{s}', but the workspace has no rules root", .{ requested_by, rule_scripts });
+                return error.RuleScriptsMissing;
+            }
+            if (self.ws_config.findToolchain(name)) |_| {
+                const pl = self.platform orelse {
+                    diagnostic.report(diag, "rule for {s} requested toolchain '{s}', but the remote executor offers no execution platform; declare one in a WORKSPACE.kdl execution block or pass --remote-platform=<os>-<arch> (Sindri never sends the host's binary instead)", .{ requested_by, name });
+                    return error.ToolchainUnavailableForPlatform;
+                };
+                diagnostic.report(diag, "rule for {s} requested toolchain '{s}', which WORKSPACE.kdl does not pin for execution platform {s}-{s}", .{ requested_by, name, pl.os, pl.arch });
+                return error.ToolchainUnavailableForPlatform;
+            }
+            if (self.ws_config.findBunPackages(name)) |b| {
+                const pl = self.platform orelse {
+                    diagnostic.report(diag, "rule for {s} requested bun_packages '{s}', but the remote executor offers no execution platform; declare one in a WORKSPACE.kdl execution block or pass --remote-platform=<os>-<arch>", .{ requested_by, name });
+                    return error.ToolchainUnavailableForPlatform;
+                };
+                if (bun_lock.npmOs(pl.os) == null or bun_lock.npmCpu(pl.arch) == null)
+                    diagnostic.report(diag, "rule for {s} requested bun_packages '{s}', which has no npm platform for execution platform {s}-{s}", .{ requested_by, name, pl.os, pl.arch })
+                else
+                    diagnostic.report(diag, "rule for {s} requested bun_packages '{s}', but its lockfile {s} cannot be read", .{ requested_by, name, b.lockfile });
+                return error.ToolchainUnavailableForPlatform;
+            }
+            if (self.ws_config.findCargoCrates(name)) |c| {
+                diagnostic.report(diag, "rule for {s} requested cargo_crates '{s}', but its lockfile {s} cannot be read", .{ requested_by, name, c.lockfile });
+                return error.ToolchainUnavailableForPlatform;
+            }
+            diagnostic.report(diag, "rule for {s} requested unknown toolchain '{s}' (not declared in WORKSPACE.kdl)", .{ requested_by, name });
+            return error.UnknownToolchain;
+        }
+    }
+
+    pub fn resolveRequested(
+        self: *const Set,
+        io: Io,
+        sources: *source_cache.SourceCache,
+        ws_dir: Io.Dir,
+        names: []const []const u8,
+        requested_by: []const u8,
+        diag: ?*Diagnostic,
+    ) !void {
+        for (names) |name| {
+            if (!std.mem.eql(u8, name, rule_scripts)) continue;
+            const rs = self.rule_scripts orelse return error.RuleScriptsMissing;
+            _ = try rs.resolve(io, self.gpa, self.cas orelse return error.ToolchainStoreNotAttached, sources, ws_dir, requested_by, diag);
+        }
+    }
+
+    fn ruleScriptsTree(self: *const Set) !Digest {
+        const rs = self.rule_scripts orelse return error.RuleScriptsMissing;
+        return rs.tree orelse error.RuleScriptsUnresolved;
+    }
+
+    pub fn digests(self: *const Set, gpa: Allocator, names: []const []const u8) ![]const [32]u8 {
+        const out = try gpa.alloc([32]u8, names.len);
+        errdefer gpa.free(out);
+        for (names, out) |name, *d| {
+            if (std.mem.eql(u8, name, rule_scripts)) {
+                d.* = ruleScriptsDigest(try self.ruleScriptsTree());
+                continue;
+            }
+            d.* = self.resolved[self.indexOf(name) orelse return error.UnknownToolchain].digest;
+        }
+        return out;
+    }
+
+    pub fn ensure(self: *Set, io: Io, gpa: Allocator, names: []const []const u8, diag: ?*Diagnostic) ![]Mount {
+        const out = try gpa.alloc(Mount, names.len);
+        errdefer gpa.free(out);
+        for (names, out) |name, *m| {
+            if (std.mem.eql(u8, name, rule_scripts)) {
+                m.* = .{
+                    .name = rule_scripts,
+                    .digest = ruleScriptsDigest(try self.ruleScriptsTree()),
+                    .paths = &.{},
+                    .root_abs = self.rule_scripts.?.dir_abs.?,
+                    .set = self,
+                    .index = rule_scripts_index,
+                };
+                continue;
+            }
+            const i = self.indexOf(name) orelse return error.UnknownToolchain;
+            m.* = .{
+                .name = self.resolved[i].spec.name,
+                .digest = self.resolved[i].digest,
+                .paths = self.resolved[i].spec.paths,
+                .root_abs = try self.ensureOne(io, i, diag),
+                .set = self,
+                .index = i,
+            };
+        }
+        return out;
+    }
+
+    fn ensureOne(self: *Set, io: Io, i: usize, diag: ?*Diagnostic) ![]const u8 {
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        if (self.roots[i]) |root| return root;
+        const cas = self.cas orelse return error.ToolchainStoreNotAttached;
+        const r = &self.resolved[i];
+        if (r.bun) |b| {
+            const hex = r.digestHex();
+            try bun_store.install(io, self.gpa, self.ws_root, cas, .{
+                .name = b.spec.name,
+                .lockfile = b.spec.lockfile,
+                .lockfile_sha256 = b.lockfile_sha256,
+                .registry = b.spec.registry,
+                .os = b.os,
+                .cpu = b.cpu,
+                .dest_rel = r.dir_rel,
+                .marker = &hex,
+            }, diag);
+        } else if (r.cargo) |c| {
+            const hex = r.digestHex();
+            try cargo_store.install(io, self.gpa, self.ws_root, cas, .{
+                .name = c.spec.name,
+                .lockfile = c.spec.lockfile,
+                .lockfile_sha256 = c.lockfile_sha256,
+                .dest_rel = r.dir_rel,
+                .marker = &hex,
+            }, diag);
+        } else {
+            const sources = try self.gpa.alloc(externals.ArchiveSource, r.platform.archives.len);
+            defer self.gpa.free(sources);
+            for (r.platform.archives, sources) |ar, *src| src.* = .{ .url = ar.url, .sha256 = ar.sha256, .exclude = ar.excludes };
+            const hex = r.digestHex();
+            const single = sources.len == 1 and sources[0].exclude.len == 0;
+            try externals.installArchive(io, self.gpa, cas.store_path, cas, .{
+                .what = "toolchain",
+                .name = r.spec.name,
+                .archives = sources,
+                .marker = if (single) null else &hex,
+                .dest_rel = r.dir_rel,
+                .strip_components = r.spec.strip_components,
+                .read_only = true,
+            }, diag);
+        }
+        if (Io.Dir.openDirAbsolute(io, cas.store_path, .{})) |store_val| {
+            var store = store_val;
+            defer store.close(io);
+            store.setTimestampsNow(io, r.dir_rel, .{}) catch {};
+        } else |_| {}
+        const root = try Io.Dir.path.join(self.arena.allocator(), &.{ cas.store_path, r.dir_rel });
+        self.roots[i] = root;
+        return root;
+    }
+
+    pub fn treeDigest(self: *Set, io: Io, i: usize, diag: ?*Diagnostic) !Digest {
+        if (i == rule_scripts_index) return self.ruleScriptsTree();
+        _ = try self.ensureOne(io, i, diag);
+        try self.mutex.lock(io);
+        defer self.mutex.unlock(io);
+        if (self.trees[i]) |t| return t;
+        const cas = self.cas.?;
+        const r = &self.resolved[i];
+        var store = try Io.Dir.openDirAbsolute(io, cas.store_path, .{});
+        defer store.close(io);
+        const cache_rel = try std.fmt.allocPrint(self.gpa, "{s}.tree", .{r.dir_rel});
+        defer self.gpa.free(cache_rel);
+
+        if (store.readFileAlloc(io, cache_rel, self.gpa, .limited(256))) |cached| {
+            defer self.gpa.free(cached);
+            if (parseDigestLine(std.mem.trim(u8, cached, " \t\r\n"))) |d| {
+                if (cas.contains(io, d)) {
+                    self.trees[i] = d;
+                    return d;
+                }
+            }
+        } else |_| {}
+
+        var dir = try store.openDir(io, r.dir_rel, .{ .iterate = true });
+        defer dir.close(io);
+        const d = try ingestTree(io, self.gpa, cas, dir, r.spec.name, diag);
+        var line_buf: [96]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ &d.toHex(), d.size_bytes });
+        var tmp_buf: [64]u8 = undefined;
+        const tmp_name = local_cas.LocalCas.nextTempName("tree", &tmp_buf);
+        if (cas.tmp_dir.writeFile(io, .{ .sub_path = tmp_name, .data = line })) |_| {
+            Io.Dir.rename(cas.tmp_dir, tmp_name, store, cache_rel, io) catch cas.tmp_dir.deleteFile(io, tmp_name) catch {};
+        } else |_| {}
+        self.trees[i] = d;
+        return d;
+    }
+};
+
+fn parseDigestLine(line: []const u8) ?Digest {
+    const sp = std.mem.findScalar(u8, line, ' ') orelse return null;
+    const hash = Digest.parseHexHash(line[0..sp]) catch return null;
+    const size = std.fmt.parseInt(u64, line[sp + 1 ..], 10) catch return null;
+    return .{ .hash = hash, .size_bytes = size };
+}
+
+fn ingestTree(io: Io, gpa: Allocator, cas: *local_cas.LocalCas, dir: Io.Dir, name: []const u8, diag: ?*Diagnostic) !Digest {
+    var walker = try dir.walk(gpa);
+    defer walker.deinit();
+    var entries: std.ArrayList(merkle.TreeEntry) = .empty;
+    defer {
+        for (entries.items) |e| gpa.free(e.path);
+        entries.deinit(gpa);
+    }
+    while (try walker.next(io)) |entry| switch (entry.kind) {
+        .directory => {},
+        .file => {
+            if (std.mem.eql(u8, entry.path, externals.marker_name)) continue;
+            const path = try gpa.dupe(u8, entry.path);
+            errdefer gpa.free(path);
+            const st = try dir.statFile(io, entry.path, .{});
+            try entries.append(gpa, .{
+                .path = path,
+                .digest = try cas.putFile(io, dir, entry.path),
+                .is_executable = Io.File.Permissions.has_executable_bit and st.permissions.toMode() & 0o111 != 0,
+            });
+        },
+        else => {
+            diagnostic.report(diag, "toolchain '{s}' contains '{s}', which is not a regular file or directory; remote execution supports neither symlinks nor special files in toolchains yet", .{ name, entry.path });
+            return error.ToolchainHasSymlinks;
+        },
+    };
+    return merkle.buildAndStoreTree(io, gpa, cas, entries.items);
+}
+
+const testing = std.testing;
+
+const two_platforms =
+    \\toolchain "bun" version="1.0.0" strip_components=1 {
+    \\    path "bin"
+    \\    platform os="linux" arch="x86_64" url="https://example.invalid/l.tgz" sha256="1111111111111111111111111111111111111111111111111111111111111111"
+    \\    platform os="macos" arch="aarch64" url="https://example.invalid/m.tgz" sha256="2222222222222222222222222222222222222222222222222222222222222222"
+    \\}
+    \\toolchain "zig" version="0.17.1" {
+    \\    platform os="linux" arch="x86_64" url="https://example.invalid/z.tar.xz" sha256="3333333333333333333333333333333333333333333333333333333333333333"
+    \\}
+;
+
+test "toolchain digests differ per platform and change with every pinned field" {
+    var ws = try workspace_mod.parse(testing.allocator, two_platforms);
+    defer ws.deinit();
+    const bun = ws.findToolchain("bun").?;
+    const linux = keyDigest(bun, bun.platformFor("linux", "x86_64").?);
+    const mac = keyDigest(bun, bun.platformFor("macos", "aarch64").?);
+    try testing.expect(!std.mem.eql(u8, &linux, &mac));
+
+    var bumped = bun;
+    bumped.version = "1.0.1";
+    try testing.expect(!std.mem.eql(u8, &linux, &keyDigest(bumped, bun.platformFor("linux", "x86_64").?)));
+    var stripped = bun;
+    stripped.strip_components = 0;
+    try testing.expect(!std.mem.eql(u8, &linux, &keyDigest(stripped, bun.platformFor("linux", "x86_64").?)));
+    var repathed = bun;
+    repathed.paths = &.{"."};
+    try testing.expect(!std.mem.eql(u8, &linux, &keyDigest(repathed, bun.platformFor("linux", "x86_64").?)));
+    var mirrored = bun.platformFor("linux", "x86_64").?;
+    mirrored.archives = &.{.{ .url = "https://mirror.invalid/l.tgz", .sha256 = mirrored.archives[0].sha256 }};
+    try testing.expectEqualSlices(u8, &linux, &keyDigest(bun, mirrored));
+}
+
+test "multi-archive toolchain digests cover every archive sha256 and exclude, in order" {
+    var ws = try workspace_mod.parse(testing.allocator,
+        \\toolchain "rust" version="1" strip_components=2 {
+        \\    platform os="linux" arch="x86_64" url="https://example.invalid/a.tar.xz" sha256="1111111111111111111111111111111111111111111111111111111111111111"
+        \\    platform os="macos" arch="aarch64" {
+        \\        archive url="https://example.invalid/a.tar.xz" sha256="1111111111111111111111111111111111111111111111111111111111111111"
+        \\    }
+        \\}
+    );
+    defer ws.deinit();
+    const rust = ws.findToolchain("rust").?;
+    const a = "1111111111111111111111111111111111111111111111111111111111111111";
+    const b = "2222222222222222222222222222222222222222222222222222222222222222";
+    const Archive = workspace_mod.ToolchainArchive;
+    const plat = struct {
+        fn of(archives: []const Archive) workspace_mod.ToolchainPlatform {
+            return .{ .os = "linux", .arch = "x86_64", .archives = archives };
+        }
+    }.of;
+
+    var mac_as_linux = rust.platformFor("macos", "aarch64").?;
+    mac_as_linux.os = "linux";
+    mac_as_linux.arch = "x86_64";
+    const one = keyDigest(rust, rust.platformFor("linux", "x86_64").?);
+    try testing.expectEqualSlices(u8, &one, &keyDigest(rust, mac_as_linux));
+
+    const ab = keyDigest(rust, plat(&.{ .{ .url = "u", .sha256 = a }, .{ .url = "v", .sha256 = b } }));
+    const digests = [_][32]u8{
+        one,
+        ab,
+        keyDigest(rust, plat(&.{ .{ .url = "u", .sha256 = b }, .{ .url = "v", .sha256 = a } })),
+        keyDigest(rust, plat(&.{ .{ .url = "u", .sha256 = a }, .{ .url = "v", .sha256 = a } })),
+        keyDigest(rust, plat(&.{.{ .url = "u", .sha256 = a, .excludes = &.{"manifest.in"} }})),
+        keyDigest(rust, plat(&.{ .{ .url = "u", .sha256 = a, .excludes = &.{"manifest.in"} }, .{ .url = "v", .sha256 = b } })),
+        keyDigest(rust, plat(&.{ .{ .url = "u", .sha256 = a }, .{ .url = "v", .sha256 = b, .excludes = &.{"manifest.in"} } })),
+        keyDigest(rust, plat(&.{ .{ .url = "u", .sha256 = a }, .{ .url = "v", .sha256 = b, .excludes = &.{"share/**"} } })),
+    };
+    for (digests, 0..) |x, i| for (digests[0..i]) |y| try testing.expect(!std.mem.eql(u8, &x, &y));
+    try testing.expectEqualSlices(u8, &ab, &keyDigest(rust, plat(&.{ .{ .url = "m1", .sha256 = a }, .{ .url = "m2", .sha256 = b } })));
+}
+
+test "Set.check rejects unknown toolchains and toolchains without a host platform" {
+    var ws = try workspace_mod.parse(testing.allocator, two_platforms);
+    defer ws.deinit();
+    var set = try Set.init(testing.allocator, &ws, .{ .os = "macos", .arch = "aarch64" });
+    defer set.deinit();
+    var diag = Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+
+    try set.check(&.{"bun"}, "//a:b", &diag);
+    try testing.expectError(error.UnknownToolchain, set.check(&.{ "bun", "node" }, "//a:b", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "unknown toolchain 'node'") != null);
+    try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"zig"}, "//a:b", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "macos-aarch64") != null);
+
+    var unknown = try Set.init(testing.allocator, &ws, null);
+    defer unknown.deinit();
+    try testing.expectError(error.ToolchainUnavailableForPlatform, unknown.check(&.{"bun"}, "//a:b", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform") != null);
+    try testing.expectError(error.UnknownToolchain, unknown.check(&.{"node"}, "//a:b", &diag));
+}
+
+test "bun_packages resolve per lockfile and platform, with no PATH dirs" {
+    const gpa = testing.allocator;
+    var ws = try workspace_mod.parse(gpa, "bun_packages \"pkgs\" lockfile=\"bun.lock\"");
+    defer ws.deinit();
+    const lock_a: [32]u8 = @splat(1);
+    const lock_b: [32]u8 = @splat(2);
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    var mac = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .bun = &.{lock_a} });
+    defer mac.deinit();
+    try mac.check(&.{"pkgs"}, "//a:b", &diag);
+    const r = mac.resolved[mac.indexOf("pkgs").?];
+    try testing.expectEqualStrings("darwin", r.bun.?.os);
+    try testing.expectEqualStrings("arm64", r.bun.?.cpu);
+    try testing.expectEqual(@as(usize, 0), r.spec.paths.len);
+
+    var changed = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .bun = &.{lock_b} });
+    defer changed.deinit();
+    var linux = try Set.initWithLockfiles(gpa, &ws, .{ .os = "linux", .arch = "x86_64" }, .{ .bun = &.{lock_a} });
+    defer linux.deinit();
+    try testing.expect(!std.mem.eql(u8, &r.digest, &changed.resolved[0].digest));
+    try testing.expect(!std.mem.eql(u8, &r.digest, &linux.resolved[0].digest));
+
+    var unreadable = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .bun = &.{null} });
+    defer unreadable.deinit();
+    try testing.expectError(error.ToolchainUnavailableForPlatform, unreadable.check(&.{"pkgs"}, "//a:b", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "bun.lock cannot be read") != null);
+    var remote = try Set.initWithLockfiles(gpa, &ws, null, .{ .bun = &.{lock_a} });
+    defer remote.deinit();
+    try testing.expectError(error.ToolchainUnavailableForPlatform, remote.check(&.{"pkgs"}, "//a:b", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform") != null);
+}
+
+test "cargo_crates resolve per lockfile only, on every platform, with no PATH dirs" {
+    const gpa = testing.allocator;
+    var ws = try workspace_mod.parse(gpa, "cargo_crates \"crates\" lockfile=\"Cargo.lock\"");
+    defer ws.deinit();
+    const lock_a: [32]u8 = @splat(1);
+    const lock_b: [32]u8 = @splat(2);
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    var mac = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .cargo = &.{lock_a} });
+    defer mac.deinit();
+    try mac.check(&.{"crates"}, "//a:b", &diag);
+    const r = mac.resolved[mac.indexOf("crates").?];
+    try testing.expectEqual(@as(usize, 0), r.spec.paths.len);
+    try testing.expectEqualStrings("Cargo.lock", r.cargo.?.spec.lockfile);
+
+    var linux = try Set.initWithLockfiles(gpa, &ws, .{ .os = "linux", .arch = "x86_64" }, .{ .cargo = &.{lock_a} });
+    defer linux.deinit();
+    try testing.expectEqualSlices(u8, &r.digest, &linux.resolved[0].digest);
+    var remote = try Set.initWithLockfiles(gpa, &ws, null, .{ .cargo = &.{lock_a} });
+    defer remote.deinit();
+    try remote.check(&.{"crates"}, "//a:b", &diag);
+    try testing.expectEqualSlices(u8, &r.digest, &remote.resolved[0].digest);
+    var changed = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .cargo = &.{lock_b} });
+    defer changed.deinit();
+    try testing.expect(!std.mem.eql(u8, &r.digest, &changed.resolved[0].digest));
+
+    var unreadable = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .cargo = &.{null} });
+    defer unreadable.deinit();
+    try testing.expectError(error.ToolchainUnavailableForPlatform, unreadable.check(&.{"crates"}, "//a:b", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "cargo_crates 'crates', but its lockfile Cargo.lock cannot be read") != null);
+}
+
+test "Platform.parse splits <os>-<arch>" {
+    const p = Platform.parse("linux-x86_64").?;
+    try testing.expectEqualStrings("linux", p.os);
+    try testing.expectEqualStrings("x86_64", p.arch);
+    try testing.expect(Platform.parse("linux") == null);
+    try testing.expect(Platform.parse("-x86_64") == null);
+}
+
+test "applyEnv prepends toolchain path dirs in request order and sets SINDRI_TOOLCHAIN_<NAME>" {
+    const gpa = testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    var dummy: Set = undefined;
+    const mounts = [_]Mount{
+        .{ .name = "bun", .digest = undefined, .paths = &.{"bin"}, .root_abs = "/ws/.sindri/toolchains/aa", .set = &dummy, .index = 0 },
+        .{ .name = "zig", .digest = undefined, .paths = &.{ ".", "tools" }, .root_abs = "/ws/.sindri/toolchains/bb", .set = &dummy, .index = 1 },
+    };
+    const Ctx = struct {
+        fn root(_: void, m: Mount, _: []u8) []const u8 {
+            return m.root_abs;
+        }
+    };
+    try applyEnv(gpa, &env, &mounts, {}, Ctx.root);
+    try testing.expectEqualStrings("/ws/.sindri/toolchains/aa/bin:/ws/.sindri/toolchains/bb:/ws/.sindri/toolchains/bb/tools:/usr/bin:/bin", env.get("PATH").?);
+    try testing.expectEqualStrings("/ws/.sindri/toolchains/bb", env.get("SINDRI_TOOLCHAIN_ZIG").?);
+}
+
+test "applyEnv leaves PATH without an empty component when the mounts have no path dirs" {
+    const gpa = testing.allocator;
+    var dummy: Set = undefined;
+    const stores = [_]Mount{
+        .{ .name = "pkgs", .digest = undefined, .paths = &.{}, .root_abs = "/ws/.sindri/toolchains/cc", .set = &dummy, .index = 0 },
+    };
+    const Ctx = struct {
+        fn root(_: void, m: Mount, _: []u8) []const u8 {
+            return m.root_abs;
+        }
+    };
+
+    var with_path = std.process.Environ.Map.init(gpa);
+    defer with_path.deinit();
+    try with_path.put("PATH", "/usr/bin:/bin");
+    try applyEnv(gpa, &with_path, &stores, {}, Ctx.root);
+    try testing.expectEqualStrings("/usr/bin:/bin", with_path.get("PATH").?);
+    try testing.expectEqualStrings("/ws/.sindri/toolchains/cc", with_path.get("SINDRI_TOOLCHAIN_PKGS").?);
+
+    var without_path = std.process.Environ.Map.init(gpa);
+    defer without_path.deinit();
+    try applyEnv(gpa, &without_path, &stores, {}, Ctx.root);
+    try testing.expect(without_path.get("PATH") == null);
+}
+
+test "Set.ensure installs a toolchain read-only into its content-addressed dir once, and ingests its tree" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const archive_mod = @import("archive.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer externals.deleteTreeForce(io, tmp.dir, ".sindri/" ++ store_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const tgz = try archive_mod.buildArchive(gpa, .tar_gz, &.{
+        .{ .name = "package/bin/tool", .data = "#!/bin/sh\necho tool\n", .mode = 0o755 },
+        .{ .name = "package/README", .data = "hi\n" },
+    });
+    defer gpa.free(tgz);
+    var cas = try local_cas.LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const hex = (try cas.putBytes(io, tgz)).toHex();
+    const src = try std.fmt.allocPrint(gpa,
+        \\toolchain "tool" version="1" strip_components=1 {{
+        \\    path "bin"
+        \\    platform os="linux" arch="x86_64" url="http://127.0.0.1:1/tool.tgz" sha256="{s}"
+        \\}}
+    , .{&hex});
+    defer gpa.free(src);
+    var ws = try workspace_mod.parse(gpa, src);
+    defer ws.deinit();
+    var set = try Set.init(gpa, &ws, .{ .os = "linux", .arch = "x86_64" });
+    defer set.deinit();
+    set.attach(root, &cas);
+
+    const mounts = try set.ensure(io, gpa, &.{"tool"}, null);
+    defer gpa.free(mounts);
+    const dhex = set.resolved[0].digestHex();
+    const expect_root = try std.fmt.allocPrint(gpa, "{s}/.sindri/toolchains/{s}", .{ root, &dhex });
+    defer gpa.free(expect_root);
+    try testing.expectEqualStrings(expect_root, mounts[0].root_abs);
+
+    var tc_dir = try Io.Dir.openDirAbsolute(io, mounts[0].root_abs, .{});
+    defer tc_dir.close(io);
+    const tool = try tc_dir.readFileAlloc(io, "bin/tool", gpa, .limited(64));
+    defer gpa.free(tool);
+    try testing.expectEqualStrings("#!/bin/sh\necho tool\n", tool);
+    if (Io.File.Permissions.has_executable_bit) {
+        try testing.expectEqual(@as(std.posix.mode_t, 0o555), (try tc_dir.statFile(io, "bin/tool", .{})).permissions.toMode() & 0o777);
+        try testing.expectEqual(@as(std.posix.mode_t, 0o444), (try tc_dir.statFile(io, "README", .{})).permissions.toMode() & 0o777);
+        try testing.expectEqual(@as(std.posix.mode_t, 0o555), (try tc_dir.statFile(io, "bin", .{})).permissions.toMode() & 0o777);
+    }
+
+    const tree = try set.treeDigest(io, 0, null);
+    const tool_d = Digest.fromBytes("#!/bin/sh\necho tool\n");
+    const readme_d = Digest.fromBytes("hi\n");
+    var expected = try merkle.buildTree(gpa, &.{
+        .{ .path = "bin/tool", .digest = tool_d, .is_executable = Io.File.Permissions.has_executable_bit },
+        .{ .path = "README", .digest = readme_d },
+    });
+    defer expected.deinit();
+    try testing.expect(tree.eql(expected.root_digest));
+    try testing.expect(cas.contains(io, tool_d));
+
+    var blob_buf: [128]u8 = undefined;
+    try tmp.dir.deleteFile(io, try std.fmt.bufPrint(&blob_buf, ".sindri/cas/blobs/{s}", .{&hex}));
+    var set2 = try Set.init(gpa, &ws, .{ .os = "linux", .arch = "x86_64" });
+    defer set2.deinit();
+    set2.attach(root, &cas);
+    const m2 = try set2.ensure(io, gpa, &.{"tool"}, null);
+    defer gpa.free(m2);
+    try testing.expect((try set2.treeDigest(io, 0, null)).eql(tree));
+
+    externals.deleteTreeForce(io, tmp.dir, ".sindri/toolchains");
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".sindri/toolchains", .{}));
+}
+
+test "Set.ensure from several processes sharing a store installs one complete tree" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const archive_mod = @import("archive.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer externals.deleteTreeForce(io, tmp.dir, ".sindri/" ++ store_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var files: [64]archive_mod.TestEntry = undefined;
+    var names: [64][16]u8 = undefined;
+    for (&files, &names, 0..) |*f, *nb, i| f.* = .{ .name = try std.fmt.bufPrint(nb, "package/f{d}", .{i}), .data = "x" };
+    const tgz = try archive_mod.buildArchive(gpa, .tar_gz, &files);
+    defer gpa.free(tgz);
+    const hex = blk: {
+        var cas = try local_cas.LocalCas.init(io, gpa, root);
+        defer cas.deinit(io);
+        break :blk (try cas.putBytes(io, tgz)).toHex();
+    };
+    const src = try std.fmt.allocPrint(gpa,
+        \\toolchain "tool" version="1" strip_components=1 {{
+        \\    platform os="linux" arch="x86_64" url="http://127.0.0.1:1/tool.tgz" sha256="{s}"
+        \\}}
+    , .{&hex});
+    defer gpa.free(src);
+    var ws = try workspace_mod.parse(gpa, src);
+    defer ws.deinit();
+
+    const Worker = struct {
+        root: []const u8,
+        ws: *const workspace_mod.WorkspaceConfig,
+        count: usize = 0,
+        err: ?anyerror = null,
+        fn run(w: *@This()) void {
+            w.install() catch |e| {
+                w.err = e;
+            };
+        }
+        fn install(w: *@This()) !void {
+            var cas = try local_cas.LocalCas.init(testing.io, testing.allocator, w.root);
+            defer cas.deinit(testing.io);
+            var set = try Set.init(testing.allocator, w.ws, .{ .os = "linux", .arch = "x86_64" });
+            defer set.deinit();
+            set.attach(w.root, &cas);
+            const mounts = try set.ensure(testing.io, testing.allocator, &.{"tool"}, null);
+            defer testing.allocator.free(mounts);
+            var dir = try Io.Dir.openDirAbsolute(testing.io, mounts[0].root_abs, .{ .iterate = true });
+            defer dir.close(testing.io);
+            var it = dir.iterate();
+            while (try it.next(testing.io)) |_| w.count += 1;
+        }
+    };
+    const n = 6;
+    var workers: [n]Worker = undefined;
+    var threads: [n]std.Thread = undefined;
+    for (&workers, &threads) |*w, *t| {
+        w.* = .{ .root = root, .ws = &ws };
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+    }
+    for (threads) |t| t.join();
+    for (workers) |w| {
+        if (w.err) |e| return e;
+        try testing.expectEqual(@as(usize, files.len + 1), w.count);
+    }
+
+    var tc = try tmp.dir.openDir(io, ".sindri/" ++ store_dir, .{ .iterate = true });
+    defer tc.close(io);
+    var it = tc.iterate();
+    var entries: usize = 0;
+    while (try it.next(io)) |e| {
+        entries += 1;
+        try testing.expect(!std.mem.startsWith(u8, e.name, ".tmp-"));
+    }
+    try testing.expectEqual(@as(usize, 2), entries);
+}
+
+test "Set.ensure merges a toolchain platform's archives into one read-only tree and refuses collisions" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const archive_mod = @import("archive.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer externals.deleteTreeForce(io, tmp.dir, ".sindri/" ++ store_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try local_cas.LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+
+    const rustc = try archive_mod.buildArchive(gpa, .tar_xz, &.{
+        .{ .name = "rustc-1-x/rustc/bin/rustc", .data = "rustc", .mode = 0o755 },
+        .{ .name = "rustc-1-x/rustc/lib/rustlib/x/lib/librustc.so", .data = "so" },
+        .{ .name = "rustc-1-x/rustc/manifest.in", .data = "file:bin/rustc" },
+        .{ .name = "rustc-1-x/install.sh", .data = "#!/bin/sh" },
+    });
+    defer gpa.free(rustc);
+    const std_y = try archive_mod.buildArchive(gpa, .tar_xz, &.{
+        .{ .name = "rust-std-1-y/rust-std-y/lib/rustlib/y/lib/libstd.rlib", .data = "std" },
+        .{ .name = "rust-std-1-y/rust-std-y/manifest.in", .data = "file:lib/rustlib/y/lib/libstd.rlib" },
+    });
+    defer gpa.free(std_y);
+    const rustc_hex = (try cas.putBytes(io, rustc)).toHex();
+    const std_hex = (try cas.putBytes(io, std_y)).toHex();
+
+    const Case = struct { exclude: []const u8, ok: bool };
+    for ([_]Case{ .{ .exclude = "exclude \"manifest.in\"", .ok = true }, .{ .exclude = "", .ok = false } }) |c| {
+        const src = try std.fmt.allocPrint(gpa,
+            \\toolchain "rust" version="1" strip_components=2 {{
+            \\    path "bin"
+            \\    platform os="linux" arch="x86_64" {{
+            \\        archive url="http://127.0.0.1:1/rustc.tar.xz" sha256="{s}" {{ {s} }}
+            \\        archive url="http://127.0.0.1:1/rust-std.tar.xz" sha256="{s}" {{ {s} }}
+            \\    }}
+            \\}}
+        , .{ &rustc_hex, c.exclude, &std_hex, c.exclude });
+        defer gpa.free(src);
+        var ws = try workspace_mod.parse(gpa, src);
+        defer ws.deinit();
+        var set = try Set.init(gpa, &ws, .{ .os = "linux", .arch = "x86_64" });
+        defer set.deinit();
+        set.attach(root, &cas);
+        var diag = Diagnostic.init(gpa);
+        defer diag.deinit();
+
+        if (!c.ok) {
+            try testing.expectError(error.ArchiveEntryExists, set.ensure(io, gpa, &.{"rust"}, &diag));
+            const msg = diag.get().?;
+            try testing.expect(std.mem.indexOf(u8, msg, "rust-std.tar.xz writes 'rust-std-1-y/rust-std-y/manifest.in'") != null);
+            var store = try Io.Dir.openDirAbsolute(io, cas.store_path, .{});
+            defer store.close(io);
+            try testing.expectError(error.FileNotFound, store.statFile(io, set.resolved[0].dir_rel, .{}));
+            continue;
+        }
+        const mounts = try set.ensure(io, gpa, &.{"rust"}, &diag);
+        defer gpa.free(mounts);
+        var tc_dir = try Io.Dir.openDirAbsolute(io, mounts[0].root_abs, .{});
+        defer tc_dir.close(io);
+        for ([_][]const u8{ "bin/rustc", "lib/rustlib/x/lib/librustc.so", "lib/rustlib/y/lib/libstd.rlib" }) |path| _ = try tc_dir.statFile(io, path, .{});
+        try testing.expectError(error.FileNotFound, tc_dir.statFile(io, "manifest.in", .{}));
+        try testing.expectError(error.FileNotFound, tc_dir.statFile(io, "install.sh", .{}));
+        if (Io.File.Permissions.has_executable_bit)
+            try testing.expectEqual(@as(std.posix.mode_t, 0o444), (try tc_dir.statFile(io, "lib/rustlib/y/lib/libstd.rlib", .{})).permissions.toMode() & 0o777);
+
+        const marker = try tc_dir.readFileAlloc(io, externals.marker_name, gpa, .limited(128));
+        defer gpa.free(marker);
+        try testing.expectEqualStrings(&set.resolved[0].digestHex(), marker);
+        const tree = try set.treeDigest(io, 0, null);
+        var expected = try merkle.buildTree(gpa, &.{
+            .{ .path = "bin/rustc", .digest = Digest.fromBytes("rustc"), .is_executable = Io.File.Permissions.has_executable_bit },
+            .{ .path = "lib/rustlib/x/lib/librustc.so", .digest = Digest.fromBytes("so") },
+            .{ .path = "lib/rustlib/y/lib/libstd.rlib", .digest = Digest.fromBytes("std") },
+        });
+        defer expected.deinit();
+        try testing.expect(tree.eql(expected.root_digest));
+    }
+}
+
+test "resolveArgv0 searches the action PATH, not Sindri's" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "tc/bin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tc/bin/mytool", .data = "#!/bin/sh\n", .flags = .{ .permissions = .executable_file } });
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/nonexistent:tc/bin");
+    const found = (try resolveArgv0(io, gpa, &env, root, "mytool")).?;
+    defer gpa.free(found);
+    try testing.expect(std.mem.endsWith(u8, found, "/tc/bin/mytool"));
+    try testing.expect(try resolveArgv0(io, gpa, &env, root, "missing") == null);
+    try testing.expect(try resolveArgv0(io, gpa, &env, root, "./mytool") == null);
+}
+
+test "Set.digests frees its result when a toolchain is unknown" {
+    var ws = try workspace_mod.parse(testing.allocator, two_platforms);
+    defer ws.deinit();
+    var set = try Set.init(testing.allocator, &ws, .{ .os = "macos", .arch = "aarch64" });
+    defer set.deinit();
+    try testing.expectError(error.UnknownToolchain, set.digests(testing.allocator, &.{ "bun", "node" }));
+}
+
+const RuleScriptsFixture = struct {
+    tmp: testing.TmpDir,
+    ws_root: []u8,
+    ws_dir: Io.Dir,
+    cas: local_cas.LocalCas,
+    ws: workspace_mod.WorkspaceConfig,
+
+    fn init(io: Io, gpa: Allocator) !RuleScriptsFixture {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        for ([_][]const u8{ "ws/rules", "rules" }) |root| {
+            var buf: [64]u8 = undefined;
+            try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&buf, "{s}/scripts/lib", .{root}));
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/scripts/gen.sh", .{root}), .data = "#!/bin/sh\necho gen\n", .flags = .{ .permissions = .executable_file } });
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/scripts/lib/util.ts", .{root}), .data = "export {};\n" });
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/genrule.roc", .{root}), .data = "rule\n" });
+        }
+        const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(tmp_root);
+        const ws_root = try Io.Dir.path.join(gpa, &.{ tmp_root, "ws" });
+        errdefer gpa.free(ws_root);
+        var ws_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
+        errdefer ws_dir.close(io);
+        var cas = try local_cas.LocalCas.init(io, gpa, ws_root);
+        errdefer cas.deinit(io);
+        return .{ .tmp = tmp, .ws_root = ws_root, .ws_dir = ws_dir, .cas = cas, .ws = try workspace_mod.parse(gpa, "") };
+    }
+
+    fn deinit(self: *RuleScriptsFixture, io: Io, gpa: Allocator) void {
+        self.ws.deinit();
+        self.cas.deinit(io);
+        self.ws_dir.close(io);
+        gpa.free(self.ws_root);
+        self.tmp.cleanup();
+    }
+
+    const Mounted = struct { digest: [32]u8, tree: Digest, root_abs: []u8, paths: usize };
+
+    fn mount(self: *RuleScriptsFixture, io: Io, gpa: Allocator, rules_root: ?[]const u8, platform: ?Platform, diag: ?*Diagnostic) !Mounted {
+        const scripts_abs = if (rules_root) |r| try Io.Dir.path.resolve(gpa, &.{ self.ws_root, r, "scripts" }) else null;
+        defer if (scripts_abs) |d| gpa.free(d);
+        var rs = try RuleScripts.init(gpa, self.ws_root, scripts_abs);
+        defer rs.deinit(gpa);
+        var set = try Set.init(gpa, &self.ws, platform);
+        defer set.deinit();
+        set.attach(self.ws_root, &self.cas);
+        set.attachRuleScripts(&rs);
+        var sources = source_cache.SourceCache.initEmpty(gpa, Io.Timestamp.now(io, .real).nanoseconds);
+        defer sources.deinit();
+        const names: []const []const u8 = &.{rule_scripts};
+        try set.check(names, "//pkg:x", diag);
+        try set.resolveRequested(io, &sources, self.ws_dir, names, "//pkg:x", diag);
+        const digests = try set.digests(gpa, names);
+        defer gpa.free(digests);
+        const mounts = try set.ensure(io, gpa, names, diag);
+        defer gpa.free(mounts);
+        try testing.expectEqualSlices(u8, &digests[0], &mounts[0].digest);
+        return .{ .digest = digests[0], .tree = try mounts[0].treeDigest(io, diag), .root_abs = try gpa.dupe(u8, mounts[0].root_abs), .paths = mounts[0].paths.len };
+    }
+
+    fn key(self: *RuleScriptsFixture) ![32]u8 {
+        const m = try self.mount(testing.io, testing.allocator, "rules", Platform.host, null);
+        testing.allocator.free(m.root_abs);
+        return m.digest;
+    }
+};
+
+test "rule_scripts mounts the rules root's scripts dir in place, keyed by its Merkle root, on any platform" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try RuleScriptsFixture.init(io, gpa);
+    defer fx.deinit(io, gpa);
+
+    const m = try fx.mount(io, gpa, "rules", .{ .os = "linux", .arch = "x86_64" }, null);
+    defer gpa.free(m.root_abs);
+    const expect_root = try Io.Dir.path.join(gpa, &.{ fx.ws_root, "rules", "scripts" });
+    defer gpa.free(expect_root);
+    try testing.expectEqualStrings(expect_root, m.root_abs);
+    try testing.expectEqual(@as(usize, 0), m.paths);
+
+    var expected = try merkle.buildTree(gpa, &.{
+        .{ .path = "gen.sh", .digest = Digest.fromBytes("#!/bin/sh\necho gen\n"), .is_executable = Io.File.Permissions.has_executable_bit },
+        .{ .path = "lib/util.ts", .digest = Digest.fromBytes("export {};\n") },
+    });
+    defer expected.deinit();
+    try testing.expect(m.tree.eql(expected.root_digest));
+    try testing.expectEqualSlices(u8, &ruleScriptsDigest(expected.root_digest), &m.digest);
+    try testing.expect(fx.cas.contains(io, expected.root_digest));
+    try testing.expect(fx.cas.contains(io, Digest.fromBytes("export {};\n")));
+
+    const unknown = try fx.mount(io, gpa, "rules", null, null);
+    defer gpa.free(unknown.root_abs);
+    try testing.expectEqualSlices(u8, &m.digest, &unknown.digest);
+    const outside = try fx.mount(io, gpa, "../rules", Platform.host, null);
+    defer gpa.free(outside.root_abs);
+    try testing.expectEqualSlices(u8, &m.digest, &outside.digest);
+    try testing.expect(!std.mem.startsWith(u8, outside.root_abs, fx.ws_root));
+}
+
+test "the rule_scripts key changes with a script's content or executable bit, not with files beside scripts/" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try RuleScriptsFixture.init(io, gpa);
+    defer fx.deinit(io, gpa);
+    const base = try fx.key();
+
+    try fx.ws_dir.writeFile(io, .{ .sub_path = "rules/genrule.roc", .data = "changed rule\n" });
+    try fx.ws_dir.writeFile(io, .{ .sub_path = "rules/README.md", .data = "new\n" });
+    try testing.expectEqualSlices(u8, &base, &(try fx.key()));
+
+    try fx.ws_dir.writeFile(io, .{ .sub_path = "rules/scripts/lib/util.ts", .data = "export const x = 1;\n" });
+    try testing.expect(!std.mem.eql(u8, &base, &(try fx.key())));
+    try fx.ws_dir.writeFile(io, .{ .sub_path = "rules/scripts/lib/util.ts", .data = "export {};\n" });
+    try testing.expectEqualSlices(u8, &base, &(try fx.key()));
+
+    if (Io.File.Permissions.has_executable_bit) {
+        try fx.ws_dir.setFilePermissions(io, "rules/scripts/gen.sh", Io.File.Permissions.fromMode(0o644), .{});
+        try testing.expect(!std.mem.eql(u8, &base, &(try fx.key())));
+        try fx.ws_dir.setFilePermissions(io, "rules/scripts/gen.sh", Io.File.Permissions.fromMode(0o755), .{});
+    }
+
+    try fx.ws_dir.writeFile(io, .{ .sub_path = "rules/scripts/new.ts", .data = "" });
+    try testing.expect(!std.mem.eql(u8, &base, &(try fx.key())));
+}
+
+test "rule_scripts without a rules root, without scripts/, or with a symlink in it fails naming the target" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try RuleScriptsFixture.init(io, gpa);
+    defer fx.deinit(io, gpa);
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    try testing.expectError(error.RuleScriptsMissing, fx.mount(io, gpa, null, Platform.host, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "//pkg:x") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "no rules root") != null);
+
+    try fx.ws_dir.createDirPath(io, "bare");
+    try testing.expectError(error.RuleScriptsMissing, fx.mount(io, gpa, "bare", Platform.host, &diag));
+    const missing = try Io.Dir.path.join(gpa, &.{ fx.ws_root, "bare", "scripts" });
+    defer gpa.free(missing);
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "//pkg:x") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, missing) != null);
+
+    try fx.ws_dir.symLink(io, "gen.sh", "rules/scripts/link.sh", .{});
+    try testing.expectError(error.ToolchainHasSymlinks, fx.mount(io, gpa, "rules", Platform.host, &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "link.sh") != null);
+}

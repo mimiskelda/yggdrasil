@@ -1,0 +1,291 @@
+name: Release pipeline
+on:
+  workflow_call:
+    secrets:
+      DRAUPNIR_TOKEN_CI_MAIN:
+        description: The Draupnir token for the verify job (decision 0084); absent, it builds everything.
+        required: false
+  workflow_dispatch:
+    inputs:
+      rebuild-sindri:
+        description: Rebuild the prebuilt Sindri binaries for the open release PR even if they are already recorded
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/reusable-release-please.yaml
+
+  # Every check on the release commit before anything is published or built
+  # for the release (decision 0086): merges are gated on local darwin checks,
+  # so this is where a release is checked on Linux. Only when release-please
+  # cut releases.
+  verify:
+    needs: release-please
+    if: needs.release-please.result == 'success' && needs.release-please.outputs.releases_created == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-ci.yaml
+    secrets:
+      remote-cache-token: ${{ secrets.DRAUPNIR_TOKEN_CI_MAIN }}
+
+  # Prebuilt Sindri binaries for ./sindri, stored per Sindri source hash in
+  # the published prerelease sindri-prebuilt-<hash>; each platform of a hash
+  # is built once (sindri-prebuilt.mjs).
+  #
+  # - Per hash: every run builds main's source hash for PER_HASH_PLATFORMS
+  #   (linux-x64, linux-arm64; macOS is a per-release cost decision), so the
+  #   launcher finds them by hash minutes after a Sindri change merges.
+  # - Per release: while the release-please PR bumps apps/sindri, the
+  #   remaining platforms are built from its head and apps/sindri/prebuilt.json
+  #   is recorded in it, so the release commit carries them; publishing only
+  #   copies them.
+  #
+  #   release-please -> sindri-publish -> sindri-plan -> sindri-hash-build -> sindri-hash-upload
+  #                                                   -> sindri-build ---------------------------> sindri-record
+  #
+  # sindri-plan needs sindri-publish so its pruning of old hash releases
+  # cannot race the publish copy (and is skipped when the copy did not
+  # succeed). sindri-record waits for sindri-hash-upload, which may have
+  # built the release PR's Linux binaries when the hashes match.
+
+  # Copy the hash-release binaries recorded in the release commit to the new
+  # sindri-v<version> release. Never rebuilds: a missing or mismatched hash
+  # release is a warning and the launcher compiles.
+  sindri-publish:
+    needs: [release-please, verify]
+    if: >-
+      always() && needs.release-please.result == 'success' && needs.verify.result == 'success' &&
+      needs.release-please.outputs.releases_created == 'true' &&
+      contains(fromJSON(needs.release-please.outputs.paths_released || '[]'), 'apps/sindri')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Tags, to check the release tag points at this commit.
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-sindri
+      - name: Publish prebuilt Sindri binaries
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: >-
+          bun .github/actions/sindri-prebuilt/sindri-prebuilt.mjs
+          publish --download-dir "$RUNNER_TEMP/sindri-publish"
+
+  # Decide what main's source hash and the open release-please PR need, and
+  # prune old sindri-prebuilt-* releases.
+  sindri-plan:
+    needs: [release-please, verify, sindri-publish]
+    if: always() && needs.release-please.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # Releases are created and deleted with write access.
+      contents: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      hash: ${{ steps.plan.outputs.hash }}
+      head-sha: ${{ steps.plan.outputs.head-sha }}
+      platforms: ${{ steps.plan.outputs.platforms }}
+      main-hash: ${{ steps.plan.outputs.main-hash }}
+      main-platforms: ${{ steps.plan.outputs.main-platforms }}
+    steps:
+      - uses: actions/checkout@v7
+      # Only the pinned Bun (and the runner's gh and git): the job builds and
+      # runs no Sindri; ./sindri --launcher-hash only hashes files.
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Find the open release PR
+        id: pr
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: >-
+          "$(mise which bun)" .github/actions/sindri-prebuilt/sindri-prebuilt.mjs find-pr
+      - name: Compute the Sindri source hashes of main and the release PR head
+        id: hash
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head-sha }}
+        run: |
+          set -euo pipefail
+          echo "main=$(./sindri --launcher-hash)" >> "$GITHUB_OUTPUT"
+          if [ -n "$HEAD_SHA" ]; then
+            git fetch --no-tags --depth=1 origin "$HEAD_SHA"
+            git checkout -q --detach "$HEAD_SHA"
+            hash="$(./sindri --launcher-hash)"
+            git checkout -q --detach "$GITHUB_SHA"
+            echo "head=$hash" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Plan prebuilt Sindri binaries
+        id: plan
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          HEAD_SHA: ${{ steps.pr.outputs.head-sha }}
+          SOURCE_HASH: ${{ steps.hash.outputs.head }}
+          MAIN_HASH: ${{ steps.hash.outputs.main }}
+          REBUILD: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild-sindri && 'true' || 'false' }}
+          # Not when a failed verify skipped the copy: the hash release must
+          # stay for the release it was recorded in.
+          CLEANUP: ${{ needs.sindri-publish.result == 'success' || (needs.sindri-publish.result == 'skipped' && needs.verify.result != 'failure' && needs.verify.result != 'cancelled') }}
+        run: >-
+          "$(mise which bun)" .github/actions/sindri-prebuilt/sindri-prebuilt.mjs
+          plan --base-sha "$GITHUB_SHA" --head-sha "$HEAD_SHA" --source-hash "$SOURCE_HASH"
+          --main-hash "$MAIN_HASH" --rebuild "$REBUILD" --cleanup "$CLEANUP"
+
+  # Main's source hash, PER_HASH_PLATFORMS only (no macOS).
+  sindri-hash-build:
+    needs: sindri-plan
+    if: always() && needs.sindri-plan.result == 'success' && needs.sindri-plan.outputs.main-platforms != '[]'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-native-build.yaml
+    with:
+      project: sindri
+      mode: release
+      # Sindri embeds no version; native-build only reports it back.
+      expected-version: ${{ needs.sindri-plan.outputs.main-hash }}
+      source-ref: ${{ github.sha }}
+      platforms: ${{ needs.sindri-plan.outputs.main-platforms }}
+      artifact-prefix: sindri-hash-binary
+
+  sindri-hash-upload:
+    needs: [sindri-plan, sindri-hash-build]
+    if: always() && needs.sindri-plan.result == 'success' && needs.sindri-hash-build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      # Only the pinned Bun (and the runner's gh): the job builds and fetches no
+      # Sindri.
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: sindri-hash-binary-*
+          path: ${{ runner.temp }}/sindri-assets
+          merge-multiple: true
+      - name: Upload the binaries to the hash release
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          MAIN_HASH: ${{ needs.sindri-plan.outputs.main-hash }}
+          PLATFORMS: ${{ needs.sindri-plan.outputs.main-platforms }}
+        run: >-
+          "$(mise which bun)" .github/actions/sindri-prebuilt/sindri-prebuilt.mjs
+          upload --hash "$MAIN_HASH" --head-sha "$GITHUB_SHA" --platforms "$PLATFORMS"
+          --assets-dir "$RUNNER_TEMP/sindri-assets"
+
+  # The release PR head's platforms that sindri-hash-build does not build.
+  sindri-build:
+    needs: sindri-plan
+    if: >-
+      always() && needs.sindri-plan.result == 'success' &&
+      needs.sindri-plan.outputs.action == 'record' && needs.sindri-plan.outputs.platforms != '[]'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-native-build.yaml
+    with:
+      project: sindri
+      mode: release
+      expected-version: ${{ needs.sindri-plan.outputs.version }}
+      source-ref: ${{ needs.sindri-plan.outputs.head-sha }}
+      platforms: ${{ needs.sindri-plan.outputs.platforms }}
+
+  # Upload freshly built binaries to the hash release sindri-prebuilt-<hash>,
+  # then record its sidecars in apps/sindri/prebuilt.json on the release PR
+  # branch (fast-forward only). Fails when the hash release is incomplete.
+  sindri-record:
+    needs: [sindri-plan, sindri-build, sindri-hash-upload]
+    if: >-
+      always() && needs.sindri-plan.result == 'success' && needs.sindri-plan.outputs.action == 'record' &&
+      (needs.sindri-build.result == 'success' || needs.sindri-build.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    outputs:
+      pushed: ${{ steps.record.outputs.pushed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sindri-plan.outputs.head-sha }}
+      # Only the pinned Bun (and the runner's gh and git): the job builds and
+      # runs no Sindri.
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        if: needs.sindri-plan.outputs.platforms != '[]'
+        with:
+          pattern: sindri-binary-*
+          path: ${{ runner.temp }}/sindri-assets
+          merge-multiple: true
+      - name: Upload the binaries to the hash release
+        if: needs.sindri-plan.outputs.platforms != '[]'
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          SOURCE_HASH: ${{ needs.sindri-plan.outputs.hash }}
+          HEAD_SHA: ${{ needs.sindri-plan.outputs.head-sha }}
+          PLATFORMS: ${{ needs.sindri-plan.outputs.platforms }}
+        run: >-
+          "$(mise which bun)" .github/actions/sindri-prebuilt/sindri-prebuilt.mjs
+          upload --hash "$SOURCE_HASH" --head-sha "$HEAD_SHA" --platforms "$PLATFORMS"
+          --assets-dir "$RUNNER_TEMP/sindri-assets"
+      - name: Record the binaries in the release PR
+        id: record
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          RELEASE_TAG: ${{ needs.sindri-plan.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.sindri-plan.outputs.version }}
+          SOURCE_HASH: ${{ needs.sindri-plan.outputs.hash }}
+          HEAD_SHA: ${{ needs.sindri-plan.outputs.head-sha }}
+        run: >-
+          "$(mise which bun)" .github/actions/sindri-prebuilt/sindri-prebuilt.mjs
+          record --tag "$RELEASE_TAG" --version "$RELEASE_VERSION" --hash "$SOURCE_HASH"
+          --head-sha "$HEAD_SHA" --head-ref release-please--branches--main
+          --download-dir "$RUNNER_TEMP/sindri-draft"

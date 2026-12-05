@@ -1,0 +1,587 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const digest_mod = @import("digest.zig");
+const local_cas = @import("local_cas.zig");
+
+pub const Digest = digest_mod.Digest;
+pub const LocalCas = local_cas.LocalCas;
+
+pub const cache_dir = ".sindri/cache";
+pub const cache_file = "source-stat";
+
+const header = "sindri-source-stat-cache v1\n";
+
+pub const racy_margin_ns: i96 = 2 * std.time.ns_per_s;
+
+pub const StatKey = struct {
+    size: u64,
+    mtime_ns: i96,
+    ctime_ns: i96,
+    inode: Io.File.INode,
+
+    pub fn fromStat(st: Io.File.Stat) StatKey {
+        return .{
+            .size = st.size,
+            .mtime_ns = st.mtime.nanoseconds,
+            .ctime_ns = st.ctime.nanoseconds,
+            .inode = st.inode,
+        };
+    }
+
+    pub fn eql(a: StatKey, b: StatKey) bool {
+        return a.size == b.size and a.mtime_ns == b.mtime_ns and
+            a.ctime_ns == b.ctime_ns and a.inode == b.inode;
+    }
+};
+
+pub const Entry = struct {
+    stat: StatKey,
+    digest: Digest,
+    recorded_ns: i96,
+};
+
+pub const Source = struct {
+    digest: Digest,
+    permissions: Io.File.Permissions,
+};
+
+pub fn isTrustworthy(stat: StatKey, recorded_ns: i96) bool {
+    const limit = recorded_ns -| racy_margin_ns;
+    return stat.mtime_ns < limit and stat.ctime_ns < limit;
+}
+
+pub fn entryUsable(entry: Entry, current: StatKey, now_ns: i96) bool {
+    return entry.stat.eql(current) and
+        entry.digest.size_bytes == current.size and
+        entry.recorded_ns <= now_ns and
+        isTrustworthy(entry.stat, entry.recorded_ns);
+}
+
+pub const EntryMap = std.StringHashMapUnmanaged(Entry);
+
+pub fn serialize(gpa: Allocator, entries: *const EntryMap) Allocator.Error![]u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(gpa);
+    try paths.ensureTotalCapacity(gpa, entries.count());
+    var it = entries.keyIterator();
+    while (it.next()) |k| {
+        if (k.*.len == 0 or std.mem.indexOfScalar(u8, k.*, '\n') != null) continue;
+        paths.appendAssumeCapacity(k.*);
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    w.writeAll(header) catch return error.OutOfMemory;
+    for (paths.items) |path| {
+        const e = entries.get(path).?;
+        w.print("{s} {d} {d} {d} {d} {d} {s}\n", .{
+            &e.digest.toHex(), e.stat.size, e.stat.mtime_ns, e.stat.ctime_ns, e.stat.inode, e.recorded_ns, path,
+        }) catch return error.OutOfMemory;
+    }
+    var checksum: [32]u8 = undefined;
+    Sha256.hash(out.written(), &checksum, .{});
+    w.print("end {d} {s}\n", .{ paths.items.len, &Digest.hashToHex(checksum) }) catch return error.OutOfMemory;
+    return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+pub const ParseError = error{ InvalidCacheFile, OutOfMemory };
+
+pub fn parse(gpa: Allocator, arena: Allocator, bytes: []const u8) ParseError!EntryMap {
+    if (!std.mem.startsWith(u8, bytes, header)) return error.InvalidCacheFile;
+    if (bytes.len == 0 or bytes[bytes.len - 1] != '\n') return error.InvalidCacheFile;
+
+    const body_end = if (std.mem.lastIndexOfScalar(u8, bytes[0 .. bytes.len - 1], '\n')) |i| i + 1 else return error.InvalidCacheFile;
+    if (body_end < header.len) return error.InvalidCacheFile;
+    const footer = bytes[body_end .. bytes.len - 1];
+    var footer_it = std.mem.splitScalar(u8, footer, ' ');
+    if (!std.mem.eql(u8, footer_it.next() orelse "", "end")) return error.InvalidCacheFile;
+    const count = parseInt(usize, footer_it.next()) orelse return error.InvalidCacheFile;
+    const checksum_hex = footer_it.next() orelse return error.InvalidCacheFile;
+    if (footer_it.next() != null) return error.InvalidCacheFile;
+    const expected_checksum = Digest.parseHexHash(checksum_hex) catch return error.InvalidCacheFile;
+    var actual_checksum: [32]u8 = undefined;
+    Sha256.hash(bytes[0..body_end], &actual_checksum, .{});
+    if (!Digest.hashEql(expected_checksum, actual_checksum)) return error.InvalidCacheFile;
+
+    var map: EntryMap = .empty;
+    errdefer map.deinit(gpa);
+
+    const body = bytes[header.len..body_end];
+    if (count > body.len / Digest.hex_len) return error.InvalidCacheFile;
+    if (body.len == 0) return map;
+    try map.ensureTotalCapacity(gpa, @intCast(count));
+
+    var lines = std.mem.splitScalar(u8, body[0 .. body.len - 1], '\n');
+    var n: usize = 0;
+    while (lines.next()) |line| {
+        const parsed = parseLine(line) orelse return error.InvalidCacheFile;
+        const gop = try map.getOrPut(gpa, parsed.path);
+        if (gop.found_existing) return error.InvalidCacheFile;
+        gop.key_ptr.* = try arena.dupe(u8, parsed.path);
+        gop.value_ptr.* = parsed.entry;
+        n += 1;
+    }
+    if (n != count) return error.InvalidCacheFile;
+    return map;
+}
+
+fn parseInt(comptime T: type, field: ?[]const u8) ?T {
+    const s = field orelse return null;
+    if (s.len == 0) return null;
+    for (s, 0..) |c, i| {
+        if (!(std.ascii.isDigit(c) or (c == '-' and i == 0 and s.len > 1))) return null;
+    }
+    return std.fmt.parseInt(T, s, 10) catch null;
+}
+
+fn parseLine(line: []const u8) ?struct { path: []const u8, entry: Entry } {
+    var rest = line;
+    var fields: [6][]const u8 = undefined;
+    for (&fields) |*f| {
+        const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+        f.* = rest[0..sp];
+        rest = rest[sp + 1 ..];
+    }
+    const path = rest;
+    if (path.len == 0) return null;
+    const hash = Digest.parseHexHash(fields[0]) catch return null;
+    const size = parseInt(u64, fields[1]) orelse return null;
+    const entry: Entry = .{
+        .digest = .{ .hash = hash, .size_bytes = size },
+        .stat = .{
+            .size = size,
+            .mtime_ns = parseInt(i96, fields[2]) orelse return null,
+            .ctime_ns = parseInt(i96, fields[3]) orelse return null,
+            .inode = parseInt(Io.File.INode, fields[4]) orelse return null,
+        },
+        .recorded_ns = parseInt(i96, fields[5]) orelse return null,
+    };
+    return .{ .path = path, .entry = entry };
+}
+
+pub const SourceCache = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    entries: EntryMap = .empty,
+    ingested: std.StringHashMapUnmanaged(Source) = .empty,
+    now_ns: i96,
+    dirty: bool = false,
+    files_hashed: usize = 0,
+
+    pub fn initEmpty(gpa: Allocator, now_ns: i96) SourceCache {
+        return .{ .gpa = gpa, .arena = .init(gpa), .now_ns = now_ns };
+    }
+
+    pub fn load(io: Io, gpa: Allocator, ws_dir: Io.Dir) Allocator.Error!SourceCache {
+        var self = initEmpty(gpa, Io.Timestamp.now(io, .real).nanoseconds);
+        errdefer self.deinit();
+        const bytes = ws_dir.readFileAlloc(io, cache_dir ++ "/" ++ cache_file, gpa, .limited(1 << 30)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self,
+        };
+        defer gpa.free(bytes);
+        self.entries = parse(gpa, self.arena.allocator(), bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidCacheFile => .empty,
+        };
+        return self;
+    }
+
+    pub fn deinit(self: *SourceCache) void {
+        self.entries.deinit(self.gpa);
+        self.ingested.deinit(self.gpa);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn ingest(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, rel_path: []const u8) !Source {
+        if (self.ingested.get(rel_path)) |s| return s;
+
+        const st = ws_dir.statFile(io, rel_path, .{}) catch |err| {
+            if (err == error.FileNotFound and self.entries.remove(rel_path)) self.dirty = true;
+            return err;
+        };
+        const key = StatKey.fromStat(st);
+
+        const cached = self.entries.get(rel_path);
+        const digest = if (cached != null and entryUsable(cached.?, key, self.now_ns) and cas.contains(io, cached.?.digest))
+            cached.?.digest
+        else blk: {
+            self.files_hashed += 1;
+            break :blk try cas.putFile(io, ws_dir, rel_path);
+        };
+
+        const a = self.arena.allocator();
+        const path_owned = if (self.entries.getKey(rel_path)) |k| k else try a.dupe(u8, rel_path);
+        const fresh: Entry = .{ .stat = key, .digest = digest, .recorded_ns = self.now_ns };
+        if (isTrustworthy(key, self.now_ns) and digest.size_bytes == key.size) {
+            const unchanged = if (cached) |c| entryUsable(c, key, self.now_ns) and c.digest.eql(digest) else false;
+            if (!unchanged) {
+                try self.entries.put(self.gpa, path_owned, fresh);
+                self.dirty = true;
+            }
+        } else if (self.entries.remove(rel_path)) {
+            self.dirty = true;
+        }
+
+        const source: Source = .{ .digest = digest, .permissions = st.permissions };
+        try self.ingested.put(self.gpa, path_owned, source);
+        return source;
+    }
+
+    pub fn save(self: *SourceCache, io: Io, ws_dir: Io.Dir) !void {
+        if (!self.dirty) return;
+        const bytes = try serialize(self.gpa, &self.entries);
+        defer self.gpa.free(bytes);
+
+        try ws_dir.createDirPath(io, cache_dir);
+        var dir = try ws_dir.openDir(io, cache_dir, .{});
+        defer dir.close(io);
+
+        var tmp_name_buf: [64]u8 = undefined;
+        const tmp_name = LocalCas.nextTempName("." ++ cache_file ++ ".tmp", &tmp_name_buf);
+        var renamed = false;
+        defer if (!renamed) dir.deleteFile(io, tmp_name) catch {};
+        try dir.writeFile(io, .{ .sub_path = tmp_name, .data = bytes });
+        try Io.Dir.rename(dir, tmp_name, dir, cache_file, io);
+        renamed = true;
+        self.dirty = false;
+    }
+};
+
+const testing = std.testing;
+const s_ns: i96 = std.time.ns_per_s;
+
+fn testEntry(stat: StatKey, recorded_ns: i96) Entry {
+    return .{ .stat = stat, .digest = .{ .hash = @splat(0xab), .size_bytes = stat.size }, .recorded_ns = recorded_ns };
+}
+
+test "isTrustworthy rejects stats not strictly older than recording time minus the margin" {
+    const recorded = 1_000 * s_ns;
+    const old: StatKey = .{ .size = 1, .mtime_ns = recorded - 10 * s_ns, .ctime_ns = recorded - 10 * s_ns, .inode = 1 };
+    try testing.expect(isTrustworthy(old, recorded));
+
+    var racy_mtime = old;
+    racy_mtime.mtime_ns = recorded - racy_margin_ns;
+    try testing.expect(!isTrustworthy(racy_mtime, recorded));
+    racy_mtime.mtime_ns = recorded - racy_margin_ns - 1;
+    try testing.expect(isTrustworthy(racy_mtime, recorded));
+
+    var racy_ctime = old;
+    racy_ctime.ctime_ns = recorded - 1;
+    try testing.expect(!isTrustworthy(racy_ctime, recorded));
+
+    var future = old;
+    future.mtime_ns = recorded + s_ns;
+    try testing.expect(!isTrustworthy(future, recorded));
+}
+
+test "entryUsable requires every stat field to match and a trustworthy, non-future recording" {
+    const recorded = 1_000 * s_ns;
+    const now = recorded + 60 * s_ns;
+    const stat: StatKey = .{ .size = 42, .mtime_ns = 900 * s_ns, .ctime_ns = 901 * s_ns, .inode = 7 };
+    const entry = testEntry(stat, recorded);
+    try testing.expect(entryUsable(entry, stat, now));
+
+    var other = stat;
+    other.size = 43;
+    try testing.expect(!entryUsable(entry, other, now));
+    other = stat;
+    other.mtime_ns += 1;
+    try testing.expect(!entryUsable(entry, other, now));
+    other = stat;
+    other.ctime_ns += 1;
+    try testing.expect(!entryUsable(entry, other, now));
+    other = stat;
+    other.inode = 8;
+    try testing.expect(!entryUsable(entry, other, now));
+
+    var racy_stat = stat;
+    racy_stat.mtime_ns = recorded - 1;
+    try testing.expect(!entryUsable(testEntry(racy_stat, recorded), racy_stat, now));
+
+    try testing.expect(!entryUsable(entry, stat, recorded - 1));
+
+    var bad = entry;
+    bad.digest.size_bytes = 41;
+    try testing.expect(!entryUsable(bad, stat, now));
+}
+
+test "serialize/parse round-trips entries, including paths with spaces and negative times" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var map: EntryMap = .empty;
+    defer map.deinit(testing.allocator);
+    try map.put(testing.allocator, "b/file with spaces.txt", testEntry(.{ .size = 3, .mtime_ns = -5, .ctime_ns = 12, .inode = 99 }, 77));
+    try map.put(testing.allocator, "a.txt", testEntry(.{ .size = 0, .mtime_ns = 1, .ctime_ns = 2, .inode = 3 }, 4));
+    try map.put(testing.allocator, "bad\nnewline", testEntry(.{ .size = 0, .mtime_ns = 1, .ctime_ns = 2, .inode = 3 }, 4));
+
+    const bytes = try serialize(testing.allocator, &map);
+    defer testing.allocator.free(bytes);
+
+    var parsed = try parse(testing.allocator, arena.allocator(), bytes);
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 2), parsed.count());
+    try testing.expect(parsed.get("bad\nnewline") == null);
+    for ([_][]const u8{ "a.txt", "b/file with spaces.txt" }) |p| {
+        const want = map.get(p).?;
+        const got = parsed.get(p).?;
+        try testing.expect(got.stat.eql(want.stat));
+        try testing.expect(got.digest.eql(want.digest));
+        try testing.expectEqual(want.recorded_ns, got.recorded_ns);
+    }
+
+    const again = try serialize(testing.allocator, &parsed);
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(bytes, again);
+
+    var empty: EntryMap = .empty;
+    const empty_bytes = try serialize(testing.allocator, &empty);
+    defer testing.allocator.free(empty_bytes);
+    var empty_parsed = try parse(testing.allocator, arena.allocator(), empty_bytes);
+    defer empty_parsed.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 0), empty_parsed.count());
+}
+
+test "parse rejects truncated, corrupted, unknown-version and duplicate-entry files" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const gpa = testing.allocator;
+    var map: EntryMap = .empty;
+    defer map.deinit(gpa);
+    try map.put(gpa, "x.txt", testEntry(.{ .size = 5, .mtime_ns = 10, .ctime_ns = 11, .inode = 12 }, 13));
+    try map.put(gpa, "y.txt", testEntry(.{ .size = 6, .mtime_ns = 20, .ctime_ns = 21, .inode = 22 }, 23));
+    const good = try serialize(gpa, &map);
+    defer gpa.free(good);
+
+    for (0..good.len) |len| {
+        try testing.expectError(error.InvalidCacheFile, parse(gpa, arena.allocator(), good[0..len]));
+    }
+
+    const flipped = try gpa.dupe(u8, good);
+    defer gpa.free(flipped);
+    for (0..flipped.len) |i| {
+        flipped[i] ^= 0x01;
+        try testing.expectError(error.InvalidCacheFile, parse(gpa, arena.allocator(), flipped));
+        flipped[i] ^= 0x01;
+    }
+
+    const v2 = try std.mem.replaceOwned(u8, gpa, good, "cache v1", "cache v2");
+    defer gpa.free(v2);
+    try testing.expectError(error.InvalidCacheFile, parse(gpa, arena.allocator(), v2));
+
+    const line = "abababababababababababababababababababababababababababababababab 1 1 1 1 1 dup.txt\n";
+    var dup: Io.Writer.Allocating = .init(gpa);
+    defer dup.deinit();
+    try dup.writer.writeAll(header ++ line ++ line);
+    var sum: [32]u8 = undefined;
+    Sha256.hash(dup.written(), &sum, .{});
+    try dup.writer.print("end 2 {s}\n", .{&Digest.hashToHex(sum)});
+    try testing.expectError(error.InvalidCacheFile, parse(gpa, arena.allocator(), dup.written()));
+
+    try testing.expectError(error.InvalidCacheFile, parse(gpa, arena.allocator(), ""));
+    try testing.expectError(error.InvalidCacheFile, parse(gpa, arena.allocator(), "garbage\n"));
+}
+
+const IngestFixture = struct {
+    tmp: testing.TmpDir,
+    root: [:0]u8,
+    cas: LocalCas,
+
+    fn init(content: []const u8) !IngestFixture {
+        const io = testing.io;
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+        errdefer testing.allocator.free(root);
+        try tmp.dir.writeFile(io, .{ .sub_path = "src.txt", .data = content });
+        return .{ .tmp = tmp, .root = root, .cas = try LocalCas.init(io, testing.allocator, root) };
+    }
+
+    fn deinit(self: *IngestFixture) void {
+        self.cas.deinit(testing.io);
+        testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn currentStat(self: *IngestFixture) !StatKey {
+        return StatKey.fromStat(try self.tmp.dir.statFile(testing.io, "src.txt", .{}));
+    }
+
+    fn laterCache(self: *IngestFixture) !SourceCache {
+        const st = try self.currentStat();
+        return SourceCache.initEmpty(testing.allocator, @max(st.mtime_ns, st.ctime_ns) + 10 * s_ns);
+    }
+
+    fn seed(self: *IngestFixture, cache: *SourceCache, st: StatKey, digest: Digest, recorded_ns: i96) !void {
+        _ = self;
+        const key = try cache.arena.allocator().dupe(u8, "src.txt");
+        try cache.entries.put(testing.allocator, key, .{ .stat = st, .digest = digest, .recorded_ns = recorded_ns });
+    }
+};
+
+test "ingest reuses a stored digest when stat matches and the blob is present (without reading the file)" {
+    const io = testing.io;
+    var fx = try IngestFixture.init("real content");
+    defer fx.deinit();
+    var cache = try fx.laterCache();
+    defer cache.deinit();
+
+    const decoy = try fx.cas.putBytes(io, "decoy bytes!");
+    try testing.expectEqual(@as(u64, 12), decoy.size_bytes);
+    const st = try fx.currentStat();
+    try fx.seed(&cache, st, decoy, cache.now_ns - s_ns);
+
+    const got = try cache.ingest(io, &fx.cas, fx.tmp.dir, "src.txt");
+    try testing.expect(got.digest.eql(decoy));
+}
+
+test "ingest ignores a stored entry when the blob is missing, a stat field differs, or it is racy" {
+    const io = testing.io;
+    const content = "real content";
+    const real = Digest.fromBytes(content);
+
+    const Case = enum { blob_missing, size_differs, mtime_differs, inode_differs, racy };
+    for (std.enums.values(Case)) |case| {
+        var fx = try IngestFixture.init(content);
+        defer fx.deinit();
+        var cache = try fx.laterCache();
+        defer cache.deinit();
+
+        const decoy = try fx.cas.putBytes(io, &@as([content.len]u8, @splat('x')));
+        const decoy_larger = try fx.cas.putBytes(io, &@as([content.len + 1]u8, @splat('x')));
+
+        var st = try fx.currentStat();
+        var recorded = cache.now_ns - s_ns;
+        var entry_digest = decoy;
+        switch (case) {
+            .blob_missing => entry_digest = Digest.fromBytes(&@as([content.len]u8, @splat('y'))),
+            .size_differs => {
+                st.size += 1;
+                entry_digest = decoy_larger;
+            },
+            .mtime_differs => st.mtime_ns -= 1,
+            .inode_differs => st.inode +%= 1,
+            .racy => recorded = st.mtime_ns,
+        }
+        try fx.seed(&cache, st, entry_digest, recorded);
+
+        const got = try cache.ingest(io, &fx.cas, fx.tmp.dir, "src.txt");
+        try testing.expect(got.digest.eql(real));
+        try testing.expect(fx.cas.contains(io, real));
+        try testing.expect(cache.entries.get("src.txt").?.digest.eql(real));
+        try testing.expect(cache.dirty);
+    }
+}
+
+test "isTrustworthy and entryUsable do not overflow on extreme recorded times" {
+    const stat: StatKey = .{ .size = 1, .mtime_ns = 0, .ctime_ns = 0, .inode = 1 };
+    try testing.expect(!isTrustworthy(stat, std.math.minInt(i96)));
+    try testing.expect(!entryUsable(testEntry(stat, std.math.minInt(i96)), stat, 1_000 * s_ns));
+    try testing.expect(!entryUsable(testEntry(stat, std.math.maxInt(i96)), stat, 1_000 * s_ns));
+}
+
+test "ingest replaces a correct but unusable entry, so the next run does not hash the file again" {
+    const io = testing.io;
+    const content = "real content";
+    const real = Digest.fromBytes(content);
+
+    const Case = enum { recorded_in_future, racy };
+    for (std.enums.values(Case)) |case| {
+        var fx = try IngestFixture.init(content);
+        defer fx.deinit();
+        const st = try fx.currentStat();
+        _ = try fx.cas.putBytes(io, content);
+
+        var first = try fx.laterCache();
+        defer first.deinit();
+        const recorded = switch (case) {
+            .recorded_in_future => first.now_ns + 3600 * s_ns,
+            .racy => st.mtime_ns,
+        };
+        try fx.seed(&first, st, real, recorded);
+        const got = try first.ingest(io, &fx.cas, fx.tmp.dir, "src.txt");
+        try testing.expect(got.digest.eql(real));
+        try testing.expectEqual(@as(usize, 1), first.files_hashed);
+        try testing.expect(first.dirty);
+        try first.save(io, fx.tmp.dir);
+
+        var second = try SourceCache.load(io, testing.allocator, fx.tmp.dir);
+        defer second.deinit();
+        second.now_ns = first.now_ns + s_ns;
+        _ = try second.ingest(io, &fx.cas, fx.tmp.dir, "src.txt");
+        try testing.expectEqual(@as(usize, 0), second.files_hashed);
+    }
+}
+
+test "ingest memoizes per run and does not store entries for recently modified files" {
+    const io = testing.io;
+    var fx = try IngestFixture.init("v1");
+    defer fx.deinit();
+    const st = try fx.currentStat();
+    var cache = SourceCache.initEmpty(testing.allocator, @max(st.mtime_ns, st.ctime_ns));
+    defer cache.deinit();
+
+    const first = try cache.ingest(io, &fx.cas, fx.tmp.dir, "src.txt");
+    try testing.expect(first.digest.eql(Digest.fromBytes("v1")));
+    try testing.expect(cache.entries.get("src.txt") == null);
+    try testing.expect(!cache.dirty);
+
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "src.txt", .data = "v2" });
+    const second = try cache.ingest(io, &fx.cas, fx.tmp.dir, "src.txt");
+    try testing.expect(second.digest.eql(first.digest));
+
+    try testing.expectError(error.FileNotFound, cache.ingest(io, &fx.cas, fx.tmp.dir, "nope.txt"));
+}
+
+test "save writes atomically, load restores entries, and a corrupt cache file is ignored" {
+    const io = testing.io;
+    var fx = try IngestFixture.init("persist me");
+    defer fx.deinit();
+    const real = Digest.fromBytes("persist me");
+
+    {
+        var cache = try fx.laterCache();
+        defer cache.deinit();
+        _ = try cache.ingest(io, &fx.cas, fx.tmp.dir, "src.txt");
+        try testing.expect(cache.dirty);
+        try cache.save(io, fx.tmp.dir);
+        try testing.expect(!cache.dirty);
+    }
+
+    {
+        var dir = try fx.tmp.dir.openDir(io, cache_dir, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        var names: usize = 0;
+        while (try it.next(io)) |e| {
+            try testing.expectEqualStrings(cache_file, e.name);
+            names += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), names);
+    }
+
+    {
+        var cache = try SourceCache.load(io, testing.allocator, fx.tmp.dir);
+        defer cache.deinit();
+        try testing.expect(cache.entries.get("src.txt").?.digest.eql(real));
+    }
+
+    const path = cache_dir ++ "/" ++ cache_file;
+    const bytes = try fx.tmp.dir.readFileAlloc(io, path, testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = path, .data = bytes[0 .. bytes.len - 3] });
+    {
+        var cache = try SourceCache.load(io, testing.allocator, fx.tmp.dir);
+        defer cache.deinit();
+        try testing.expectEqual(@as(u32, 0), cache.entries.count());
+    }
+}

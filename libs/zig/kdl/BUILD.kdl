@@ -1,0 +1,29 @@
+zig_library "lib" {
+    srcs "src/root.zig"
+}
+
+// The package as `zig build` loads it, for the tests of packages that depend
+// on it by path (apps/sindri). The sync resolvers import `src/root.zig` alone.
+zig_library "package" {
+    srcs "build.zig" "build.zig.zon"
+    deps ":lib"
+}
+
+zig_test "test" {
+    deps ":package" "//libs/zig/curl:zig-cache"
+    srcs {
+        glob "src/testdata/*.kdl"
+    }
+}
+
+zig_fmt "fmt" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+zig_fmt_check "fmt-check" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}

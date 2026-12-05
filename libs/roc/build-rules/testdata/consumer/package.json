@@ -1,0 +1,11 @@
+{
+  "name": "consumer-fixture",
+  "private": true,
+  "workspaces": [
+    "greet",
+    "gen/*/*"
+  ],
+  "devDependencies": {
+    "@bufbuild/protoc-gen-es": "^2.17.0"
+  }
+}

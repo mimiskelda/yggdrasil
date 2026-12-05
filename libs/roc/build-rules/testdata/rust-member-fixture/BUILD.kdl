@@ -1,0 +1,65 @@
+rust_static_library "member-fixture" {
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    deps "//:cargo-deps-release" "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/library-fixture:library-fixture"
+    fresh_deps #true
+}
+
+rust_static_library "member-fixture-darwin-arm64" {
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    deps "//:cargo-deps-release" "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/library-fixture:library-fixture"
+    package "member-fixture"
+    target "aarch64-apple-darwin"
+}
+
+rust_static_library "member-fixture-linux-x64" {
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    deps "//:cargo-deps-release" "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/library-fixture:library-fixture"
+    package "member-fixture"
+    target "x86_64-unknown-linux-gnu"
+    fresh_deps #true
+}
+
+rust_static_library "member-fixture-linux-arm64" {
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    deps "//:cargo-deps-release" "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/library-fixture:library-fixture"
+    package "member-fixture"
+    target "aarch64-unknown-linux-gnu"
+    fresh_deps #true
+}
+
+rust_test "test" {
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    deps "//:cargo-deps-test" "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/library-fixture:library-fixture"
+    fresh_deps #true
+}
+
+rust_fmt "fmt" {
+    srcs {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_fmt_check "fmt-check" {
+    deps "//:cargo-workspace"
+    srcs {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_clippy "clippy" {
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    deps "//:cargo-deps-clippy" "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/library-fixture:library-fixture"
+    fresh_deps #true
+}

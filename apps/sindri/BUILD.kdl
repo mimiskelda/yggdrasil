@@ -1,0 +1,127 @@
+zig_binary "sindri" {
+    srcs "src/cli/main.zig" "src/root.zig" {
+        glob "src/loader/*.zig" "src/engine/*.zig" "src/engine/testdata/*.zig" "src/cas/*.zig" "src/depset/*.zig" "src/roc_host/*.zig" "src/remote/*.zig"
+    }
+    deps "//libs/zig/kdl:lib" "//libs/zig/curl:lib"
+}
+
+// A cached action (libs/roc/build-rules/README.md, `zig_test`). The live
+// remote cache and remote execution tests skip in it (it sees no host
+// variables); run them with `-- <args>` and their variables set (README.md,
+// "Tests").
+zig_test "test" {
+    deps ":sindri" "//libs/zig/kdl:package" "//libs/zig/curl:zig-cache" "//libs/zig/curl:c-libs"
+    srcs "build.zig" "build.zig.zon"
+    toolchain_options "wasmtime-prefix=wasmtime"
+}
+
+// Performance benchmark of a Sindri binary on a generated fixture; see README.md,
+// "Benchmarks". `./sindri run //apps/sindri:bench -- --sindri <binary>`.
+bun_run "bench" {
+    srcs {
+        glob "bench/*.ts"
+    }
+    entry_point "bench/main.ts"
+    pass_through_env "SINDRI_*" "XDG_CACHE_HOME"
+}
+
+bun_test "bench-test" {
+    deps (keep)"//:bun-workspace"
+    srcs "bench/tsconfig.json" {
+        glob "bench/*.ts"
+    }
+    paths "apps/sindri/bench"
+}
+
+zig_fmt "fmt" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+zig_fmt_check "fmt-check" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+// The release binary: ReleaseFast with libwasmtime and libcurl
+// (libs/zig/curl) linked statically, so it needs only libc (and, on macOS,
+// the CoreFoundation and SystemConfiguration frameworks). Written to
+// `dist/sindri`.
+// It must run on any machine of its platform, not only on the CPU of the
+// runner that built it, so it targets Zig's baseline CPU (generic x86-64,
+// generic ARMv8-A on Linux, Apple M1 on macOS) and pins the oldest supported
+// system: glibc 2.31 on Linux, macOS 15.0 (Zig 0.17's minimum) on macOS.
+// These flags are part of the launcher's source hash (`./sindri`), and the
+// launcher compiles with the same flags, so this target then hits Zig's cache.
+zig_compile "native" {
+    deps ":sindri"
+    srcs "build.zig" "build.zig.zon"
+    flags "-Dwasmtime-link=static" "-Dcpu=baseline" {
+        select {
+            os="linux" arch="x86_64" "-Dtarget=x86_64-linux-gnu.2.31"
+            os="linux" arch="aarch64" "-Dtarget=aarch64-linux-gnu.2.31"
+            os="macos" arch="aarch64" "-Dtarget=aarch64-macos.15.0"
+            default
+        }
+    }
+    output_path "dist/sindri"
+}
+
+// Smoke tests of the release binary, run in an empty home with
+// `PATH=/usr/bin:/bin`. Chained into `:release-asset`, the binary is built once.
+smoke_test "smoke-help" {
+    deps ":native"
+    args "--help"
+    output_matches "^Usage:"
+}
+
+smoke_test "smoke-unknown-command" {
+    deps ":native"
+    args "frobnicate"
+    exit_code 2
+    expected_output ""
+}
+
+// `dist/release-assets/sindri-<os>-<arch>` and its `.sha256`, for the platform
+// selected by `--os`/`--arch` (the host by default), after every smoke test.
+release_asset "release-asset" {
+    tags "native=prebuilt"
+    deps ":smoke-help" ":smoke-unknown-command"
+    asset_name "sindri"
+    os {
+        select {
+            os="linux" "linux"
+            os="macos" "darwin"
+        }
+    }
+    arch {
+        select {
+            arch="x86_64" "x64"
+            arch="aarch64" "arm64"
+        }
+    }
+}
+
+// Uploads that asset to an existing GitHub release (a `sindri-prebuilt-<hash>`
+// or `sindri-v<version>` release): `sindri run :release-upload -- --tag <tag>`.
+github_release_asset "release-upload" {
+    deps ":release-asset"
+}
+
+// The Cargo crate store (WORKSPACE.kdl `sindri_cargo_fixture`) end to end: a
+// crate with crates.io dependencies, including the serde_derive proc macro,
+// builds and runs with the pinned `rust` toolchain, `cargo --offline`, an
+// empty CARGO_HOME and `zig cc` as the linker.
+genrule "cargo-crates-fixture" {
+    srcs "testdata/cargo-crates/Cargo.toml" "testdata/cargo-crates/Cargo.lock" "testdata/cargo-crates/src/main.rs"
+    toolchains "rust" "zig" "sindri_cargo_fixture"
+    outs "cargo-crates-fixture.txt"
+    cmd "set -eu; export CARGO_HOME=\"$PWD/.cargo-home\" CARGO_TARGET_DIR=\"$PWD/.cargo-target\" CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 ZIG_GLOBAL_CACHE_DIR=\"$PWD/.zig-cache\" ZIG_LOCAL_CACHE_DIR=\"$PWD/.zig-cache\"; printf '#!/bin/sh\\nfor a; do shift; [ \"$a\" = -Wl,--fix-cortex-a53-843419 ] || set -- \"$@\" \"$a\"; done\\nexec zig cc \"$@\"\\n' > cc.sh; chmod +x cc.sh; host=$(rustc -vV | sed -n 's/^host: //p'); cargo build --release --offline --locked --manifest-path apps/sindri/testdata/cargo-crates/Cargo.toml --config \"source.crates-io.replace-with=\\\"sindri\\\"\" --config \"source.sindri.directory=\\\"$SINDRI_TOOLCHAIN_SINDRI_CARGO_FIXTURE\\\"\" --config \"target.$host.linker=\\\"$PWD/cc.sh\\\"\"; \"$CARGO_TARGET_DIR/release/cargo-crates-fixture\" > apps/sindri/cargo-crates-fixture.txt"
+}
+
+run_test "cargo-crates-check" {
+    deps ":cargo-crates-fixture"
+    entrypoint "/bin/sh" "-c" "cat \"$1\"" "--" "apps/sindri/cargo-crates-fixture.txt"
+}

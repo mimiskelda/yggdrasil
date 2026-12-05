@@ -1,0 +1,14 @@
+ts_library "greet" {
+    srcs "package.json" "index.ts"
+}
+
+bun_build "bundle" {
+    entry_points "index.ts"
+    deps "//:bun-workspace" ":greet"
+}
+
+npm_package "package" {
+    deps "//:bun-workspace" "//:npm-policy" ":greet"
+    policy "//:npm-policy"
+    package_name "@acme/greet"
+}

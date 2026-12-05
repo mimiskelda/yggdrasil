@@ -1,0 +1,585 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const diagnostic = @import("diagnostic.zig");
+const timeout_mod = @import("../loader/timeout.zig");
+const Stream = @import("captured_stream.zig").Stream;
+
+pub const Termination = union(enum) {
+    exited: i32,
+    signal: u32,
+    timed_out: u64,
+    remote_timed_out: ?u64,
+    unknown,
+};
+
+pub const ActionFailure = struct {
+    allocator: ?Allocator = null,
+    io: ?Io = null,
+    term: Termination = .unknown,
+    stdout: Stream = .empty,
+    stderr: Stream = .empty,
+
+    pub fn record(
+        self: *ActionFailure,
+        allocator: Allocator,
+        term: Termination,
+        stdout: []const u8,
+        stderr: []const u8,
+    ) Allocator.Error!void {
+        const out = try allocator.dupe(u8, stdout);
+        errdefer allocator.free(out);
+        const err = try allocator.dupe(u8, stderr);
+        self.deinit();
+        self.* = .{ .allocator = allocator, .term = term, .stdout = .{ .bytes = out }, .stderr = .{ .bytes = err } };
+    }
+
+    pub fn recordStreams(self: *ActionFailure, allocator: Allocator, io: Io, term: Termination, stdout: Stream, stderr: Stream) void {
+        self.deinit();
+        self.* = .{ .allocator = allocator, .io = io, .term = term, .stdout = stdout, .stderr = stderr };
+    }
+
+    pub fn isRecorded(self: *const ActionFailure) bool {
+        return self.allocator != null;
+    }
+
+    pub fn deinit(self: *ActionFailure) void {
+        if (self.allocator) |a| for ([_]Stream{ self.stdout, self.stderr }) |st| switch (st) {
+            .bytes => |b| a.free(b),
+            .file => |f| f.file.close(self.io.?),
+        };
+        self.* = .{};
+    }
+};
+
+pub const Limits = struct {
+    max_lines: usize = 40,
+    max_bytes: usize = 8 * 1024,
+};
+
+pub const Report = struct {
+    label: []const u8,
+    argv: []const []const u8,
+    term: Termination,
+    stdout: []const u8,
+    stderr: []const u8,
+    stdout_skipped: u64 = 0,
+    stderr_skipped: u64 = 0,
+    limits: ?Limits = .{},
+    log_path: ?[]const u8 = null,
+};
+
+pub const Tail = struct {
+    text: []const u8,
+    omitted_bytes: usize,
+};
+
+pub fn tail(bytes: []const u8, limits: Limits) Tail {
+    const body_end = if (bytes.len > 0 and bytes[bytes.len - 1] == '\n') bytes.len - 1 else bytes.len;
+    var start: usize = 0;
+    var lines: usize = 0;
+    var i = body_end;
+    while (i > 0) : (i -= 1) {
+        if (bytes[i - 1] == '\n') {
+            lines += 1;
+            if (lines >= limits.max_lines) {
+                start = i;
+                break;
+            }
+        }
+    }
+    if (limits.max_lines == 0) start = bytes.len;
+
+    if (bytes.len - start > limits.max_bytes) {
+        const cut = bytes.len - limits.max_bytes;
+        if (std.mem.indexOfScalarPos(u8, bytes[0..body_end], cut, '\n')) |nl| {
+            start = nl + 1;
+        } else {
+            start = cut;
+            while (start < bytes.len and (bytes[start] & 0xC0) == 0x80) start += 1;
+        }
+    }
+    return .{ .text = bytes[start..], .omitted_bytes = start };
+}
+
+pub fn writeReport(w: *Io.Writer, r: Report) Io.Writer.Error!void {
+    try writeHeader(w, r.label, r.argv, r.term);
+    try writeStream(w, "stderr", r.stderr, r.stderr_skipped, r.limits, r.log_path != null);
+    try writeStream(w, "stdout", r.stdout, r.stdout_skipped, r.limits, r.log_path != null);
+    if (r.log_path) |p| try w.print("  full output: {s}\n", .{p});
+}
+
+fn writeHeader(w: *Io.Writer, label: []const u8, argv: []const []const u8, term: Termination) Io.Writer.Error!void {
+    try w.print("action {s} failed (", .{label});
+    try writeTermination(w, term);
+    try w.writeAll(")\n  command:");
+    for (argv) |arg| {
+        try w.writeByte(' ');
+        try writeShellQuoted(w, arg);
+    }
+    try w.writeByte('\n');
+}
+
+pub fn writeFullReport(
+    io: Io,
+    w: *Io.Writer,
+    label: []const u8,
+    argv: []const []const u8,
+    failure: *const ActionFailure,
+) !void {
+    try writeHeader(w, label, argv, failure.term);
+    try writeFullStream(io, w, "stderr", failure.stderr);
+    try writeFullStream(io, w, "stdout", failure.stdout);
+}
+
+fn writeFullStream(io: Io, w: *Io.Writer, name: []const u8, s: Stream) !void {
+    switch (s) {
+        .bytes => |b| return writeStream(w, name, b, 0, null, false),
+        .file => {},
+    }
+    if (s.len() == 0) return w.print("  {s}: (empty)\n", .{name});
+    try w.print("  {s}:\n", .{name});
+    var ind: Indenter = .{ .w = w };
+    try s.forEachChunk(io, &ind);
+    try ind.finish();
+}
+
+const Indenter = struct {
+    w: *Io.Writer,
+    started: bool = false,
+    pending: u64 = 0,
+
+    pub fn write(self: *Indenter, chunk: []const u8) Io.Writer.Error!void {
+        var rest = chunk;
+        while (rest.len > 0) {
+            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+            if (nl > 0) {
+                if (!self.started) try self.w.writeAll("    ");
+                self.started = true;
+                while (self.pending > 0) : (self.pending -= 1) try self.w.writeAll("\n    ");
+                try self.w.writeAll(rest[0..nl]);
+            }
+            if (nl < rest.len) {
+                self.pending += 1;
+                rest = rest[nl + 1 ..];
+            } else rest = rest[rest.len..];
+        }
+    }
+
+    fn finish(self: *Indenter) Io.Writer.Error!void {
+        try self.w.writeAll(if (self.started) "\n" else "    \n");
+    }
+};
+
+fn writeTermination(w: *Io.Writer, term: Termination) Io.Writer.Error!void {
+    switch (term) {
+        .exited => |code| try w.print("exit code {d}", .{code}),
+        .signal => |sig| try w.print("killed by signal {d}", .{sig}),
+        .timed_out => |secs| try w.print("timed out after {f}; killed with its process group", .{timeout_mod.fmt(secs)}),
+        .remote_timed_out => |limit| if (limit) |secs|
+            try w.print("timed out after {f} on the remote worker", .{timeout_mod.fmt(secs)})
+        else
+            try w.writeAll("timed out on the remote worker at its own limit"),
+        .unknown => try w.writeAll("abnormal termination"),
+    }
+}
+
+fn writeStream(
+    w: *Io.Writer,
+    name: []const u8,
+    bytes: []const u8,
+    skipped: u64,
+    limits: ?Limits,
+    has_log: bool,
+) Io.Writer.Error!void {
+    if (bytes.len == 0 and skipped == 0) {
+        try w.print("  {s}: (empty)\n", .{name});
+        return;
+    }
+    const shown: Tail = if (limits) |l| tail(bytes, l) else .{ .text = bytes, .omitted_bytes = 0 };
+    const omitted = skipped + shown.omitted_bytes;
+    try w.print("  {s}:\n", .{name});
+    if (omitted > 0) {
+        try w.print("    \u{2026} {d} bytes truncated", .{omitted});
+        if (has_log) try w.writeAll("; full output in the log below");
+        try w.writeByte('\n');
+    }
+    const text = std.mem.trimEnd(u8, shown.text, "\n");
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        try w.print("    {s}\n", .{line});
+    }
+}
+
+pub fn writeShellQuoted(w: *Io.Writer, arg: []const u8) Io.Writer.Error!void {
+    const safe = arg.len > 0 and for (arg) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "_@%+=:,./-", c) != null)) break false;
+    } else true;
+    if (safe) return w.writeAll(arg);
+    try w.writeByte('\'');
+    for (arg) |c| {
+        if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+    }
+    try w.writeByte('\'');
+}
+
+pub fn logFileName(allocator: Allocator, label: []const u8) Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var pending_sep = false;
+    for (label) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '.') {
+            if (pending_sep and out.items.len > 0) try out.append(allocator, '_');
+            pending_sep = false;
+            try out.append(allocator, c);
+        } else {
+            pending_sep = true;
+        }
+    }
+    if (out.items.len == 0 or out.items[0] == '.') try out.insert(allocator, 0, '_');
+    try out.appendSlice(allocator, ".log");
+    return out.toOwnedSlice(allocator);
+}
+
+pub const PersistOptions = struct {
+    workspace_root: ?[]const u8 = null,
+    truncate: bool = true,
+    attempt: ?u32 = null,
+};
+
+pub fn persist(
+    io: Io,
+    gpa: Allocator,
+    diag: ?*diagnostic.Diagnostic,
+    opts: PersistOptions,
+    label: []const u8,
+    argv: []const []const u8,
+    failure: *const ActionFailure,
+) void {
+    const d = diag orelse return;
+    const log_path = saveLog(io, gpa, opts, label, argv, failure);
+    defer if (log_path) |p| gpa.free(p);
+
+    var buf: Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    if (opts.truncate) {
+        const limits: Limits = .{};
+        var out_buf: [limits.max_bytes + 1]u8 = undefined;
+        var err_buf: [limits.max_bytes + 1]u8 = undefined;
+        const out = failure.stdout.readTail(io, &out_buf) catch "";
+        const err = failure.stderr.readTail(io, &err_buf) catch "";
+        writeReport(&buf.writer, .{
+            .label = label,
+            .argv = argv,
+            .term = failure.term,
+            .stdout = out,
+            .stderr = err,
+            .stdout_skipped = failure.stdout.len() - out.len,
+            .stderr_skipped = failure.stderr.len() - err.len,
+            .limits = limits,
+            .log_path = log_path,
+        }) catch return;
+    } else {
+        writeFullReport(io, &buf.writer, label, argv, failure) catch return;
+        if (log_path) |p| buf.writer.print("  full output: {s}\n", .{p}) catch return;
+    }
+    d.set("{s}", .{std.mem.trimEnd(u8, buf.written(), "\n")});
+}
+
+pub fn persistLog(
+    io: Io,
+    gpa: Allocator,
+    opts: PersistOptions,
+    label: []const u8,
+    argv: []const []const u8,
+    failure: *const ActionFailure,
+) ?[]u8 {
+    return saveLog(io, gpa, opts, label, argv, failure);
+}
+
+fn saveLog(io: Io, gpa: Allocator, opts: PersistOptions, label: []const u8, argv: []const []const u8, failure: *const ActionFailure) ?[]u8 {
+    const root = opts.workspace_root orelse return null;
+    return writeLog(io, gpa, root, label, argv, failure, opts.attempt) catch null;
+}
+
+pub fn attemptLogFileName(allocator: Allocator, label: []const u8, attempt: ?u32) Allocator.Error![]u8 {
+    const name = try logFileName(allocator, label);
+    const n = attempt orelse return name;
+    defer allocator.free(name);
+    return std.fmt.allocPrint(allocator, "{s}.attempt-{d}.log", .{ name[0 .. name.len - ".log".len], n });
+}
+
+fn writeLog(
+    io: Io,
+    gpa: Allocator,
+    root: []const u8,
+    label: []const u8,
+    argv: []const []const u8,
+    failure: *const ActionFailure,
+    attempt: ?u32,
+) ![]u8 {
+    const name = try attemptLogFileName(gpa, label, attempt);
+    defer gpa.free(name);
+    const path = try Io.Dir.path.join(gpa, &.{ root, ".sindri", "logs", name });
+    errdefer gpa.free(path);
+
+    var root_dir = try Io.Dir.openDirAbsolute(io, root, .{});
+    defer root_dir.close(io);
+    try root_dir.createDirPath(io, ".sindri/logs");
+    const rel = try Io.Dir.path.join(gpa, &.{ ".sindri", "logs", name });
+    defer gpa.free(rel);
+    var file = try root_dir.createFile(io, rel, .{ .truncate = true });
+    defer file.close(io);
+    var write_buf: [16 * 1024]u8 = undefined;
+    var fw = file.writer(io, &write_buf);
+    writeFullReport(io, &fw.interface, label, argv, failure) catch |err| switch (err) {
+        error.WriteFailed => return fw.err orelse err,
+        else => return err,
+    };
+    try fw.interface.flush();
+    return path;
+}
+
+fn renderAlloc(gpa: Allocator, r: Report) ![]u8 {
+    var buf: Io.Writer.Allocating = .init(gpa);
+    errdefer buf.deinit();
+    try writeReport(&buf.writer, r);
+    return buf.toOwnedSlice();
+}
+
+test "writeReport shows label, quoted command, exit code and both streams" {
+    const gpa = std.testing.allocator;
+    const text = try renderAlloc(gpa, .{
+        .label = "//apps/c:out#0",
+        .argv = &.{ "/bin/sh", "-c", "echo it's broken >&2; exit 3" },
+        .term = .{ .exited = 3 },
+        .stdout = "",
+        .stderr = "it's broken\n",
+        .log_path = "/ws/.sindri/logs/apps_c_out_0.log",
+    });
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings(
+        \\action //apps/c:out#0 failed (exit code 3)
+        \\  command: /bin/sh -c 'echo it'\''s broken >&2; exit 3'
+        \\  stderr:
+        \\    it's broken
+        \\  stdout: (empty)
+        \\  full output: /ws/.sindri/logs/apps_c_out_0.log
+        \\
+    , text);
+}
+
+test "writeReport reports signals" {
+    const gpa = std.testing.allocator;
+    const text = try renderAlloc(gpa, .{
+        .label = "//a:b#1",
+        .argv = &.{"tool"},
+        .term = .{ .signal = 9 },
+        .stdout = "partial",
+        .stderr = "",
+    });
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "action //a:b#1 failed (killed by signal 9)\n  command: tool\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "  stdout:\n    partial\n") != null);
+}
+
+test "writeReport reports a timeout with the limit and the output so far" {
+    const gpa = std.testing.allocator;
+    const text = try renderAlloc(gpa, .{
+        .label = "//apps/c:test#0",
+        .argv = &.{ "bun", "test" },
+        .term = .{ .timed_out = 600 },
+        .stdout = "1 pass\n",
+        .stderr = "",
+    });
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "action //apps/c:test#0 failed (timed out after 10m; killed with its process group)\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "  stdout:\n    1 pass\n") != null);
+}
+
+test "writeReport reports a remote worker's timeout with the limit and the output so far" {
+    const gpa = std.testing.allocator;
+    const text = try renderAlloc(gpa, .{
+        .label = "//apps/c:test#0",
+        .argv = &.{ "bun", "test" },
+        .term = .{ .remote_timed_out = 90 },
+        .stdout = "1 pass\n",
+        .stderr = "",
+    });
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "action //apps/c:test#0 failed (timed out after 90s on the remote worker)\n"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "  stdout:\n    1 pass\n") != null);
+}
+
+test "writeReport keeps the last lines of long output and points at the log" {
+    const gpa = std.testing.allocator;
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(gpa);
+    for (0..100) |n| try long.print(gpa, "line {d}\n", .{n});
+
+    const text = try renderAlloc(gpa, .{
+        .label = "//a:b#0",
+        .argv = &.{"tool"},
+        .term = .{ .exited = 1 },
+        .stdout = "",
+        .stderr = long.items,
+        .limits = .{ .max_lines = 3, .max_bytes = 1024 },
+        .log_path = "/ws/.sindri/logs/a_b_0.log",
+    });
+    defer gpa.free(text);
+
+    const omitted = long.items.len - "line 97\nline 98\nline 99\n".len;
+    const expected = try std.fmt.allocPrint(gpa,
+        \\  stderr:
+        \\    … {d} bytes truncated; full output in the log below
+        \\    line 97
+        \\    line 98
+        \\    line 99
+        \\  stdout: (empty)
+        \\  full output: /ws/.sindri/logs/a_b_0.log
+        \\
+    , .{omitted});
+    defer gpa.free(expected);
+    try std.testing.expect(std.mem.indexOf(u8, text, expected) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "line 96") == null);
+
+    const full = try renderAlloc(gpa, .{
+        .label = "//a:b#0",
+        .argv = &.{"tool"},
+        .term = .{ .exited = 1 },
+        .stdout = "",
+        .stderr = long.items,
+        .limits = null,
+    });
+    defer gpa.free(full);
+    try std.testing.expect(std.mem.indexOf(u8, full, "    line 0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full, "truncated") == null);
+}
+
+test "tail caps bytes at a line boundary, or mid-line without splitting UTF-8" {
+    const t = tail("aaaa\nbbbb\ncccc\n", .{ .max_lines = 10, .max_bytes = 7 });
+    try std.testing.expectEqualStrings("cccc\n", t.text);
+    try std.testing.expectEqual(@as(usize, 10), t.omitted_bytes);
+
+    const u = tail("ééééé", .{ .max_lines = 10, .max_bytes = 5 });
+    try std.testing.expectEqualStrings("éé", u.text);
+    try std.testing.expectEqual(@as(usize, 6), u.omitted_bytes);
+
+    const short = tail("ok\n", .{});
+    try std.testing.expectEqualStrings("ok\n", short.text);
+    try std.testing.expectEqual(@as(usize, 0), short.omitted_bytes);
+}
+
+test "attemptLogFileName gives each try its own log" {
+    const gpa = std.testing.allocator;
+    const second = try attemptLogFileName(gpa, "//apps/c:out#0", 2);
+    defer gpa.free(second);
+    try std.testing.expectEqualStrings("apps_c_out_0.attempt-2.log", second);
+    const plain = try attemptLogFileName(gpa, "//apps/c:out#0", null);
+    defer gpa.free(plain);
+    try std.testing.expectEqualStrings("apps_c_out_0.log", plain);
+}
+
+test "logFileName flattens labels into one safe file name" {
+    const gpa = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "//apps/c:out#0", "apps_c_out_0.log" },
+        .{ "@tools//bin:zig-cc#12", "tools_bin_zig-cc_12.log" },
+        .{ "//..:x", "_.._x.log" },
+        .{ "", "_.log" },
+    };
+    for (cases) |c| {
+        const name = try logFileName(gpa, c[0]);
+        defer gpa.free(name);
+        try std.testing.expectEqualStrings(c[1], name);
+    }
+}
+
+test "persist writes the full log and records the truncated report" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var failure: ActionFailure = .{};
+    defer failure.deinit();
+    var stderr: std.ArrayList(u8) = .empty;
+    defer stderr.deinit(gpa);
+    try stderr.appendSlice(gpa, "first\n");
+    try stderr.appendNTimes(gpa, 'x', 20000);
+    try stderr.appendSlice(gpa, "\nlast\n");
+    try failure.record(gpa, .{ .exited = 2 }, "", stderr.items);
+
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:t#0", &.{"tool"}, &failure);
+
+    const msg = diag.get().?;
+    try std.testing.expect(std.mem.indexOf(u8, msg, "exit code 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "    last") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "first") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, ".sindri/logs/p_t_0.log") != null);
+
+    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/p_t_0.log", gpa, .limited(1 << 20));
+    defer gpa.free(log);
+    try std.testing.expect(std.mem.indexOf(u8, log, "    first\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "    last\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log, "truncated") == null);
+}
+
+fn fileFailure(io: Io, gpa: Allocator, dir: Io.Dir, term: Termination, stdout: []const u8, stderr: []const u8) !ActionFailure {
+    var streams: [2]Stream = undefined;
+    for ([_][]const u8{ stdout, stderr }, [_][]const u8{ "out", "err" }, &streams) |bytes, name, *s| {
+        try dir.writeFile(io, .{ .sub_path = name, .data = bytes });
+        s.* = .{ .file = .{ .file = try dir.openFile(io, name, .{}), .digest = .fromBytes(bytes) } };
+    }
+    var f: ActionFailure = .{};
+    f.recordStreams(gpa, io, term, streams[0], streams[1]);
+    return f;
+}
+
+test "a file stream renders exactly as the same bytes in memory, in the log and in the report" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(gpa);
+    var prng = std.Random.DefaultPrng.init(639);
+    while (big.items.len < 100 * 1024) {
+        const r = prng.random();
+        try big.appendNTimes(gpa, 'a' + r.uintLessThan(u8, 26), r.uintLessThan(usize, 300));
+        try big.appendNTimes(gpa, '\n', r.uintLessThan(usize, 4));
+    }
+    try big.appendSlice(gpa, "\n\n\n");
+    const cases = [_][]const u8{ "", "\n", "\n\nx", "a\nb", "a\n\nb\n\n", "tail-without-newline", big.items };
+    for (cases) |out| for (cases) |err| {
+        var mem: ActionFailure = .{};
+        defer mem.deinit();
+        try mem.record(gpa, .{ .exited = 1 }, out, err);
+        var file = try fileFailure(io, gpa, tmp.dir, .{ .exited = 1 }, out, err);
+        defer file.deinit();
+
+        var texts: [2][3][]u8 = undefined;
+        for ([_]*ActionFailure{ &mem, &file }, 0..) |f, i| {
+            var diag = diagnostic.Diagnostic.init(gpa);
+            defer diag.deinit();
+            persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:t#0", &.{"tool"}, f);
+            texts[i][0] = try gpa.dupe(u8, diag.get().?);
+            texts[i][1] = try tmp.dir.readFileAlloc(io, ".sindri/logs/p_t_0.log", gpa, .unlimited);
+            persist(io, gpa, &diag, .{ .workspace_root = root, .truncate = false }, "//p:t#0", &.{"tool"}, f);
+            texts[i][2] = try gpa.dupe(u8, diag.get().?);
+        }
+        defer for (texts) |set| for (set) |t| gpa.free(t);
+        for (texts[0], texts[1]) |a, b| try std.testing.expectEqualStrings(a, b);
+
+        const full = try renderAlloc(gpa, .{ .label = "//p:t#0", .argv = &.{"tool"}, .term = .{ .exited = 1 }, .stdout = out, .stderr = err, .limits = null });
+        defer gpa.free(full);
+        try std.testing.expectEqualStrings(full, texts[1][1]);
+    };
+}

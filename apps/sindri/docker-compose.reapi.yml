@@ -1,0 +1,17 @@
+services:
+  nativelink:
+    # The NativeLink image is distroless; actions need a shell and coreutils, so its static
+    # binary runs on Debian.
+    build:
+      dockerfile_inline: |
+        FROM ghcr.io/tracemachina/nativelink:v0.7.0 AS nativelink
+        FROM debian:bookworm-slim
+        RUN apt-get update && apt-get install -y --no-install-recommends git xz-utils curl ca-certificates procps && rm -rf /var/lib/apt/lists/*
+        COPY --from=nativelink /nix/store/nz8pa3c9hxgq9ar32n6hs4lzil1w9ib4-nativelink-x86_64-unknown-linux-musl-0.7.0/bin/nativelink /usr/local/bin/nativelink
+        ENTRYPOINT ["/usr/local/bin/nativelink"]
+    platform: linux/amd64
+    ports:
+      - '50051:50051'
+    volumes:
+      - ./nativelink-config.json:/etc/nativelink/config.json:ro
+    command: ['/etc/nativelink/config.json']

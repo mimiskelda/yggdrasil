@@ -1,0 +1,1263 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const digest_mod = @import("../cas/digest.zig");
+const local_cas = @import("../cas/local_cas.zig");
+const merkle = @import("../cas/merkle.zig");
+const action_cache = @import("../cas/action_cache.zig");
+const ir = @import("ir.zig");
+const failure_report = @import("failure_report.zig");
+const toolchains_mod = @import("toolchains.zig");
+const process_group = @import("process_group.zig");
+const captured_stream = @import("captured_stream.zig");
+const events = @import("events.zig");
+const progress = @import("progress.zig");
+const diagnostic = @import("diagnostic.zig");
+
+pub const Digest = digest_mod.Digest;
+pub const ActionDigest = action_cache.ActionDigest;
+pub const LocalCas = local_cas.LocalCas;
+pub const ActionCache = action_cache.ActionCache;
+pub const ActionResult = action_cache.ActionResult;
+pub const OutputFile = action_cache.OutputFile;
+pub const Action = ir.Action;
+pub const ActionFailure = failure_report.ActionFailure;
+pub const Termination = failure_report.Termination;
+
+pub const ExecutorError = error{
+    EmptyArgv,
+    MissingDeclaredOutput,
+    InvalidOutputPath,
+    OutputEscapesSandbox,
+    ActionFailed,
+};
+
+pub const ExecuteRequest = struct {
+    action: Action,
+    action_digest: ActionDigest,
+    input_root_digest: Digest,
+    failure: ?*ActionFailure = null,
+    toolchains: []const toolchains_mod.Mount = &.{},
+    timeout_s: ?u64 = null,
+    skip_cache_lookup: bool = false,
+    stages: ?events.StageReporter = null,
+    progress: ?progress.ChildPipe = null,
+    diag: ?*diagnostic.Diagnostic = null,
+};
+
+pub const Executor = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        execute: *const fn (
+            ptr: *anyopaque,
+            io: Io,
+            allocator: Allocator,
+            req: ExecuteRequest,
+        ) anyerror!ActionResult,
+        check_cache: ?*const fn (
+            ptr: *anyopaque,
+            io: Io,
+            allocator: Allocator,
+            req: ExecuteRequest,
+        ) anyerror!?ActionResult = null,
+    };
+
+    pub fn execute(
+        self: Executor,
+        io: Io,
+        allocator: Allocator,
+        req: ExecuteRequest,
+    ) anyerror!ActionResult {
+        return self.vtable.execute(self.ptr, io, allocator, req);
+    }
+
+    pub fn checkCache(
+        self: Executor,
+        io: Io,
+        allocator: Allocator,
+        req: ExecuteRequest,
+    ) anyerror!?ActionResult {
+        if (self.vtable.check_cache) |cb| {
+            return cb(self.ptr, io, allocator, req);
+        }
+        return null;
+    }
+};
+
+var global_sandbox_counter: std.atomic.Value(u64) = .init(0);
+
+pub const SandboxExecutor = struct {
+    allocator: Allocator,
+    monorepo_root: []u8,
+    sandbox_parent_dir: Io.Dir,
+    sandbox_parent_abs: []u8,
+    cas: *LocalCas,
+    action_cache: *ActionCache,
+    warn_writer: ?*Io.Writer = null,
+    warned_fallback: std.atomic.Value(bool) = .init(false),
+    executed_count: std.atomic.Value(usize) = .init(0),
+    bwrap_path: ?[]u8 = null,
+
+    pub fn init(
+        io: Io,
+        allocator: Allocator,
+        monorepo_root: []const u8,
+        cas: *LocalCas,
+        ac: *ActionCache,
+    ) !SandboxExecutor {
+        const root_copy = try allocator.dupe(u8, monorepo_root);
+        errdefer allocator.free(root_copy);
+
+        var root_dir = try Io.Dir.openDirAbsolute(io, monorepo_root, .{});
+        defer root_dir.close(io);
+
+        try root_dir.createDirPath(io, ".sindri/sandbox");
+        var sandbox_parent_dir = try root_dir.openDir(io, ".sindri/sandbox", .{ .iterate = true });
+        errdefer sandbox_parent_dir.close(io);
+
+        const sandbox_parent_abs = try Io.Dir.path.join(allocator, &.{ monorepo_root, ".sindri", "sandbox" });
+        errdefer allocator.free(sandbox_parent_abs);
+
+        const bwrap_path: ?[]u8 = if (builtin.os.tag == .linux)
+            detectBwrap(io, allocator)
+        else
+            null;
+
+        return .{
+            .allocator = allocator,
+            .monorepo_root = root_copy,
+            .sandbox_parent_dir = sandbox_parent_dir,
+            .sandbox_parent_abs = sandbox_parent_abs,
+            .cas = cas,
+            .action_cache = ac,
+            .bwrap_path = bwrap_path,
+        };
+    }
+
+    pub fn deinit(self: *SandboxExecutor, io: Io) void {
+        self.sandbox_parent_dir.close(io);
+        if (self.bwrap_path) |p| self.allocator.free(p);
+        self.allocator.free(self.sandbox_parent_abs);
+        self.allocator.free(self.monorepo_root);
+        self.* = undefined;
+    }
+
+    pub fn executor(self: *SandboxExecutor) Executor {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .execute = executeVtable,
+            },
+        };
+    }
+
+    fn executeVtable(
+        ptr: *anyopaque,
+        io: Io,
+        allocator: Allocator,
+        req: ExecuteRequest,
+    ) anyerror!ActionResult {
+        const self: *SandboxExecutor = @ptrCast(@alignCast(ptr));
+        return self.execute(io, allocator, req);
+    }
+
+    pub fn execute(
+        self: *SandboxExecutor,
+        io: Io,
+        allocator: Allocator,
+        req: ExecuteRequest,
+    ) !ActionResult {
+        if (req.action.argv.len == 0) return error.EmptyArgv;
+
+        for (req.action.outputs) |out_path| {
+            if (!isSafeRelativePath(out_path)) return error.InvalidOutputPath;
+            if (isBelowMountDir(out_path)) return error.InvalidOutputPath;
+        }
+        std.debug.assert(req.toolchains.len == req.action.toolchains.len);
+
+        var name_buf: [64]u8 = undefined;
+        const id = global_sandbox_counter.fetchAdd(1, .monotonic);
+        const pid: i32 = if (builtin.os.tag != .windows and builtin.os.tag != .wasi)
+            std.c.getpid()
+        else
+            0;
+        const sandbox_name = std.fmt.bufPrint(&name_buf, "exec-{d}-{d}", .{ pid, id }) catch unreachable;
+        try self.sandbox_parent_dir.createDir(io, sandbox_name, .default_dir);
+        defer cleanupSandboxDir(io, self.sandbox_parent_dir, sandbox_name);
+
+        var sandbox_dir = try self.sandbox_parent_dir.openDir(io, sandbox_name, .{ .iterate = true });
+        defer sandbox_dir.close(io);
+
+        const sandbox_abs = try Io.Dir.path.join(allocator, &.{ self.sandbox_parent_abs, sandbox_name });
+        defer allocator.free(sandbox_abs);
+
+        try materializeTree(io, allocator, self.cas, req.input_root_digest, sandbox_dir, .{
+            .read_only = true,
+            .prefer_hardlink = true,
+            .fresh_dest = true,
+        });
+
+        const use_bwrap = builtin.os.tag == .linux and self.bwrap_path != null;
+        const mount_ctx: MountContext = .{ .sandbox_abs = sandbox_abs, .fixed = use_bwrap };
+        if (req.toolchains.len > 0) {
+            try sandbox_dir.createDirPath(io, toolchains_mod.mount_dir);
+            var mounts_dir = try sandbox_dir.openDir(io, toolchains_mod.mount_dir, .{});
+            defer mounts_dir.close(io);
+            var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+            for (req.toolchains) |m| {
+                const target = if (use_bwrap) mountRoot(mount_ctx, m, &root_buf) else m.root_abs;
+                try mounts_dir.symLink(io, target, m.name, .{ .is_directory = true });
+            }
+        }
+
+        for (req.action.outputs) |out_path| {
+            if (Io.Dir.path.dirname(out_path)) |parent| {
+                if (parent.len > 0) {
+                    try sandbox_dir.createDirPath(io, parent);
+                }
+            }
+        }
+
+        var env_map = std.process.Environ.Map.init(allocator);
+        defer env_map.deinit();
+        for (req.action.env) |kv| {
+            try env_map.put(kv.key, kv.value);
+        }
+        try toolchains_mod.applyEnv(allocator, &env_map, req.toolchains, mount_ctx, mountRoot);
+
+        var argv = try allocator.dupe([]const u8, req.action.argv);
+        defer allocator.free(argv);
+        const resolved_argv0 = if (use_bwrap) null else try toolchains_mod.resolveArgv0(io, allocator, &env_map, sandbox_abs, argv[0]);
+        defer if (resolved_argv0) |p| allocator.free(p);
+        if (resolved_argv0) |p| argv[0] = p;
+
+        const pipe: ?[2]posix.fd_t = if (req.progress != null) progress.openPipe() else null;
+        var write_fd: ?posix.fd_t = if (pipe) |fds| fds[1] else null;
+        defer if (write_fd) |fd| closeFd(fd);
+        if (pipe) |fds| req.progress.?.offer(fds[0]);
+        defer if (pipe) |fds| if (req.progress.?.reclaim(fds[0])) closeFd(fds[0]);
+        var fd_buf: [16]u8 = undefined;
+        const progress_fd: ?[]const u8 = if (pipe) |fds| std.fmt.bufPrint(&fd_buf, "{d}", .{fds[1]}) catch unreachable else null;
+        var assign_buf: [32]u8 = undefined;
+        const env_argv: [2][]const u8 = .{ "/usr/bin/env", if (progress_fd) |fd| std.fmt.bufPrint(&assign_buf, "ZIG_PROGRESS={s}", .{fd}) catch unreachable else "" };
+        const env_prefix: []const []const u8 = if (progress_fd != null) &env_argv else &.{};
+
+        var spawn_argv: std.ArrayList([]const u8) = .empty;
+        defer spawn_argv.deinit(allocator);
+        var mount_args: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (mount_args.items) |m| allocator.free(m);
+            mount_args.deinit(allocator);
+        }
+
+        if (builtin.os.tag == .linux) {
+            if (self.bwrap_path) |bwrap| {
+                var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+                for (req.toolchains) |m| {
+                    try mount_args.append(allocator, try allocator.dupe(u8, m.root_abs));
+                    try mount_args.append(allocator, try allocator.dupe(u8, mountRoot(mount_ctx, m, &root_buf)));
+                }
+                try appendBwrapArgs(&spawn_argv, allocator, bwrap, sandbox_abs, mount_args.items, requiresNetwork(req.action), progress_fd, argv);
+            } else {
+                self.warnFallbackOnce("warning: `bwrap` not found on Linux; falling back to isolated temp-dir execution without network namespace\n");
+                try spawn_argv.appendSlice(allocator, env_prefix);
+                try spawn_argv.appendSlice(allocator, argv);
+            }
+        } else {
+            self.warnFallbackOnce("warning: bubblewrap sandbox unavailable on macOS; executing action in isolated temp-dir sandbox\n");
+            try spawn_argv.appendSlice(allocator, env_prefix);
+            try spawn_argv.appendSlice(allocator, argv);
+        }
+
+        _ = self.executed_count.fetchAdd(1, .monotonic);
+
+        const inherit_fd = write_fd;
+        write_fd = null;
+        var run_res = try process_group.runCaptured(allocator, io, .{
+            .argv = spawn_argv.items,
+            .cwd = sandbox_abs,
+            .environ_map = &env_map,
+            .timeout_s = req.timeout_s,
+            .inherit_fd = inherit_fd,
+        }, .{ .dir = self.cas.tmp_dir });
+        defer run_res.deinit(allocator, io);
+
+        const term: Termination = if (run_res.timed_out) .{ .timed_out = req.timeout_s.? } else switch (run_res.term) {
+            .exited => |code| .{ .exited = @intCast(code) },
+            .signal => |sig| .{ .signal = @intCast(@backingInt(sig)) },
+            else => .unknown,
+        };
+        const exit_code: i32 = switch (term) {
+            .exited => |code| code,
+            .signal => |sig| -@as(i32, @intCast(sig)),
+            .timed_out, .remote_timed_out, .unknown => -1,
+        };
+
+        if (exit_code != 0) {
+            if (req.failure) |f| f.recordStreams(allocator, io, term, run_res.stdout.take(), run_res.stderr.take());
+            return error.ActionFailed;
+        }
+        const stdout_digest = try putStream(io, self.cas, run_res.stdout);
+        const stderr_digest = try putStream(io, self.cas, run_res.stderr);
+
+        var outputs: std.ArrayList(OutputFile) = .empty;
+        defer outputs.deinit(allocator);
+
+        const sandbox_real = if (req.action.outputs.len > 0) try sandbox_dir.realPathFileAlloc(io, ".", allocator) else "";
+        defer if (req.action.outputs.len > 0) allocator.free(sandbox_real);
+        for (req.action.outputs) |out_path| {
+            const real = sandbox_dir.realPathFileAlloc(io, out_path, allocator) catch |err| switch (err) {
+                error.FileNotFound, error.NotDir => {
+                    diagnostic.report(req.diag, "action succeeded but did not create its declared output '{s}'", .{out_path});
+                    return error.MissingDeclaredOutput;
+                },
+                else => return err,
+            };
+            defer allocator.free(real);
+            const in_sandbox = inSandbox(sandbox_real, real) orelse {
+                diagnostic.report(req.diag, "declared output '{s}' resolves to '{s}', outside the action's sandbox (a symlink out of the sandbox is never followed)", .{ out_path, real });
+                return error.OutputEscapesSandbox;
+            };
+            const st = try sandbox_dir.statFile(io, in_sandbox, .{ .follow_symlinks = false });
+            if (st.kind != .file) {
+                diagnostic.report(req.diag, "declared output '{s}' is not a regular file", .{out_path});
+                return error.MissingDeclaredOutput;
+            }
+
+            const is_exec = isExecutableMode(st.permissions);
+            const digest = try self.cas.putFile(io, sandbox_dir, in_sandbox);
+            try outputs.append(allocator, .{
+                .path = out_path,
+                .digest = digest,
+                .is_executable = is_exec,
+            });
+        }
+
+        var result = try ActionResult.create(
+            allocator,
+            outputs.items,
+            exit_code,
+            stdout_digest,
+            stderr_digest,
+        );
+        errdefer result.deinit();
+
+        try self.action_cache.put(io, req.action_digest, &result);
+        return result;
+    }
+
+    fn warnFallbackOnce(self: *SandboxExecutor, msg: []const u8) void {
+        if (self.warned_fallback.swap(true, .acq_rel)) return;
+        if (self.warn_writer) |w| {
+            w.writeAll(msg) catch {};
+            w.flush() catch {};
+        } else {
+            std.log.warn("{s}", .{std.mem.trimEnd(u8, msg, "\n")});
+        }
+    }
+};
+
+fn putStream(io: Io, cas: *LocalCas, s: captured_stream.Stream) !Digest {
+    switch (s) {
+        .bytes => |b| return cas.putBytes(io, b),
+        .file => |f| {
+            try cas.putOpenFile(io, f.file, f.digest);
+            return f.digest;
+        },
+    }
+}
+
+pub const MaterializeOptions = struct {
+    read_only: bool = true,
+    prefer_hardlink: bool = true,
+    fresh_dest: bool = false,
+};
+
+pub fn materializeTree(
+    io: Io,
+    allocator: Allocator,
+    cas: *const LocalCas,
+    root_digest: Digest,
+    dest_dir: Io.Dir,
+    opts: MaterializeOptions,
+) !void {
+    const raw_blob = try cas.getBytes(io, allocator, root_digest);
+    defer allocator.free(raw_blob);
+
+    const node = try merkle.deserializeDirectoryNode(allocator, raw_blob);
+    defer {
+        allocator.free(node.files);
+        allocator.free(node.directories);
+    }
+
+    for (node.files) |f| {
+        try materializeFile(io, allocator, cas, dest_dir, f.name, f.digest, f.is_executable, opts);
+    }
+
+    for (node.directories) |d| {
+        dest_dir.createDir(io, d.name, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        var sub_dir = try dest_dir.openDir(io, d.name, .{ .iterate = true });
+        defer sub_dir.close(io);
+        try materializeTree(io, allocator, cas, d.digest, sub_dir, opts);
+    }
+}
+
+pub fn materializeFile(
+    io: Io,
+    allocator: Allocator,
+    cas: *const LocalCas,
+    dest_dir: Io.Dir,
+    rel_path: []const u8,
+    digest: Digest,
+    is_executable: bool,
+    opts: MaterializeOptions,
+) !void {
+    const parent = Io.Dir.path.dirname(rel_path);
+    if (parent) |p| {
+        if (p.len > 0) {
+            try dest_dir.createDirPath(io, p);
+        }
+    }
+    if (opts.fresh_dest) return writeMaterialized(io, allocator, cas, dest_dir, rel_path, digest, is_executable, opts);
+
+    var name_buf: [64]u8 = undefined;
+    const tmp_name = LocalCas.nextTempName(".sindri-materialize", &name_buf);
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const tmp_path = if (parent) |p|
+        std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ p, tmp_name }) catch return error.NameTooLong
+    else
+        tmp_name;
+    defer dest_dir.deleteFile(io, tmp_path) catch {};
+    try writeMaterialized(io, allocator, cas, dest_dir, tmp_path, digest, is_executable, opts);
+    try Io.Dir.rename(dest_dir, tmp_path, dest_dir, rel_path, io);
+}
+
+fn writeMaterialized(
+    io: Io,
+    allocator: Allocator,
+    cas: *const LocalCas,
+    dest_dir: Io.Dir,
+    rel_path: []const u8,
+    digest: Digest,
+    is_executable: bool,
+    opts: MaterializeOptions,
+) !void {
+    const hex = digest.toHex();
+
+    var linked = false;
+    if (opts.prefer_hardlink and opts.read_only and !is_executable) {
+        if (Io.Dir.hardLink(cas.blobs_dir, &hex, dest_dir, rel_path, io, .{})) |_| {
+            linked = true;
+            if (Io.File.Permissions.has_executable_bit) {
+                if (dest_dir.openFile(io, rel_path, .{})) |f| {
+                    defer f.close(io);
+                    f.setPermissions(io, Io.File.Permissions.fromMode(0o444)) catch {};
+                } else |_| {}
+            }
+        } else |_| {
+            linked = false;
+        }
+    }
+
+    if (!linked) {
+        const bytes = try cas.getBytes(io, allocator, digest);
+        defer allocator.free(bytes);
+
+        var file = try dest_dir.createFile(io, rel_path, .{ .truncate = true });
+        defer file.close(io);
+        var write_buf: [8192]u8 = undefined;
+        var writer = file.writer(io, &write_buf);
+        try writer.interface.writeAll(bytes);
+        try writer.interface.flush();
+
+        if (Io.File.Permissions.has_executable_bit) {
+            const mode: std.posix.mode_t = if (opts.read_only)
+                (if (is_executable) 0o555 else 0o444)
+            else
+                (if (is_executable) 0o755 else 0o644);
+            try file.setPermissions(io, Io.File.Permissions.fromMode(mode));
+        }
+    }
+}
+
+pub fn cleanupSandboxDir(io: Io, parent_dir: Io.Dir, sandbox_name: []const u8) void {
+    @import("externals.zig").deleteTreeForce(io, parent_dir, sandbox_name);
+}
+
+pub fn isExecutableMode(perms: Io.File.Permissions) bool {
+    if (!Io.File.Permissions.has_executable_bit) return false;
+    return (perms.toMode() & 0o111) != 0;
+}
+
+fn inSandbox(sandbox_real: []const u8, real: []const u8) ?[]const u8 {
+    if (real.len <= sandbox_real.len + 1 or !std.mem.startsWith(u8, real, sandbox_real) or real[sandbox_real.len] != '/') return null;
+    return real[sandbox_real.len + 1 ..];
+}
+
+pub fn isSafeRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const posix = std.posix;
+const can_pipe = builtin.os.tag != .windows and builtin.os.tag != .wasi;
+const closeFd = progress.closeFd;
+
+fn detectBwrap(io: Io, allocator: Allocator) ?[]u8 {
+    const candidates = [_][]const u8{
+        "/usr/bin/bwrap",
+        "/bin/bwrap",
+        "/usr/local/bin/bwrap",
+    };
+    for (candidates) |cand| {
+        if (Io.Dir.accessAbsolute(io, cand, .{})) |_| {
+            return allocator.dupe(u8, cand) catch null;
+        } else |_| {}
+    }
+    return null;
+}
+
+const MountContext = struct {
+    sandbox_abs: []const u8,
+    fixed: bool,
+};
+
+fn mountRoot(ctx: MountContext, m: toolchains_mod.Mount, buf: []u8) []const u8 {
+    if (ctx.fixed) return std.fmt.bufPrint(buf, toolchains_mod.sandbox_mount_root ++ "/{s}", .{m.name}) catch toolchains_mod.sandbox_mount_root;
+    return std.fmt.bufPrint(buf, "{s}/" ++ toolchains_mod.mount_dir ++ "/{s}", .{ ctx.sandbox_abs, m.name }) catch ctx.sandbox_abs;
+}
+
+fn isBelowMountDir(path: []const u8) bool {
+    const d = toolchains_mod.mount_dir;
+    return std.mem.eql(u8, path, d) or (std.mem.startsWith(u8, path, d) and path[d.len] == '/');
+}
+
+pub const requires_network_property = "requires-network";
+
+pub fn requiresNetwork(action: Action) bool {
+    for (action.platform_properties) |p| {
+        if (std.mem.eql(u8, p.key, requires_network_property)) {
+            return std.mem.eql(u8, p.value, "true") or std.mem.eql(u8, p.value, "1");
+        }
+    }
+    return false;
+}
+
+const network_ro_binds = [_][]const u8{
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/pki",
+};
+
+fn appendBwrapArgs(
+    out: *std.ArrayList([]const u8),
+    allocator: Allocator,
+    bwrap_path: []const u8,
+    sandbox_abs: []const u8,
+    ro_binds: []const []const u8,
+    network: bool,
+    progress_fd: ?[]const u8,
+    action_argv: []const []const u8,
+) Allocator.Error!void {
+    try out.append(allocator, bwrap_path);
+    if (network) {
+        for (network_ro_binds) |path| {
+            try out.appendSlice(allocator, &.{ "--ro-bind-try", path, path });
+        }
+    } else {
+        try out.append(allocator, "--unshare-net");
+    }
+    try out.appendSlice(allocator, &.{
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind-try",
+        "/etc/alternatives",
+        "/etc/alternatives",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--bind",
+        sandbox_abs,
+        sandbox_abs,
+    });
+    var i: usize = 0;
+    while (i + 1 < ro_binds.len) : (i += 2) {
+        try out.appendSlice(allocator, &.{ "--ro-bind", ro_binds[i], ro_binds[i + 1] });
+    }
+    if (progress_fd) |fd| try out.appendSlice(allocator, &.{ "--setenv", "ZIG_PROGRESS", fd });
+    try out.appendSlice(allocator, &.{ "--chdir", sandbox_abs, "--" });
+    try out.appendSlice(allocator, action_argv);
+}
+
+test "requiresNetwork reads the requires-network platform property" {
+    const base: Action = .{ .argv = &.{"x"}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
+    try std.testing.expect(!requiresNetwork(base));
+    var on = base;
+    on.platform_properties = &.{.{ .key = "requires-network", .value = "true" }};
+    try std.testing.expect(requiresNetwork(on));
+    var one = base;
+    one.platform_properties = &.{ .{ .key = "OSFamily", .value = "linux" }, .{ .key = "requires-network", .value = "1" } };
+    try std.testing.expect(requiresNetwork(one));
+    var off = base;
+    off.platform_properties = &.{.{ .key = "requires-network", .value = "false" }};
+    try std.testing.expect(!requiresNetwork(off));
+}
+
+test "appendBwrapArgs unshares the network unless the action requires it" {
+    const gpa = std.testing.allocator;
+    const has = struct {
+        fn f(args: []const []const u8, want: []const []const u8) bool {
+            if (want.len > args.len) return false;
+            var i: usize = 0;
+            while (i + want.len <= args.len) : (i += 1) {
+                var all = true;
+                for (want, 0..) |w, j| {
+                    if (!std.mem.eql(u8, args[i + j], w)) all = false;
+                }
+                if (all) return true;
+            }
+            return false;
+        }
+    }.f;
+
+    var isolated: std.ArrayList([]const u8) = .empty;
+    defer isolated.deinit(gpa);
+    try appendBwrapArgs(&isolated, gpa, "/usr/bin/bwrap", "/sb", &.{}, false, null, &.{"true"});
+    try std.testing.expectEqualStrings("/usr/bin/bwrap", isolated.items[0]);
+    try std.testing.expect(has(isolated.items, &.{"--unshare-net"}));
+    try std.testing.expect(!has(isolated.items, &.{"/etc/resolv.conf"}));
+    try std.testing.expect(has(isolated.items, &.{ "--ro-bind-try", "/etc/alternatives", "/etc/alternatives" }));
+
+    var networked: std.ArrayList([]const u8) = .empty;
+    defer networked.deinit(gpa);
+    try appendBwrapArgs(&networked, gpa, "/usr/bin/bwrap", "/sb", &.{}, true, "9", &.{"true"});
+    try std.testing.expectEqualStrings("/usr/bin/bwrap", networked.items[0]);
+    try std.testing.expect(!has(networked.items, &.{"--unshare-net"}));
+    try std.testing.expect(has(networked.items, &.{ "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf" }));
+    try std.testing.expect(has(networked.items, &.{ "--setenv", "ZIG_PROGRESS", "9", "--chdir", "/sb", "--", "true" }));
+    try std.testing.expect(!has(isolated.items, &.{"--setenv"}));
+}
+
+test "SandboxExecutor materializes read-only inputs, isolates env, ingests outputs, and cleans sandbox" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "should-not-be-visible" });
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    const in_digest = try cas.putBytes(io, "hello ");
+    var tree = try merkle.buildTree(gpa, &.{
+        .{ .path = "in/hello.txt", .digest = in_digest, .is_executable = false },
+    });
+    defer tree.deinit();
+    const input_root = try tree.storeInto(io, &cas);
+
+    const action: Action = .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "if [ -n \"$HOME\" ]; then exit 42; fi; printf '%s%s' \"$(cat in/hello.txt)\" \"$GREETING\" > out/result.txt",
+        },
+        .env = &.{
+            .{ .key = "GREETING", .value = "sindri" },
+            .{ .key = "PATH", .value = "/usr/bin:/bin" },
+        },
+        .input_depset = 0,
+        .outputs = &.{"out/result.txt"},
+        .platform_properties = &.{},
+    };
+    const action_digest = try action_cache.computeActionDigest(gpa, action, input_root);
+
+    const exec = sb.executor();
+    var res = try exec.execute(io, gpa, .{
+        .action = action,
+        .action_digest = action_digest,
+        .input_root_digest = input_root,
+    });
+    defer res.deinit();
+
+    try std.testing.expectEqual(@as(i32, 0), res.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), res.output_files.len);
+    try std.testing.expectEqualStrings("out/result.txt", res.output_files[0].path);
+
+    const out_bytes = try cas.getBytes(io, gpa, res.output_files[0].digest);
+    defer gpa.free(out_bytes);
+    try std.testing.expectEqualStrings("hello sindri", out_bytes);
+
+    var remaining: usize = 0;
+    var it = sb.sandbox_parent_dir.iterate();
+    while (try it.next(io)) |_| remaining += 1;
+    try std.testing.expectEqual(@as(usize, 0), remaining);
+
+    var cached = (try ac.get(io, gpa, &cas, action_digest)).?;
+    defer cached.deinit();
+    try std.testing.expect(cached.output_files[0].digest.eql(res.output_files[0].digest));
+}
+
+test "SandboxExecutor hands an action a ZIG_PROGRESS pipe outside its environment, through bwrap on Linux" {
+    if (!can_pipe) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    var tree = try merkle.buildTree(gpa, &.{});
+    defer tree.deinit();
+    const input_root = try tree.storeInto(io, &cas);
+
+    const action: Action = .{
+        .argv = &.{
+            "/bin/sh",
+            "-c",
+            "if [ -z \"$ZIG_PROGRESS\" ]; then echo none; exit 0; fi; [ -p /dev/fd/$ZIG_PROGRESS ] || exit 3; printf x >/dev/fd/$ZIG_PROGRESS; while [ ! -e go ]; do sleep 0.02; done; echo piped",
+        },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{},
+        .platform_properties = &.{},
+    };
+    const action_digest = try action_cache.computeActionDigest(gpa, action, input_root);
+    const exec = sb.executor();
+
+    var plain = try exec.execute(io, gpa, .{ .action = action, .action_digest = action_digest, .input_root_digest = input_root });
+    defer plain.deinit();
+    const plain_out = try cas.getBytes(io, gpa, plain.stdout_digest);
+    defer gpa.free(plain_out);
+    try std.testing.expectEqualStrings("none\n", plain_out);
+
+    var cell: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
+    const handoff: progress.ChildPipe = .{ .cell = &cell, .run = 5 };
+    var future = try io.concurrent(SandboxExecutor.execute, .{ &sb, io, gpa, ExecuteRequest{
+        .action = action,
+        .action_digest = action_digest,
+        .input_root_digest = input_root,
+        .timeout_s = 60,
+        .progress = handoff,
+    } });
+    var piped_res: ?ActionResult = null;
+    defer if (piped_res) |*r| r.deinit() else if (future.cancel(io)) |r| {
+        var res = r;
+        res.deinit();
+    } else |_| {};
+
+    const read_fd = for (0..60_000) |_| {
+        if (progress.ChildPipe.take(&cell, handoff.run)) |fd| break fd;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.NoPipeOffered;
+    defer closeFd(read_fd);
+    var byte: [1]u8 = undefined;
+    for (0..12_000) |_| {
+        const rc = posix.system.read(read_fd, &byte, 1);
+        if (rc == 1) break;
+        try std.testing.expect(posix.errno(rc) == .AGAIN);
+        try io.sleep(.fromMilliseconds(5), .awake);
+    } else return error.NothingWritten;
+    try std.testing.expectEqual(@as(u8, 'x'), byte[0]);
+
+    var it = sb.sandbox_parent_dir.iterate();
+    const entry = (try it.next(io)).?;
+    var sandbox = try sb.sandbox_parent_dir.openDir(io, entry.name, .{});
+    defer sandbox.close(io);
+    try sandbox.writeFile(io, .{ .sub_path = "go", .data = "" });
+
+    piped_res = try future.await(io);
+    const piped_out = try cas.getBytes(io, gpa, piped_res.?.stdout_digest);
+    defer gpa.free(piped_out);
+    try std.testing.expectEqualStrings("piped\n", piped_out);
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), cell.load(.acquire));
+}
+
+test "SandboxExecutor mounts a pinned toolchain read-only, ahead of the host PATH" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const archive_mod = @import("archive.zig");
+    const workspace_mod = @import("../loader/workspace.zig");
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer @import("externals.zig").deleteTreeForce(io, tmp.dir, ".sindri/" ++ toolchains_mod.store_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+
+    const tgz = try archive_mod.buildArchive(gpa, .tar_gz, &.{
+        .{ .name = "probe-1.0/bin/sindri-tc-probe", .data = "#!/bin/sh\necho pinned\n", .mode = 0o755 },
+    });
+    defer gpa.free(tgz);
+    const hex = (try cas.putBytes(io, tgz)).toHex();
+    try tmp.dir.createDirPath(io, "decoy");
+    try tmp.dir.writeFile(io, .{ .sub_path = "decoy/sindri-tc-probe", .data = "#!/bin/sh\necho host\n", .flags = .{ .permissions = .executable_file } });
+    const host = toolchains_mod.Platform.host;
+    const ws_src = try std.fmt.allocPrint(gpa,
+        \\toolchain "probe" version="1.0" strip_components=1 {{
+        \\    path "bin"
+        \\    platform os="{s}" arch="{s}" url="http://127.0.0.1:1/probe.tgz" sha256="{s}"
+        \\}}
+    , .{ host.os, host.arch, &hex });
+    defer gpa.free(ws_src);
+    var ws = try workspace_mod.parse(gpa, ws_src);
+    defer ws.deinit();
+    var set = try toolchains_mod.Set.init(gpa, &ws, host);
+    defer set.deinit();
+    set.attach(root, &cas);
+    const mounts = try set.ensure(io, gpa, &.{"probe"}, null);
+    defer gpa.free(mounts);
+
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+    sb.warn_writer = &warn_buf.writer;
+
+    var tree = try merkle.buildTree(gpa, &.{});
+    defer tree.deinit();
+    const input_root = try tree.storeInto(io, &cas);
+    const decoy_path = try std.fmt.allocPrint(gpa, "{s}/decoy:/usr/bin:/bin", .{root});
+    defer gpa.free(decoy_path);
+
+    const script =
+        \\{
+        \\  sindri-tc-probe
+        \\  R="$(readlink _toolchains/probe)"; case "$R" in /sindri/toolchains/probe) R=fixed ;; *) R=installed ;; esac
+        \\  case "$R" in fixed) T=/sindri/toolchains/probe ;; *) T="$PWD/_toolchains/probe" ;; esac
+        \\  case "$PATH" in "$T/bin:"*) echo path-first ;; *) echo "path=$PATH" ;; esac
+        \\  [ "$SINDRI_TOOLCHAIN_PROBE" = "$T" ] && echo root-var
+        \\  echo "$R"
+        \\  [ "$(cat _toolchains/probe/bin/sindri-tc-probe)" = "$(cat "$T/bin/sindri-tc-probe")" ] && echo same
+        \\  if touch _toolchains/probe/bin/new 2>/dev/null || echo x >> _toolchains/probe/bin/sindri-tc-probe 2>/dev/null; then echo writable; else echo read-only; fi
+        \\} > out.txt
+    ;
+    const action: Action = .{
+        .argv = &.{ "sh", "-c", script },
+        .env = &.{.{ .key = "PATH", .value = decoy_path }},
+        .input_depset = 0,
+        .outputs = &.{"out.txt"},
+        .platform_properties = &.{},
+        .toolchains = &.{"probe"},
+    };
+    const digests = try set.digests(gpa, action.toolchains);
+    defer gpa.free(digests);
+    const action_digest = try action_cache.computeActionDigestWithToolchains(gpa, action, input_root, digests);
+    var failure: ActionFailure = .{};
+    defer failure.deinit();
+    var res = sb.executor().execute(io, gpa, .{
+        .action = action,
+        .action_digest = action_digest,
+        .input_root_digest = input_root,
+        .toolchains = mounts,
+        .failure = &failure,
+    }) catch |err| {
+        std.debug.print("toolchain action failed ({s}): stdout={s} stderr={s}\n", .{ @errorName(err), failure.stdout.bytes, failure.stderr.bytes });
+        return err;
+    };
+    defer res.deinit();
+
+    const out = try cas.getBytes(io, gpa, res.output_files[0].digest);
+    defer gpa.free(out);
+    const how = if (builtin.os.tag == .linux and sb.bwrap_path != null) "fixed" else "installed";
+    const expected = try std.fmt.allocPrint(gpa, "pinned\npath-first\nroot-var\n{s}\nsame\nread-only\n", .{how});
+    defer gpa.free(expected);
+    try std.testing.expectEqualStrings(expected, out);
+
+    var tc = try Io.Dir.openDirAbsolute(io, mounts[0].root_abs, .{});
+    defer tc.close(io);
+    const tool = try tc.readFileAlloc(io, "bin/sindri-tc-probe", gpa, .limited(64));
+    defer gpa.free(tool);
+    try std.testing.expectEqualStrings("#!/bin/sh\necho pinned\n", tool);
+
+    const bare: Action = .{
+        .argv = &.{"sindri-tc-probe"},
+        .env = &.{.{ .key = "PATH", .value = decoy_path }},
+        .input_depset = 0,
+        .outputs = &.{},
+        .platform_properties = &.{},
+        .toolchains = &.{"probe"},
+    };
+    var bare_res = try sb.executor().execute(io, gpa, .{
+        .action = bare,
+        .action_digest = try action_cache.computeActionDigestWithToolchains(gpa, bare, input_root, digests),
+        .input_root_digest = input_root,
+        .toolchains = mounts,
+    });
+    defer bare_res.deinit();
+    const bare_out = try cas.getBytes(io, gpa, bare_res.stdout_digest);
+    defer gpa.free(bare_out);
+    try std.testing.expectEqualStrings("pinned\n", bare_out);
+
+    var bad = action;
+    bad.outputs = &.{"_toolchains/probe/x"};
+    try std.testing.expectError(error.InvalidOutputPath, sb.executor().execute(io, gpa, .{
+        .action = bad,
+        .action_digest = action_digest,
+        .input_root_digest = input_root,
+        .toolchains = mounts,
+    }));
+}
+
+test "SandboxExecutor fails when action tries to read undeclared repo file or omits declared output" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "undeclared.txt", .data = "top-secret" });
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    var empty_tree = try merkle.buildTree(gpa, &.{});
+    defer empty_tree.deinit();
+    const empty_root = try empty_tree.storeInto(io, &cas);
+
+    const read_undeclared: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "cat undeclared.txt > out.txt" },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{"out.txt"},
+        .platform_properties = &.{},
+    };
+    const d1 = try action_cache.computeActionDigest(gpa, read_undeclared, empty_root);
+    var failure: ActionFailure = .{};
+    defer failure.deinit();
+    try std.testing.expectError(error.ActionFailed, sb.execute(io, gpa, .{
+        .action = read_undeclared,
+        .action_digest = d1,
+        .input_root_digest = empty_root,
+        .failure = &failure,
+    }));
+    try std.testing.expect(failure.isRecorded());
+    try std.testing.expect(failure.term == .exited and failure.term.exited != 0);
+    try std.testing.expect(std.mem.indexOf(u8, failure.stderr.bytes, "undeclared.txt") != null);
+
+    const missing_out: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "true" },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{"expected.txt"},
+        .platform_properties = &.{},
+    };
+    const d2 = try action_cache.computeActionDigest(gpa, missing_out, empty_root);
+    try std.testing.expectError(error.MissingDeclaredOutput, sb.execute(io, gpa, .{
+        .action = missing_out,
+        .action_digest = d2,
+        .input_root_digest = empty_root,
+    }));
+}
+
+test "SandboxExecutor rejects a declared output that is a symlink out of the sandbox, keeps one within it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    try tmp.dir.createDirPath(io, "host");
+    try tmp.dir.writeFile(io, .{ .sub_path = "host/secret.txt", .data = "host-secret" });
+    const host_dir = try Io.Dir.path.join(gpa, &.{ root, "host" });
+    defer gpa.free(host_dir);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    var empty_tree = try merkle.buildTree(gpa, &.{});
+    defer empty_tree.deinit();
+    const empty_root = try empty_tree.storeInto(io, &cas);
+
+    const escapes = .{
+        .{ .script = "ln -s {s}/secret.txt out.txt", .output = "out.txt" },
+        .{ .script = "rmdir d && ln -s {s} d", .output = "d/secret.txt" },
+    };
+    inline for (escapes) |e| {
+        const cmd = try std.fmt.allocPrint(gpa, e.script, .{host_dir});
+        defer gpa.free(cmd);
+        const action: Action = .{
+            .argv = &.{ "/bin/sh", "-c", cmd },
+            .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+            .input_depset = 0,
+            .outputs = &.{e.output},
+            .platform_properties = &.{},
+        };
+        const d = try action_cache.computeActionDigest(gpa, action, empty_root);
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expectError(error.OutputEscapesSandbox, sb.execute(io, gpa, .{
+            .action = action,
+            .action_digest = d,
+            .input_root_digest = empty_root,
+            .diag = &diag,
+        }));
+        const msg = diag.get().?;
+        try std.testing.expect(std.mem.indexOf(u8, msg, e.output) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "outside the action's sandbox") != null);
+        try std.testing.expect(try ac.get(io, gpa, &cas, d) == null);
+    }
+
+    const inside: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "mkdir -p tree && echo inside > tree/real.txt && ln -s tree/real.txt out.txt" },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{"out.txt"},
+        .platform_properties = &.{},
+    };
+    const d_in = try action_cache.computeActionDigest(gpa, inside, empty_root);
+    var res = try sb.execute(io, gpa, .{ .action = inside, .action_digest = d_in, .input_root_digest = empty_root });
+    defer res.deinit();
+    try std.testing.expectEqualStrings("out.txt", res.output_files[0].path);
+    try std.testing.expect(res.output_files[0].digest.eql(try cas.putBytes(io, "inside\n")));
+}
+
+test "SandboxExecutor fails a timed-out action with its output so far and never caches it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    var empty_tree = try merkle.buildTree(gpa, &.{});
+    defer empty_tree.deinit();
+    const empty_root = try empty_tree.storeInto(io, &cas);
+
+    const hang: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "echo before-hang; touch out.txt; sleep 300" },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{"out.txt"},
+        .platform_properties = &.{},
+    };
+    const digest = try action_cache.computeActionDigest(gpa, hang, empty_root);
+    var failure: ActionFailure = .{};
+    defer failure.deinit();
+    try std.testing.expectError(error.ActionFailed, sb.execute(io, gpa, .{
+        .action = hang,
+        .action_digest = digest,
+        .input_root_digest = empty_root,
+        .failure = &failure,
+        .timeout_s = 1,
+    }));
+    try std.testing.expectEqual(Termination{ .timed_out = 1 }, failure.term);
+    try std.testing.expectEqualStrings("before-hang\n", failure.stdout.bytes);
+    try std.testing.expect((try ac.get(io, gpa, &cas, digest)) == null);
+}
+
+const MaterializeReader = struct {
+    dir: Io.Dir,
+    stop: std.atomic.Value(bool) = .init(false),
+    reads: std.atomic.Value(usize) = .init(0),
+    missing: usize = 0,
+    torn: usize = 0,
+
+    fn run(self: *MaterializeReader) void {
+        const io = std.testing.io;
+        var buf: [32]u8 = undefined;
+        while (!self.stop.load(.acquire)) {
+            _ = self.reads.fetchAdd(1, .monotonic);
+            var f = self.dir.openFile(io, "pkg/a.bin", .{}) catch {
+                self.missing += 1;
+                continue;
+            };
+            defer f.close(io);
+            const n = f.readPositionalAll(io, &buf, 0) catch 0;
+            const got = buf[0..n];
+            if (!std.mem.eql(u8, got, "contents one") and !std.mem.eql(u8, got, "contents two")) self.torn += 1;
+        }
+    }
+};
+
+test "SandboxExecutor spools a failing action's large output and reports all of it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    var empty_tree = try merkle.buildTree(gpa, &.{});
+    defer empty_tree.deinit();
+    const empty_root = try empty_tree.storeInto(io, &cas);
+
+    const size = 20 * 1024 * 1024;
+    const noisy: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "(yes out | head -c 20971520) & (yes err | head -c 20971520 >&2) & wait; exit 3" },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{},
+        .platform_properties = &.{},
+    };
+    const digest = try action_cache.computeActionDigest(gpa, noisy, empty_root);
+    var failure: ActionFailure = .{};
+    defer failure.deinit();
+    try std.testing.expectError(error.ActionFailed, sb.execute(io, gpa, .{
+        .action = noisy,
+        .action_digest = digest,
+        .input_root_digest = empty_root,
+        .failure = &failure,
+    }));
+    try std.testing.expectEqual(Termination{ .exited = 3 }, failure.term);
+    for ([_]captured_stream.Stream{ failure.stdout, failure.stderr }) |stream| {
+        try std.testing.expect(stream == .file);
+        try std.testing.expectEqual(@as(u64, size), stream.len());
+    }
+    try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
+
+    var diag = @import("diagnostic.zig").Diagnostic.init(gpa);
+    defer diag.deinit();
+    failure_report.persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:noisy#0", noisy.argv, &failure);
+    const msg = diag.get().?;
+    try std.testing.expect(msg.len < 64 * 1024);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "bytes truncated") != null);
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, msg[0..std.mem.indexOf(u8, msg, "  stdout:").?], "\n"), "    err"));
+
+    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/p_noisy_0.log", gpa, .unlimited);
+    defer gpa.free(log);
+    const err_at = std.mem.indexOf(u8, log, "  stderr:\n").? + "  stderr:\n".len;
+    const out_at = std.mem.indexOf(u8, log, "  stdout:\n").? + "  stdout:\n".len;
+    try std.testing.expectEqual(@as(usize, 2 * size), out_at - "  stdout:\n".len - err_at);
+    try std.testing.expectEqual(@as(usize, 2 * size), log.len - out_at);
+    try std.testing.expectEqualStrings("    err\n    err\n", log[err_at..][0..16]);
+    try std.testing.expectEqualStrings("    out\n    out\n", log[log.len - 16 ..]);
+}
+
+test "materializeFile replaces an existing file atomically: a concurrent reader never finds it missing or partial" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const one = try cas.putBytes(io, "contents one");
+    const two = try cas.putBytes(io, "contents two");
+
+    try tmp.dir.createDirPath(io, "out/pkg");
+    var out = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+    defer out.close(io);
+    try out.writeFile(io, .{ .sub_path = "pkg/a.bin", .data = "contents one" });
+
+    var reader: MaterializeReader = .{ .dir = out };
+    const thread = try std.Thread.spawn(.{}, MaterializeReader.run, .{&reader});
+    while (reader.reads.load(.monotonic) == 0) std.Thread.yield() catch {};
+    for (0..300) |i| {
+        const opts: MaterializeOptions = if (i % 3 == 0) .{} else .{ .read_only = false, .prefer_hardlink = false };
+        try materializeFile(io, gpa, &cas, out, "pkg/a.bin", if (i % 2 == 0) two else one, false, opts);
+    }
+    try materializeFile(io, gpa, &cas, out, "pkg/a.bin", one, false, .{});
+    try materializeFile(io, gpa, &cas, out, "pkg/a.bin", one, false, .{});
+    reader.stop.store(true, .release);
+    thread.join();
+
+    try std.testing.expectEqual(0, reader.missing);
+    try std.testing.expectEqual(0, reader.torn);
+    var pkg = try out.openDir(io, "pkg", .{ .iterate = true });
+    defer pkg.close(io);
+    var it = pkg.iterate();
+    var names: usize = 0;
+    while (try it.next(io)) |e| : (names += 1) try std.testing.expectEqualStrings("a.bin", e.name);
+    try std.testing.expectEqual(1, names);
+}

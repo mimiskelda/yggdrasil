@@ -1,0 +1,24 @@
+[tools]
+"github:roc-lang/roc" = "0.1.0"
+zig = "0.17.1"
+# Protobuf tooling for interactive shells; the Buf rules' tests use the
+# WORKSPACE.kdl `buf` toolchain (same version).
+buf = "1.75.0"
+# Rust through rustup; Sindri's Rust rules use the WORKSPACE.kdl `rust`
+# toolchain (same version, same components and cross targets).
+rust = { version = "1.100.0", components = "rustfmt,clippy", targets = "x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu" }
+
+# Bun canary is the repository's only JavaScript/TypeScript tool (runtime,
+# package manager, test runner, formatter, linter, type checker and AOT
+# compiler). Canary builds are pinned by their immutable npm registry tarball
+# and sha256; to bump, pick a version from `npm view bun dist-tags` (canary)
+# and update every URL and checksum below.
+[tools."http:bun"]
+version = "1.4.5-canary.20261128.1"
+bin_path = "package/bin"
+
+[tools."http:bun".platforms]
+macos-arm64 = { url = "https://registry.npmjs.org/@oven/bun-darwin-aarch64/-/bun-darwin-aarch64-1.4.5-canary.20261128.1.tgz", checksum = "sha256:5eca5b9e5b52b5a5fc94e5d5653c92978a06cea4e4ac9acb261fc2534d49a75b" }
+macos-x64 = { url = "https://registry.npmjs.org/@oven/bun-darwin-x64/-/bun-darwin-x64-1.4.5-canary.20261128.1.tgz", checksum = "sha256:964cc2a89ab7334ae5d653ddce6b26bcc5df4cd1d2e09f6e9da110af8f5116bb" }
+linux-arm64 = { url = "https://registry.npmjs.org/@oven/bun-linux-aarch64/-/bun-linux-aarch64-1.4.5-canary.20261128.1.tgz", checksum = "sha256:67d7f59aadf93c0439aa935a549eeaee59c62d16b28e519604390a96ebcaef69" }
+linux-x64 = { url = "https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.4.5-canary.20261128.1.tgz", checksum = "sha256:5b7bd8ea2d4df944c09b90083927d37b4d32501acff22147755cfba537bf6011" }

@@ -1,0 +1,613 @@
+#!/bin/sh
+# Sindri launcher: runs the Sindri binary built from the checked-out sources.
+#
+# It hashes Sindri's sources (apps/sindri, its libs/zig dependencies, their
+# build.zig/build.zig.zon, the release build flags in apps/sindri/BUILD.kdl
+# and the zig_compile rule, and the pinned zig and Wasmtime versions). When
+# apps/sindri/prebuilt.json lists a release asset for that hash and this platform, it
+# downloads the asset, checks its sha256, and checks that it runs. Otherwise
+# (or when that fails) it looks for the binary the main pipeline published
+# for the hash (release sindri-prebuilt-<hash>; Linux, plus macOS for released
+# sources) and checks it the same way against the checksum published with it.
+# Without either it compiles apps/sindri with Zig, as it does whenever Sindri
+# itself is being changed. Any download or verification problem falls back to
+# compiling; SINDRI_VERBOSE=1 prints why (curl's error, or the rejected
+# binary's exit status or signal and stderr). The local compile uses the
+# release build's flags (baseline CPU, oldest supported OS or glibc), so a
+# cached binary never depends on the machine that built it. Both kinds of binary are cached by
+# hash under ${XDG_CACHE_HOME:-~/.cache}/sindri/launcher (override with
+# SINDRI_LAUNCHER_CACHE), so every worktree with the same sources shares them.
+#
+# Launcher-only flags (first argument):
+#   --launcher-hash   print the source hash and exit
+#   --launcher-fetch  make a ready binary available without compiling; exit 1
+#                     when Sindri would have to be compiled
+# Environment: SINDRI_BUILD_FROM_SOURCE=1 skips prebuilt binaries;
+# SINDRI_ZIG, SINDRI_ROC and SINDRI_BUN override the tools; GH_TOKEN (or
+# GITHUB_TOKEN, or `gh auth token`) authorizes release asset downloads and
+# the lookup by source hash (skipped without a token).
+set -eu
+
+find_root() {
+    dir=$PWD
+    while :; do
+        if [ -f "$dir/WORKSPACE.kdl" ]; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+        parent=$(dirname "$dir")
+        if [ "$parent" = "$dir" ]; then
+            return 1
+        fi
+        dir=$parent
+    done
+}
+
+ROOT=$(find_root) || {
+    echo "sindri: could not find WORKSPACE.kdl in $PWD or any parent directory" >&2
+    exit 1
+}
+ROOT=$(cd "$ROOT" && pwd -P)
+
+verbose() {
+    case "${SINDRI_VERBOSE:-}" in
+        "" | 0 | false) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+note() {
+    if verbose; then
+        printf 'sindri: %s\n' "$*" >&2
+    fi
+}
+
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256="sha256sum"
+else
+    SHA256="shasum -a 256"
+fi
+
+# Resolve zig (prefer mise so the pinned toolchain is used). It compiles Sindri
+# when no prebuilt binary fits, and the Roc rule platform host (below).
+ZIG=""
+if [ -n "${SINDRI_ZIG:-}" ]; then
+    ZIG="$SINDRI_ZIG"
+elif command -v mise >/dev/null 2>&1 && mise which zig >/dev/null 2>&1; then
+    ZIG=$(mise which zig)
+elif command -v zig >/dev/null 2>&1; then
+    ZIG=$(command -v zig)
+fi
+
+# Resolve the pinned roc compiler used to compile build rules (libs/roc/build-rules)
+# to Wasm. Exported as SINDRI_ROC for the sindri binary. roc links the rule
+# platform host object that this script builds with zig (see below); the resolved
+# zig also goes first on PATH for the Zig build rules.
+if [ -z "${SINDRI_ROC:-}" ]; then
+    if command -v mise >/dev/null 2>&1 && mise which roc >/dev/null 2>&1; then
+        SINDRI_ROC=$(mise which roc)
+    elif command -v roc >/dev/null 2>&1; then
+        SINDRI_ROC=$(command -v roc)
+    fi
+fi
+if [ -n "${SINDRI_ROC:-}" ]; then
+    export SINDRI_ROC
+fi
+if [ -n "$ZIG" ]; then
+    PATH="$(dirname "$ZIG"):$PATH"
+fi
+# The Bun build rules (libs/roc/build-rules/bun_*.roc) call `bun` from PATH, so
+# put the mise-pinned Bun canary first, ahead of any other bun the user has.
+if [ -n "${SINDRI_BUN:-}" ]; then
+    PATH="$(dirname "$SINDRI_BUN"):$PATH"
+elif command -v mise >/dev/null 2>&1 && BUN=$(mise which bun 2>/dev/null); then
+    PATH="$(dirname "$BUN"):$PATH"
+fi
+export PATH
+
+# Workspace-relative directories of the Zig path dependencies declared in
+# <pkg>/build.zig.zon, transitively. Prints one directory per line.
+zig_deps() {
+    pending=$1
+    seen=" $1 "
+    while [ -n "$pending" ]; do
+        pkg=${pending%% *}
+        pending=${pending#"$pkg"}
+        pending=${pending# }
+        printf '%s\n' "$pkg"
+        [ -f "$ROOT/$pkg/build.zig.zon" ] || continue
+        for rel in $(sed -n 's/.*\.path[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/$pkg/build.zig.zon"); do
+            abs=$(cd "$ROOT/$pkg/$rel" 2>/dev/null && pwd -P) || continue
+            case "$abs" in
+                "$ROOT"/*) dep=${abs#"$ROOT"/} ;;
+                *) continue ;;
+            esac
+            case "$seen" in
+                *" $dep "*) ;;
+                *)
+                    seen="$seen$dep "
+                    pending="${pending:+$pending }$dep"
+                    ;;
+            esac
+        done
+    done
+}
+
+# The source hash: the pinned zig and Wasmtime versions plus the sha256 of every
+# Sindri source file (the build files and src/ of apps/sindri and its deps),
+# of apps/sindri/BUILD.kdl (the release flags: CPU, minimum OS/glibc) and of
+# the zig_compile rule that runs the release build (with the Rust platform
+# module whose zig_links gives its Rust link arguments).
+compute_hash() {
+    (
+        cd "$ROOT"
+        zig_pin=$(sed -n 's/^zig[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' mise.toml 2>/dev/null | head -n 1)
+        wasmtime_pin=""
+        if [ -f apps/sindri/wasmtime.version ]; then
+            wasmtime_pin=$(tr -d ' \t\r\n' <apps/sindri/wasmtime.version)
+        fi
+        {
+            printf 'sindri-source-hash 3\nzig %s\nwasmtime %s\n' "$zig_pin" "$wasmtime_pin"
+            {
+                for f in apps/sindri/wasmtime.version apps/sindri/BUILD.kdl libs/roc/build-rules/zig_compile.roc libs/roc/build-rules/platform/Rust.roc; do
+                    [ -f "$f" ] && printf '%s\n' "$f"
+                done
+                for pkg in $(zig_deps apps/sindri); do
+                    for f in "$pkg/build.zig" "$pkg/build.zig.zon"; do
+                        [ -f "$f" ] && printf '%s\n' "$f"
+                    done
+                    [ -d "$pkg/src" ] && find "$pkg/src" -type f
+                done
+            } | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 $SHA256
+        } | $SHA256 | cut -c 1-64
+    )
+}
+
+HASH=$(compute_hash)
+
+if [ "${1:-}" = "--launcher-hash" ]; then
+    printf '%s\n' "$HASH"
+    exit 0
+fi
+
+case "$(uname -s)" in
+    Linux) OS=linux ;;
+    Darwin) OS=darwin ;;
+    *) OS=$(uname -s | tr '[:upper:]' '[:lower:]') ;;
+esac
+case "$(uname -m)" in
+    x86_64 | amd64) ARCH=x64 ;;
+    aarch64 | arm64) ARCH=arm64 ;;
+    *) ARCH=$(uname -m) ;;
+esac
+PLATFORM="$OS-$ARCH"
+
+if [ -n "${SINDRI_LAUNCHER_CACHE:-}" ]; then
+    CACHE_ROOT=$SINDRI_LAUNCHER_CACHE
+elif [ -n "${XDG_CACHE_HOME:-}" ]; then
+    CACHE_ROOT="$XDG_CACHE_HOME/sindri/launcher"
+elif [ -n "${HOME:-}" ]; then
+    CACHE_ROOT="$HOME/.cache/sindri/launcher"
+else
+    CACHE_ROOT="$ROOT/.sindri/launcher"
+fi
+ENTRY="$CACHE_ROOT/$HASH-$PLATFORM"
+PREBUILT="$ENTRY/sindri-prebuilt"
+COMPILED="$ENTRY/sindri-compiled"
+
+from_source() {
+    case "${SINDRI_BUILD_FROM_SOURCE:-}" in
+        "" | 0 | false) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Prints the cached binary for this hash, if any.
+cached_binary() {
+    if ! from_source && [ -x "$PREBUILT" ]; then
+        printf '%s\n' "$PREBUILT"
+    elif [ -x "$COMPILED" ]; then
+        printf '%s\n' "$COMPILED"
+    else
+        return 1
+    fi
+}
+
+# The local rules directory Sindri will use, resolved as Sindri resolves it:
+# --rules-dir (before a bare `--`; the last one wins), else $SINDRI_RULES_DIR,
+# else WORKSPACE.kdl's top-level `rules_dir`. Sets RULES_DIR to an absolute
+# path, or to "" for a `rules { … }` archive (Sindri fetches it, host object
+# included) or no rules source at all.
+resolve_rules_dir() {
+    RULES_DIR=""
+    want=""
+    for arg do
+        if [ -n "$want" ]; then
+            RULES_DIR=$arg
+            want=""
+            continue
+        fi
+        case "$arg" in
+            --) break ;;
+            --rules-dir=*) RULES_DIR=${arg#--rules-dir=} ;;
+            --rules-dir) want=1 ;;
+        esac
+    done
+    if [ -z "$RULES_DIR" ] && [ -n "${SINDRI_RULES_DIR:-}" ]; then
+        RULES_DIR=$SINDRI_RULES_DIR
+    fi
+    if [ -z "$RULES_DIR" ] && [ -f "$ROOT/WORKSPACE.kdl" ]; then
+        # Only top-level nodes count, so track brace depth outside strings and
+        # line comments.
+        RULES_DIR=$(awk '
+            {
+                line = $0
+                sub(/^[ \t]+/, "", line)
+                if (depth == 0 && line ~ /^rules_dir[ \t]/) {
+                    if (match(line, /"[^"]*"/)) print substr(line, RSTART + 1, RLENGTH - 2)
+                    else if (sub(/\/\/.*/, "", line) >= 0 && match(line, /^rules_dir[ \t]+[^ \t;{}"]+/)) {
+                        v = substr(line, RSTART, RLENGTH)
+                        sub(/^rules_dir[ \t]+/, "", v)
+                        print v
+                    }
+                    exit
+                }
+                if (depth == 0 && line ~ /^rules([ \t]|\{|$)/) exit
+                gsub(/"([^"\\]|\\.)*"/, "", line)
+                sub(/\/\/.*/, "", line)
+                depth += gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
+            }' "$ROOT/WORKSPACE.kdl")
+    fi
+    case "$RULES_DIR" in
+        "" | /*) ;;
+        *) RULES_DIR="$ROOT/$RULES_DIR" ;;
+    esac
+}
+
+# The Roc rule platform links a prebuilt relocatable Wasm host object
+# (`platform/targets/wasm32/host.wasm`, git-ignored): `roc build` does not
+# compile host.zig itself. For a local rules directory with a host.zig, rebuild
+# it when host.zig or the zig version changes; a directory without host.zig
+# (an extracted rules archive) ships the object prebuilt.
+build_rules_host() {
+    resolve_rules_dir "$@"
+    [ -n "$RULES_DIR" ] || return 0
+    RULES_PLATFORM="$RULES_DIR/platform"
+    [ -f "$RULES_PLATFORM/host.zig" ] || return 0
+    HOST_OBJ="$RULES_PLATFORM/targets/wasm32/host.wasm"
+    BIN_DIR="$ROOT/.sindri/bin"
+    RULES_ID=$(cd "$RULES_DIR" && pwd -P | $SHA256 | cut -c 1-16)
+    HOST_STAMP="$BIN_DIR/rules-host-$RULES_ID.sha256"
+    if [ -z "$ZIG" ]; then
+        if [ -f "$HOST_OBJ" ]; then
+            return 0
+        fi
+        echo "sindri: zig not found on PATH (install zig or activate mise)" >&2
+        exit 1
+    fi
+    HOST_HASH=$(
+        {
+            printf 'zig=%s\n' "$("$ZIG" version 2>/dev/null || echo unknown)"
+            $SHA256 "$RULES_PLATFORM/host.zig" | cut -c 1-64
+        } | $SHA256 | cut -c 1-64
+    )
+    CACHED_HOST_HASH=""
+    if [ -f "$HOST_STAMP" ]; then
+        CACHED_HOST_HASH=$(cat "$HOST_STAMP" 2>/dev/null || true)
+    fi
+    if [ -f "$HOST_OBJ" ] && [ "$HOST_HASH" = "$CACHED_HOST_HASH" ]; then
+        return 0
+    fi
+    mkdir -p "$BIN_DIR" "$(dirname "$HOST_OBJ")"
+    HOST_LOCK="$BIN_DIR/.host-$RULES_ID.lock"
+    waited=0
+    while ! mkdir "$HOST_LOCK" 2>/dev/null; do
+        sleep 0.1
+        waited=$((waited + 1))
+        if [ "$waited" -ge 1200 ]; then
+            echo "sindri: timed out waiting for build lock $HOST_LOCK" >&2
+            exit 1
+        fi
+    done
+    # Dot-named so Sindri's rules-context digest (which skips dot-entries) never sees it.
+    tmp_obj="$(dirname "$HOST_OBJ")/.host.wasm.tmp.$$.wasm"
+    trap 'rm -f "$tmp_obj"; rmdir "$HOST_LOCK" 2>/dev/null || true' EXIT
+    trap 'exit 130' HUP INT TERM
+    CACHED_HOST_HASH=$(cat "$HOST_STAMP" 2>/dev/null || true)
+    if [ ! -f "$HOST_OBJ" ] || [ "$HOST_HASH" != "$CACHED_HOST_HASH" ]; then
+        (cd "$RULES_PLATFORM" && "$ZIG" build-obj host.zig -target wasm32-freestanding \
+            -O ReleaseSmall -fstrip -fPIC -ffunction-sections -fdata-sections \
+            -femit-bin="$tmp_obj") >&2
+        mv "$tmp_obj" "$HOST_OBJ"
+        printf '%s\n' "$HOST_HASH" >"$HOST_STAMP"
+    fi
+    rmdir "$HOST_LOCK" 2>/dev/null || true
+    trap - EXIT HUP INT TERM
+}
+
+if [ "${1:-}" != "--launcher-fetch" ]; then
+    build_rules_host "$@"
+fi
+
+if [ "${1:-}" != "--launcher-fetch" ] && BIN=$(cached_binary); then
+    exec "$BIN" "$@"
+fi
+
+# Token for GitHub release asset downloads (private repositories).
+github_token() {
+    if [ -n "${GH_TOKEN:-}" ]; then
+        printf '%s\n' "$GH_TOKEN"
+    elif [ -n "${GITHUB_TOKEN:-}" ]; then
+        printf '%s\n' "$GITHUB_TOKEN"
+    elif command -v gh >/dev/null 2>&1; then
+        gh auth token 2>/dev/null || true
+    fi
+}
+# Prints "<sha256> <url>" of the asset apps/sindri/prebuilt.json lists for
+# this hash and platform. The release workflow writes the manifest; reading it
+# flattened keeps the lookup independent of its layout.
+manifest_entry() {
+    flat=$(tr -d ' \t\r\n' <"$1")
+    case "$flat" in
+        *"\"hash\":\"$HASH\""*) ;;
+        *) return 0 ;;
+    esac
+    printf '%s\n' "$flat" | tr '{}' '\n\n' | awk -v p="$PLATFORM" '
+        index($0, "\"platform\":\"" p "\"") {
+            s = $0; if (!sub(/.*"sha256":"/, "", s)) next; sub(/".*/, "", s)
+            u = $0; if (!sub(/.*"url":"/, "", u)) next; sub(/".*/, "", u)
+            if (s ~ /^[0-9a-f]+$/ && length(s) == 64 && u != "") { print s, u; exit }
+        }'
+}
+
+# The repository whose `sindri-prebuilt-<hash>` releases hold the binaries
+# built for each source hash (SINDRI_PREBUILT_REPO overrides).
+PREBUILT_REPO=${SINDRI_PREBUILT_REPO:-mimiskelda/yggdrasil}
+API=${SINDRI_GITHUB_API:-https://api.github.com}
+
+# Prints the API URL of asset $2 in the release JSON on stdin.
+release_asset_url() {
+    tr -d ' \t\r\n' | tr ',{}' '\n\n\n' |
+        awk -v prefix="\"url\":\"$API/repos/$1/releases/assets/" -v n="\"name\":\"$2\"" '
+            index($0, prefix) == 1 { u = substr($0, 8, length($0) - 8) }
+            $0 == n { print u; exit }'
+}
+
+# curl, with its own error message (never the request headers) on stderr in
+# verbose mode only; fd 2 is left as it is rather than reopened.
+fetch_url() {
+    if verbose; then
+        curl "$@"
+    else
+        curl "$@" 2>/dev/null
+    fi
+}
+
+# Downloads $1 to $2. A github.com release asset URL is fetched through the
+# GitHub API with a token when one is available, which also covers private
+# repositories; an API asset URL needs the token. The token is sent to the
+# API only.
+download() {
+    src=$1
+    out=$2
+    set -- -fsSL --retry 2 --connect-timeout 10 --max-time 600
+    token=""
+    case "$src" in
+        https://github.com/*/*/releases/download/*/* | "$API"/repos/*/releases/assets/[0-9]*) token=$(github_token) ;;
+    esac
+    if [ -z "$token" ]; then
+        fetch_url "$@" -o "$out" "$src"
+        return
+    fi
+    case "$src" in
+        "$API"/*) asset=$src ;;
+        *)
+            path=${src#https://github.com/}
+            repo=${path%%/releases/download/*}
+            rest=${path#*/releases/download/}
+            tag=${rest%/*}
+            name=${rest##*/}
+            asset=$(fetch_url "$@" -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $token" \
+                "$API/repos/$repo/releases/tags/$tag" | release_asset_url "$repo" "$name") || asset=""
+            ;;
+    esac
+    case "$asset" in
+        "$API"/repos/*/releases/assets/[0-9]*) ;;
+        *)
+            note "could not find the asset $name of release $tag in $repo through $API"
+            return 1
+            ;;
+    esac
+    fetch_url "$@" -o "$out" -H "Accept: application/octet-stream" -H "Authorization: Bearer $token" "$asset"
+}
+
+# Prints "<sha256> <asset url>" of this platform's binary in the release
+# sindri-prebuilt-$HASH, which the main pipeline publishes for each source
+# hash (Linux only) and the release pipeline completes (macOS). The checksum is
+# the sidecar published with it: the same repository, whose release assets
+# only its pipeline writes. Needs a token (the repository is private), and
+# gives up within seconds when the API is unreachable.
+hash_release_entry() {
+    token=$(github_token)
+    if [ -z "$token" ]; then
+        note "no GitHub token; not looking up a prebuilt binary by source hash"
+        return 1
+    fi
+    set -- -fsSL --connect-timeout 3 --max-time 20 -H "Authorization: Bearer $token"
+    name="sindri-$PLATFORM"
+    release=$(curl "$@" -H "Accept: application/vnd.github+json" \
+        "$API/repos/$PREBUILT_REPO/releases/tags/sindri-prebuilt-$HASH" 2>/dev/null) || {
+        note "no release sindri-prebuilt-$HASH in $PREBUILT_REPO (or the GitHub API is unreachable)"
+        return 1
+    }
+    bin_url=$(printf '%s\n' "$release" | release_asset_url "$PREBUILT_REPO" "$name")
+    sum_url=$(printf '%s\n' "$release" | release_asset_url "$PREBUILT_REPO" "$name.sha256")
+    case "$bin_url,$sum_url" in
+        "$API"/repos/*/releases/assets/[0-9]*,"$API"/repos/*/releases/assets/[0-9]*) ;;
+        *)
+            note "sindri-prebuilt-$HASH has no $name with a checksum"
+            return 1
+            ;;
+    esac
+    sum=$(curl "$@" -H "Accept: application/octet-stream" "$sum_url" 2>/dev/null | head -c 256 | awk '{ print tolower($1); exit }') || sum=""
+    case "$sum" in
+        *[!0-9a-f]* | "") sum="" ;;
+    esac
+    if [ ${#sum} -ne 64 ]; then
+        note "could not read a sha256 for $name from sindri-prebuilt-$HASH"
+        return 1
+    fi
+    printf '%s %s\n' "$sum" "$bin_url"
+}
+
+# Downloads <url> $2 into $PREBUILT when its sha256 is $1 and it runs here.
+use_prebuilt() {
+    want=$1
+    url=$2
+    tmp="$ENTRY/.download.$$"
+    if ! download "$url" "$tmp"; then
+        rm -f "$tmp"
+        note "could not download $url"
+        return 1
+    fi
+    got=$($SHA256 "$tmp" | cut -c 1-64)
+    if [ "$got" != "$want" ]; then
+        rm -f "$tmp"
+        note "$url has sha256 $got, expected $want"
+        return 1
+    fi
+    chmod 755 "$tmp"
+    status=0
+    errors=$("$tmp" --help </dev/null 2>&1 >/dev/null) || status=$?
+    if [ "$status" -ne 0 ]; then
+        rm -f "$tmp"
+        if verbose; then
+            # An illegal instruction (a binary built for a newer CPU) or a
+            # missing shared library shows up here.
+            if [ "$status" -gt 128 ] && signal=$(kill -l "$((status - 128))" 2>/dev/null); then
+                why="was killed by signal SIG${signal#SIG} (exit status $status)"
+            else
+                why="exited with status $status"
+            fi
+            note "the prebuilt binary from $url does not run here: \`--help\` $why"
+            if [ -n "$errors" ]; then
+                printf '%s\n' "$errors" | tail -n 20 | sed 's/^/sindri:   /' >&2
+            fi
+        fi
+        return 1
+    fi
+    mv -f "$tmp" "$PREBUILT"
+    note "using the prebuilt binary from $url"
+}
+
+# Readies the prebuilt binary for this hash and platform in $PREBUILT: the one
+# apps/sindri/prebuilt.json lists, else the one published for the source hash.
+# Returns 1, after a verbose-only note, when there is none or anything about
+# it is wrong.
+fetch_prebuilt() {
+    if ! command -v curl >/dev/null 2>&1; then
+        note "curl not found; compiling"
+        return 1
+    fi
+    manifest="$ROOT/apps/sindri/prebuilt.json"
+    entry=""
+    if [ -f "$manifest" ]; then
+        entry=$(manifest_entry "$manifest")
+    fi
+    if [ -n "$entry" ]; then
+        use_prebuilt "${entry%% *}" "${entry#* }" && return 0
+    else
+        note "prebuilt.json lists no binary for source hash $HASH on $PLATFORM"
+    fi
+    if entry=$(hash_release_entry) && use_prebuilt "${entry%% *}" "${entry#* }"; then
+        return 0
+    fi
+    note "no usable prebuilt binary for source hash $HASH on $PLATFORM; compiling"
+    return 1
+}
+
+# The -Dtarget that apps/sindri/BUILD.kdl's `:native` selects for this
+# platform. Compiling with exactly `:native`'s flags, in the same order, makes
+# this binary the release binary and lets a later `:native` in the same
+# checkout hit Zig's cache instead of compiling Sindri a second time.
+# glibc's floor only applies to a glibc host.
+release_target() {
+    case "$PLATFORM" in
+        linux-x64 | linux-arm64)
+            getconf GNU_LIBC_VERSION >/dev/null 2>&1 || return 0
+            if [ "$ARCH" = x64 ]; then
+                printf '%s\n' "-Dtarget=x86_64-linux-gnu.2.31"
+            else
+                printf '%s\n' "-Dtarget=aarch64-linux-gnu.2.31"
+            fi
+            ;;
+        darwin-arm64) printf '%s\n' "-Dtarget=aarch64-macos.15.0" ;;
+    esac
+}
+
+compile() {
+    if [ -z "$ZIG" ]; then
+        echo "sindri: zig not found on PATH (install zig or activate mise)" >&2
+        exit 1
+    fi
+    echo "sindri: building sindri from apps/sindri..." >&2
+    prefix="$ENTRY/.zig-out.$$"
+    target=$(release_target)
+    if ! (cd "$ROOT/apps/sindri" && "$ZIG" build -Doptimize=ReleaseFast --prefix "$prefix" \
+        "-Dwasmtime-link=${SINDRI_WASMTIME_LINK:-static}" -Dcpu=baseline ${target:+"$target"}) >&2; then
+        rm -rf "$prefix"
+        exit 1
+    fi
+    chmod 755 "$prefix/bin/sindri"
+    mv -f "$prefix/bin/sindri" "$COMPILED"
+    rm -rf "$prefix"
+}
+
+# Keeps the most recently created cache entries (SINDRI_LAUNCHER_KEEP, default 8).
+prune() {
+    keep=${SINDRI_LAUNCHER_KEEP:-8}
+    # shellcheck disable=SC2012 # entry names are hex hashes and platform words
+    ls -1t "$CACHE_ROOT" 2>/dev/null |
+        grep -E '^[0-9a-f]{64}-[a-z0-9_]+-[a-z0-9_]+$' |
+        sed "1,${keep}d" |
+        while IFS= read -r old; do
+            [ -d "$CACHE_ROOT/$old.lock" ] && continue
+            rm -rf "${CACHE_ROOT:?}/$old"
+        done
+}
+
+mkdir -p "$ENTRY"
+LOCK_DIR="$ENTRY.lock"
+# Serialize concurrent fetches and builds of the same sources.
+waited=0
+while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    sleep 0.1
+    waited=$((waited + 1))
+    if [ "$waited" -ge 6000 ]; then
+        echo "sindri: timed out waiting for $LOCK_DIR (remove it if no sindri build is running)" >&2
+        exit 1
+    fi
+done
+trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
+trap 'exit 130' HUP INT TERM
+
+# Re-check after acquiring the lock in case another process finished first.
+if ! BIN=$(cached_binary); then
+    if ! from_source && fetch_prebuilt; then
+        BIN=$PREBUILT
+    elif [ "${1:-}" = "--launcher-fetch" ]; then
+        exit 1
+    else
+        compile
+        BIN=$COMPILED
+    fi
+    prune
+fi
+
+rmdir "$LOCK_DIR" 2>/dev/null || true
+trap - EXIT HUP INT TERM
+
+if [ "${1:-}" = "--launcher-fetch" ]; then
+    exit 0
+fi
+exec "$BIN" "$@"

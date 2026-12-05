@@ -1,0 +1,20 @@
+.{
+    .name = .sindri,
+    .version = "0.1.0",
+    .fingerprint = 0x1516eab4823d846c,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .kdl = .{
+            .path = "../../libs/zig/kdl",
+        },
+        .curl = .{
+            .path = "../../libs/zig/curl",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

@@ -1,0 +1,109 @@
+// A binary with C code from a `cc`-crate build script, built for the platform
+// `--os`/`--arch` select (the host by default), smoke-tested and staged as a
+// release asset; and cross-compiled for both Linux targets on any host.
+rust_binary "cross-fixture" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-release"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    target {
+        select {
+            os="linux" arch="x86_64" "x86_64-unknown-linux-gnu"
+            os="linux" arch="aarch64" "aarch64-unknown-linux-gnu"
+            os="macos" arch="x86_64" "x86_64-apple-darwin"
+            os="macos" arch="aarch64" "aarch64-apple-darwin"
+        }
+    }
+    fresh_deps #true
+}
+
+rust_test "test" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-test"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    fresh_deps #true
+}
+
+smoke_test "smoke" {
+    deps ":cross-fixture"
+    output_matches "^(x86_64|aarch64)-(linux|macos): 2 \\+ 3 = 5$"
+}
+
+// `dist/release-assets/cross-fixture-<os>-<arch>` and its `.sha256`, after the
+// smoke test: `native-build.mjs --project cross-fixture`.
+release_asset "release-asset" {
+    deps ":smoke"
+    asset_name "cross-fixture"
+    os {
+        select {
+            os="linux" "linux"
+            os="macos" "darwin"
+        }
+    }
+    arch {
+        select {
+            arch="x86_64" "x64"
+            arch="aarch64" "arm64"
+        }
+    }
+}
+
+// The staged asset matches its checksum file; a test so `sindri test` stages
+// the asset (and runs its format check) whenever the crate is affected.
+run_test "release-asset-check" {
+    deps ":release-asset"
+    entrypoint "/bin/sh" "-c" "set -eu; cd \"$SINDRI_WORKSPACE_ROOT/dist/release-assets\"; for f in cross-fixture-*.sha256; do if command -v sha256sum >/dev/null; then sha256sum -c \"$f\"; else shasum -a 256 -c \"$f\"; fi; done"
+}
+
+rust_binary "cross-fixture-linux-x64" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-release"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    package "cross-fixture"
+    bin "cross-fixture"
+    target "x86_64-unknown-linux-gnu"
+    output_path "dist/libs/rust/cross-fixture/cross-fixture-linux-x64"
+    fresh_deps #true
+}
+
+rust_binary "cross-fixture-linux-arm64" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-release"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    package "cross-fixture"
+    bin "cross-fixture"
+    target "aarch64-unknown-linux-gnu"
+    output_path "dist/libs/rust/cross-fixture/cross-fixture-linux-arm64"
+    fresh_deps #true
+}
+
+// The cross-compiled binaries are ELF executables for their architecture
+// (`e_machine` 0x3e x86-64, 0xb7 AArch64), whatever the host.
+run_test "check-linux" {
+    deps ":cross-fixture-linux-x64" ":cross-fixture-linux-arm64"
+    entrypoint "/bin/sh" "-c" "set -eu; while [ $# -gt 0 ]; do f=\"$SINDRI_WORKSPACE_ROOT/$1\"; [ \"$(od -An -tx1 -N4 \"$f\" | tr -d ' \\n')\" = 7f454c46 ] || { echo \"$1 is not ELF\" >&2; exit 1; }; [ \"$(od -An -tx1 -j18 -N2 \"$f\" | tr -d ' \\n')\" = \"$2\" ] || { echo \"$1 is not $3\" >&2; exit 1; }; echo \"$1: ELF $3\"; shift 3; done" "--" "dist/libs/rust/cross-fixture/cross-fixture-linux-x64" "3e00" "x86_64" "dist/libs/rust/cross-fixture/cross-fixture-linux-arm64" "b700" "aarch64"
+}
+
+rust_fmt "fmt" {
+    srcs "build.rs" {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_fmt_check "fmt-check" {
+    deps "//:cargo-workspace"
+    srcs "build.rs" {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_clippy "clippy" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-clippy"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    fresh_deps #true
+}

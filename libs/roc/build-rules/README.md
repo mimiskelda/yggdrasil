@@ -1,0 +1,420 @@
+# Sindri Roc Build Rules
+
+Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.roc` to Wasm with the mise-pinned `roc` and evaluates it in Wasmtime. `WORKSPACE.kdl` sets `rules_dir "libs/roc/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here (or, later, pin an archive of this directory) as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.roc` file, the build fails with an error that names the rule and the directory searched.
+
+Rules are pure functions with no I/O. They receive the resolved target as data and return actions, an optional run spec, providers, and the depsets those refer to.
+
+Every rule declares, in a top-level literal, the exact set of providers each of its targets carries, for example `declared_providers = ["DefaultInfo", "TestInfo"]`. The platform requires it, `Rule.run` fails a result whose providers differ from it, and Sindri reads it from the source text (string literals only, starting a line) to select targets by provider without evaluating them (`--provides`, `provides()`, `sindri test`; [decision 0109](../../../docs/decisions/0109-sindri-rule-declared-providers.md)). A provider a rule adds only to be selectable has no fields (`Target.with_marker`), like `PublishInfo`. A publish rule re-exports the provider of the artefact it ships, so a query tells its kinds of publish apart: `npm_publish` re-exports `NpmPackageInfo` and `github_release_asset` `ReleaseAssetInfo` (`sindri query --provides PublishInfo 'provides(NpmPackageInfo, //libs/...)'`; [decision 0116](../../../docs/decisions/0116-sindri-github-release-asset-rule.md)).
+
+Sindri has a closed set of built-in behaviours, each a field-less provider: `TestInfo` (a test), `CheckInfo` (a check that writes nothing and reports a verdict), `FixInfo` (rewrites workspace files in place), `PublishInfo` and `ServeInfo`. A rule declares at most one of them, besides any number of other providers; `Rule.run` fails a rule whose `declared_providers` holds two. A behaviour holds on every success path of the rule, cached action or run target alike, so a rule whose mode would depend on an attribute is two rules instead (`bun_fmt` and `bun_fmt_check`).
+
+- `TestInfo` (`Target.as_test`): `bun_test`, `zig_test`, `rust_test`, `smoke_test` and `run_test`. `sindri test` selects the targets whose rule declares it; a new test rule opts in the same way.
+- `CheckInfo` (`Target.as_check`): `bun_fmt_check`, `bun_lint`, `bun_check`, `bun_fmt_check_workspace`, `bun_lint_workspace`, `bun_check_workspace`, `zig_fmt_check`, `roc_format_check`, `roc_check`, `rust_fmt_check`, `rust_clippy`, `cargo_lockfile`, `buf_lint`, `buf_breaking`, `buf_generate_check` and `release_config_check`.
+- `FixInfo` (`Target.as_fix`): `bun_fmt`, `zig_fmt`, `roc_format`, `rust_fmt`, `buf_generate` and `release_config`. Each rejects the retired `check` attribute with an error naming its `_check` counterpart.
+- `PublishInfo`: `npm_publish`, `github_release_asset` and `bun_deploy`. A wildcard pattern skips their targets, and `sindri run --dry-run` gives their run step `SINDRI_DRY_RUN=1`, which the rule or its script must honour; a `bun_deploy` target says its script does with `dry_run #true`, and without it refuses a dry run before the script starts.
+- `ServeInfo`: `bun_serve`. A wildcard skips its targets; `sindri run` runs one alone, without the workspace default timeout.
+
+Two more built-in providers are markers that `--affected` reads, not behaviours: a rule may declare either beside any one behaviour ([decision 0121](../../../docs/decisions/0121-sindri-retire-behavioural-tags.md); [Affected targets](../../../apps/sindri/README.md#affected-targets)).
+
+- `AllPackagesInfo` (`Target.as_all_packages`): `bun_install`. The target acts on every Bun workspace package, so a lockfile or root manifest change affects it whichever package's dependencies changed.
+- `WorkspaceInfo` (`Target.as_workspace`): `bun_lint_workspace`, `bun_fmt_check_workspace`, `bun_check_workspace` and `release_config_check`. The target reads workspace files no `srcs` can list, so `--affected` always selects it.
+
+Two target children belong to Sindri and never reach a rule: `tags` (selection) and `timeout` (the target's wall-clock limit, which overrides WORKSPACE.kdl's; see the [Sindri README](../../../apps/sindri/README.md#timeouts)).
+
+## What a consuming workspace provides
+
+The rules assume nothing about the workspace they build beyond these conventions ([decision 0148](../../../docs/decisions/0148-sindri-rules-from-a-pinned-archive.md)). `testdata/consumer` is a minimal workspace that follows them; `consumer.test.ts` (`//:test-rules-consumer`) copies it outside this repository, points its `rules_dir` back here and builds a Bun, a Buf and an npm package target.
+
+- Root targets the rules' error messages and docs name, which the workspace's own targets list in `deps`:
+  - `//:bun-workspace`: the root `package.json`, `bun.lock` and `bunfig.toml` (and any lint or format settings), for every cached Bun action.
+  - `//:cargo-workspace`: the root `Cargo.toml`, `Cargo.lock` and `rustfmt.toml`, for every Rust action.
+  - `//:zig-cc-runtime`: a `zig_cc_runtime` target, for every Cargo target.
+  - `//:buf-workspace`: `buf.yaml` and `buf.gen.yaml`, for the cached Buf actions.
+- `WORKSPACE.kdl` toolchains under the names the rules request: `bun` (with `bun_packages` for the lockfile), `buf`, `zig`, `roc`, `rust`, and the ones a target names itself. `rule_scripts` is reserved (below).
+- Policy the rules take as attributes with no default: `npm_package`'s `policy` (a module exporting `scope` and `registry`), `release_config`'s and `release_config_check`'s `script`, and `buf_generate`'s `scope`.
+- Layout the Buf rules fix: protos under `proto/<org>/<name>/v<N>/`, generated packages under `gen/<lang>/<name>` with `gen/BUILD.kdl` as `//gen:tree`. `npm_publish` reads `release-please-config.json` at the workspace root when there is one.
+
+## Helper scripts (`rule_scripts`)
+
+The programs rules run that are part of what a rule does (`buf-generate.ts` with `buf-generate-routing.ts`, `npm-package-checks.ts`, `npm-publish.ts`) live in `scripts/`. A rule never names them by a workspace path: it requests the reserved toolchain-style mount `rule_scripts` in an action's or run spec's `toolchains` and runs `Cmd.new("bun").args([ToolchainPath("rule_scripts", "buf-generate.ts")])`, which renders as `bun "$SINDRI_TOOLCHAIN_RULE_SCRIPTS"/'buf-generate.ts'`. Scripts there may import only each other and runtime built-ins; their tests live outside `scripts/` (everything under it ships with the rules). Scripts that encode a workspace's policy are not here: the workspace supplies them through an attribute.
+
+The mount's contract, which a rules archive keeps too:
+
+- **Where:** `<rules root>/scripts`, where the rules root is `rules_dir` (resolved against the workspace root; it may lie outside the workspace) or, for an archive, its extracted tree. `WORKSPACE.kdl` may not use `rule_scripts` as a `toolchain`, `bun_packages` or `cargo_crates` name.
+- **Digest:** the Merkle root (REAPI `Directory` tree) of that directory: every regular file by relative path, content digest and executable bit, nothing skipped; a symlink or special file fails the build. The action key takes `sha256("sindri-rule-scripts-v1\0" ‖ root hash ‖ u64le(root size))`, and remote execution grafts the tree itself. Locally, file contents go through the source stat cache (keyed workspace-relative inside the workspace, absolute outside). The digest is part of the action key of exactly the actions that request the mount, as a toolchain's digest is, so changing a script re-runs those actions and no others. It depends only on the directory's contents, so a local tree and its archive give the same keys. Sindri computes it once per process, during analysis, only when some target requests the mount.
+- **What an action sees:** `SINDRI_TOOLCHAIN_RULE_SCRIPTS`, an absolute path to the directory (read-only under bwrap and remotely). Locally the action's `_toolchains/rule_scripts` is a symlink to the directory itself and the variable names that link (so the directory is writable without a sandbox, and a script edited during a build runs under the key computed at analysis; the scripts must not write there); under bwrap it is a read-only bind at `/sindri/toolchains/rule_scripts`; under remote execution the tree is grafted into the input root at `_toolchains/rule_scripts` and the engine launcher ([decision 0146](../../../docs/decisions/0146-sindri-remote-toolchain-launcher.md)) exports `SINDRI_TOOLCHAIN_RULE_SCRIPTS="$PWD/_toolchains/rule_scripts"`. A run target gets the directory's absolute path. Commands that use `ToolchainPath` also make a relative value absolute against the action's working directory first (`Action` does this for every toolchain argument).
+- No machine path enters a rule input, and the rule protocol does not change.
+
+## Rules
+
+Generic rules:
+
+- `genrule.roc`: Runs `cmd` with `/bin/sh -c` over `srcs` and the files of `deps` to produce `outs` (or `out`). The rule qualifies output paths with the package path. `PATH=/usr/bin:/bin` can be overridden or extended by `env "K=V"` entries, and `toolchains` (a name or a list) puts pinned toolchains ahead of it on `PATH` (see [Toolchains](#toolchains)).
+- `concat_files.roc`: Concatenates the files of `deps` and its own `srcs` into `out`. Duplicates are dropped and the first occurrence wins. `out` defaults to `<name>.concat`.
+- `run_binary.roc`: Runs `entrypoint` (a string or a list of strings, required, non-empty) over `srcs` and the files of `deps`. Only the host variables named in `pass_through_env` are passed; names and `PREFIX*` patterns both work.
+- `run_test.roc`: `run_binary` (same attributes) as a test: it passes when `entrypoint` exits 0. For checks of build outputs no other test rule covers (`//:rust-toolchain-check`, `//libs/rust/cross-fixture:check-linux`). Exposes `TestInfo`.
+- `smoke_test.roc`: Runs the executable from a dep's `ExecutableInfo` (for example a `bun_compile` target) once with `args`, in a fresh empty home with only `PATH=/usr/bin:/bin`, and checks `exit_code` (default `0`) and at most one of `expected_output` (exact), `output_matches` (`grep -E`) or `expected_output_from` (a package-relative JSON file and field, default `version`). Runnable; `sindri run` runs the dep target first. `expected_output_from` reads the file with the pinned `bun` toolchain. Exposes `TestInfo`. Its shell is a `Script` step (`script_lines`) that gets the executable and the check as quoted variables and defines `smoke_run`, then a `Run` of `smoke_run` with `args` as typed arguments; `smoke_test.test.mjs` runs that step as it renders.
+- `release_asset.roc`: Stages the executable from its deps' `ExecutableInfo` (typically `smoke_test` targets) as `<out_dir>/<asset_name>-<os>-<arch>` plus a `.sha256` sidecar (`out_dir` defaults to `dist/release-assets`), after checking that its format and CPU match `os` and `arch` (`x64` or `arm64`): an ELF `e_machine` for `linux`, a Mach-O `cputype` for `darwin` (a universal binary needs a slice for `arch`). Set `os` and `arch` with `select` so `sindri run --os/--arch` picks them. With `version_from` (a package-relative JSON file and optionally a field, default `version`, read with the `bun` toolchain) the asset embeds that version: the step fails when the field is missing or empty and writes it to `<asset>.version`, which `github_release_asset` binds the release version to. Exposes `ReleaseAssetInfo` (`path`, `version_file`) and re-exports `ExecutableInfo`. Runnable; `sindri run` runs the dep targets first (each once). Its shell is `Script` steps with the asset as quoted variables: the format check (`check_lines`), the version (`version_lines`, only with `version_from`) and the staging (`stage_lines`); `release_asset.test.mjs` runs them as the run step renders them.
+- `github_release_asset.roc`: Uploads the asset of its `release_asset` dep (exactly one, found through `ReleaseAssetInfo`) and its `.sha256` to one existing GitHub release with `gh release upload`, then checks the release lists both. `sindri run` builds and validates the asset first; the run step only checks the asset against its `.sha256` and uploads it. The release is passed in after `--`, never computed: `--tag <tag>` (required; the release must exist, the rule never creates or edits one), `--version <version>` (the tag must end with `-v<version>`, and an asset with a `.version` requires it and must match), `--clobber` and `--dry-run`. `sindri run --dry-run` (`SINDRI_DRY_RUN=1`) runs every check that needs no network and prints the upload without calling `gh`. `gh` comes from the host `PATH`; `GH_TOKEN`, `GITHUB_TOKEN`, `GH_REPO` and `GH_HOST` pass through. Declares `PublishInfo` and re-exports `ReleaseAssetInfo`.
+- `ts_library.roc`, `zig_library.roc`, `zig_binary.roc`: Source groups. They have no actions and expose `srcs` plus the files of `deps` as `DefaultInfo.files`.
+
+Repository workflow rules (runnable with `sindri run`):
+
+Bun rules request the pinned `bun` toolchain and call `bun` by name. Most of them are **cached actions** (`Bun.cached_target`): the command runs in Sindri's sandbox over the target's declared inputs (`srcs` and the files of `deps`) and is skipped while those inputs, `bun.lock` and the Bun pin are unchanged.
+
+- **`node_modules`.** An action that needs dependencies runs `bun install --frozen-lockfile --offline` inside its sandbox. Bun installs only the workspace packages whose `package.json` is among the inputs, exactly as `bun.lock` pins them, from the read-only package store Sindri fetched from the lockfile (`bun_packages "bun_packages"` in WORKSPACE.kdl, requested with the `bun` toolchain as `toolchains: ["bun", "bun_packages"]`; see the [Sindri README](../../../apps/sindri/README.md#bun-packages)). The script links the store's entries into a writable cache directory, `.sindri-bun-cache` in the exec root, because Bun will not use a read-only one. No action needs the network or sets `requires-network`. The install is the `install` flag of `Bun.cached_target`; `bun lint` and `bun fmt --check` need no install.
+- **Inputs.** Bun targets in packages depend on `//:bun-workspace` (the root `package.json`, `bun.lock`, `bunfig.toml` and `.prettierignore`) and on the package's `ts_library`, whose `srcs` must cover every file the tests read (fixtures under `testdata/`, for example): the sandbox has nothing else.
+- **Environment.** `HOME` is a fresh directory in the sandbox, `TMPDIR` is `/tmp` and `PATH` is the toolchain plus `/usr/bin:/bin`.
+- **Output.** The action's own output is what Sindri captures and prints: on stderr after it runs and again on a cache hit (`From <action> (cached):`, which `--no-action-output` hides), and in the failure report (its tail, with the full output in `.sindri/logs/`) when it fails; a failing action is not cached. No log file is written. `sindri run` builds the action first and copies its outputs into the workspace (`bun_compile`, `bun_build`). Arguments after `--` re-run the steps in the workspace with them, after `bun install --frozen-lockfile`, uncached.
+- **`hermetic #false`** turns a cached `bun_test` back into a run target in the workspace, uncached, for tests that run `./sindri` or read outside a sandbox (`//:test-actions`, `//:test-stacks`); their `srcs` and `deps` are still what `--affected` selects them by. `bun_lint`, `bun_fmt_check` and `bun_check` are always cached and reject `hermetic`, naming their `_workspace` rule: the whole-tree checks (`//:lint`, `//:fmt-check`, `//:check`), whose inputs cannot be listed, use `bun_lint_workspace`, `bun_fmt_check_workspace` and `bun_check_workspace`.
+
+Run targets (`bun_install`, `bun_run`, `bun_fmt`, the `bun_*_workspace` checks, and a `hermetic #false` `bun_test`) run from the workspace root after `bun install --frozen-lockfile`, and arguments after `--` on `sindri run` are appended to the Bun command. Bun's own output (the install banner, dependency builds) goes to stderr, so the program's stdout stays clean for redirection.
+
+- `bun_install.roc`: Installs the workspace from `bun.lock` (`bun install --frozen-lockfile`). Run target. Declares `AllPackagesInfo`.
+- `bun_test.roc`: Runs tests: `bun test ./<path>...` for `paths` (skipping test files that match `exclude`); else, for `package_name` (required without `paths`), builds `<name>...` and runs its `test` script. Cached action; `hermetic #false` makes it a run target, to which `pass_through_env` adds host variables (a cached test rejects it). Exposes `TestInfo`. `./sindri test //...` runs every package's tests.
+- `bun_fmt.roc`: Formats `paths` (default `.`) with `bun fmt`. Run target, since it rewrites files.
+- `bun_fmt_check.roc`: Checks that `paths` (default `.`) are formatted (`bun fmt --check`). Cached action; rejects `hermetic`.
+- `bun_lint.roc`: Lints `paths` (default `.`) with `bun lint`. Cached action; rejects `hermetic`.
+- `bun_check.roc`: Type-checks with `bun check --build -p` for each of `tsconfigs` (default `tsconfig.json`), stopping at the first that fails, then for each argument after `--` (`Bun.type_check`: one `Run` per tsconfig, then a `RunEach` over the extra ones). Cached action; rejects `hermetic`.
+- `bun_fmt_check_workspace.roc`, `bun_lint_workspace.roc`, `bun_check_workspace.roc`: The same checks over the workspace (`paths` and `tsconfigs` workspace-relative), for whole-tree checks whose inputs cannot be listed. Run targets, uncached. Declare `WorkspaceInfo`.
+- `bun_run.roc`: Runs `bun run <script>` in the package directory for `script`; else `bun <entry_point>` from the root; else `bun "$@"`. `pass_through_env` adds host variables; `toolchains` requests pinned toolchains besides `bun` (for example `pulumi`). `package_name` names the workspace package whose workspace dependencies (not the package itself; `bun run --filter '<name>^...' --if-present build`) are built first, for an entry point that imports workspace libraries, which export their built `dist/`. Run target.
+- `bun_deploy.roc`, `bun_serve.roc`: `bun_run` (same attributes, `Bun.script_or_entry_target`) for a script that changes the outside world (a stack's `pulumi`, a deploy; `PublishInfo`) or never finishes (a dev server; `ServeInfo`).
+- `bun_build.roc`: Bundles `entry_points` (required) into `outdir` (default `dist/<package>`) with `bun build`; `target` defaults to `bun`, and `flags` adds options. Cached action whose outputs are `outs` (relative to `outdir`; default: each entry point's name with `.js`).
+- `bun_compile.roc`: Compiles `entry_point` to a standalone executable at `output_path` (both required) with `bun build --compile --aot`; `aot #false` drops `--aot`, `flags` adds options, and `package_name` names a workspace package to build (with its dependencies) first. Cached action; its run step copies the executable to `output_path`. It exposes `ExecutableInfo` for `smoke_test` and `release_asset`.
+- `npm_package.roc`: Packs a workspace TypeScript package into a validated archive, `dist/<package dir>/<scope>-<name>.tgz` (the version is inside the archive). Two cached actions:
+  - The pack action builds the package and its workspace dependencies (`bun run --filter '<name>...' build`, after `bun install --frozen-lockfile`) and packs it with `bun pm pack`. Its inputs are `srcs` (list `README.md` there) and the files of `deps`, which must include `//:bun-workspace` and the package's `ts_library`, but not the policy.
+  - The validation action runs the rules' deterministic archive checks (`scripts/npm-package-checks.ts` here, run from the [`rule_scripts` mount](#helper-scripts-rule_scripts)) offline: a name in the policy's scope and a valid version, the policy's registry with restricted access, no unresolved `workspace:` ranges, no tests, TypeScript sources or credentials files. The policy is the consuming workspace's: the required `policy` attribute (no default) names one of `deps` whose single file is a module exporting `scope` (such as `@acme/`) and `registry` (an `https:` URL). Only this action reads it, so changing the policy, or a check script, revalidates archives without repacking them. The policy must be a source file: `npm_publish` reads it from the workspace.
+
+  Both are built from `Action` steps; Sindri prints their output, also on a cache hit. The validation action has no outputs: Sindri runs every action of a dependency before its dependents, so nothing uses an archive that failed the checks. `DefaultInfo.files` holds the archive, and the `NpmPackageInfo` provider names it. The run step copies the archive into the workspace.
+- `npm_publish.roc`: Publishes the validated archive of its `npm_package` dep (exactly one, found through `NpmPackageInfo`) to private GitHub Packages npm with `bun publish`, with privacy checks before and after upload and a lockfile (`scripts/npm-publish.ts` from the `rule_scripts` mount). The scope, registry and GitHub organisation come from the archive's npm policy (`NpmPackageInfo.policy`); the privacy checks also cover every `node` package in that scope listed in the workspace's `release-please-config.json`, when it has one. `sindri run` builds and validates the archive first and the run step uploads that archive as is; nothing is rebuilt at publish time. Arguments after `--` go to the script (`--dry-run`, `--version`, `--tag`). Re-exports `NpmPackageInfo`.
+- `zig_test.roc`: Runs a Zig package's tests (`zig build test --summary all`) in a cached action, like the Bun ones; `hermetic #false` makes it an uncached run target in the workspace. Exposes `TestInfo`. See [Zig tests](#zig-tests).
+- `zig_cache.roc`: Runs `zig build <step>` (`step`, default `test`) in a cached action with a fresh Zig cache and writes that global cache to `<package>/<name>.tar.xz`, the seed of the `zig_test` actions that depend on it. Not runnable; `sindri build` builds it. See [Zig tests](#zig-tests).
+- `zig_install.roc`: Runs `zig build <step> --prefix <name>` (`step`, `option` and `outs` required; `flags` adds options) in a cached action like `zig_test`'s and declares `outs`, the files it installs under `<package>/<name>`. Its dependents' Zig actions get `-D<option>=<that prefix>` (their uncached `--` re-runs do not). Not runnable; `sindri build` builds it. See [Zig tests](#zig-tests).
+- `zig_compile.roc`: Builds the Zig package with `zig build -Doptimize=<optimize>` (default `ReleaseFast`; `flags` adds options) into a temporary `--prefix` and copies its `bin/<binary>` (default: the last component of `output_path`) to `output_path` (workspace-relative, required) with mode 755, built from `Action` steps (`TempDir`, `Run`, and a `Script` for the copy). `srcs` and the files of `deps` are its inputs. Each `rust_static_library` dep becomes `-D<zig_option>=<archive>`, the path relative to the package directory (see [Rust](#rust)). It exposes `ExecutableInfo` for `smoke_test` and `release_asset`.
+- `zig_fmt.roc`: Formats `srcs` (`.zig`/`.zon` files, required) with `zig fmt`.
+- `zig_fmt_check.roc`: Checks that `srcs` (`.zig`/`.zon` files, required) are formatted (`zig fmt --check`).
+- `roc_format.roc`: Formats `srcs` (`.roc` files, required) with `roc fmt`.
+- `roc_format_check.roc`: Checks that `srcs` (`.roc` files, required) are formatted (`roc fmt --check`).
+- `roc_check.roc`: Runs `roc check` on each of `srcs` (`.roc` files, required), then on each argument after `--`, and fails after the last one if any file has problems (an `Action` `RunEach` step).
+- `buf_lint.roc`: Runs `buf lint` over the Buf workspace. Cached action over `srcs` (the `.proto` files) and the files of `deps`, which must include `buf.yaml` (`//:buf-workspace`); Buf sees only those inputs. Its output is the action's, which Sindri prints (no log file). Arguments after `--` re-run `buf lint` in the workspace with them, uncached.
+- `buf_generate.roc`: Runs `bun <generator>` (default: the rules' `scripts/buf-generate.ts`, from the `rule_scripts` mount; `generator` names a workspace script instead) with `buf` and `bun` from their toolchains and `node_modules` installed. The workspace's values are attributes that become the generator's options, with nothing assumed when they are absent: `scope` (the generated packages' npm scope without `@`; required for the packaged generator), `vendor` (package-relative directory of vendored protos, one subdirectory per upstream) and `build_plugins` (workspace packages whose workspace dependencies are built before `buf generate`). The generator runs `buf generate` (`buf.gen.yaml`) into a staging tree, routes the output into the committed `gen/<lang>/<name>` packages and `gen/BUILD.kdl` (`//gen:tree`, with one dep per package) (`buf-generate-routing.ts`, the pure part, with its tests) and replaces everything it owns under `gen/`; `--check` reports drift and writes nothing. A run target, uncached, because it rewrites source files.
+- `buf_generate_check.roc`: Runs the `buf_generate` generator with `--check`, which fails on drift and writes nothing, as a cached action (`Bun.cached_target` with the offline install) whose inputs must cover everything generation reads: `//:bun-workspace`, `//:buf-workspace`, a workspace `generator` if one is set (the packaged one is the `rule_scripts` mount, part of the action key), the plugins with their workspace dependencies, and the committed `gen/` tree (`//gen:tree`). A committed file missing from the inputs reads as missing and fails the check; a stale file the inputs miss goes unnoticed.
+- `buf_breaking.roc`: Runs `buf breaking` against a Git ref: `origin/$GITHUB_BASE_REF` when set, else `origin/main`, or `-- --against <ref>`, and compares with the merge-base of `HEAD` and that ref (the ref itself without shared history), so contracts the ref gained after the branch forked do not read as deleted. The module directory is the target's package. It builds images of the current tree and of the ref's `buf.yaml` and module directory (`git archive`), because Buf refuses to compare workspaces with different module counts, and passes without running Buf while the ref has no `.proto` files there. `paths` limits the comparison (`buf breaking --path`). Its shell is a `Script` step whose lines (`script_lines`) get the module and paths as quoted variables; `buf_breaking.test.mjs` runs those lines as the run step renders them. A run target from the workspace root, uncached: its input is a Git ref, not a file an action can declare.
+- `release_config.roc`: Regenerates `release-please-config.json` with `bun <script>`, or checks it for drift with `-- --check`. `script` is required and has no default: the generator encodes the consuming workspace's layout and release types, so the workspace supplies it (here `scripts/release-config.ts`).
+- `release_config_check.roc`: Checks `release-please-config.json` for drift (`bun <script> --check`, `script` as for `release_config`). It reads every project's manifest, so it declares `WorkspaceInfo`.
+
+- `rust_library.roc`: Groups a Cargo library crate's sources (no actions, no run spec), like `zig_library`; the actions of the Rust targets that depend on it build the crate. See [Rust](#rust).
+- `rust_binary.roc`: Builds one binary of a Cargo package (`cargo build -p <package> --bin <bin>`) in a cached action whose run step copies it to `output_path`. It exposes `ExecutableInfo` for `smoke_test` and `release_asset`. See [Rust](#rust).
+- `rust_test.roc`: Runs a Cargo package's tests (`cargo test`) on the host in a cached action. Exposes `TestInfo`. See [Rust](#rust).
+- `rust_clippy.roc`: Lints a Cargo package and all its targets with clippy (`cargo clippy --all-targets -- -D warnings`) on the host in a cached action. See [Rust](#rust).
+- `rust_fmt.roc`: Formats `.rs` files with `rustfmt` and the root `rustfmt.toml`. See [Rust](#rust).
+- `rust_fmt_check.roc`: Checks that `.rs` files are formatted, in a cached action. See [Rust](#rust).
+- `rust_static_library.roc`: Builds a Cargo package's library as a C-ABI `staticlib` for a Zig program, in a cached action whose run step copies the archive to `output_path`. See [Rust](#rust).
+- `zig_cc_runtime.roc`: Prebuilds the runtime `zig cc` links into Rust programs (compiler_rt; on Linux also the glibc stubs and libunwind) for every Cargo target, one cached action and archive per target, which Rust actions unpack. See [Rust](#rust).
+- `rust_deps.roc`: Prebuilds the crates.io dependencies of every workspace crate for one kind of Rust action (`cargo test`, `cargo clippy` or `cargo build --profile`) in one cached action, archived for the Rust actions of that kind to unpack. See [Rust](#rust).
+- `cargo_lockfile.roc`: Checks that `Cargo.lock` matches every workspace crate's manifest (`cargo metadata --offline --locked`) in a cached action. See [Rust](#rust).
+
+The Buf rules request the pinned `buf` toolchain and call `buf` by name (`buf_generate` also requests `bun`).
+
+The Zig and Roc rules (`zig_test`, `zig_cache`, `zig_fmt`, `zig_fmt_check`, `zig_compile`, `roc_format`, `roc_format_check`, `roc_check`) request the pinned `zig` or `roc` toolchain and call the tool by name. `zig_fmt`, `zig_fmt_check`, `zig_compile` and the Roc rules are run targets from the workspace root, and arguments after `--` are passed to the tool (`roc_check` checks them as further files).
+
+### Zig tests
+
+`zig_test`, `zig_cache` and `zig_install` share `platform/Zig.roc` ([decision 0098](../../../docs/decisions/0098-cached-zig-test-actions.md)), built from `Action` steps ([decision 0126](../../../docs/decisions/0126-typed-command-construction.md)): `Zig.prelude` (`Scratch` for `HOME` and the global Zig cache, `AbsolutePath`, and an `Untar` per seed), a `Run` of `zig build --fetch` (`Zig.fetch`) and one of `zig build <step> --summary all` (`Zig.build`) in the package directory, and for `zig_cache` `Zig.archive_steps` (the cache without its `tmp/`, a `Tar`). The run step and the `hermetic #false` run target render the same `zig build` command for the workspace.
+
+- **Action.** `zig build test --summary all` runs in the package directory of Sindri's sandbox, over `srcs` and the files of `deps`, which must cover everything the build and the tests read: `build.zig`, `build.zig.zon`, the `build.zig.zon` path dependencies' own `build.zig`/`build.zig.zon` (`//libs/zig/kdl:package`), embedded files and fixtures. The tests run again only when an input or a requested toolchain changes, and the remote cache shares the result between machines of one platform. The action writes no log: Sindri prints `zig build`'s output, also on a cache hit (hidden by `--no-action-output`), and reports a failure with the full output in `.sindri/logs/`.
+- **Environment.** `HOME` and the global Zig cache (`ZIG_GLOBAL_CACHE_DIR`) are fresh directories in the exec root (the local cache is the package's own `.zig-cache` there), `TMPDIR` is `/tmp` and `PATH` is the toolchains plus `/usr/bin:/bin`. No host variable reaches the tests, so a test gated on one skips (Sindri's live remote cache and remote execution tests report `skip`). Linux actions have no network; loopback works.
+- **Seed.** A fresh Zig cache costs a cold compile of the build runner, compiler_rt and the standard library (about 50 s even for a small package). A dep that provides `ZigCacheInfo`, a `zig_cache` target, is unpacked into the global cache first. The repository's seed is `//libs/zig/curl:zig-cache`, built by libs/zig/curl's tests: it also holds the tarballs its `build.zig.zon` pins, so no test action fetches them. Every `zig_test` depends on it. Its action is the only one with `requires_network #true` (a Zig package store, #497, would remove that); a new seed re-runs every Zig test.
+- **Prebuilt C libraries.** Zig 0.17's cache cannot reuse a C object across actions: it misses whenever a source file's inode or mtime differs, and each action unpacks the `build.zig.zon` sources afresh. So a package's C libraries come from a `zig_install` dep instead, built once. `//libs/zig/curl:c-libs` installs mbedtls, nghttp2 and curl (`zig build c-libs -Dcpu=baseline`), and `//libs/zig/curl:test` and `//apps/sindri:test` link them through `-Dcurl-prebuilt=<prefix>` ([decision 0108](../../../docs/decisions/0108-prebuilt-curl-c-libraries.md)).
+- **Options.** `toolchains` puts further WORKSPACE.kdl toolchains on `PATH` (`roc` for Brokkr's pipeline tests). `toolchain_options "<option>=<toolchain>"` requests a toolchain and passes `-D<option>=<its root>` (`wasmtime-prefix=wasmtime`: Sindri and Brokkr link the pinned Wasmtime C API, not the host's). A `rust_static_library` dep is passed as `-D<zig_option>=<archive>`, as for `zig_compile`, and a `zig_install` dep as `-D<option>=<prefix>` (in the action only; the `--` re-run below builds without it), both paths relative to the package directory, where `zig build` runs.
+- **`--`.** Arguments after `--` re-run `zig build test` in the workspace with them, uncached, once the full action has passed (`sindri run` builds it first, as for the Bun rules), with the host's `HOME`, Zig cache, `SINDRI_*` and `ZIG_*`: `./sindri run //apps/sindri:test -- -Dtest-filter=Sandbox`, or a gated test with its variable set.
+
+### Rust
+
+The Rust rules follow [decision 0083](../../../docs/decisions/0083-rust-in-sindri.md). Cargo drives each build in a hermetic, cached action (`Rust.cached_target`) over the target's declared inputs, built from `Action` steps ([decision 0126](../../../docs/decisions/0126-typed-command-construction.md)): the Cargo prelude (`Rust.prelude`: the `//:cargo-workspace` `RequireFiles` guard, `Scratch` directories, and `Script` fragments for the environment, the writable lockfile, the sandbox's `members`, `zig_target`, the wrappers, `use_zig`, the runtime unpack and `cargo_offline`), then the rule's `Run` of `cargo_offline` and its copy steps. The action writes no log: Sindri prints Cargo's and the tests' output, also on a cache hit (hidden by `--no-action-output`), and reports a failure with the full output in `.sindri/logs/`. The run step copies the outputs into the workspace.
+
+- **Workspace.** One root Cargo workspace: the root `Cargo.toml`, `Cargo.lock` and `rustfmt.toml`, the target `//:cargo-workspace`. Every Rust target depends on it, plus the targets of the workspace crates it uses. Crates live in `libs/rust/<name>` or, for an application's crate, under `apps/**`, each place with its own `members` entry. An action sees only some crates, and Cargo fails on a `members` entry that matches none, so the prelude (`sandbox_members`) rewrites `members` in the action's copy of `Cargo.toml` to the entries, as written, that match a directory with a `Cargo.toml` in the exec root ([decision 0196](../../../docs/decisions/0196-rust-workspace-members-per-action.md)); `cargo_lockfile`, which sees every member, fails on an entry that matches none. `rust.test.mjs` runs both.
+- **Toolchains.** The action requests `rust` (rustc, cargo and std for the host and the Linux targets, one merged sysroot), `cargo_crates` (WORKSPACE.kdl `cargo_crates "cargo_crates" lockfile="Cargo.lock"`: every crates.io crate the lockfile pins, as a Cargo directory source; see the [Sindri README](../../../apps/sindri/README.md#cargo-crates)) and `zig`.
+- **Offline.** Cargo runs with `--offline` and the store as its crates.io source (`--config source.crates-io.replace-with`, so the repository commits no source replacement and a plain `cargo` in a shell stays online). The action sees part of the workspace, so Cargo prunes `Cargo.lock`: it gets a writable copy, and `--locked` is not used. The store holds only the locked versions, so nothing else can resolve.
+- **State.** `CARGO_HOME`, `CARGO_TARGET_DIR`, `HOME` and Zig's caches are fresh directories in the exec root, `CARGO_INCREMENTAL=0`, and `--remap-path-prefix` (added by `sindri-rustc`, the `RUSTC_WRAPPER`) keeps the exec root and the store out of the target's debug info and panic messages. Only the declared outputs leave the action. Nothing Cargo fingerprints names the exec root: not RUSTFLAGS, not the linker, and not the `CC_*`, `AR_*` and `PKG_CONFIG` values build scripts track, which name the wrappers bare (found on `PATH`). So a target directory built in one exec root is fresh in another.
+- **Prebuilt `zig cc` runtime.** `zig cc` would build compiler_rt (and on Linux the glibc stubs, crt files and libunwind) into every action's fresh Zig cache, about 5 s per action. `zig_cc_runtime "zig-cc-runtime"` in the root BUILD.kdl builds it once per Cargo target: rustc links a program for each profile shape Cargo uses, and for the host a proc macro, through the same wrapper, and the action archives the Zig cache (`zig-cc-runtime/<triple>.tar`, an empty archive where the `rust` toolchain has no std for the target). Every Rust target depends on `//:zig-cc-runtime` (`./sindri sync` adds it), and the prelude unpacks the host's and the target's archives into the action's Zig cache ([decision 0096](../../../docs/decisions/0096-prebuilt-zig-cc-runtime.md)). `cargo_lockfile` links nothing and does not need it.
+- **Prebuilt crates.io dependencies.** `rust_deps` targets in the root BUILD.kdl build the crates.io dependencies once per lockfile, member manifests and toolchains: `//:cargo-deps-test` (`mode "test"`), `//:cargo-deps-clippy` (`mode "clippy"`) and `//:cargo-deps-release` (`mode "build"`, `targets` the host and both Linux triples). The action gives each member (its `srcs`, which `./sindri sync` lists) stub sources, runs the mode's Cargo command for each member and each triple alone (features unify per invocation, so a target-only dependency cannot change a shared crate for another triple; decision 0214), keeps only the units of registry packages, and archives them as `<name>.tar.xz` (xz preset 1). `rust_test`, `rust_clippy`, `rust_binary` and `rust_static_library` unpack the archive of the dep whose `RustDepsInfo` mode is theirs, then give every file one modification time; `./sindri sync` adds `-test`, `-clippy` or `-release` by rule, and an action without a matching dep (a `dev`-profile binary) builds its own. `fresh_deps #true` on one of those targets first builds with `--message-format=json` and fails if any crates.io package was compiled: the fixtures set it ([decision 0144](../../../docs/decisions/0144-prebuilt-cargo-dependencies.md)).
+- **Linking.** `zig cc` is Cargo's linker for the host (build scripts, proc macros) and for the target (`CARGO_TARGET_<TRIPLE>_LINKER`), and `zig cc`/`zig ar` are the `cc` crate's `CC_<triple>`/`AR_<triple>`. A wrapper picks the zig target (`Rust.cargo_targets`; Linux is gnu with glibc 2.31, like Sindri's release binary) and drops `-Wl,--fix-cortex-a53-843419`, `-Wl,-O1` and `--target=…`, which `zig cc` rejects, warns about or which would override it.
+- **Targets.** `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-apple-darwin` and `aarch64-apple-darwin`. Cross-compiling to macOS is not supported, and musl waits for a consumer ([decision 0093](../../../docs/decisions/0093-rust-musl-deferred.md), #473).
+
+- **macOS.** The prelude points `DYLD_FALLBACK_LIBRARY_PATH` at the toolchain's `lib/`, as rustup does, so the `rust-objcopy` that strips release binaries finds `libLLVM.dylib` ([decision 0088](../../../docs/decisions/0088-rust-test-package-from-manifest.md)).
+
+A crate's BUILD.kdl has a target for its sources or build (`rust_library`, `rust_binary` or `rust_static_library`), a `rust_test "test"` and the checks `rust_fmt "fmt"`, `rust_fmt_check "fmt-check"` and `rust_clippy "clippy"` (below). Each lists the crate's own files in `srcs` and depends on `//:cargo-workspace`, `//:zig-cc-runtime` and on the targets of the workspace crates it uses. `./sindri sync` derives the `srcs` and `deps` of all but the `rust_fmt` and `rust_fmt_check` targets from `Cargo.toml` ([`libs/zig/sync-rust`](../../zig/sync-rust/README.md)):
+
+```kdl
+// libs/rust/greet/BUILD.kdl
+rust_binary "greet" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/greeting"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_test "test" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/greeting"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs" "tests/**/*.rs"
+    }
+}
+```
+
+`rust_library` is a source group with no action, like `zig_library`: its `DefaultInfo.files` (`srcs` and the files of `deps`) feed the actions of the targets that depend on it, and Cargo builds the crate inside each of them.
+
+`rust_binary` builds `cargo build -p <package> --bin <bin> --profile <profile> --offline --target <target>` and copies the executable to `output_path` with mode 755. It provides `ExecutableInfo`, so `smoke_test` and `release_asset` can depend on it. Attributes:
+
+- `package`: the Cargo package (default: the target name).
+- `bin`: the binary (default: the target name).
+- `profile`: the Cargo profile (default: `release`; `dev` builds into Cargo's `debug/`).
+- `target`: the Cargo target triple (default: the host). Set it with `select`, as for `rust_static_library`.
+- `output_path`: where the executable is copied, workspace-relative (default: `dist/<package dir>/<bin>`).
+
+**Cross-compiling and release assets.** Every host builds both Linux targets (the `rust` toolchain has their std), so a Linux binary can be built and checked on darwin arm64; it cannot run there, so a `smoke_test` runs only where `target` is the host. A `rust_binary` whose `target` follows `--os`/`--arch` with `select` is a `release_asset` like a `zig_compile` binary, and `.github/actions/native-build/native-build.mjs --os <os> --arch <arch> --mode check --project <asset_name>` builds it:
+
+```kdl
+rust_binary "tool" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime"
+    srcs "Cargo.toml" { glob "src/**/*.rs" }
+    target {
+        select {
+            os="linux" arch="x86_64" "x86_64-unknown-linux-gnu"
+            os="linux" arch="aarch64" "aarch64-unknown-linux-gnu"
+            os="macos" arch="x86_64" "x86_64-apple-darwin"
+            os="macos" arch="aarch64" "aarch64-apple-darwin"
+        }
+    }
+}
+
+smoke_test "smoke" { deps ":tool"; args "--help"; output_matches "^Usage" }
+
+release_asset "release-asset" {
+    deps ":smoke"
+    asset_name "tool"
+    os { select { os="linux" "linux"; os="macos" "darwin"; } }
+    arch { select { arch="x86_64" "x64"; arch="aarch64" "arm64"; } }
+}
+```
+
+What builds:
+
+- **Pure Rust** crates, build scripts and proc macros, for every target.
+- **C sources through the `cc` crate**: `CC_<triple>`, `AR_<triple>` and `RANLIB_<triple>` are `zig cc`, `zig ar` and `zig ranlib` for the target, so C compiles and archives for Linux from any host (a macOS `ranlib` would turn an ELF archive into an empty Mach-O one).
+- **Not system libraries.** Actions have none for the target. `PKG_CONFIG` (and `pkg-config` on `PATH`) is a stub that fails with a message naming the library ([decision 0093](../../../docs/decisions/0093-rust-musl-deferred.md)); enable the crate's feature that builds the C library from source (often `vendored` or `bundled`).
+- **Apple frameworks and SDK libraries** (`-framework Security`, `-liconv`) on darwin: for an Apple target the `zig cc` wrapper adds the host SDK's (`xcrun`) framework and library directories ([decision 0215](../../../docs/decisions/0215-rust-macos-sdk-from-xcrun.md)).
+
+`rust_test` runs `cargo test --offline --target <host>` (unit, integration and doc tests), on the host only: it has no `target` attribute. It selects the crate whose `Cargo.toml` is in the target's directory (`--manifest-path`), because the target is named after its role; `package` selects one by name (`-p`) instead ([decision 0088](../../../docs/decisions/0088-rust-test-package-from-manifest.md)). Its `srcs` add `tests/`, `benches/` and `examples/`, and its `deps` the workspace crates the `[dev-dependencies]` name. `sindri test` selects it by its `TestInfo`. Sindri prints the test output, also when cached; arguments after `--` are ignored.
+
+`rust_clippy` runs `cargo clippy --offline --all-targets --target <host> -- -D warnings` with the same package selection, inputs and Cargo environment as `rust_test`, so any warning fails it. It lints the crate's library, binaries, tests, benches and examples, so its `srcs` and `deps` are those of the crate's `rust_test`; like it, it has no `target` attribute and `package` selects a crate by name. Lint levels live in the root `Cargo.toml` `[workspace.lints]` (a crate adopts them with `[lints] workspace = true`) and a root `clippy.toml`, part of `//:cargo-workspace` (add it to that target's `srcs` when you create it). `sindri check` selects it by its `CheckInfo`.
+
+`rust_fmt` and `rust_fmt_check` run `rustfmt --config-path rustfmt.toml` over their `srcs`, which must be `.rs` files; the root `rustfmt.toml` sets the edition, which rustfmt does not read from `Cargo.toml`. They need no Cargo and no crates. `rust_fmt` is a run target that rewrites the files in the workspace, as for `zig_fmt`; arguments after `--` are passed to `rustfmt`. `rust_fmt_check` is a cached action (`rustfmt --check`) over `srcs` and `//:cargo-workspace` (which carries `rustfmt.toml`; the action stops without it) that fails with the diff when a file needs formatting; arguments after `--` are ignored.
+
+```kdl
+// libs/rust/greet/BUILD.kdl
+rust_fmt "fmt" {
+    srcs {
+        glob "src/**/*.rs" "tests/**/*.rs"
+    }
+}
+
+rust_fmt_check "fmt-check" {
+    deps "//:cargo-workspace"
+    srcs {
+        glob "src/**/*.rs" "tests/**/*.rs"
+    }
+}
+
+rust_clippy "clippy" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//libs/rust/greeting"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs" "tests/**/*.rs"
+    }
+}
+```
+
+`cargo_lockfile` checks that `Cargo.lock` matches the manifests of every workspace crate with `cargo metadata --offline --locked`. The build actions see only part of the workspace, so they cannot use `--locked` and would accept a stale lockfile; this target catches it. Its inputs are `//:cargo-workspace` and every member's `Cargo.toml`, `build.rs` and `src/`; a member missing from them fails the check. The root target is `//:cargo-lock`:
+
+```sh
+./sindri run //:cargo-lock   # fails when Cargo.lock is stale: run `cargo metadata` (mise toolchain) and commit Cargo.lock
+```
+
+`rust_static_library` builds `cargo build -p <package> --lib --release --offline --target <target>` and copies the package's archive, the one `.a` file in the release directory (`OnlyFile`), to `output_path`; a package whose `crate-type` lacks `staticlib` fails with `no '.a' file in …`. Attributes default from the target, so a target usually needs only `srcs` and `deps`:
+
+- `package`: the Cargo package (default: the target name). Its `[lib] crate-type` must include `staticlib`.
+- `target`: the Cargo target triple (default: the host, found when the action runs). Set it with `select` to follow `sindri run --os/--arch`, as `zig_compile`'s `-Dtarget` does.
+- `output_path`: where the archive is copied, workspace-relative (default: `dist/<package dir>/lib<name>.a`, `-` in the name as `_`).
+- `zig_option`: the `zig build` option a dependent `zig_compile` or `zig_test` sets to the archive's path, relative to its package directory (default: the target name).
+
+Its `RustStaticLibInfo` provider (`platform/Rust.roc`) names the archive, the option, the target and the system libraries a link adds: `c` and `unwind` for Linux, `c` for macOS (empty for the host default). Never rustc's `native-static-libs` (`-lgcc_s`).
+
+```kdl
+// libs/rust/ffi/BUILD.kdl
+rust_static_library "ffi" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    target {
+        select {
+            os="linux" arch="x86_64" "x86_64-unknown-linux-gnu"
+            os="linux" arch="aarch64" "aarch64-unknown-linux-gnu"
+            os="macos" arch="aarch64" "aarch64-apple-darwin"
+        }
+    }
+}
+
+// apps/example/BUILD.kdl: `sindri run` builds the archive first.
+zig_compile "native" {
+    deps ":src" "//libs/rust/ffi"
+    output_path "dist/example"
+}
+```
+
+The Zig package's `build.zig` reads the option and links the archive; Zig declares the Rust functions with hand-written `extern fn` (Zig 0.17 has no `@cImport`, and `translate-c` did not finish on a cbindgen header):
+
+```zig
+const ffi = b.option([]const u8, "ffi", "Rust static library") orelse @panic("-Dffi=<archive> is required");
+mod.addObjectFile(.{ .cwd_relative = ffi });
+mod.link_libc = true;
+// Rust's prebuilt std calls `_Unwind_*`, even with `panic = "abort"`; macOS has them in libSystem.
+if (target.result.os.tag == .linux) mod.linkSystemLibrary("unwind", .{});
+```
+
+**Crate rules** for a library linked into Zig:
+
+- **Panics.** Keep `panic = "unwind"` (the default) and run the body of every exported function in `std::panic::catch_unwind`, returning an error code: a panic must not unwind into Zig or abort the host process.
+- **No LTO** in the release profile: two LTO staticlibs in one binary collide on `rust_eh_personality`.
+- **One umbrella staticlib per Zig binary.** Each staticlib carries its own copy of std; a second Rust library for the same binary goes into its umbrella crate. All Rust code uses the one pinned rustc.
+- **The C ABI** is `#[unsafe(no_mangle)] pub extern "C" fn` with C types; no header is generated.
+
+`libs/rust/binary-fixture` and `libs/rust/library-fixture` are the end-to-end test of `rust_binary`, `rust_library` and `rust_test`: a binary over a workspace library crate and a crates.io crate (`serde_json`; serde's derive macro in the library), with unit and integration tests (`:test` in each; on macOS the binary links CoreFoundation, Security and iconv, and a test calls them) and a `smoke_test` of the binary (`//libs/rust/binary-fixture:smoke`). Every fixture crate also has `:fmt`, `:fmt-check` and `:clippy`, the end-to-end test of `rust_fmt` and `rust_clippy`. `libs/rust/staticlib-fixture` is the end-to-end test of `rust_static_library`: a crate with crates.io dependencies (serde's derive macro and build scripts) and a C source its build script archives with `cc` and indexes with the `cc` crate's ranlib (as openssl-src does), called from the Zig tests in its `zig/` package, built for the host (`:test`, `:smoke`) and cross-linked for both Linux targets (`:check-linux-x64`, `:check-linux-arm64`). `libs/rust/cross-fixture` is the end-to-end test of cross-compiling: a binary with a `cc`-crate C source, staged as a release asset after its smoke test (`:release-asset`), and built for both Linux targets on any host (`:check-linux`). `testdata/rust-member-fixture` is a workspace crate outside `libs/rust`: a `rust_static_library` over `libs/rust/library-fixture` for the host, darwin arm64 and both Linux targets, with `:test`, `:clippy` and `:fmt-check`, so its actions and the `libs/rust` fixtures' each see members in only one of two places (decision 0196).
+
+### Toolchains
+
+WORKSPACE.kdl declares pinned, hermetic toolchains (`toolchain "bun" version=... { path "bin"; platform os=... arch=... url=... sha256=... }`). A rule requests them by name with `toolchains` on an `Action` or a run spec; the order is the `PATH` order. Sindri downloads and verifies each requested toolchain once, extracts it read-only, puts its `path` directories on `PATH` ahead of the action's `env` `PATH` (or the forwarded host `PATH`), and sets `SINDRI_TOOLCHAIN_<NAME>` to its root; a sandboxed action sees it at `<exec root>/_toolchains/<name>`. An unknown name fails the build, so rules do not validate names. Rules then call `bun`, `zig` or `roc` by name:
+
+```roc
+Target.run_target(input, { entrypoint: ["bun", "test"], pass_through_env: ["HOME"], externals: [], toolchains: ["bun"] })
+
+{ argv: ["bun", "build", entry], env: [], input_depset: 0, outputs: [out], platform_properties: [], toolchains: ["bun"] }
+```
+
+`Bun.run_target` and `Toolchain.run_target` request their tool, and `Exec.run_step` takes the toolchains of the step it runs. From BUILD.kdl, `genrule` and `bun_run` take a `toolchains` attribute:
+
+```kdl
+// In the root package: outputs are package-qualified, and `cmd` runs from the exec root.
+genrule "bun-version" {
+    toolchains "bun"
+    cmd "bun --version > bun-version.txt"
+    out "bun-version.txt"
+}
+```
+
+### Pinned external tools
+
+The repository currently declares no `http_archive` externals; the mechanism remains for rules that need a pinned tool. A rule cannot download anything. Sindri passes every WORKSPACE.kdl `http_archive` in the rule input as `externals`, a map from name to the workspace-relative directory it extracts to (`.sindri/tools/<name>-<sha256 prefix>`). A rule that needs a tool lists the name in its output `externals`. After evaluation, Sindri fetches the archive into its CAS, checks the pinned sha256, and extracts it natively (zip, tar, tar.gz, tar.xz or tar.zst, chosen by URL suffix; see the [Sindri README](../../../apps/sindri/README.md#external-tools-http_archive)), so only archives that are actually used get downloaded. Inputs are plain data, which is what makes evaluation memoizable.
+
+## Execution constraints
+
+Every action and run step says where it may run (rule protocol 3, [decision 0159](../../../docs/decisions/0159-sindri-execution-platforms.md)): `Any` execution platform, or only the `Target` platform (`--os`/`--arch`, by default the host). `Rule.Action` and `Rule.RunSpec` carry it as `exec`. Only `Target` reaches the wire, as `"exec": "target"`; `Any` is left out, so a rule that stays `Any` emits the same JSON as under protocol 2. The constraint is in no action key. Rules still never see os or arch: they decide from their own attributes.
+
+An action or run step is `Target` when it executes a binary built for the target, or produces output for the machine it runs on: a native compile without an explicit target, or anything producing macOS output (cross-compiling to macOS is unsupported, [decision 0083](../../../docs/decisions/0083-rust-in-sindri.md)). Everything else is `Any`. `Action.new` starts `Any` and `Action.on_target` marks one action; `Target.on_target` marks a whole result, `Target.on_target_if` does so on a condition, and `Target.run_on_target` marks only the run step. A target overrides its rule with `runs_on "target"` or `runs_on "any"` in `BUILD.kdl` (also through `select`), which is how a `bun_run`, `run_binary`, `run_test` or `genrule` that runs a built binary says so: the rule cannot see what its command does. Flags passed after `--` are not seen by any rule.
+
+| Rule | Actions | Run step | Why |
+|---|---|---|---|
+| `zig_test` | `Target` | `Target` | `zig build test` builds the tests for the machine it runs on and runs them; so does the `--` re-run and `hermetic #false`. |
+| `zig_compile` | (none) | `Target` unless `flags` carry a `-Dtarget=` that names neither macOS nor `native` | A native `zig build` in the workspace. |
+| `zig_install` | `Target` unless `flags` carry a `-Dtarget=` that names neither macOS nor `native` | (none) | Same rule as `zig_compile`; `//libs/zig/curl:c-libs` builds host libraries. |
+| `zig_cache` | `Any` (unsure) | `Any` | Strictly native (its default step runs curl's tests and the archive holds a host build runner), but it is a cache seed made on the build's one execution platform, and `Target` would block its `Any` dependents (the `:wasm` genrules) in a cross build. |
+| `zig_cc_runtime`, `rust_deps` | `Any` (unsure) | (none) | Caches valid only on the platform that made them (host proc macros, build scripts), but the build's actions all run on that one platform, and the Linux cross builds depend on them. |
+| `rust_binary`, `rust_static_library` | `Target` for the host (no `target` attribute) or an `*-apple-darwin` `target`; `Any` for a Linux `target` | Same as the action | The run step only copies the output, but takes the action's constraint. |
+| `rust_test` | `Target` | `Target` | `cargo test` runs the test binaries. |
+| `rust_clippy` | `Any` (unsure) | `Any` | Lints for the host's `cfg` and runs build scripts and proc macros, but its output is diagnostics. |
+| `rust_fmt`, `rust_fmt_check`, `cargo_lockfile` | `Any` | `Any` | `rustfmt`, `cargo metadata`. |
+| `bun_compile` | `Target` unless `flags` carry a `--target` that names no macOS (`bun-darwin-*`) target | Same as the action | `bun build --compile` builds for the machine it runs on; the run step's `--` replay recompiles, and `hermetic #false` compiles in the workspace. |
+| `smoke_test` | (none) | `Target` | Runs the built executable. |
+| `release_asset` | (none) | `Any` | Reads the binary's header and copies it; it executes nothing, so a Linux asset can be staged on a Mac. Its `smoke_test` deps are `Target`. |
+| `bun_test` | `Any` | `Any` | Pure JavaScript; a test that spawns a natively built binary needs `runs_on "target"`. None does today. |
+| `bun_run`, `bun_deploy`, `bun_serve` | (none) | `Any` | Runs a script; `//apps/brokkr:vm-test` and `//apps/brokkr/agent:vm-test` build and run host test binaries and set `runs_on "target"`. |
+| `run_binary`, `run_test`, `genrule` | `Any` | `Any` | An arbitrary command the rule cannot inspect; override per target. None in this repository runs a binary built for the target. |
+
+A command that builds a helper for the machine it runs on and runs it there, with output that does not depend on that machine, stays `Any`: `//apps/sindri:cargo-crates-fixture` (a host Rust binary whose output is a text file) and `//apps/brokkr/guest:build` and `:smoke` (a host `unxz` used to build the fixed-architecture guest image).
+| `bun_build`, `bun_check`, `bun_lint`, `bun_fmt`, `bun_fmt_check`, `bun_install` and the `*_workspace` rules | `Any` | `Any` | Bundles, type checks, lint and formatting. |
+| `npm_package`, `npm_publish`, `github_release_asset` | `Any` | `Any` | Packing, checks and uploads. |
+| `buf_lint`, `buf_generate`, `buf_generate_check`, `buf_breaking` | `Any` | `Any` | Codegen and checks (plugins run with `bun`). |
+| `roc_check`, `roc_format`, `roc_format_check`, `zig_fmt`, `zig_fmt_check`, `release_config`, `release_config_check`, `concat_files` | `Any` | `Any` | Checks, formatting and file concatenation. |
+| `ts_library`, `zig_binary`, `zig_library`, `rust_library` | (none) | (none) | Source groups. |
+
+`(unsure)` marks a rule left `Any` by the rule "when unsure, leave `Any`": a rule wrongly marked `Target` fails a cross-platform build, one wrongly left `Any` behaves as before protocol 3.
+
+## Writing a rule
+
+A rule is a Roc app on the platform in `platform/`:
+
+```roc
+app [rule] { pf: platform "platform/main.roc" }
+
+import pf.Rule exposing [Input, Output]
+import pf.Attr
+import pf.Target
+
+rule : Input -> Try(Output, Str)
+rule = |input| {
+	entrypoint = Attr.string_list(input, "entrypoint")?
+	Ok(Target.run_target(input, { entrypoint, pass_through_env: ["PATH"], externals: [], toolchains: [] }))
+}
+```
+
+Rules use the Roc 0.1 language and compiler pinned in `mise.toml` (currently `0.1.0`). Each platform module is a namespace type (`Rule :: [].{ ... }`), so rules import what they need with `import pf.Rule exposing [Input, Output]` or refer to `Rule.Input`. `package` is a Roc keyword, so the target's package path is `input.pkg` (the wire JSON key is still `"package"`).
+
+An `Err` message fails the build as `rule '<rule>' failed for <label>: <message>`.
+
+Platform modules:
+
+- `Rule`: The `Input` and `Output` types and the JSON glue (which checks a result against the rule's `declared_providers` and that list against the built-in `behaviours`), plus test helpers (`blank_input`, `with_attrs`, `run_spec_of`, `execs_of`). `Output.depsets` declares depset nodes, each with `direct` artifact ids, `generated` output paths and `transitive` dependency depset ids. Every other depset reference in the output (action inputs, run spec input, `Depset` provider values) is an index into that list.
+- `Attr`: Reads BUILD.kdl attributes: `string`, `string_or`, `required_string`, `string_list`, `optional_string_list`, `bool_or`, `get`, and `reject`, `check_moved` and `always_checks` (attributes a rule refuses).
+- `Target`: Helpers for target inputs: `dep_files`, `dep_providers` and `provider_field` (reading deps' providers), `src_exec_paths`, `workspace_path`, `qualify`, `input_exec_paths`, `inputs_depset`, `external_path`, `default_info`, `run_target`, `source_group`, `test_info`/`as_test`, `as_check` and `as_fix` (the built-in behaviours), `as_all_packages` and `as_workspace` (the `--affected` markers), `on_target`, `on_target_if` and `run_on_target` (the [execution constraint](#execution-constraints)) and `with_marker` (a field-less provider to select by).
+- `Toolchain`: Shared pieces of the Zig, Roc and Rust toolchain rules run in the workspace: `run_target(input, tool, steps)`, which renders `Action` steps as a run step (`Action.render(steps, Workspace)`, from the workspace root) with the shared pass-through environment and requests the named toolchain, `format_cmd` and `format_target` (`<tool> fmt [--check] <srcs>` and the arguments after `--`, for `zig_fmt`, `roc_format` and their `_check` rules), and `src_args` (the required `srcs`).
+- `Bun`: Shared pieces of the Bun and npm rules, built from `Action` steps: `workspace_install` (`bun install --frozen-lockfile`, its output on stderr through `RunToStderr`), `run_target` and `run_target_with_toolchains` (steps run from the workspace root after that install), `script_or_entry_target`/`script_or_entry_steps` (`bun_run`, `bun_serve`, `bun_deploy`), `script_target` (a run target for a script that needs no install), `cached_target` (the sandboxed, cached action: `action_prelude`, which is `Scratch(["HOME"])`, the `//:bun-workspace` `RequireFiles` guard and, with `install`, `BunOfflineInstall` from the `package_store`, then the rule's steps; its outputs are their `Out` arguments plus `extra_outputs`; its run step copies them into the workspace and, with arguments after `--`, runs the install and the steps again there), `cached_or_run` (`cached_target` or `run_target` by `hermetic`), `type_check` (`bun_check`'s steps), `workspace_check` (the uncached whole-tree check of the `bun_*_workspace` rules), `hermetic`, the shared pass-through environment (`PATH`, `HOME`, `TMPDIR`, `TERM`, `NO_COLOR`, `FORCE_COLOR`, `BUN_*`), the `bun` toolchain (`toolchains`), and the test helper `commands_of`.
+- `Buf`: Shared pieces of the Buf rules: the `buf` toolchain, the pass-through environment of run targets, the `RequireFiles` step that stops an action whose inputs lack `buf.yaml` (`require_workspace`), `with_buf` (adds the toolchain to an action), `generator` (the `bun <generator>` command of `buf_generate`) and `cached_target` (the sandboxed, cached `buf` action over `Action` steps, whose run step runs the steps again in the workspace with arguments after `--`).
+- `Rust`: Shared pieces of the Rust rules (see [Rust](#rust)): the toolchains (`toolchains`, `crate_store`), the supported Cargo targets and their zig targets (`cargo_targets`), the `target` and `package` attributes (`target`, `package_name`, and `package_selector` for targets named after their role), `rustfmt_cmd` and `rustfmt_srcs` (the formatting rules), `cargo` (a `cargo_offline` command) and `target_arg` (`--target $TARGET`), `cached_target` (the Cargo action over `Action` steps, `prelude` first, for a `CargoTarget`, `Host` or `Triple`; its prelude sets `$HOST` and `$TARGET` and defines `cargo_offline`; its run step copies the outputs) and `cached_output` (the same target shape for any cached action, `rust_fmt_check`'s), `runtime_steps` (a `zig_cc_runtime` action), and the `RustStaticLibInfo` provider with the Zig side of it (`static_lib_provider`, `link_libraries`, and `zig_links`, the `(option, archive)` pairs the Zig rules pass as `-D<option>=<archive>`).
+- `Zig`: Shared pieces of `zig_test`, `zig_cache` and `zig_install` (see [Zig tests](#zig-tests)): `target` (the cached `zig build <step>` action, or the `hermetic #false` run target), its steps (`prelude`, `fetch`, `build`, `archive_steps`), and the `ZigCacheInfo` and `ZigPrefixInfo` providers (`cache_info`, `prefix_info`).
+- `Npm`: The `NpmPackageInfo` provider (`tarball`, `package_name`) that `npm_package` exposes and `npm_publish` reads (`from_deps`) and re-exports (`add_provider`).
+- `Release`: The `ReleaseAssetInfo` provider (`path`, `version_file`) that `release_asset` exposes (`add_provider`) and `github_release_asset` reads (`from_deps`) and re-exports.
+- `Exec`: The `ExecutableInfo` provider (`path`) that lets runnable rules build on each other: `bun_compile` and `zig_compile` expose their output path, (`add_provider`), and `smoke_test` and `release_asset` read it (`from_deps`), run only their own step (`run_step`: `Action` steps rendered for the workspace by `Action.render`, with that step's pass-through environment and toolchains) and re-export it. `sindri run` runs every runnable dependency target first (each once, dependencies before dependents), so the executable is built before the dependents check or stage it. No step calls `./sindri`.
+- `Cmd`: A command built from typed arguments ([decision 0126](../../../docs/decisions/0126-typed-command-construction.md)): an opaque `Cmd` with a method chain (`new`, `arg`, `flag`, `opt`, `opt_eq`, `input`, `output`, `args`, `rest`, `in_dir`) over `Arg` values: `Lit(s)`, `In(path)` and `Out(path)` (workspace-relative, rendered relative to the command's `in_dir`), `Env(name)`, `Toolchain(name)` (the toolchain's absolute root), `Rest` (the arguments after `--`), `Opt(name, arg)` and `OptEq(name, arg)`. `.args(list)` takes conditional and repeated arguments as ordinary Roc: `.args(if (aot) [Lit("--aot")] else [])`, `.args(deps.map(|d| OptEq("-D${d.option}", In(d.archive))))`. `Cmd.render` gives a command's argv, so a test compares whole commands. `shell_quote` is the platform's only shell quoting. The toolchain `fmt` and `roc` rules (`Toolchain`, `roc_check`, `rust_fmt`) the Bun and Buf rules (`Bun`, `Buf`, every `bun_*`, `buf_*` and `release_config*` rule) and the `Exec.run_step` rules (`smoke_test`, `release_asset`) use it; the other families migrate one pull request at a time.
+- `Action`: An action or run step as a list of named steps (`Step`: `Run`, `RunEach`, `RunTo`, `RunToStderr` (stdout onto the existing stderr, `>&2`; [decision 0137](../../../docs/decisions/0137-run-to-stderr-step.md)), `Scratch`, `TempDir`, `RequireFiles`, `BunOfflineInstall`, `AbsolutePath`, `Untar`, `Tar`, `MkdirParent`, `Copy`, `OnlyFile`, `CopyToWorkspace`, `StopUnlessArgs` and `Script`, the escape hatch for real shell logic). `Action.render(steps, Sandbox | Workspace)` gives the argv of the cached action (run from its exec root) or of its run step (from the workspace root; `CopyToWorkspace` and `StopUnlessArgs` render only there): a single `Run` that needs no shell (no `in_dir`, no variable but `Rest`, and in a run step no path and `Rest` last) is a direct exec, anything else one `/bin/sh -c` script with every rule value quoted, whose last `Run` step `exec`s its command unless a `TempDir` step's cleanup trap must still run or a `Script` step may have defined it as a shell function. `Action.new(input_depset).steps(…).run(cmd).toolchains(…).build()` returns a `Rule.Action` whose outputs are the `Out` arguments of its steps (each once) plus `extra_outputs`; its inputs are still the depset it names.
+- `JsonValue`: A small JSON parser and encoder (`Json` is a builtin name in Roc 0.1).
+- `main.roc` and `host.zig`: The Wasm ABI. The host exports `sindri_alloc` and `sindri_eval` and imports only `sindri.rule_error`, which reports a `crash` message. `roc build` links the host as a prebuilt relocatable object, `platform/targets/wasm32/host.wasm` (git-ignored); the `./sindri` launcher builds it from `host.zig` with the pinned `zig` whenever `host.zig` or the `zig` version changes.
+
+`apps/sindri/src/roc_host/wasm_host.zig` documents the wire protocol between Sindri and the rules: the input and output JSON, and the Wasm imports and exports.
+
+These rules declare the protocol version they speak as `Rule.protocol_version` (`protocol_version = 3` in `platform/Rule.roc`). Sindri reads that line as text before it reads or evaluates any rule, and refuses rules whose version it does not speak, naming both versions ([Sindri README, Rule protocol](../../../apps/sindri/README.md#rule-protocol)). Keep it a plain integer literal on its own line. Bump it, together with the range Sindri accepts (`apps/sindri/src/loader/rule_protocol.zig`), when the Wasm imports or exports, the input fields Sindri sends or the output fields it reads change shape or meaning. Adding a rule, editing a platform module's internals or changing a script does not bump it.
+
+A field on a protocol record costs no measurable Wasm. The first `List.concat` over strings, records or tag unions that a rule can reach costs about 12 KB of Wasm per rule (Roc inlines the element reference counting into the builtin), so `Rule.roc`, which every rule links, encodes optional keys with `append` ([decision 0208](../../../docs/decisions/0208-rule-encoder-avoids-list-concat.md)).
+
+Compiled rules are cached under `.sindri/cache/rules`. The cache key covers the rule source, every file in this directory, and `roc version`. Sindri compiles each rule's Wasm to native code once per run and keeps the result under `.sindri/cache/modules`. Rule evaluations are memoized under `.sindri/cache/eval`, keyed on the rule and what it can observe in its input (labels, paths, attrs and provider values, not Sindri's internal ids), so a memoized evaluation is reused by any build that reaches the same target with the same inputs.
+
+## Verification
+
+This package's `BUILD.kdl` checks the rules themselves; the local suite (`bun scripts/validate.ts`) and CI run the check targets:
+
+```sh
+./sindri run //libs/roc/build-rules:check       # roc check every rule and platform module
+./sindri run //libs/roc/build-rules:fmt-check   # roc fmt --check
+./sindri run //libs/roc/build-rules:fmt         # roc fmt (rewrites files)
+```
+
+The unit tests (`expect`s) and a Wasm build still run by hand, with the mise-pinned `roc` (`mise exec -- roc ...`):
+
+```sh
+cd libs/roc/build-rules
+for f in platform/JsonValue.roc platform/Rule.roc platform/Attr.roc platform/Target.roc platform/Cmd.roc platform/Action.roc platform/Bun.roc platform/Toolchain.roc platform/Exec.roc platform/Npm.roc platform/Release.roc platform/Buf.roc platform/Rust.roc platform/Zig.roc; do roc test "$f"; done
+for f in genrule concat_files run_binary run_test bun_install bun_test bun_fmt bun_fmt_check bun_lint bun_check bun_fmt_check_workspace bun_lint_workspace bun_check_workspace bun_run bun_deploy bun_serve bun_build bun_compile smoke_test release_asset github_release_asset npm_package npm_publish zig_test zig_cache zig_install zig_compile zig_fmt zig_fmt_check rust_library rust_binary rust_test rust_clippy rust_fmt rust_fmt_check rust_static_library rust_deps cargo_lockfile zig_cc_runtime roc_format roc_format_check roc_check release_config release_config_check buf_lint buf_generate buf_generate_check buf_breaking; do roc test "$f.roc"; done
+# Tests that run rule scripts (from the repo root): ./sindri run //:test-build-rules
+# Build one rule to Wasm, as Sindri does (needs platform/targets/wasm32/host.wasm; any ./sindri run builds it)
+roc build --target=wasm32 --output=/tmp/bun_lint.wasm bun_lint.roc
+```

@@ -1,0 +1,12 @@
+.{
+    .name = .staticlib_fixture,
+    .version = "0.0.0",
+    .fingerprint = 0x3a1cab521fcf52c5,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

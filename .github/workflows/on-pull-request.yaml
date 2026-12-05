@@ -1,0 +1,93 @@
+name: Pull request
+# Pull request checks on request only (decision 0086): local checks gate
+# merges, and this run is for a change that needs Linux or the benchmark.
+# Dispatch it on the pull request's branch:
+#   gh workflow run on-pull-request.yaml --ref <branch>
+# With affected=false it runs every check (for example on the release-please
+# branch, which has no change of its own to select by).
+run-name: Pull request checks on ${{ github.ref_name }}
+on:
+  workflow_dispatch:
+    inputs:
+      affected:
+        description: >-
+          Run only the tests and checks the change (against its merge base
+          with main) affects, and the benchmark only when it touches what
+          it covers. Off: every check, no benchmark.
+        type: boolean
+        default: true
+permissions:
+  contents: read
+
+concurrency:
+  group: on-pull-request-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      pr: ${{ steps.plan.outputs.pr }}
+      sindri: ${{ steps.plan.outputs.sindri }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Find the base and what the change touches
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AFFECTED: ${{ inputs.affected }}
+        run: |
+          set -euo pipefail
+          base=$(git merge-base HEAD origin/main)
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')
+          changed() { if git diff --quiet "$base" HEAD -- "$@"; then echo false; else echo true; fi; }
+          sindri=false
+          if [ "$AFFECTED" = true ]; then
+            # The benchmark's inputs: the launcher, Sindri, the Zig libraries
+            # and the build rules, without their docs and tests.
+            mapfile -t bench_inputs < .github/actions/sindri-bench-reuse/inputs.pathspec
+            sindri=$(changed "${bench_inputs[@]}")
+          fi
+          {
+            echo "base=$base"
+            echo "pr=$pr"
+            echo "sindri=$sindri"
+          } >> "$GITHUB_OUTPUT"
+          echo "Base $base, pull request ${pr:-none}, Sindri changed: $sindri"
+
+  checks:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-ci.yaml
+    with:
+      affected: ${{ inputs.affected }}
+      upload-sindri: ${{ inputs.affected }}
+      save-cache: ${{ github.ref == 'refs/heads/main' }}
+    # A pull request branch writes with the ci-pr token; main and the release
+    # PR are main's code, with ci-main (decision 0084).
+    secrets:
+      remote-cache-token: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-please--branches--main') && secrets.DRAUPNIR_TOKEN_CI_MAIN || secrets.DRAUPNIR_TOKEN_CI_PR }}
+
+  sindri-bench:
+    needs: [plan, checks]
+    if: needs.plan.outputs.sindri == 'true'
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    uses: ./.github/workflows/reusable-sindri-bench.yaml
+    with:
+      base-sha: ${{ needs.plan.outputs.base }}
+      pr: ${{ needs.plan.outputs.pr }}
+
+  # Native builds (reusable-native-build.yaml) are not run here: the author or
+  # worker verifies them locally on darwin before pushing (see AGENTS.md).
+  # Releases still build them in pipeline-release.yaml.

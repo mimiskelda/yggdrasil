@@ -1,0 +1,61 @@
+// The fixture crate as a C-ABI static library, for the host and for
+// both Linux targets. zig/ links each into a Zig program.
+rust_static_library "staticlib-fixture" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-release"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    zig_option "rust-fixture"
+    fresh_deps #true
+}
+
+rust_static_library "staticlib-fixture-linux-x64" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-release"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    package "staticlib-fixture"
+    target "x86_64-unknown-linux-gnu"
+    zig_option "rust-fixture"
+    fresh_deps #true
+}
+
+rust_static_library "staticlib-fixture-linux-arm64" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-release"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    package "staticlib-fixture"
+    target "aarch64-unknown-linux-gnu"
+    zig_option "rust-fixture"
+    fresh_deps #true
+}
+
+rust_test "test" {
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-test"
+    fresh_deps #true
+}
+
+rust_fmt "fmt" {
+    srcs "build.rs" {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_fmt_check "fmt-check" {
+    deps "//:cargo-workspace"
+    srcs "build.rs" {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_clippy "clippy" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-clippy"
+    srcs "Cargo.toml" "build.rs" {
+        glob "src/**/*.rs" (keep)"csrc/**"
+    }
+    fresh_deps #true
+}

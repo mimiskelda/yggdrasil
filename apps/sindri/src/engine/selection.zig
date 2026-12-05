@@ -1,0 +1,1362 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const pattern_mod = @import("../loader/pattern.zig");
+const tags_mod = @import("../loader/target_tags.zig");
+const build_file = @import("../loader/build_file.zig");
+const workspace_mod = @import("../loader/workspace.zig");
+const glob_match = @import("../loader/glob_match.zig");
+const fs_mod = @import("../loader/fs.zig");
+const select_mod = @import("../loader/select.zig");
+const graph_mod = @import("graph.zig");
+const affected_mod = @import("affected.zig");
+const diagnostic = @import("diagnostic.zig");
+const rule_decl = @import("../loader/rule_decl.zig");
+const rule_decls = @import("rule_decls.zig");
+const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const rules_source = @import("rules_source.zig");
+
+pub const Diagnostic = diagnostic.Diagnostic;
+
+pub const SelectionError = error{
+    NoTargetsMatched,
+    NoTestTargets,
+    NoCheckTargets,
+    PatternMatchedNothing,
+    PackageNotFound,
+    TargetNotFound,
+    UndeclaredTag,
+    InvalidTag,
+    GitFailed,
+    GitNotFound,
+};
+
+pub const AffectedRequest = struct {
+    base_ref: ?[]const u8 = null,
+};
+
+pub const Request = struct {
+    patterns: []const []const u8 = &.{},
+    excludes: []const []const u8 = &.{},
+    tag_filters: []const []const u8 = &.{},
+    kinds: []const []const u8 = &.{},
+    providers: []const []const u8 = &.{},
+    only: ?rule_decl.Behaviour = null,
+    wildcard_providers: []const []const u8 = &.{},
+    affected: ?AffectedRequest = null,
+    allow_empty: bool = false,
+    rules: ?*rules_source.Resolver = null,
+};
+
+pub const AffectedInfo = struct {
+    base_ref: []const u8,
+    merge_base: []const u8,
+    changed_files: []const affected_mod.ChangedFile,
+    global_input: ?[]const u8,
+    bun_inputs: []const BunInput = &.{},
+    workspace_targets: []const []const u8 = &.{},
+};
+
+pub const BunInput = struct {
+    path: []const u8,
+    changed_packages: []const []const u8 = &.{},
+    targets: []const []const u8 = &.{},
+    fallback: ?[]const u8 = null,
+};
+
+pub const Stats = struct {
+    packages_indexed: usize = 0,
+    universe_targets: usize = 0,
+    packages_loaded: usize = 0,
+    rule_declarations_read: usize = 0,
+    other_behaviour: usize = 0,
+};
+
+pub const Selection = struct {
+    arena: std.heap.ArenaAllocator,
+    labels: []const []const u8,
+    graph: ?graph_mod.ResolvedGraph = null,
+    affected: ?AffectedInfo = null,
+    stats: Stats = .{},
+
+    pub fn deinit(self: *Selection) void {
+        if (self.graph) |*g| g.deinit();
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn requireRules(io: Io, rules: *rules_source.Resolver, ws_config: *const workspace_mod.WorkspaceConfig, diag: ?*Diagnostic) !rules_source.Root {
+    return try rules.root(io, ws_config, diag) orelse {
+        diagnostic.report(diag, "selecting targets by provider (--provides, provides(), sindri test) reads the rules' declarations, but WORKSPACE.kdl names no rules source (rules_dir or a rules block)", .{});
+        return error.MissingRulesDir;
+    };
+}
+
+fn anyWildcard(patterns: []const pattern_mod.Pattern) bool {
+    for (patterns) |p| if (!p.explicit) return true;
+    return false;
+}
+
+fn admittedBehaviours(providers: []const []const u8, extra: []const []const u8) std.EnumSet(rule_decl.Behaviour) {
+    var set: std.EnumSet(rule_decl.Behaviour) = .empty;
+    for ([_][]const []const u8{ providers, extra }) |names| for (names) |n| {
+        if (rule_decl.Behaviour.fromProvider(n)) |b| set.insert(b);
+    };
+    return set;
+}
+
+fn cwdPackage(a: Allocator, ws_root: []const u8, cwd_abs: []const u8) ![]const u8 {
+    return (try pattern_mod.cwdPackage(a, ws_root, cwd_abs)) orelse "";
+}
+
+pub fn select(
+    io: Io,
+    gpa: Allocator,
+    workspace_root: []const u8,
+    cwd_abs: []const u8,
+    config: *const select_mod.BuildConfig,
+    env: *const std.process.Environ.Map,
+    req: Request,
+    diag: ?*Diagnostic,
+) !Selection {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    var arena_owned_by_result = false;
+    errdefer if (!arena_owned_by_result) arena.deinit();
+    const a = arena.allocator();
+
+    const ws_source = try readWorkspaceFile(io, a, workspace_root, fs_mod.workspace_filename);
+    var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
+    defer ws_config.deinit();
+    var own_rules = rules_source.Resolver.init(gpa, workspace_root, null, null);
+    defer own_rules.deinit();
+    const rules = req.rules orelse &own_rules;
+
+    var git_future: ?Io.Future(GitChanges) = if (req.affected) |aff| io.async(collectGitChanges, .{ io, gpa, workspace_root, aff.base_ref, affected_mod.BaseRefEnv{
+        .github_base_ref = env.get("GITHUB_BASE_REF"),
+        .gitlab_target = env.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
+        .buildkite_base = env.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH"),
+    } }) else null;
+    var git_taken = false;
+    defer if (git_future) |*f| {
+        if (!git_taken) {
+            var c = f.cancel(io);
+            c.deinit();
+        }
+    };
+
+    const cwd_pkg = try cwdPackage(a, workspace_root, cwd_abs);
+    var includes: std.ArrayList(pattern_mod.Pattern) = .empty;
+    var excludes: std.ArrayList(pattern_mod.Pattern) = .empty;
+    for (req.patterns) |raw| {
+        const p = pattern_mod.parse(a, raw, cwd_pkg) catch |err| {
+            diagnostic.report(diag, "invalid target pattern '{s}'", .{raw});
+            return err;
+        };
+        if (p.exclude) try excludes.append(a, p) else try includes.append(a, p);
+    }
+    for (req.excludes) |raw| {
+        var p = pattern_mod.parse(a, raw, cwd_pkg) catch |err| {
+            diagnostic.report(diag, "invalid --exclude pattern '{s}'", .{raw});
+            return err;
+        };
+        p.exclude = true;
+        try excludes.append(a, p);
+    }
+    if (includes.items.len == 0) {
+        try includes.append(a, try pattern_mod.parse(a, "//...", ""));
+    }
+
+    var clauses: std.ArrayList(tags_mod.Clause) = .empty;
+    for (req.tag_filters) |raw| {
+        tags_mod.parseFilterInto(a, &clauses, raw) catch |err| {
+            diagnostic.report(diag, "invalid --tags filter '{s}'", .{raw});
+            return err;
+        };
+    }
+    const filter: tags_mod.Filter = .{ .clauses = clauses.items };
+    tags_mod.validateFilter(filter, &ws_config.tags) catch |err| {
+        const term = tags_mod.firstUndeclaredTerm(filter, &ws_config.tags).?;
+        diagnostic.report(diag, "--tags term '{s}{s}{s}' is not declared in the WORKSPACE.kdl `tags` block", .{ term.key, if (term.value != null) "=" else "", term.value orelse "" });
+        return err;
+    };
+
+    const universe_pkgs = try discoverPackages(io, gpa, a, workspace_root, includes.items, excludes.items, req.allow_empty, diag);
+    std.mem.sort([]const u8, universe_pkgs.items, {}, fs_mod.lessThanStr);
+
+    var stats: Stats = .{ .packages_indexed = universe_pkgs.items.len };
+    var decls: ?rule_decls.Cache = null;
+    defer if (decls) |*d| d.deinit();
+    if (req.providers.len > 0 or req.only != null) {
+        decls = try rule_decls.Cache.openRoot(gpa, io, workspace_root, try requireRules(io, rules, &ws_config, diag), diag);
+    } else if (anyWildcard(includes.items) or anyWildcard(excludes.items)) {
+        if (try rules.root(io, &ws_config, diag)) |root| decls = try rule_decls.Cache.openRoot(gpa, io, workspace_root, root, diag);
+    }
+    const wildcard_behaviours = admittedBehaviours(req.providers, req.wildcard_providers);
+    var candidates: std.ArrayList([]const u8) = .empty;
+    var explicit_found = std.StringHashMapUnmanaged(void).empty;
+
+    index_block: {
+        const slots = try a.alloc(IndexSlot, universe_pkgs.items.len);
+        for (slots, universe_pkgs.items) |*slot, pkg_path| slot.* = .{ .arena = .init(gpa), .pkg = pkg_path };
+        defer for (slots) |*slot| slot.arena.deinit();
+        {
+            var group: Io.Group = .init;
+            defer group.cancel(io);
+            for (slots) |*slot| group.async(io, indexWorker, .{ io, workspace_root, &ws_config.tags, slot });
+            try group.await(io);
+        }
+
+        for (slots) |*slot| {
+            const pkg_path = slot.pkg;
+            if (slot.err) |err| {
+                if (slot.bad_tag) |bad| {
+                    if (tags_mod.retiredHint(bad)) |hint| {
+                        diagnostic.report(diag, "target {s} has tag '{s}', which Sindri no longer gives a meaning: {s} (remove the tag)", .{ slot.bad_label, bad, hint });
+                    } else {
+                        diagnostic.report(diag, "target {s} has tag '{s}' that WORKSPACE.kdl does not declare (add it to the `tags` block)", .{ slot.bad_label, bad });
+                    }
+                } else {
+                    diagnostic.report(diag, "failed to read {s}/BUILD.kdl ({s})", .{ if (pkg_path.len == 0) "." else pkg_path, @errorName(err) });
+                }
+                return err;
+            }
+            for (slot.targets, slot.tags) |entry, resolved_tags| {
+                stats.universe_targets += 1;
+                var named_only = false;
+                if (decls) |*d| {
+                    if (try d.behaviourOrNull(io, entry.rule)) |b| named_only = b.namedOnly() and !wildcard_behaviours.contains(b) and
+                        !(req.kinds.len > 0 and matchesAnyKind(req.kinds, entry.rule));
+                }
+
+                var included = false;
+                for (includes.items) |p| {
+                    if (p.matchesTarget(pkg_path, entry.name, named_only)) {
+                        included = true;
+                        if (p.explicit) try explicit_found.put(a, p.raw, {});
+                    }
+                }
+                if (!included) continue;
+                var excluded = false;
+                for (excludes.items) |p| {
+                    if (p.matchesTarget(pkg_path, entry.name, named_only)) {
+                        excluded = true;
+                        break;
+                    }
+                }
+                if (excluded) continue;
+                if (req.kinds.len > 0 and !matchesAnyKind(req.kinds, entry.rule)) continue;
+                if (!filter.matches(resolved_tags)) continue;
+                if (req.providers.len > 0 or req.only != null) {
+                    const declared = try decls.?.get(io, entry.rule, entry.label, diag);
+                    if (req.providers.len > 0 and !rule_decl.declaresAny(declared, req.providers)) continue;
+                    if (req.only) |b| if (!rule_decl.declares(declared, b.provider())) {
+                        stats.other_behaviour += 1;
+                        continue;
+                    };
+                }
+                try candidates.append(a, try a.dupe(u8, entry.label));
+            }
+        }
+        break :index_block;
+    }
+    if (decls) |d| stats.rule_declarations_read = d.reads;
+
+    for (includes.items) |p| {
+        if (p.explicit and !explicit_found.contains(p.raw)) {
+            diagnostic.report(diag, "target {s} not found", .{p.raw});
+            return error.TargetNotFound;
+        }
+    }
+
+    std.mem.sort([]const u8, candidates.items, {}, fs_mod.lessThanStr);
+    const none_of_kind = req.only != null and candidates.items.len == 0 and stats.other_behaviour > 0;
+
+    var result: Selection = .{
+        .arena = arena,
+        .labels = candidates.items,
+        .stats = stats,
+    };
+    arena_owned_by_result = true;
+
+    if (git_future) |*f| {
+        git_taken = true;
+        var changes = f.await(io);
+        defer changes.deinit();
+        if (changes.err) |err| {
+            diagnostic.report(diag, "{s}", .{changes.message});
+            result.deinit();
+            return err;
+        }
+        narrowToAffected(io, gpa, &result, workspace_root, config, &ws_config, rules, &changes, &decls, diag) catch |err| {
+            result.deinit();
+            return err;
+        };
+        if (decls) |d| result.stats.rule_declarations_read = d.reads;
+    }
+
+    if (result.labels.len == 0 and !req.allow_empty) {
+        result.deinit();
+        if (none_of_kind) {
+            const b = req.only.?;
+            const noun = if (b == .@"test") "test" else "check";
+            diagnostic.report(diag, "none of the {d} selected targets is a {s} (a {s}'s rule declares {s}; pass --allow-empty to accept no {s}s)", .{ stats.other_behaviour, noun, noun, b.provider(), noun });
+            return if (b == .@"test") error.NoTestTargets else error.NoCheckTargets;
+        }
+        diagnostic.report(diag, "no targets matched the selection (pass --allow-empty to accept an empty selection)", .{});
+        return error.NoTargetsMatched;
+    }
+    return result;
+}
+
+fn narrowToAffected(
+    io: Io,
+    gpa: Allocator,
+    sel: *Selection,
+    workspace_root: []const u8,
+    config: *const select_mod.BuildConfig,
+    ws_config: *const workspace_mod.WorkspaceConfig,
+    rules: *rules_source.Resolver,
+    git_changes: *const GitChanges,
+    decls: *?rule_decls.Cache,
+    diag: ?*Diagnostic,
+) !void {
+    const a = sel.arena.allocator();
+
+    const base_ref = try a.dupe(u8, git_changes.base_ref);
+    const merge_base = try a.dupe(u8, git_changes.merge_base);
+    const changed = try a.alloc(affected_mod.ChangedFile, git_changes.changed.len);
+    for (changed, git_changes.changed) |*dst, src| dst.* = .{ .path = try a.dupe(u8, src.path), .kind = src.kind };
+
+    var globals: std.ArrayList([]const u8) = .empty;
+    try globals.append(a, "mise.toml");
+    const untracked_rules = rules.untracked(ws_config);
+    if (!untracked_rules) if (ws_config.rules_dir) |rd| try globals.append(a, try std.fmt.allocPrint(a, "{s}/**", .{rd}));
+    try globals.appendSlice(a, ws_config.global_inputs);
+
+    var global_input: ?[]const u8 = if (untracked_rules)
+        (if (rules.override) |o| o.origin else "rules_dir outside the workspace")
+    else
+        affected_mod.firstGlobalInput(changed, globals.items);
+    if (global_input == null) {
+        for (changed) |cf| {
+            if (!std.mem.eql(u8, cf.path, fs_mod.workspace_filename)) continue;
+            const old = try gitShowOptional(io, a, workspace_root, merge_base, fs_mod.workspace_filename);
+            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, a, workspace_root, fs_mod.workspace_filename);
+            if (try affected_mod.workspaceChangedIgnoringTags(a, old, new)) global_input = cf.path;
+        }
+    }
+
+    var bun_inputs: std.ArrayList(BunInput) = .empty;
+    if (global_input == null) {
+        for (ws_config.bun_packages) |spec| {
+            const lockfile = try a.dupe(u8, spec.lockfile);
+            const dir = std.fs.path.dirnamePosix(lockfile) orelse "";
+            const manifest = try joinPath(a, dir, "package.json");
+            for ([_][]const u8{ lockfile, manifest }, 0..) |path, i| {
+                if (global_input != null) break;
+                const cf = findChange(changed, path) orelse continue;
+                if (containsBunInput(bun_inputs.items, path)) continue;
+                const old = try gitShowOptional(io, a, workspace_root, merge_base, path);
+                const new: ?[]const u8 = if (cf.kind == .deleted) null else try readWorkspaceFile(io, a, workspace_root, path);
+                const change = if (i == 0)
+                    try affected_mod.diffBunLockfile(a, old, new)
+                else
+                    try affected_mod.diffRootManifest(a, old, new);
+                switch (change) {
+                    .global => |why| {
+                        try bun_inputs.append(a, .{ .path = path, .fallback = why });
+                        if (global_input == null) global_input = path;
+                    },
+                    .packages => |pkgs| {
+                        const full = try a.alloc([]const u8, pkgs.len);
+                        for (full, pkgs) |*f, p| f.* = if (dir.len == 0) p else if (p.len == 0) dir else try joinPath(a, dir, p);
+                        try bun_inputs.append(a, .{ .path = path, .changed_packages = full });
+                    },
+                }
+            }
+        }
+    }
+
+    var workspace_targets: std.ArrayList([]const u8) = .empty;
+    if (global_input == null and sel.labels.len > 0) {
+        var g = graph_mod.loadTargetGraphRoots(io, gpa, workspace_root, sel.labels, config) catch |err| {
+            diagnostic.report(diag, "failed to load the dependency graph of the selected targets ({s})", .{@errorName(err)});
+            return err;
+        };
+        errdefer g.deinit();
+        sel.stats.packages_loaded = g.parsed_packages.len;
+
+        var loaded_pkgs = std.StringHashMapUnmanaged(void).empty;
+        for (g.parsed_packages) |p| try loaded_pkgs.put(a, p, {});
+
+        var owned: std.ArrayList(affected_mod.ChangedFile) = .empty;
+        var build_changes: std.ArrayList(affected_mod.BuildFileChange) = .empty;
+        for (changed) |cf| {
+            var c = cf;
+            if (isBuildFile(cf.path)) {
+                try owned.append(a, c);
+                const pkg = buildFilePackage(cf.path);
+                if (!loaded_pkgs.contains(pkg)) continue;
+                const old = try gitShowOptional(io, a, workspace_root, merge_base, cf.path);
+                const new = readBuildFile(io, a, workspace_root, pkg) catch "";
+                try build_changes.append(a, .{ .package = pkg, .diff = try affected_mod.diffBuildFile(a, old, new) });
+                continue;
+            }
+            if (containsBunInput(bun_inputs.items, cf.path)) continue;
+            if (cf.kind == .deleted) c.owner_package = try ownerPackage(io, a, workspace_root, cf.path);
+            try owned.append(a, c);
+        }
+
+        if (decls.* == null) if (try rules.root(io, ws_config, diag)) |root| {
+            decls.* = try rule_decls.Cache.openRoot(gpa, io, workspace_root, root, diag);
+        };
+        var index_targets = try a.alloc(affected_mod.IndexTarget, g.targets.len);
+        var direct: std.ArrayList([]const u8) = .empty;
+        for (g.targets, 0..) |t, i| {
+            var all_packages = false;
+            if (decls.*) |*d| {
+                all_packages = try d.declaresMarker(io, t.rule, .all_packages);
+                if (try d.declaresMarker(io, t.rule, .workspace)) try workspace_targets.append(a, t.label);
+            }
+            index_targets[i] = .{
+                .label = t.label,
+                .package = t.package,
+                .srcs = t.srcs,
+                .src_globs = t.src_globs,
+                .deps = t.deps,
+                .all_packages = all_packages,
+            };
+        }
+        std.mem.sort([]const u8, workspace_targets.items, {}, fs_mod.lessThanStr);
+        try direct.appendSlice(a, workspace_targets.items);
+        try direct.appendSlice(a, try affected_mod.directlyAffected(a, index_targets, owned.items, build_changes.items));
+        for (bun_inputs.items) |*bi| {
+            bi.targets = try affected_mod.bunAffected(a, index_targets, bi.path, bi.changed_packages);
+            try direct.appendSlice(a, bi.targets);
+        }
+        sel.labels = try affected_mod.affectedAmong(a, index_targets, direct.items, sel.labels);
+        sel.graph = g;
+    }
+
+    sel.affected = .{
+        .base_ref = base_ref,
+        .merge_base = try a.dupe(u8, merge_base),
+        .changed_files = changed,
+        .global_input = global_input,
+        .bun_inputs = bun_inputs.items,
+        .workspace_targets = workspace_targets.items,
+    };
+}
+
+fn joinPath(a: Allocator, dir: []const u8, rel: []const u8) ![]const u8 {
+    if (dir.len == 0) return rel;
+    return std.fmt.allocPrint(a, "{s}/{s}", .{ dir, rel });
+}
+
+fn findChange(changed: []const affected_mod.ChangedFile, path: []const u8) ?affected_mod.ChangedFile {
+    for (changed) |cf| {
+        if (std.mem.eql(u8, cf.path, path)) return cf;
+    }
+    return null;
+}
+
+fn containsBunInput(inputs: []const BunInput, path: []const u8) bool {
+    for (inputs) |bi| {
+        if (std.mem.eql(u8, bi.path, path)) return true;
+    }
+    return false;
+}
+
+const IndexSlot = struct {
+    arena: std.heap.ArenaAllocator,
+    pkg: []const u8,
+    targets: []const build_file.IndexEntry = &.{},
+    tags: []const []const []const u8 = &.{},
+    err: ?anyerror = null,
+    bad_label: []const u8 = "",
+    bad_tag: ?[]const u8 = null,
+};
+
+fn indexWorker(io: Io, ws_root: []const u8, vocab: *const tags_mod.Vocabulary, slot: *IndexSlot) void {
+    indexPackage(io, ws_root, vocab, slot) catch |err| {
+        slot.err = err;
+    };
+}
+
+fn indexPackage(io: Io, ws_root: []const u8, vocab: *const tags_mod.Vocabulary, slot: *IndexSlot) !void {
+    const a = slot.arena.allocator();
+    const src = try readBuildFile(io, a, ws_root, slot.pkg);
+    const index = try build_file.indexBuildFile(a, slot.pkg, src);
+    const tags = try a.alloc([]const []const u8, index.targets.len);
+    for (index.targets, tags) |entry, *out| {
+        out.* = tags_mod.resolveTags(a, vocab, slot.pkg, entry.tags) catch |err| {
+            slot.bad_label = entry.label;
+            slot.bad_tag = firstBadTag(a, vocab, slot.pkg, entry.tags);
+            return err;
+        };
+    }
+    slot.targets = index.targets;
+    slot.tags = tags;
+}
+
+const GitChanges = struct {
+    arena: std.heap.ArenaAllocator,
+    base_ref: []const u8 = "",
+    merge_base: []const u8 = "",
+    changed: []const affected_mod.ChangedFile = &.{},
+    err: ?anyerror = null,
+    message: []const u8 = "",
+
+    fn deinit(self: *GitChanges) void {
+        self.arena.deinit();
+    }
+};
+
+fn collectGitChanges(io: Io, gpa: Allocator, ws_root: []const u8, base_ref_opt: ?[]const u8, ci_env: affected_mod.BaseRefEnv) GitChanges {
+    var out: GitChanges = .{ .arena = .init(gpa) };
+    var local_diag = Diagnostic.init(gpa);
+    defer local_diag.deinit();
+    collectGitChangesInner(io, &out, ws_root, base_ref_opt, ci_env, &local_diag) catch |err| {
+        out.err = err;
+        out.message = out.arena.allocator().dupe(u8, local_diag.get() orelse @errorName(err)) catch @errorName(err);
+    };
+    return out;
+}
+
+fn collectGitChangesInner(io: Io, out: *GitChanges, ws_root: []const u8, base_ref_opt: ?[]const u8, ci_env: affected_mod.BaseRefEnv, diag: *Diagnostic) !void {
+    const a = out.arena.allocator();
+    out.base_ref = if (base_ref_opt) |b| try a.dupe(u8, b) else try affected_mod.defaultBaseRef(a, ci_env);
+
+    const mb_out = try git(io, a, ws_root, &.{ "merge-base", out.base_ref, "HEAD" }, diag);
+    out.merge_base = std.mem.trim(u8, mb_out, " \t\r\n");
+
+    const diff_out = try git(io, a, ws_root, &.{ "diff", "--name-status", "--no-renames", "--relative", "-z", out.merge_base }, diag);
+    const untracked_out = try git(io, a, ws_root, &.{ "ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).sindri", ":(exclude)sindri-out" }, diag);
+    const tracked = try affected_mod.parseNameStatusZ(a, diff_out);
+    const untracked = try affected_mod.parseNulPathsZ(a, untracked_out, .added);
+    const merged = try affected_mod.mergeChanges(a, &.{ tracked, untracked });
+    var kept: std.ArrayList(affected_mod.ChangedFile) = .empty;
+    for (merged) |cf| {
+        if (std.mem.startsWith(u8, cf.path, ".sindri/") or std.mem.startsWith(u8, cf.path, "sindri-out/")) continue;
+        try kept.append(a, cf);
+    }
+    out.changed = kept.items;
+}
+
+const skipped_dir_names = [_][]const u8{ "node_modules", "sindri-out" };
+
+fn discoverPackages(
+    io: Io,
+    gpa: Allocator,
+    a: Allocator,
+    ws_root: []const u8,
+    includes: []const pattern_mod.Pattern,
+    excludes: []const pattern_mod.Pattern,
+    allow_empty: bool,
+    diag: ?*Diagnostic,
+) !std.ArrayList([]const u8) {
+    var found = std.StringArrayHashMapUnmanaged(void).empty;
+    var wildcard: std.ArrayList(pattern_mod.Pattern) = .empty;
+
+    var root_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
+    defer root_dir.close(io);
+
+    for (includes) |p| {
+        if (try p.literalPackage(a)) |pkg| {
+            if (!try hasBuildFile(io, a, root_dir, pkg)) {
+                diagnostic.report(diag, "no BUILD.kdl for package '{s}' (pattern {s})", .{ pkg, p.raw });
+                return error.PackageNotFound;
+            }
+            try found.put(a, pkg, {});
+        } else {
+            try wildcard.append(a, p);
+        }
+    }
+
+    if (wildcard.items.len > 0) {
+        const matched_counts = try a.alloc(usize, wildcard.items.len);
+        @memset(matched_counts, 0);
+        try walk(io, gpa, a, root_dir, wildcard.items, excludes, &found, matched_counts);
+        if (!allow_empty) {
+            for (wildcard.items, matched_counts) |p, n| {
+                if (n == 0) {
+                    diagnostic.report(diag, "pattern {s} matched no packages", .{p.raw});
+                    return error.PatternMatchedNothing;
+                }
+            }
+        }
+    }
+
+    var out: std.ArrayList([]const u8) = .empty;
+    try out.appendSlice(a, found.keys());
+    return out;
+}
+
+const DirVisit = struct {
+    arena: std.heap.ArenaAllocator,
+    rel: []const u8,
+    has_build: bool = false,
+    subdirs: std.ArrayList([]const u8) = .empty,
+    err: ?anyerror = null,
+};
+
+fn walk(
+    io: Io,
+    gpa: Allocator,
+    a: Allocator,
+    root_dir: Io.Dir,
+    patterns: []const pattern_mod.Pattern,
+    excludes: []const pattern_mod.Pattern,
+    found: *std.StringArrayHashMapUnmanaged(void),
+    matched_counts: []usize,
+) !void {
+    var frontier: std.ArrayList([]const u8) = .empty;
+    if (!subtreeExcluded(excludes, "")) try frontier.append(a, "");
+
+    while (frontier.items.len > 0) {
+        const visits = try a.alloc(DirVisit, frontier.items.len);
+        for (visits, frontier.items) |*v, rel| v.* = .{ .arena = .init(gpa), .rel = rel };
+        defer for (visits) |*v| v.arena.deinit();
+        {
+            var group: Io.Group = .init;
+            defer group.cancel(io);
+            for (visits) |*v| group.async(io, visitDir, .{ io, root_dir, patterns, excludes, v });
+            try group.await(io);
+        }
+
+        var next: std.ArrayList([]const u8) = .empty;
+        for (visits) |*v| {
+            if (v.err) |err| return err;
+            if (v.has_build) {
+                for (patterns, 0..) |p, i| {
+                    if (p.matchesPackage(v.rel)) {
+                        matched_counts[i] += 1;
+                        try found.put(a, try a.dupe(u8, v.rel), {});
+                    }
+                }
+            }
+            for (v.subdirs.items) |child| try next.append(a, try a.dupe(u8, child));
+        }
+        frontier = next;
+    }
+}
+
+fn visitDir(
+    io: Io,
+    root_dir: Io.Dir,
+    patterns: []const pattern_mod.Pattern,
+    excludes: []const pattern_mod.Pattern,
+    visit: *DirVisit,
+) void {
+    visitDirInner(io, visit.arena.allocator(), root_dir, patterns, excludes, visit) catch |err| {
+        visit.err = err;
+    };
+}
+
+fn visitDirInner(
+    io: Io,
+    a: Allocator,
+    root_dir: Io.Dir,
+    patterns: []const pattern_mod.Pattern,
+    excludes: []const pattern_mod.Pattern,
+    visit: *DirVisit,
+) !void {
+    const rel = visit.rel;
+    var dir = root_dir.openDir(io, if (rel.len == 0) "." else rel, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.AccessDenied => return,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        switch (entry.kind) {
+            .file, .sym_link => if (std.mem.eql(u8, entry.name, fs_mod.build_filename)) {
+                visit.has_build = true;
+            },
+            .directory => {
+                if (entry.name.len == 0 or entry.name[0] == '.') continue;
+                if (isSkippedDir(entry.name)) continue;
+                const child = if (rel.len == 0)
+                    try a.dupe(u8, entry.name)
+                else
+                    try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, entry.name });
+                if (subtreeExcluded(excludes, child)) continue;
+                for (patterns) |p| {
+                    if (p.mayContain(child)) {
+                        try visit.subdirs.append(a, child);
+                        break;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn subtreeExcluded(excludes: []const pattern_mod.Pattern, dir: []const u8) bool {
+    for (excludes) |p| {
+        if (p.excludesSubtree(dir)) return true;
+    }
+    return false;
+}
+
+fn isSkippedDir(name: []const u8) bool {
+    for (skipped_dir_names) |s| {
+        if (std.mem.eql(u8, s, name)) return true;
+    }
+    return false;
+}
+
+fn hasBuildFile(io: Io, a: Allocator, root_dir: Io.Dir, pkg: []const u8) !bool {
+    const rel = if (pkg.len == 0) try a.dupe(u8, fs_mod.build_filename) else try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg, fs_mod.build_filename });
+    root_dir.access(io, rel, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
+fn readWorkspaceFile(io: Io, a: Allocator, ws_root: []const u8, rel: []const u8) ![]const u8 {
+    const path = try Io.Dir.path.join(a, &.{ ws_root, rel });
+    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
+}
+
+fn readBuildFile(io: Io, a: Allocator, ws_root: []const u8, pkg: []const u8) ![]const u8 {
+    const path = if (pkg.len == 0)
+        try Io.Dir.path.join(a, &.{ ws_root, fs_mod.build_filename })
+    else
+        try Io.Dir.path.join(a, &.{ ws_root, pkg, fs_mod.build_filename });
+    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
+}
+
+fn isBuildFile(path: []const u8) bool {
+    return std.mem.eql(u8, path, fs_mod.build_filename) or std.mem.endsWith(u8, path, "/" ++ fs_mod.build_filename);
+}
+
+fn buildFilePackage(path: []const u8) []const u8 {
+    if (std.mem.eql(u8, path, fs_mod.build_filename)) return "";
+    return path[0 .. path.len - fs_mod.build_filename.len - 1];
+}
+
+pub fn ownerPackage(io: Io, a: Allocator, ws_root: []const u8, path: []const u8) !?[]const u8 {
+    var root_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
+    defer root_dir.close(io);
+    var dir: []const u8 = path;
+    while (true) {
+        dir = if (std.mem.lastIndexOfScalar(u8, dir, '/')) |i| dir[0..i] else "";
+        if (try hasBuildFile(io, a, root_dir, dir)) return dir;
+        if (dir.len == 0) return null;
+    }
+}
+
+fn git(io: Io, a: Allocator, cwd: []const u8, args: []const []const u8, diag: ?*Diagnostic) ![]const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, &.{ "git", "-C", cwd });
+    try argv.appendSlice(a, args);
+    const res = std.process.run(a, io, .{ .argv = argv.items }) catch |err| switch (err) {
+        error.FileNotFound => {
+            diagnostic.report(diag, "--affected needs git, but `git` was not found on PATH", .{});
+            return error.GitNotFound;
+        },
+        else => return err,
+    };
+    if (!res.term.success()) {
+        const joined = joinAlloc(a, args) catch "";
+        diagnostic.report(diag, "--affected: `git {s}` failed: {s}", .{ joined, std.mem.trim(u8, res.stderr, " \t\r\n") });
+        return error.GitFailed;
+    }
+    return res.stdout;
+}
+
+fn gitShowOptional(io: Io, a: Allocator, cwd: []const u8, rev: []const u8, rel: []const u8) !?[]const u8 {
+    const spec = try std.fmt.allocPrint(a, "{s}:./{s}", .{ rev, rel });
+    const res = std.process.run(a, io, .{ .argv = &.{ "git", "-C", cwd, "show", spec } }) catch |err| switch (err) {
+        error.FileNotFound => return error.GitNotFound,
+        else => return err,
+    };
+    if (!res.term.success()) return null;
+    return res.stdout;
+}
+
+fn joinAlloc(a: Allocator, parts: []const []const u8) ![]const u8 {
+    return std.mem.join(a, " ", parts);
+}
+
+fn containsStr(list: []const []const u8, needle: []const u8) bool {
+    for (list) |s| {
+        if (std.mem.eql(u8, s, needle)) return true;
+    }
+    return false;
+}
+
+fn matchesAnyKind(kinds: []const []const u8, rule: []const u8) bool {
+    for (kinds) |k| {
+        if (glob_match.match(k, rule)) return true;
+    }
+    return false;
+}
+
+fn firstBadTag(a: Allocator, vocab: *const tags_mod.Vocabulary, pkg: []const u8, raw: []const []const u8) []const u8 {
+    if (vocab.firstInvalidTag(raw)) |t| return t;
+    const derived = tags_mod.deriveTags(a, vocab.derive, pkg) catch return "?";
+    return vocab.firstInvalidTag(derived) orelse "?";
+}
+
+const Fixture = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    cfg: select_mod.BuildConfig,
+    env: std.process.Environ.Map,
+
+    fn create() !Fixture {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        const files = [_][2][]const u8{
+            .{
+                "WORKSPACE.kdl",
+                \\workspace "t"
+                \\rules_dir "rules"
+                \\tags {
+                \\    tag "slow"
+                \\    key "owner"
+                \\    key "env" "dev" "prod"
+                \\    key "project"
+                \\    derive "stacks/projects/{project}/aws/{env}"
+                \\}
+                \\
+            },
+            .{ "modules/net/BUILD.kdl", "module \"mod\" {\n    srcs \"main.tf\"\n}\n" },
+            .{ "modules/net/main.tf", "# net\n" },
+            .{
+                "stacks/projects/ledger/aws/prod/BUILD.kdl",
+                \\package {
+                \\    tags "owner=pay"
+                \\}
+                \\stack "plan" {
+                \\    srcs "main.tf"
+                \\    deps "//modules/net:mod"
+                \\}
+                \\publish "deploy" {}
+                \\check "lint" {
+                \\    tags "slow"
+                \\}
+                \\publish "release" {}
+                \\
+            },
+            .{ "stacks/projects/ledger/aws/prod/main.tf", "# ledger prod\n" },
+            .{ "stacks/projects/ledger/aws/dev/BUILD.kdl", "stack \"plan\" {\n    srcs \"main.tf\"\n}\nserve \"dev\" {}\n" },
+            .{ "stacks/projects/ledger/aws/dev/main.tf", "# ledger dev\n" },
+            .{ "stacks/projects/billing/aws/prod/BUILD.kdl", "stack \"plan\" {\n    srcs \"main.tf\"\n    deps \"//modules/net:mod\"\n}\n" },
+            .{ "stacks/projects/billing/aws/prod/main.tf", "# billing prod\n" },
+            .{ "rules/module.roc", "declared_providers = [\"DefaultInfo\"]\n" },
+            .{ "rules/platform/Rule.roc", wat_fixture.rule_protocol_source },
+            .{ "rules/stack.roc", "app [rule, declared_providers] {}\n\ndeclared_providers = [\n\t\"DefaultInfo\",\n\t\"StackInfo\",\n]\n" },
+            .{ "rules/publish.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n" },
+            .{ "rules/serve.roc", "declared_providers = [\"DefaultInfo\", \"ServeInfo\"]\n" },
+            .{ "rules/check.roc", "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" },
+            .{ "broken/BUILD.kdl", "this is {{{ not kdl \"" },
+        };
+        for (files) |f| {
+            if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+            try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+        }
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        return .{
+            .tmp = tmp,
+            .root = root,
+            .cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64"),
+            .env = std.process.Environ.Map.init(gpa),
+        };
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.env.deinit();
+        self.cfg.deinit();
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn run(self: *Fixture, cwd_rel: []const u8, req: Request) !Selection {
+        const gpa = std.testing.allocator;
+        const cwd = if (cwd_rel.len == 0) try gpa.dupe(u8, self.root) else try std.fs.path.join(gpa, &.{ self.root, cwd_rel });
+        defer gpa.free(cwd);
+        return select(std.testing.io, gpa, self.root, cwd, &self.cfg, &self.env, req, null);
+    }
+
+    fn expectLabels(self: *Fixture, req: Request, expected: []const []const u8) !void {
+        var sel = try self.run("", req);
+        defer sel.deinit();
+        try expectStrings(expected, sel.labels);
+    }
+
+    fn write(self: *Fixture, rel: []const u8, data: []const u8) !void {
+        try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = rel, .data = data });
+    }
+
+    fn gitInit(self: *Fixture) !bool {
+        const cmds = [_][]const []const u8{
+            &.{ "git", "init", "-q", "-b", "main" },
+            &.{ "git", "add", "-A" },
+            &.{ "git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init" },
+        };
+        for (cmds) |argv| {
+            const res = std.process.run(std.testing.allocator, std.testing.io, .{ .argv = argv, .cwd = .{ .path = self.root } }) catch return false;
+            std.testing.allocator.free(res.stdout);
+            std.testing.allocator.free(res.stderr);
+            if (!res.term.success()) return false;
+        }
+        return true;
+    }
+};
+
+fn expectStrings(expected: []const []const u8, actual: []const []const u8) !void {
+    errdefer {
+        std.debug.print("actual labels:\n", .{});
+        for (actual) |l| std.debug.print("  {s}\n", .{l});
+    }
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| try std.testing.expectEqualStrings(e, a);
+}
+
+test "wildcard segment pattern reads only matching packages and skips named-only targets" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    var sel = try fx.run("", .{ .patterns = &.{"//stacks/projects/*/aws/prod/..."} });
+    defer sel.deinit();
+    try expectStrings(&.{
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/prod:lint",
+        "//stacks/projects/ledger/aws/prod:plan",
+    }, sel.labels);
+    try std.testing.expectEqual(@as(usize, 2), sel.stats.packages_indexed);
+}
+
+test "explicitly named publish target is selected, also through a wildcard exclusion" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.expectLabels(.{ .patterns = &.{ "//stacks/projects/ledger/aws/prod:deploy", "-//stacks/..." } }, &.{
+        "//stacks/projects/ledger/aws/prod:deploy",
+    });
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/projects/ledger/aws/prod:all"} }, &.{
+        "//stacks/projects/ledger/aws/prod:lint",
+        "//stacks/projects/ledger/aws/prod:plan",
+    });
+}
+
+test "tag filters use package defaults and path-derived tags; --kind filters by rule" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .tag_filters = &.{"env=prod,!slow"} }, &.{
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/prod:plan",
+    });
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .tag_filters = &.{ "owner", "project=ledger|billing" } }, &.{
+        "//stacks/projects/ledger/aws/prod:lint",
+        "//stacks/projects/ledger/aws/prod:plan",
+    });
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .kinds = &.{"che*"} }, &.{
+        "//stacks/projects/ledger/aws/prod:lint",
+    });
+}
+
+test "--provides keeps targets whose rule declares a provider, reading each rule once" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    var sel = try fx.run("", .{ .patterns = &.{"//..."}, .excludes = &.{"//broken/..."}, .providers = &.{"StackInfo"} });
+    defer sel.deinit();
+    try expectStrings(&.{
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/dev:plan",
+        "//stacks/projects/ledger/aws/prod:plan",
+    }, sel.labels);
+    try std.testing.expectEqual(@as(usize, 5), sel.stats.rule_declarations_read);
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .providers = &.{ "TestInfo", "StackInfo" }, .tag_filters = &.{"env=prod"} }, &.{
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/prod:lint",
+        "//stacks/projects/ledger/aws/prod:plan",
+    });
+    try std.testing.expectError(error.NoTargetsMatched, fx.run("", .{ .patterns = &.{"//modules/..."}, .providers = &.{"StackInfo"} }));
+}
+
+test "wildcards skip publish and serve targets unless --provides asks for that behaviour" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const plain = [_][]const u8{
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/dev:plan",
+        "//stacks/projects/ledger/aws/prod:lint",
+        "//stacks/projects/ledger/aws/prod:plan",
+    };
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."} }, &plain);
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/projects/*/aws/*:all"} }, &plain);
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .providers = &.{"PublishInfo"} }, &.{
+        "//stacks/projects/ledger/aws/prod:deploy",
+        "//stacks/projects/ledger/aws/prod:release",
+    });
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .providers = &.{ "ServeInfo", "TestInfo" } }, &.{
+        "//stacks/projects/ledger/aws/dev:dev",
+        "//stacks/projects/ledger/aws/prod:lint",
+    });
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .wildcard_providers = &.{"PublishInfo"} }, &.{
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/dev:plan",
+        "//stacks/projects/ledger/aws/prod:deploy",
+        "//stacks/projects/ledger/aws/prod:lint",
+        "//stacks/projects/ledger/aws/prod:plan",
+        "//stacks/projects/ledger/aws/prod:release",
+    });
+    try fx.expectLabels(.{ .patterns = &.{ "//stacks/projects/ledger/aws/prod:release", "//stacks/projects/ledger/aws/dev:dev", "-//stacks/..." } }, &.{
+        "//stacks/projects/ledger/aws/dev:dev",
+        "//stacks/projects/ledger/aws/prod:release",
+    });
+    try std.testing.expectError(error.NoTargetsMatched, fx.run("", .{ .patterns = &.{ "//stacks/...", "-//stacks/projects/ledger/..." }, .providers = &.{"PublishInfo"} }));
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .kinds = &.{"publish"} }, &.{
+        "//stacks/projects/ledger/aws/prod:deploy",
+        "//stacks/projects/ledger/aws/prod:release",
+    });
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .kinds = &.{ "pub*", "serve" } }, &.{
+        "//stacks/projects/ledger/aws/dev:dev",
+        "//stacks/projects/ledger/aws/prod:deploy",
+        "//stacks/projects/ledger/aws/prod:release",
+    });
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .kinds = &.{"stack"} }, &.{
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/dev:plan",
+        "//stacks/projects/ledger/aws/prod:plan",
+    });
+}
+
+test "plain selection reads no rule source when every pattern names a target" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    var named = try fx.run("", .{ .patterns = &.{"//stacks/projects/ledger/aws/prod:release"} });
+    defer named.deinit();
+    try std.testing.expectEqual(@as(usize, 0), named.stats.rule_declarations_read);
+    try fx.write("modules/net/BUILD.kdl", "nope \"mod\" {}\n");
+    try fx.expectLabels(.{ .patterns = &.{"//modules/..."} }, &.{"//modules/net:mod"});
+}
+
+test "only = check keeps the targets whose rule declares CheckInfo" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    var diag = Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.NoCheckTargets, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//stacks/..."}, .only = .check }, &diag));
+    try std.testing.expectEqualStrings("none of the 4 selected targets is a check (a check's rule declares CheckInfo; pass --allow-empty to accept no checks)", diag.get().?);
+    try fx.write("rules/module.roc", "declared_providers = [\"DefaultInfo\", \"CheckInfo\"]\n");
+    try fx.expectLabels(.{ .patterns = &.{"//..."}, .excludes = &.{"//broken/..."}, .only = .check }, &.{"//modules/net:mod"});
+}
+
+test "only = test keeps the targets whose rule declares TestInfo and names a selection without one" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .only = .@"test" }, &.{"//stacks/projects/ledger/aws/prod:lint"});
+    var diag = Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.NoTestTargets, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."}, .only = .@"test" }, &diag));
+    try std.testing.expectEqualStrings("none of the 1 selected targets is a test (a test's rule declares TestInfo; pass --allow-empty to accept no tests)", diag.get().?);
+    var empty = try fx.run("", .{ .patterns = &.{"//modules/..."}, .only = .@"test", .allow_empty = true });
+    defer empty.deinit();
+    try std.testing.expectEqual(@as(usize, 0), empty.labels.len);
+}
+
+test "a rule without a declaration fails selection by provider, naming the rule" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("rules/module.roc", "rule = 1\n");
+    var diag = Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.InvalidRuleDeclaration, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."}, .providers = &.{"DefaultInfo"} }, &diag));
+    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "rule 'module' (rules/module.roc) must declare its providers"));
+}
+
+test "a wildcard selection checks the rules' protocol before reading a declaration; a named one reads nothing" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("rules/platform/Rule.roc", "Rule :: [].{\n\tprotocol_version = 1\n}\n");
+    var diag = Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.UnsupportedRuleProtocol, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."} }, &diag));
+    try std.testing.expectEqualStrings("rules at rules speak rule protocol 1; this Sindri speaks 2 to 3: update the rules pin (or rules_dir) to rules for protocol 3", diag.get().?);
+    try fx.expectLabels(.{ .patterns = &.{"//modules/net:mod"} }, &.{"//modules/net:mod"});
+}
+
+test "exclusions subtract, and relative patterns resolve against the cwd package" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.expectLabels(.{ .patterns = &.{"//stacks/..."}, .excludes = &.{"//stacks/projects/ledger/..."} }, &.{
+        "//stacks/projects/billing/aws/prod:plan",
+    });
+    var sel = try fx.run("stacks/projects/ledger", .{ .patterns = &.{ "aws/...", "-aws/prod:lint" } });
+    defer sel.deinit();
+    try expectStrings(&.{
+        "//stacks/projects/ledger/aws/dev:plan",
+        "//stacks/projects/ledger/aws/prod:plan",
+    }, sel.labels);
+}
+
+test "typos fail: undeclared filter tag, undeclared target tag, empty selection, missing package" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try std.testing.expectError(error.UndeclaredTag, fx.run("", .{ .patterns = &.{"//stacks/..."}, .tag_filters = &.{"evn=prod"} }));
+    try std.testing.expectError(error.NoTargetsMatched, fx.run("", .{ .patterns = &.{"//stacks/..."}, .kinds = &.{"nope"} }));
+    var empty = try fx.run("", .{ .patterns = &.{"//stacks/..."}, .kinds = &.{"nope"}, .allow_empty = true });
+    empty.deinit();
+    try std.testing.expectError(error.PatternMatchedNothing, fx.run("", .{ .patterns = &.{"//stacks/nope/..."} }));
+    try std.testing.expectError(error.PackageNotFound, fx.run("", .{ .patterns = &.{"//stacks/nope:x"} }));
+    try std.testing.expectError(error.TargetNotFound, fx.run("", .{ .patterns = &.{"//modules/net:nope"} }));
+
+    try fx.write("modules/net/BUILD.kdl", "module \"mod\" {\n    tags \"fast\"\n}\n");
+    try std.testing.expectError(error.UndeclaredTag, fx.run("", .{ .patterns = &.{"//modules/..."} }));
+}
+
+test "--affected: source changes propagate to dependents; tag-only edits do not count" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const req: Request = .{ .patterns = &.{"//stacks/..."}, .affected = .{ .base_ref = "HEAD" } };
+
+    try fx.expectLabels(.{ .patterns = req.patterns, .affected = req.affected, .allow_empty = true }, &.{});
+
+    try fx.write("stacks/projects/ledger/aws/dev/BUILD.kdl", "stack \"plan\" {\n    srcs \"main.tf\"\n    tags \"slow\"\n}\n");
+    try fx.write("WORKSPACE.kdl",
+        \\workspace "t"
+        \\rules_dir "rules"
+        \\tags {
+        \\    tag "slow" "flaky"
+        \\    key "owner"
+        \\    key "env" "dev" "prod"
+        \\    key "project"
+        \\    derive "stacks/projects/{project}/aws/{env}"
+        \\}
+        \\
+    );
+    try std.testing.expectError(error.NoTargetsMatched, fx.run("", req));
+
+    try fx.write("modules/net/main.tf", "# net v2\n");
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try expectStrings(&.{
+            "//stacks/projects/billing/aws/prod:plan",
+            "//stacks/projects/ledger/aws/prod:plan",
+        }, sel.labels);
+        try std.testing.expect(sel.affected.?.global_input == null);
+        try std.testing.expect(sel.graph != null);
+    }
+
+    try fx.write("stacks/projects/ledger/aws/dev/BUILD.kdl", "stack \"plan\" {\n    srcs \"main.tf\"\n    region \"us-east-1\"\n}\n");
+    try fx.expectLabels(req, &.{
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/dev:plan",
+        "//stacks/projects/ledger/aws/prod:plan",
+    });
+
+    try fx.write("mise.toml", "[tools]\n");
+    var sel = try fx.run("", req);
+    defer sel.deinit();
+    try std.testing.expectEqualStrings("mise.toml", sel.affected.?.global_input.?);
+    try std.testing.expectEqual(@as(usize, 4), sel.labels.len);
+}
+
+test "--affected fails loudly when the base ref does not exist" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    try std.testing.expectError(error.GitFailed, fx.run("", .{ .patterns = &.{"//stacks/..."}, .affected = .{ .base_ref = "origin/does-not-exist" } }));
+}
+
+test "--affected: a lockfile change reaches only the Bun targets of packages whose dependencies changed" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const lock =
+        \\{
+        \\  "lockfileVersion": 1,
+        \\  "workspaces": {
+        \\    "": { "name": "root" },
+        \\    "apps/a": { "name": "a", "dependencies": { "ms": "^2" } },
+        \\    "apps/b": { "name": "b" },
+        \\  },
+        \\  "packages": {
+        \\    "ms": ["ms@2.1.3", "", {}, "sha512-ms"],
+        \\  },
+        \\}
+        \\
+    ;
+    const files = [_][2][]const u8{
+        .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nbun_packages \"bun_packages\" lockfile=\"bun.lock\"\n" },
+        .{ "rules/platform/Rule.roc", wat_fixture.rule_protocol_source },
+        .{ "rules/bun_install.roc", "declared_providers = [\"DefaultInfo\", \"AllPackagesInfo\"]\n" },
+        .{ "rules/bun_check.roc", "declared_providers = [\"DefaultInfo\", \"CheckInfo\"]\n" },
+        .{ "rules/bun_test.roc", "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" },
+        .{
+            "BUILD.kdl",
+            \\lib "bun-workspace" {
+            \\    srcs "package.json" "bun.lock"
+            \\}
+            \\bun_install "install" {
+            \\    srcs "package.json" "bun.lock"
+            \\}
+            \\bun_check "check" {
+            \\    srcs "package.json" "bun.lock"
+            \\}
+            \\
+        },
+        .{ "package.json", "{ \"name\": \"root\", \"workspaces\": [\"apps/*\"] }\n" },
+        .{ "bun.lock", lock },
+        .{ "apps/a/BUILD.kdl", "bun_test \"test\" {\n    deps \"//:bun-workspace\"\n}\n" },
+        .{ "apps/b/BUILD.kdl", "bun_test \"test\" {\n    deps \"//:bun-workspace\"\n}\n" },
+        .{ "apps/c/BUILD.kdl", "deploy \"deploy\" {\n    deps \"//apps/b:test\"\n}\n" },
+        .{ "libs/zig/k/BUILD.kdl", "zig_test \"test\" {\n    srcs \"k.zig\"\n}\n" },
+        .{ "libs/zig/k/k.zig", "test {}\n" },
+    };
+    for (files) |f| {
+        if (std.fs.path.dirname(f[0])) |d| try fx.tmp.dir.createDirPath(std.testing.io, d);
+        try fx.write(f[0], f[1]);
+    }
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const req: Request = .{ .patterns = &.{ "//:all", "//apps/...", "//libs/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
+
+    const added = try std.mem.replaceOwned(u8, std.testing.allocator, lock, "\"name\": \"b\" }", "\"name\": \"b\", \"dependencies\": { \"ms\": \"^2\" } }");
+    defer std.testing.allocator.free(added);
+    try fx.write("bun.lock", added);
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try expectStrings(&.{ "//:install", "//apps/b:test", "//apps/c:deploy" }, sel.labels);
+        const aff = sel.affected.?;
+        try std.testing.expect(aff.global_input == null);
+        try std.testing.expectEqual(@as(usize, 1), aff.bun_inputs.len);
+        try std.testing.expectEqualStrings("bun.lock", aff.bun_inputs[0].path);
+        try expectStrings(&.{"apps/b"}, aff.bun_inputs[0].changed_packages);
+        try expectStrings(&.{ "//:install", "//apps/b:test", "//apps/c:deploy" }, aff.bun_inputs[0].targets);
+    }
+
+    try fx.write("bun.lock", "<<<<<<< HEAD\n");
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try std.testing.expectEqual(@as(usize, 7), sel.labels.len);
+        try std.testing.expectEqualStrings("bun.lock", sel.affected.?.global_input.?);
+        try std.testing.expect(sel.affected.?.bun_inputs[0].fallback != null);
+    }
+
+    try fx.write("bun.lock", lock);
+    try fx.write("package.json", "{ \"name\": \"root\", \"workspaces\": [\"apps/*\", \"libs/*\"] }\n");
+    try fx.expectLabels(req, &.{ "//:bun-workspace", "//:check", "//:install", "//apps/a:test", "//apps/b:test", "//apps/c:deploy" });
+
+    try fx.write("package.json", "{\n  \"workspaces\": [\"apps/*\"],\n  \"name\": \"root\"\n}\n");
+    try fx.expectLabels(req, &.{});
+}
+
+test "--affected always selects the targets whose rule declares WorkspaceInfo, and their dependents" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.tmp.dir.createDirPath(std.testing.io, "tree");
+    try fx.write("rules/whole_tree.roc", "declared_providers = [\"DefaultInfo\", \"CheckInfo\", \"WorkspaceInfo\"]\n");
+    try fx.write("tree/BUILD.kdl", "whole_tree \"lint\" {}\nmodule \"after-lint\" {\n    deps \":lint\"\n}\nmodule \"other\" {}\n");
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const req: Request = .{ .patterns = &.{ "//tree/...", "//modules/..." }, .affected = .{ .base_ref = "HEAD" } };
+
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try expectStrings(&.{ "//tree:after-lint", "//tree:lint" }, sel.labels);
+        try expectStrings(&.{"//tree:lint"}, sel.affected.?.workspace_targets);
+        try std.testing.expect(sel.stats.rule_declarations_read > 0);
+    }
+
+    try fx.write("modules/net/main.tf", "# net v2\n");
+    try fx.expectLabels(req, &.{ "//modules/net:mod", "//tree:after-lint", "//tree:lint" });
+}
+
+test "--affected: a deleted file a cross-package srcs glob matched selects that target" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("BUILD.kdl",
+        \\module "stacks-check" {
+        \\    srcs {
+        \\        glob "stacks/*/*/*/*/*" {
+        \\            exclude "**/README.md"
+        \\        }
+        \\    }
+        \\}
+        \\
+    );
+    try fx.write("stacks/projects/ledger/aws/dev/extra.tf", "# extra\n");
+    try fx.write("stacks/projects/ledger/aws/dev/README.md", "# dev\n");
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const req: Request = .{ .patterns = &.{ "//:stacks-check", "//stacks/projects/billing/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
+
+    try fx.tmp.dir.deleteFile(std.testing.io, "stacks/projects/ledger/aws/dev/README.md");
+    try fx.expectLabels(req, &.{});
+
+    try fx.tmp.dir.createDirPath(std.testing.io, "stacks/projects/ledger/aws/dev/old");
+    try fx.write("stacks/projects/ledger/aws/dev/old/extra.tf", "# extra\n");
+    try fx.tmp.dir.deleteFile(std.testing.io, "stacks/projects/ledger/aws/dev/extra.tf");
+    try fx.expectLabels(req, &.{"//:stacks-check"});
+}
+
+test "a retired behavioural tag fails with the provider that replaced it" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("modules/net/BUILD.kdl", "module \"mod\" {\n    tags \"manual\"\n}\n");
+    const gpa = std.testing.allocator;
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.UndeclaredTag, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."} }, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "tag 'manual', which Sindri no longer gives a meaning: wildcards skip publish and serve targets") != null);
+}
+
+test "--affected: a change of the rules pin marks everything, and an override marks everything" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const pin = "workspace \"t\"\nrules {{\n    http_archive url=\"http://127.0.0.1:1/rules.tar.gz\" sha256=\"{s}\"\n}}\ntags {{\n    tag \"slow\"\n    key \"owner\"\n    key \"env\" \"dev\" \"prod\"\n    key \"project\"\n    derive \"stacks/projects/{{project}}/aws/{{env}}\"\n}}\n";
+    var buf: [1024]u8 = undefined;
+    try fx.write("WORKSPACE.kdl", try std.fmt.bufPrint(&buf, pin, .{&@as([64]u8, @splat('a'))}));
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const req: Request = .{ .patterns = &.{"//stacks/..."}, .affected = .{ .base_ref = "HEAD" } };
+
+    var rules = rules_source.Resolver.init(std.testing.allocator, fx.root, null, .{ .path = "rules", .origin = rules_source.override_env });
+    defer rules.deinit();
+    {
+        var with_override = req;
+        with_override.rules = &rules;
+        var sel = try fx.run("", with_override);
+        defer sel.deinit();
+        try std.testing.expectEqualStrings(rules_source.override_env, sel.affected.?.global_input.?);
+        try std.testing.expectEqual(@as(usize, 4), sel.labels.len);
+    }
+
+    const io = std.testing.io;
+    const tree = ".sindri/rules/" ++ @as([64]u8, @splat('b'));
+    try fx.tmp.dir.createDirPath(io, tree);
+    try wat_fixture.writeRuleProtocol(io, fx.tmp.dir, tree);
+    for ([_][]const u8{ "module", "stack", "publish", "serve", "check" }) |rule| {
+        var src_buf: [64]u8 = undefined;
+        var dst_buf: [128]u8 = undefined;
+        const data = try fx.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&src_buf, "rules/{s}.roc", .{rule}), std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(data);
+        try fx.write(try std.fmt.bufPrint(&dst_buf, tree ++ "/{s}.roc", .{rule}), data);
+    }
+    {
+        var installed = try fx.tmp.dir.openDir(io, tree, .{ .iterate = true });
+        defer installed.close(io);
+        try @import("externals.zig").finishTemp(io, installed, &@as([64]u8, @splat('b')), true);
+    }
+    try @import("externals.zig").seal(io, fx.tmp.dir, tree, tree ++ "/" ++ @import("externals.zig").marker_name);
+    defer @import("externals.zig").deleteTreeForce(io, fx.tmp.dir, ".sindri/rules");
+    try fx.write("WORKSPACE.kdl", try std.fmt.bufPrint(&buf, pin, .{&@as([64]u8, @splat('b'))}));
+    var sel = try fx.run("", req);
+    defer sel.deinit();
+    try std.testing.expectEqualStrings("WORKSPACE.kdl", sel.affected.?.global_input.?);
+    try std.testing.expectEqual(@as(usize, 4), sel.labels.len);
+}

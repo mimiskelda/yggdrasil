@@ -1,0 +1,20 @@
+// Formatting and checks for the Roc build rules themselves.
+
+roc_format "fmt" {
+    srcs {
+        glob "*.roc" "platform/*.roc"
+    }
+}
+
+roc_format_check "fmt-check" {
+    srcs {
+        glob "*.roc" "platform/*.roc"
+    }
+}
+
+roc_check "check" {
+    srcs {
+        glob "*.roc" "platform/*.roc"
+    }
+}
+

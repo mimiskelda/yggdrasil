@@ -1,0 +1,203 @@
+name: Setup Sindri toolchain
+description: >-
+  Install the toolchain needed to run the `./sindri` launcher in CI: the
+  pinned Bun canary/zig/roc/buf toolchain from mise.toml (via jdx/mise-action; roc
+  compiles the build rules in libs/roc/build-rules to Wasm and links them with
+  zig, and the Bun rules run every JavaScript and TypeScript step). Then
+  `./sindri --launcher-fetch` tries the prebuilt Sindri binary for the
+  checked-out sources (apps/sindri/prebuilt.json, else the hash release
+  sindri-prebuilt-<hash> the main pipeline publishes); only when there is none
+  is the Wasmtime C API library that apps/sindri/build.zig links against
+  installed (brew on macOS, official c-api tarball on Linux) so the launcher
+  can compile Sindri (libcurl is built from source by libs/zig/curl). With a
+  prebuilt binary, jobs that pass `compile-for` still get it when one of those
+  selections builds a target that compiles apps/sindri (compile-deps.mjs).
+  The fetched binary is cached under the user cache directory, so later
+  `./sindri` calls in the job reuse it without GH_TOKEN.
+inputs:
+  wasmtime-version:
+    description: >-
+      Wasmtime release to install the C API library from (Linux tarball
+      download); empty reads apps/sindri/wasmtime.version. macOS uses
+      `brew install wasmtime` instead.
+    required: false
+    default: ''
+  compile-deps:
+    description: >-
+      'auto' installs the Sindri compile dependency (the Wasmtime C API) only when no prebuilt
+      binary is usable, or when a `compile-for` selection compiles apps/sindri;
+      'always' installs them regardless (for jobs that build apps/sindri
+      themselves, e.g. //apps/sindri:release-asset).
+    required: false
+    default: auto
+  compile-for:
+    description: >-
+      With compile-deps 'auto': the Sindri selections the job will run, one
+      per line (selectors as passed to `./sindri query`, e.g. `--provides
+      TestInfo --provides CheckInfo --affected //...` for `./sindri test` and
+      `./sindri check`). After a prebuilt hit, the compile dependency is
+      installed only when one of their `--output=graph` queries includes a
+      target that compiles apps/sindri. Empty: none of the job's targets
+      compile it.
+    required: false
+    default: ''
+  remote-cache-token:
+    description: >-
+      A Draupnir token (a repository secret). When set, every later step of
+      the job builds against the remote cache at https://draupnir.mimiskelda.dev:
+      SINDRI_REMOTE_CACHE, SINDRI_REMOTE_CACHE_TRANSPORT, SINDRI_REMOTE_INSTANCE_NAME
+      and SINDRI_REMOTE_CACHE_TOKEN are exported to the job environment. Empty
+      (fork and Dependabot pull requests get no secrets, and jobs that must not
+      use the cache pass none): everything builds locally. Which jobs pass one,
+      and why the others do not, is decision 0084.
+    required: false
+    default: ''
+outputs:
+  remote-cache:
+    description: "'true' when the job's later Sindri commands use the remote cache, else 'false'."
+    value: ${{ steps.remote-cache.outputs.enabled }}
+  prebuilt:
+    description: "'true' when a ready Sindri binary (prebuilt or cached) was available, else 'false'."
+    value: ${{ steps.prebuilt.outputs.prebuilt }}
+  compile:
+    description: "'true' when the job compiles apps/sindri (the Wasmtime C API was installed), else 'false'."
+    value: ${{ steps.compile.outputs.needed }}
+runs:
+  using: composite
+  steps:
+    - name: Install pinned toolchain (bun, zig, roc, buf)
+      uses: jdx/mise-action@v5
+      with:
+        install: true
+        cache: true
+        github_token: ${{ github.token }}
+
+    - name: Expose mise binaries and shims on PATH
+      shell: bash
+      run: |
+        echo "$HOME/.local/share/mise/bin" >> "$GITHUB_PATH"
+        echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
+
+    - name: Ensure the pinned zig toolchain is installed
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v zig >/dev/null 2>&1 && ! mise which zig >/dev/null 2>&1; then
+          ZIG_VERSION="$(sed -n 's/^zig[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' mise.toml | head -n1)"
+          mise install "zig@${ZIG_VERSION:-0.17.1}"
+        fi
+        zig version
+
+    - name: Ensure the pinned roc compiler is installed
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Sindri compiles every build rule (libs/roc/build-rules/*.roc) to Wasm
+        # with the mise-pinned roc; the ./sindri launcher resolves it via
+        # `mise which roc` and exports it as SINDRI_ROC.
+        if ! mise which roc >/dev/null 2>&1; then
+          mise install
+        fi
+        "$(mise which roc)" version
+
+    - name: Ensure the pinned Bun canary is installed
+      shell: bash
+      run: |
+        set -euo pipefail
+        # The ./sindri launcher puts `mise which bun` first on PATH for the Bun
+        # build rules (libs/roc/build-rules/bun_*.roc).
+        if ! mise which bun >/dev/null 2>&1; then
+          mise install
+        fi
+        "$(mise which bun)" --revision
+
+    - name: Fetch a prebuilt Sindri binary
+      id: prebuilt
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        # The launcher says why it found or rejected a prebuilt binary (no
+        # manifest entry for this hash, a failed download, a sha256 mismatch,
+        # or the binary's exit status, signal and stderr from `--help`).
+        SINDRI_VERBOSE: '1'
+      run: |
+        set -uo pipefail
+        # Never compiles; a non-zero exit only means Sindri must be compiled.
+        if ./sindri --launcher-fetch; then
+          echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::No usable prebuilt Sindri binary for these sources (the step log says why); installing the Wasmtime C API"
+          echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Decide whether the selected targets link Wasmtime
+      id: compile
+      shell: bash
+      env:
+        COMPILE_DEPS: ${{ inputs.compile-deps }}
+        COMPILE_FOR: ${{ inputs.compile-for }}
+        PREBUILT: ${{ steps.prebuilt.outputs.prebuilt }}
+      run: |
+        set -euo pipefail
+        if [ "$COMPILE_DEPS" = "always" ] || [ "$PREBUILT" != "true" ]; then
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+        elif [ -z "${COMPILE_FOR//[[:space:]]/}" ]; then
+          echo "needed=false" >> "$GITHUB_OUTPUT"
+        else
+          # Writes needed=true|false; falls back to true if the query fails.
+          "$(mise which bun)" "$GITHUB_ACTION_PATH/compile-deps.mjs"
+        fi
+
+    - name: Install Wasmtime C API
+      if: steps.compile.outputs.needed == 'true'
+      shell: bash
+      env:
+        WASMTIME_VERSION: ${{ inputs.wasmtime-version }}
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" = "macOS" ]; then
+          brew install wasmtime
+          test -f /opt/homebrew/opt/wasmtime/include/wasmtime.h
+        else
+          case "$(uname -m)" in
+            x86_64) WT_ARCH="x86_64" ;;
+            aarch64|arm64) WT_ARCH="aarch64" ;;
+            *) echo "unsupported wasmtime arch: $(uname -m)" >&2; exit 1 ;;
+          esac
+          VER="${WASMTIME_VERSION:-}"
+          if [ -z "$VER" ]; then
+            VER="$(tr -d '[:space:]' < apps/sindri/wasmtime.version)"
+          fi
+          case "$VER" in
+            ''|*[!0-9.]*) echo "invalid wasmtime version: '$VER'" >&2; exit 1 ;;
+          esac
+          TARBALL="wasmtime-v${VER}-${WT_ARCH}-linux-c-api.tar.xz"
+          curl -fsSL -o "/tmp/$TARBALL" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v${VER}/${TARBALL}"
+          sudo tar -xJf "/tmp/$TARBALL" -C /usr/local --strip-components=1 \
+            --wildcards "*/include/*" "*/lib/*"
+          rm -f "/tmp/$TARBALL"
+          test -f /usr/local/include/wasmtime.h
+        fi
+
+    # Last, so the compile-deps query and the prebuilt fetch above never see it.
+    - name: Use the Draupnir remote cache
+      id: remote-cache
+      shell: bash
+      env:
+        TOKEN: ${{ inputs.remote-cache-token }}
+      run: |
+        set -euo pipefail
+        if [ -z "$TOKEN" ]; then
+          echo "::notice::No Draupnir token for this run; Sindri builds everything locally"
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "::add-mask::$TOKEN"
+        {
+          echo "SINDRI_REMOTE_CACHE=https://draupnir.mimiskelda.dev"
+          echo "SINDRI_REMOTE_CACHE_TRANSPORT=grpc-web"
+          echo "SINDRI_REMOTE_INSTANCE_NAME=ci"
+          echo "SINDRI_REMOTE_CACHE_TOKEN=$TOKEN"
+        } >> "$GITHUB_ENV"
+        echo "enabled=true" >> "$GITHUB_OUTPUT"

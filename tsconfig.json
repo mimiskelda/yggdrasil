@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "outDir": "dist"
+  },
+  "files": [],
+  "references": [
+    {
+      "path": "./scripts/tsconfig.json"
+    }
+  ]
+}

@@ -1,0 +1,311 @@
+name: Sindri benchmark
+# The Sindri benchmark gate (apps/sindri/README.md, "Benchmark gate"):
+# benchmarks the base's Sindri against the head's on one runner, in rounds
+# that alternate their order. The head binary is the one the caller's checks
+# ran (`sindri-head`, reusable-ci.yaml upload-sindri); the base binary is the
+# base's prebuilt release, compiled here only when there is none. On a pull
+# request whose last benchmark passed the gate with the same key, the run
+# reuses that result instead (decision 0157,
+# .github/actions/sindri-bench-reuse).
+on:
+  workflow_call:
+    inputs:
+      base-sha:
+        description: The commit to compare the checked-out head with.
+        required: true
+        type: string
+      pr:
+        description: >-
+          The pull request the head belongs to: the comparison is posted on it,
+          and its perf-regression-accepted label is the owner's sign-off.
+          Empty: a regression fails the gate with no sign-off.
+        required: false
+        type: string
+        default: ''
+      runs-on:
+        description: The runner label.
+        required: false
+        type: string
+        default: ubuntu-24.04
+
+permissions:
+  contents: read
+
+# Every BENCH_*, WALL_* and RSS_* value is part of the reuse key.
+env:
+  # Tuned from base-against-base runs on this runner; see apps/sindri/README.md.
+  BENCH_ROUNDS: '4'
+  BENCH_RUNS: '5'
+  BENCH_QUICK_RUNS: '30'
+  BENCH_RUNNER: ${{ inputs.runs-on }}
+  WALL_THRESHOLD: '0.2'
+  WALL_FLOOR_MS: '5'
+  RSS_THRESHOLD: '0.1'
+
+jobs:
+  # Reuses the pull request's last benchmark when it passed the gate with
+  # this head's key. It never touches the sign-off label.
+  sindri-bench-reuse:
+    if: inputs.pr != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      run-id: ${{ steps.find.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Expose mise binaries and shims on PATH
+        shell: bash
+        run: |
+          echo "$HOME/.local/share/mise/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/share/mise/shims" >> "$GITHUB_PATH"
+      - name: Compute the benchmark key
+        id: key
+        shell: bash
+        run: bun .github/actions/sindri-bench-reuse/sindri-bench-reuse.mjs key
+      - name: Find a passed benchmark with this key
+        id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          set -euo pipefail
+          comment="$RUNNER_TEMP/sindri-bench-comment.md"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- sindri-bench -->"))) | {id, body}' \
+            | jq -s 'first // {}' > "$comment.json"
+          jq -r '.body // ""' "$comment.json" > "$comment"
+          echo "comment-id=$(jq -r '.id // empty' "$comment.json")" >> "$GITHUB_OUTPUT"
+          bun .github/actions/sindri-bench-reuse/sindri-bench-reuse.mjs find --comment "$comment" --key "$KEY"
+      - name: Note the reuse in the PR comment
+        if: steps.find.outputs.run-id != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT_ID: ${{ steps.find.outputs.comment-id }}
+          REUSED_RUN_ID: ${{ steps.find.outputs.run-id }}
+          REUSED_RUN_URL: ${{ steps.find.outputs.run-url }}
+        run: |
+          set -euo pipefail
+          comment="$RUNNER_TEMP/sindri-bench-comment.md"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          bun .github/actions/sindri-bench-reuse/sindri-bench-reuse.mjs reuse --comment "$comment" \
+            --run-id "$GITHUB_RUN_ID" --run-url "$run_url" --head-sha "$(git rev-parse HEAD)"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$COMMENT_ID" -F "body=@$comment" >/dev/null
+          echo "Reused run [$REUSED_RUN_ID]($REUSED_RUN_URL), which passed the gate with this head's key." >> "$GITHUB_STEP_SUMMARY"
+
+  sindri-bench:
+    needs: sindri-bench-reuse
+    if: ${{ !cancelled() && !(needs.sindri-bench-reuse.result == 'success' && needs.sindri-bench-reuse.outputs.run-id != '') }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      regression: ${{ steps.compare.outputs.regression }}
+      regressions: ${{ steps.compare.outputs.regressions }}
+    steps:
+      # A sign-off covers only the numbers the owner saw; a new benchmark run
+      # produces new ones.
+      - name: Remove an earlier sign-off
+        if: inputs.pr != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          labels=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name')
+          if grep -qx perf-regression-accepted <<<"$labels"; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR/labels/perf-regression-accepted" >/dev/null
+          fi
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: sindri-head
+          path: ${{ runner.temp }}/sindri-head
+      - name: Put the head binary in the launcher cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          entry="${XDG_CACHE_HOME:-$HOME/.cache}/sindri/launcher/$(./sindri --launcher-hash)-linux-x64"
+          mkdir -p "$entry"
+          install -m 755 "$RUNNER_TEMP/sindri-head/sindri" "$entry/sindri-compiled"
+      - uses: ./.github/actions/setup-sindri
+      - name: Compute the benchmark key
+        id: key
+        if: inputs.pr != ''
+        shell: bash
+        run: bun .github/actions/sindri-bench-reuse/sindri-bench-reuse.mjs key
+      - name: Check out the base
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          mise trust "$RUNNER_TEMP/base/mise.toml"
+      - name: Fetch the base's prebuilt Sindri
+        id: base-bin
+        shell: bash
+        working-directory: ${{ runner.temp }}/base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SINDRI_VERBOSE: '1'
+        run: |
+          if ./sindri --launcher-fetch; then
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No prebuilt Sindri for the base; compiling it"
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install the Sindri compile dependencies for the base
+        if: steps.base-bin.outputs.prebuilt != 'true'
+        uses: ./.github/actions/setup-sindri
+        with:
+          compile-deps: always
+      - name: Ready both trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Builds each tree's rules Wasm host (and compiles the base without a prebuilt).
+          ./sindri --help >/dev/null
+          (cd "$RUNNER_TEMP/base" && ./sindri --help >/dev/null)
+      - name: Benchmark base and head
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/bench"
+          mkdir -p "$out"
+          # A harness with --base-root measures both trees in one run, alternating
+          # base and head run by run (apps/sindri/README.md, "Benchmark gate").
+          if grep -q -- '--base-root' apps/sindri/bench/main.ts; then
+            for round in $(seq 1 "$BENCH_ROUNDS"); do
+              echo "::group::round $round (base and head, alternating run by run)"
+              bun apps/sindri/bench/main.ts --base-root "$RUNNER_TEMP/base" --base-out "$out/base-$round.json" \
+                --runs "$BENCH_RUNS" --quick-runs "$BENCH_QUICK_RUNS" --out "$out/head-$round.json"
+              echo "::endgroup::"
+            done
+            exit 0
+          fi
+          bench() {
+            echo "::group::round $2: $1"
+            local tree="$GITHUB_WORKSPACE"
+            [ "$1" = base ] && tree="$RUNNER_TEMP/base"
+            # The head's harness measures both; SINDRI_WORKSPACE_ROOT selects the
+            # tree whose binary, rules and launcher it runs. The fixture lives in
+            # a temporary directory outside any mise.toml, where the mise shims
+            # resolve no version, so the tools are passed as the launcher does.
+            SINDRI_WORKSPACE_ROOT="$tree" SINDRI_ROC="$(cd "$tree" && mise which roc)" \
+              PATH="$(dirname "$(cd "$tree" && mise which bun)"):$PATH" \
+              bun apps/sindri/bench/main.ts --runs "$BENCH_RUNS" --quick-runs "$BENCH_QUICK_RUNS" --out "$out/$1-$2.json"
+            echo "::endgroup::"
+          }
+          for round in $(seq 1 "$BENCH_ROUNDS"); do
+            if [ $((round % 2)) -eq 1 ]; then bench base "$round"; bench head "$round"; else bench head "$round"; bench base "$round"; fi
+          done
+      - name: Compare
+        id: compare
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.base-sha }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/bench"
+          args=()
+          for f in "$out"/base-*.json; do args+=(--base "$f"); done
+          for f in "$out"/head-*.json; do args+=(--head "$f"); done
+          bun apps/sindri/bench/compare-main.ts "${args[@]}" \
+            --wall-threshold "$WALL_THRESHOLD" --rss-threshold "$RSS_THRESHOLD" --wall-floor-ms "$WALL_FLOOR_MS" \
+            --base-sha "$BASE_SHA" --head-sha "$(git rev-parse HEAD)" \
+            --comment "$out/comment.md" --verdict "$out/verdict.json"
+          cat "$out/comment.md" >> "$GITHUB_STEP_SUMMARY"
+          echo "regression=$(jq -r .regression "$out/verdict.json")" >> "$GITHUB_OUTPUT"
+          echo "regressions=$(jq -c .regressions "$out/verdict.json")" >> "$GITHUB_OUTPUT"
+      - name: Post or update the PR comment
+        if: inputs.pr != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          KEY: ${{ steps.key.outputs.key }}
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/bench/comment.md"
+          bun .github/actions/sindri-bench-reuse/sindri-bench-reuse.mjs record --comment "$body" --key "$KEY" \
+            --verdict "$RUNNER_TEMP/bench/verdict.json" \
+            --run-id "$GITHUB_RUN_ID" --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- sindri-bench -->"))) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$body" >/dev/null
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sindri-bench-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bench
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # Fails on a regression until the owner adds the perf-regression-accepted
+  # label to the pull request and re-runs this job (it reads the labels live).
+  # A reused benchmark passed the gate without a sign-off, so the gate passes.
+  sindri-perf-gate:
+    name: Sindri performance gate
+    needs: [sindri-bench-reuse, sindri-bench]
+    if: ${{ !cancelled() && (needs.sindri-bench.result == 'success' || (needs.sindri-bench.result == 'skipped' && needs.sindri-bench-reuse.result == 'success' && needs.sindri-bench-reuse.outputs.run-id != '')) }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+    permissions:
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Require the owner's sign-off on a regression
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          REGRESSION: ${{ needs.sindri-bench.outputs.regression }}
+          REGRESSIONS: ${{ needs.sindri-bench.outputs.regressions }}
+          BENCHMARK_JOB: ${{ needs.sindri-bench.result }}
+          REUSED_RUN_ID: ${{ needs.sindri-bench-reuse.outputs.run-id }}
+        run: |
+          set -euo pipefail
+          if [ "$BENCHMARK_JOB" = skipped ]; then
+            echo "Reused run $REUSED_RUN_ID, which passed the gate with this head's key."
+            exit 0
+          fi
+          if [ "$REGRESSION" != "true" ]; then
+            echo "No benchmark regression."
+            exit 0
+          fi
+          printf '%s\n' "$REGRESSIONS" | jq -r '.[] | "regression: " + .'
+          if [ -z "$PR" ]; then
+            echo "::error::Benchmark regression (see the run summary). No pull request to sign off on: report it to the owner."
+            exit 1
+          fi
+          accepted=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[] | select(.name == "perf-regression-accepted") | .name')
+          if [ -n "$accepted" ]; then
+            echo "::notice::The owner accepted the benchmark regression (perf-regression-accepted)."
+            exit 0
+          fi
+          echo "::error::Benchmark regression (see the PR comment). It needs the owner's sign-off: the perf-regression-accepted label, then a re-run of this job. Agents never add it."
+          exit 1

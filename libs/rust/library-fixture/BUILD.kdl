@@ -1,0 +1,36 @@
+// A workspace library crate for binary-fixture: its sources, and its tests.
+rust_library "library-fixture" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_test "test" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-test"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    fresh_deps #true
+}
+
+rust_fmt "fmt" {
+    srcs {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_fmt_check "fmt-check" {
+    deps "//:cargo-workspace"
+    srcs {
+        glob "src/**/*.rs"
+    }
+}
+
+rust_clippy "clippy" {
+    deps "//:cargo-workspace" "//:zig-cc-runtime" "//:cargo-deps-clippy"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    fresh_deps #true
+}

@@ -1,0 +1,268 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const sync = @import("sync.zig");
+const diagnostic = @import("diagnostic.zig");
+const workspace_mod = @import("../loader/workspace.zig");
+const pattern_mod = @import("../loader/pattern.zig");
+const glob_match = @import("../loader/glob_match.zig");
+const gitignore = @import("../loader/gitignore.zig");
+const fs_mod = @import("../loader/fs.zig");
+const wasm_host = @import("../roc_host/wasm_host.zig");
+const rule_cache = @import("../roc_host/rule_cache.zig");
+const LocalCas = @import("../cas/local_cas.zig").LocalCas;
+
+pub const Diagnostic = diagnostic.Diagnostic;
+
+pub const RunnerError = error{
+    NoResolvers,
+    ResolverModuleMissing,
+    ResolverTrapped,
+    InvalidSourceFile,
+};
+
+pub const ModuleBuilder = struct {
+    ctx: *anyopaque,
+    buildFn: *const fn (ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*Diagnostic) anyerror![]const []const u8,
+};
+
+pub const Options = struct {
+    workspace_root: []const u8,
+    store_root: ?[]const u8 = null,
+    patterns: []const []const u8 = &.{},
+    cwd_package: []const u8 = "",
+    check: bool = false,
+    module_builder: ?ModuleBuilder = null,
+    diagnostic: ?*Diagnostic = null,
+    out: *Io.Writer,
+};
+
+pub const Summary = struct {
+    files: usize = 0,
+    changes: usize = 0,
+};
+
+const skipped_dir_names = [_][]const u8{ "node_modules", "sindri-out" };
+const max_file_bytes = 16 * 1024 * 1024;
+
+pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const diag = opts.diagnostic;
+
+    var root = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{ .iterate = true });
+    defer root.close(io);
+
+    const ws_src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(max_file_bytes));
+    var ws = workspace_mod.parseReporting(gpa, ws_src, diag) catch |err| {
+        if (diag == null or diag.?.get() == null) diagnostic.report(diag, "WORKSPACE.kdl: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer ws.deinit();
+    if (ws.sync_resolvers.len == 0) {
+        diagnostic.report(diag, "WORKSPACE.kdl declares no `sync {{ resolver ... }}`", .{});
+        return error.NoResolvers;
+    }
+
+    var includes: std.ArrayList(pattern_mod.Pattern) = .empty;
+    var excludes: std.ArrayList(pattern_mod.Pattern) = .empty;
+    for (opts.patterns) |raw| {
+        const p = pattern_mod.parse(a, raw, opts.cwd_package) catch |err| {
+            diagnostic.report(diag, "invalid target pattern \"{s}\"", .{raw});
+            return err;
+        };
+        try (if (p.exclude) &excludes else &includes).append(a, p);
+    }
+    if (includes.items.len == 0) try includes.append(a, try pattern_mod.parse(a, "//...", ""));
+
+    const scopes = try a.alloc(sync.Scope, ws.sync_resolvers.len);
+    for (ws.sync_resolvers, scopes) |r, *s| s.* = .{ .include = r.include, .exclude = r.exclude };
+    const candidates = try listFiles(io, a, root, scopes);
+
+    var cas = try LocalCas.openFor(io, gpa, opts.workspace_root, opts.store_root);
+    defer cas.deinit(io);
+    var host = try wasm_host.WasmHost.init(gpa);
+    defer host.deinit();
+    var engine = try rule_cache.RuleEngine.init(io, gpa, &cas, &host);
+    defer engine.deinit();
+
+    const module_paths = try modulePaths(a, ws.sync_resolvers, opts.module_builder, diag);
+    var resolved: std.ArrayList(sync.Resolved) = .empty;
+    for (ws.sync_resolvers, scopes, module_paths) |r, scope, module_path| {
+        const module = try loadResolver(io, a, root, &cas, &engine, r.name, module_path, diag);
+        const files_json = try callResolver(a, &host, module, r.name, try sync.filesRequestJson(a), diag);
+        const globs = try sync.parseFilesResponse(a, r.name, files_json, diag);
+
+        var inputs: std.ArrayList(sync.InputFile) = .empty;
+        for (candidates) |path| {
+            if (!scope.covers(path) or !matchesAny(globs, path)) continue;
+            const contents = try root.readFileAlloc(io, path, a, .limited(max_file_bytes));
+            if (!std.unicode.utf8ValidateSlice(contents)) {
+                diagnostic.report(diag, "{s} is not UTF-8 text (resolver \"{s}\" reads it)", .{ path, r.name });
+                return error.InvalidSourceFile;
+            }
+            try inputs.append(a, .{ .path = path, .contents = contents });
+        }
+        const out_json = try callResolver(a, &host, module, r.name, try sync.resolveRequestJson(a, inputs.items), diag);
+        try resolved.appendSlice(a, try sync.parseResolveResponse(a, r.name, out_json, scope, diag));
+    }
+
+    const Pending = struct { path: []const u8, dir: []const u8, new: bool, result: sync.Rewrite };
+    var pending: std.ArrayList(Pending) = .empty;
+    for (try sync.plan(a, resolved.items, diag)) |pkg| {
+        var selected: std.ArrayList(sync.Desired) = .empty;
+        for (pkg.targets) |t| {
+            if (selects(includes.items, excludes.items, pkg.dir, t.name)) try selected.append(a, t);
+        }
+        if (selected.items.len == 0) continue;
+
+        const build_path = if (pkg.dir.len == 0)
+            fs_mod.build_filename
+        else
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg.dir, fs_mod.build_filename });
+        const current: ?[]const u8 = root.readFileAlloc(io, build_path, a, .limited(max_file_bytes)) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        const result = try sync.rewrite(a, pkg.dir, current, selected.items, diag);
+        if (result.changes.len > 0) try pending.append(a, .{ .path = build_path, .dir = pkg.dir, .new = current == null, .result = result });
+    }
+
+    var summary: Summary = .{};
+    for (pending.items) |p| {
+        summary.files += 1;
+        summary.changes += p.result.changes.len;
+        try opts.out.print("{s}{s}\n", .{ p.path, if (p.new) " (new)" else "" });
+        try opts.out.flush();
+        for (p.result.changes) |ch| {
+            try opts.out.print("  {f}\n", .{ch});
+            try opts.out.flush();
+        }
+        if (!opts.check) try writeAtomically(io, a, root, p.dir, p.path, p.result.source);
+    }
+    return summary;
+}
+
+fn selects(includes: []const pattern_mod.Pattern, excludes: []const pattern_mod.Pattern, dir: []const u8, name: []const u8) bool {
+    for (excludes) |p| if (p.matchesTarget(dir, name, false)) return false;
+    for (includes) |p| if (p.matchesTarget(dir, name, false)) return true;
+    return false;
+}
+
+fn matchesAny(globs: []const []const u8, path: []const u8) bool {
+    for (globs) |g| if (glob_match.match(g, path)) return true;
+    return false;
+}
+
+fn listFiles(io: Io, a: Allocator, root: Io.Dir, scopes: []const sync.Scope) ![]const []const u8 {
+    var ignores: std.StringHashMapUnmanaged([]const gitignore.Rule) = .empty;
+    try ignores.put(a, "", try ignoreRules(io, a, root, "", &.{}));
+    var walker = try root.walkSelectively(a);
+    defer walker.deinit();
+    var out: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| {
+        const is_dir = switch (entry.kind) {
+            .directory => true,
+            .file => false,
+            else => continue,
+        };
+        if (is_dir and (entry.basename[0] == '.' or isSkippedDirName(entry.basename))) continue;
+        const rel = try a.dupe(u8, entry.path);
+        if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, rel, Io.Dir.path.sep, '/');
+        const parent = rel[0..rel.len - entry.basename.len -| 1];
+        const rules = ignores.get(parent) orelse &.{};
+        if (gitignore.isIgnored(rules, rel, is_dir)) continue;
+        if (is_dir) {
+            try ignores.put(a, rel, try ignoreRules(io, a, root, rel, rules));
+            try walker.enter(io, entry);
+            continue;
+        }
+        for (scopes) |s| {
+            if (s.covers(rel)) {
+                try out.append(a, rel);
+                break;
+            }
+        }
+    }
+    std.mem.sort([]const u8, out.items, {}, fs_mod.lessThanStr);
+    return out.items;
+}
+
+fn isSkippedDirName(name: []const u8) bool {
+    for (skipped_dir_names) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+fn ignoreRules(io: Io, a: Allocator, root: Io.Dir, dir: []const u8, inherited: []const gitignore.Rule) ![]const gitignore.Rule {
+    const path = if (dir.len == 0) ".gitignore" else try std.fmt.allocPrint(a, "{s}/.gitignore", .{dir});
+    const source = root.readFileAlloc(io, path, a, .limited(max_file_bytes)) catch |err| switch (err) {
+        error.FileNotFound, error.IsDir => return inherited,
+        else => return err,
+    };
+    const own = try gitignore.parse(a, dir, source);
+    if (own.len == 0) return inherited;
+    return std.mem.concat(a, gitignore.Rule, &.{ inherited, own });
+}
+
+fn modulePaths(a: Allocator, specs: []const workspace_mod.SyncResolverSpec, builder: ?ModuleBuilder, diag: ?*Diagnostic) ![]const []const u8 {
+    const paths = try a.alloc([]const u8, specs.len);
+    var labels: std.ArrayList([]const u8) = .empty;
+    for (specs, paths) |spec, *path| {
+        path.* = spec.wasm;
+        if (!std.mem.startsWith(u8, spec.wasm, "//")) continue;
+        if (builder == null) {
+            diagnostic.report(diag, "resolver \"{s}\": cannot build {s} here", .{ spec.name, spec.wasm });
+            return error.ResolverModuleMissing;
+        }
+        try labels.append(a, spec.wasm);
+    }
+    if (labels.items.len == 0) return paths;
+    const b = builder.?;
+    const built = try b.buildFn(b.ctx, a, labels.items, diag);
+    var next: usize = 0;
+    for (specs, paths) |spec, *path| {
+        if (!std.mem.startsWith(u8, spec.wasm, "//")) continue;
+        path.* = built[next];
+        next += 1;
+    }
+    return paths;
+}
+
+fn loadResolver(
+    io: Io,
+    a: Allocator,
+    root: Io.Dir,
+    cas: *LocalCas,
+    engine: *rule_cache.RuleEngine,
+    name: []const u8,
+    path: []const u8,
+    diag: ?*Diagnostic,
+) !*wasm_host.Module {
+    const bytes = root.readFileAlloc(io, path, a, .unlimited) catch |err| {
+        diagnostic.report(diag, "resolver \"{s}\": cannot read {s} ({s})", .{ name, path, @errorName(err) });
+        return error.ResolverModuleMissing;
+    };
+    const digest = try cas.putBytes(io, bytes);
+    return engine.loadModule(digest, diag) catch |err| {
+        if (diag) |d| d.set("resolver \"{s}\": {s}", .{ name, d.get() orelse @errorName(err) });
+        return err;
+    };
+}
+
+fn callResolver(a: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Module, name: []const u8, request: []const u8, diag: ?*Diagnostic) ![]const u8 {
+    return host.callEntry(a, module, "sindri_resolve", request, diag) catch |err| {
+        if (diag) |d| d.set("resolver \"{s}\" failed: {s}", .{ name, d.get() orelse @errorName(err) });
+        return switch (err) {
+            error.RuleFailed, error.WasmTrap => error.ResolverTrapped,
+            else => err,
+        };
+    };
+}
+
+fn writeAtomically(io: Io, a: Allocator, root: Io.Dir, dir: []const u8, path: []const u8, data: []const u8) !void {
+    if (dir.len > 0) try root.createDirPath(io, dir);
+    const tmp = try std.fmt.allocPrint(a, "{s}.sync-tmp", .{path});
+    try root.writeFile(io, .{ .sub_path = tmp, .data = data });
+    try root.rename(tmp, root, path, io);
+}

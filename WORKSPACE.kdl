@@ -1,0 +1,249 @@
+workspace "yggdrasil"
+// Every build rule is a Roc file `<rules_dir>/<rule>.roc` (Sindri has no built-in rules).
+rules_dir "libs/roc/build-rules"
+
+// `--affected`: changes here mark every target affected (Sindri itself is built from these).
+// mise.toml, rules_dir and WORKSPACE.kdl are always global, so changing a
+// toolchain pin below marks every target affected.
+// The root package.json and the bun_packages lockfile are not listed: a change
+// to them affects only the Bun targets of the packages whose resolved
+// dependencies changed (docs/decisions/0031-sindri-affected-bun-lockfile.md).
+affected {
+    global_inputs "sindri" "apps/sindri/**" "libs/zig/kdl/**" "libs/zig/curl/**"
+}
+
+// Selection tags (`--tags`): free-form metadata for selecting targets. What a
+// target does (test, check, publish, ...) is its rule's declared providers.
+tags {
+    // Native `release_asset` targets: `native=release` binaries are attached
+    // to the project's GitHub release; `native=prebuilt` ones are recorded in apps/sindri/prebuilt.json
+    // (sindri-prebuilt) for the ./sindri launcher.
+    key "native" "release" "prebuilt"
+}
+
+// `sindri sync` (apps/sindri/README.md#sync): resolvers derive BUILD.kdl deps
+// from the sources. `include` covers every directory an import can reach.
+sync {
+    resolver "typescript" wasm="//libs/zig/sync-typescript:wasm" {
+        include "apps/**" "scripts/**"
+    }
+    // The root Cargo workspace's member crates and the root `cargo_lockfile`
+    // (libs/zig/sync-rust/README.md). `**` covers the root package; the crate-store
+    // fixture under apps/sindri/testdata is a Cargo project outside the workspace.
+    resolver "rust" wasm="//libs/zig/sync-rust:wasm" {
+        include "**"
+        exclude "apps/sindri/testdata/**"
+    }
+}
+
+// Wall-clock limit for every action and run target: Sindri kills one that runs
+// longer, with its whole process group, and fails it with the target's label
+// (apps/sindri/README.md#timeouts). A target's own `timeout "<duration>"` child
+// overrides both the default and its rule's entry.
+timeout "10m" {
+    // Dev servers and benchmarks run as long as they need; `npm publish`
+    // may wait for a one-time password.
+    rule "bun_run" "none"
+    rule "bun_deploy" "none"
+    rule "npm_publish" "none"
+    // Cold release builds of Sindri compile Wasmtime and libcurl from source.
+    rule "zig_compile" "25m"
+    rule "release_asset" "25m"
+}
+
+visibility {
+    allow_deps from="" to="libs/**" "apps/**" "scripts"
+    // Packages' Bun targets depend on //:bun-workspace (the root manifest,
+    // lockfile and Bun settings their cached actions read).
+    allow_deps from="libs/**" to="libs/**" ""
+    allow_deps from="apps/**" to="libs/**" ""
+}
+
+// The platforms a remote executor (`--remote-executor`) offers, in order, and
+// the REAPI platform properties each action is sent for it, so the scheduler
+// gives it only to a worker of that platform. The names are NativeLink's, and
+// apps/sindri/nativelink-config.json (the dev cluster) matches them `exact`.
+// Editing this block changes every remote action digest, so the next remote
+// build misses the executor's action cache once
+// (docs/decisions/0159-sindri-execution-platforms.md).
+execution {
+    platform os="linux" arch="x86_64" {
+        property "OSFamily" "linux"
+        property "ISA" "x86-64"
+        property "sindri-worker-contract" "1"
+    }
+    platform os="linux" arch="aarch64" {
+        property "OSFamily" "linux"
+        property "ISA" "aarch64"
+        property "sindri-worker-contract" "1"
+    }
+}
+
+// Hermetic toolchains for build rules. A rule requests one by name (for
+// example `toolchains: ["bun"]`); Sindri downloads the archive for the
+// execution platform on first use, verifies its sha256 and mounts it read-only
+// into the action (see apps/sindri/README.md#toolchains). `os`/`arch` use Zig's
+// names, as in BUILD.kdl `select`. mise.toml pins the same versions for
+// interactive shells and for the ./sindri launcher; keep both in sync
+// (scripts/toolchain-pins.test.ts fails on drift).
+//
+// Other pinned tools can be declared as
+// `external { http_archive "<name>" url="..." sha256="..." }`.
+// Every npm package bun.lock pins, for the execution platform: Sindri fetches
+// each tarball (checked against the lockfile's sha512 integrity) into its CAS
+// and unpacks it the way Bun's install cache holds it. Bun actions request it
+// like a toolchain and install with `bun install --offline`, so they need no
+// network (apps/sindri/README.md#bun-packages).
+bun_packages "bun_packages" lockfile="bun.lock"
+
+toolchain "bun" version="1.4.5-canary.20261128.1" strip_components=1 {
+    path "bin"
+    platform os="macos" arch="aarch64" url="https://registry.npmjs.org/@oven/bun-darwin-aarch64/-/bun-darwin-aarch64-1.4.5-canary.20261128.1.tgz" sha256="5eca5b9e5b52b5a5fc94e5d5653c92978a06cea4e4ac9acb261fc2534d49a75b"
+    platform os="macos" arch="x86_64" url="https://registry.npmjs.org/@oven/bun-darwin-x64/-/bun-darwin-x64-1.4.5-canary.20261128.1.tgz" sha256="964cc2a89ab7334ae5d653ddce6b26bcc5df4cd1d2e09f6e9da110af8f5116bb"
+    platform os="linux" arch="aarch64" url="https://registry.npmjs.org/@oven/bun-linux-aarch64/-/bun-linux-aarch64-1.4.5-canary.20261128.1.tgz" sha256="67d7f59aadf93c0439aa935a549eeaee59c62d16b28e519604390a96ebcaef69"
+    platform os="linux" arch="x86_64" url="https://registry.npmjs.org/@oven/bun-linux-x64/-/bun-linux-x64-1.4.5-canary.20261128.1.tgz" sha256="5b7bd8ea2d4df944c09b90083927d37b4d32501acff22147755cfba537bf6011"
+}
+
+toolchain "zig" version="0.17.1" strip_components=1 {
+    path "."
+    platform os="macos" arch="aarch64" url="https://ziglang.org/download/0.17.1/zig-aarch64-macos-0.17.1.tar.xz" sha256="75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d"
+    platform os="macos" arch="x86_64" url="https://ziglang.org/download/0.17.1/zig-x86_64-macos-0.17.1.tar.xz" sha256="9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7"
+    platform os="linux" arch="aarch64" url="https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz" sha256="a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795"
+    platform os="linux" arch="x86_64" url="https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz" sha256="3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
+}
+
+// Rust (docs/decisions/0083-rust-in-sindri.md): one tree merged from the
+// per-component dist archives (rustc, cargo, rust-std for the host and for
+// whichever Linux gnu target is not the host, rustfmt, clippy), so build
+// scripts, proc macros, rustfmt and clippy share one sysroot. URLs and sha256
+// (`xz_hash`) come from https://static.rust-lang.org/dist/channel-rust-1.100.0.toml.
+toolchain "rust" version="1.100.0" strip_components=2 {
+    path "bin"
+    platform os="macos" arch="aarch64" {
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-apple-darwin.tar.xz" sha256="3fcd7f1709f62dda58bf4db2dcfd630a451e750aadaaa551a21cc4a627a37b4c" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-apple-darwin.tar.xz" sha256="7e18265d2d2cda8dec6cac4d0faa3bbafe927b401e5185350abc7d669f9adafb" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-apple-darwin.tar.xz" sha256="9345645b6f56eea28bf8cc2c0f628a61d507a688f91c1bec5ae6bfad216a16c7" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-aarch64-apple-darwin.tar.xz" sha256="dd5f60c6b87c9fae4bfa706d3b20ce648f9e5c595473aa9a4cfb31cec7a7a8fa" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-aarch64-apple-darwin.tar.xz" sha256="fb57f639b5b9bcf1262df1ff81bcfc9e44338fbc729b0d5aad531b96493d6391" {
+            exclude "manifest.in"
+        }
+    }
+    platform os="macos" arch="x86_64" {
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-x86_64-apple-darwin.tar.xz" sha256="d788934c1fdca7f59217bc4de90641b80cc20e4764b449aaa2dda96392378c63" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-x86_64-apple-darwin.tar.xz" sha256="b597b59d15b19469b8ee19d2800217d8946511e4a8d930ff839bf7688b15a7c6" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-apple-darwin.tar.xz" sha256="1cc179e8e58af18b6fcfc095065a75fb6ed9afb9e33dc7fd596551cf755efe9f" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-x86_64-apple-darwin.tar.xz" sha256="9bec2335bf652abbba7de4be250a412cf8f3704edd84b6e8c90a709e33144d3f" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-x86_64-apple-darwin.tar.xz" sha256="872a576dca1854cd01a84f9516cd095e12f8679a00b434ba27cf81ac0ef4bba9" {
+            exclude "manifest.in"
+        }
+    }
+    platform os="linux" arch="aarch64" {
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="fcbfa5b8a0cb28f0c4edfb6dda6910ee910993db31f05258613f5cd5b851263a" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="d07ee80eb6ba3c5845c554ac88086e1ff5d63f83d99c3c09cb32504cbedd6844" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="f99f80bcd169e8d7de018498d61a544315ead2060fb1e7d515f8ac82c088ef83" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="941f71acaf2a181d66776b3b889b72d64a90cc405b8f6c41a4b5ac8cd99a36b1" {
+            exclude "manifest.in"
+        }
+    }
+    platform os="linux" arch="x86_64" {
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="f1d0b1dec81dab6f523cd098507763487b0d4bd7fd2c87582f154128719be03b" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="7e29ce07d7c6e92d1826870575ba27d57fff6cb3e754aa57d99099cb88fab35d" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4c9389e4722b16499e5d47d89837ec84a4ef755f105ed2a84c038156064e01ab" {
+            exclude "manifest.in"
+        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="0d18df3bff6c852ef8243727fed075ecb33dbf93b8ab8c138c2f45e3f270102a" {
+            exclude "manifest.in"
+        }
+    }
+}
+
+// The crates.io crates of a Cargo.lock as a read-only Cargo directory source:
+// Sindri fetches every crate into the CAS, checks it against the lockfile
+// checksum and unpacks it, so Rust actions that request the store build with
+// `cargo --offline` and no network (apps/sindri/README.md#cargo-crates). This
+// one serves the root Cargo workspace (`//:cargo-workspace`), which the Rust
+// rules request; `sindri_cargo_fixture` serves Sindri's own test crate.
+cargo_crates "cargo_crates" lockfile="Cargo.lock"
+cargo_crates "sindri_cargo_fixture" lockfile="apps/sindri/testdata/cargo-crates/Cargo.lock"
+
+toolchain "roc" version="0.1.0" strip_components=1 {
+    path "."
+    platform os="macos" arch="aarch64" url="https://github.com/roc-lang/roc/releases/download/0.1.0/roc-macos_apple_silicon-0.1.0.tar.gz" sha256="6143ed7eb2b5bebaefa6c4b48f97dede0e97644d4fde076b6258076cbecfc504"
+    platform os="macos" arch="x86_64" url="https://github.com/roc-lang/roc/releases/download/0.1.0/roc-macos_x86_64-0.1.0.tar.gz" sha256="12ac24a0eea147134d74b060746388e7f1981db996c2fbeb47c21f2fafd9ca45"
+    platform os="linux" arch="aarch64" url="https://github.com/roc-lang/roc/releases/download/0.1.0/roc-linux_arm64-0.1.0.tar.gz" sha256="635c38a0128fdc77cfe4f225ecd2e213e24f04fe65e3ccbafea5ca20e041d01f"
+    platform os="linux" arch="x86_64" url="https://github.com/roc-lang/roc/releases/download/0.1.0/roc-linux_x86_64-0.1.0.tar.gz" sha256="40f3e43f762dbf18597201739a6f645badcd05edbf9ea353805c5453a9336cfd"
+}
+
+// The Wasmtime C API that Sindri and Brokkr link (dynamically) in their
+// `zig_test` actions (`toolchain_options "wasmtime-prefix=wasmtime"`), so the
+// tests use the pinned release rather than the host's. The version is
+// apps/sindri/wasmtime.version, which CI installs for builds outside actions
+// (scripts/toolchain-pins.test.ts fails on drift). URLs and sha256 come from
+// the GitHub release.
+toolchain "wasmtime" version="50.0.2" strip_components=1 {
+    path "lib"
+    platform os="macos" arch="aarch64" url="https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.2/wasmtime-v50.0.2-aarch64-macos-c-api.tar.xz" sha256="6a1a303cd6c3b5e8023e8d481b893b21a79d1cfba7c748bb50d3ffd09f167c4e"
+    platform os="macos" arch="x86_64" url="https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.2/wasmtime-v50.0.2-x86_64-macos-c-api.tar.xz" sha256="961ae0a09d0e910c840dcf4548025c7a30538d2ff7e2161fd2c7f843e487de6d"
+    platform os="linux" arch="aarch64" url="https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.2/wasmtime-v50.0.2-aarch64-linux-c-api.tar.xz" sha256="963eb8d4e9f3893fab107637cd884158e3a779c41b52aa42abc254318d1ed9dc"
+    platform os="linux" arch="x86_64" url="https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.2/wasmtime-v50.0.2-x86_64-linux-c-api.tar.xz" sha256="6e41f86b5d3bc2bf4517d54795d6bea5b28a61ed30529000896a82c6d94618f3"
+}
+
+// Protobuf tooling for the buf_generate, buf_lint and buf_breaking rules.
+toolchain "buf" version="1.75.0" strip_components=1 {
+    path "bin"
+    platform os="macos" arch="aarch64" url="https://github.com/bufbuild/buf/releases/download/v1.75.0/buf-Darwin-arm64.tar.gz" sha256="5478531c4645c5b80866e87d76d73f0e8bf5a35644b12c92cbdcc408e7c8b9d3"
+    platform os="macos" arch="x86_64" url="https://github.com/bufbuild/buf/releases/download/v1.75.0/buf-Darwin-x86_64.tar.gz" sha256="d04292081e76c19c613d2411b2d0b3619d6d49d54ce6cbcf9e12f72edce0532b"
+    platform os="linux" arch="aarch64" url="https://github.com/bufbuild/buf/releases/download/v1.75.0/buf-Linux-aarch64.tar.gz" sha256="0fe2cf43cff973e27a09219e611d98101cb22b0fee398f10f2be2256dd7f892e"
+    platform os="linux" arch="x86_64" url="https://github.com/bufbuild/buf/releases/download/v1.75.0/buf-Linux-x86_64.tar.gz" sha256="7168a06e29bd5eb8d1530848f242264f7a86b9b8af3b2e811570fbea0c929a30"
+}
+

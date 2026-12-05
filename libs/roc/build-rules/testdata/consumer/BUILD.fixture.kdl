@@ -1,0 +1,13 @@
+// The conventions the rules expect a consuming workspace to provide.
+ts_library "bun-workspace" {
+    srcs "package.json" "bun.lock" "bunfig.toml"
+}
+
+ts_library "buf-workspace" {
+    srcs "buf.yaml" "buf.gen.yaml"
+}
+
+// The workspace's npm policy, which every npm_package names.
+ts_library "npm-policy" {
+    srcs "npm-policy.ts"
+}

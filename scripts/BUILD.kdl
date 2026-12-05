@@ -1,0 +1,7 @@
+// The repository scripts. Globbed in a package of their own, because a glob in
+// the root package walks the whole tree; root targets depend on this group.
+ts_library "scripts" {
+    srcs "tsconfig.json" {
+        glob "*.ts"
+    }
+}

@@ -1,0 +1,185 @@
+name: Repository checks
+on:
+  workflow_call:
+    inputs:
+      affected:
+        description: >-
+          Run only the tests and checks the change affects (`--affected`,
+          against the pull request's base branch); otherwise run every test
+          and check.
+        required: false
+        type: boolean
+        default: false
+      upload-sindri:
+        description: >-
+          Upload the Sindri binary the checks ran (the launcher's binary for
+          the checked-out sources) as the artifact `sindri-head`, for the
+          benchmark job.
+        required: false
+        type: boolean
+        default: false
+      ref:
+        description: >-
+          The ref to check out; empty checks out the run's own ref.
+        required: false
+        type: string
+        default: ''
+      runs-on:
+        description: The runner label.
+        required: false
+        type: string
+        default: ubuntu-24.04
+      save-cache:
+        description: >-
+          Save the sync resolver cache for a key it lacks. Only runs on main
+          should: their caches are the ones every branch can read.
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      remote-cache-token:
+        description: >-
+          The Draupnir token for this run (decision 0084). Absent: Sindri
+          builds everything locally.
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Every check is a Sindri target whose rule declares TestInfo or CheckInfo
+  # (`./sindri test`, `./sindri check`), plus RUN_CHECKS; this job only
+  # selects them.
+  checks:
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 15
+    env:
+      SINDRI_PROFILE: '1'
+      # The checks `test` and `check` cannot select: their rules (run_binary,
+      # release_asset) declare neither TestInfo nor CheckInfo. Remove the list
+      # once they are test or check rules; such a check added meanwhile must
+      # be named here or it never runs in CI.
+      RUN_CHECKS: >-
+        //:rust-toolchain-check
+        //apps/sindri:cargo-crates-check
+        //libs/rust/cross-fixture:check-linux
+        //libs/rust/cross-fixture:release-asset
+        //libs/rust/staticlib-fixture/zig:check-linux-x64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          # `--affected` needs the base branch and the merge base with it.
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-sindri
+        id: setup
+        with:
+          # The selections the steps below run: the compile deps (wasmtime.h)
+          # are installed only if one of them compiles Sindri (e.g.
+          # //apps/sindri:test is affected) or no prebuilt binary matches.
+          compile-for: |
+            --provides TestInfo --provides CheckInfo ${{ inputs.affected && '--affected' || '' }} //... -//:test
+            ${{ inputs.affected && '--affected' || '' }} ${{ env.RUN_CHECKS }}
+          remote-cache-token: ${{ secrets.remote-cache-token }}
+      - uses: ./.github/actions/sync-cache
+        id: sync-cache
+        with:
+          platform: linux-x64
+      # `sync` is a command, not a target, so it has no affected set and runs
+      # on every change (decision 0034). It builds the resolvers' Wasm modules
+      # first, unless the cache had them.
+      - name: BUILD.kdl deps in sync
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: ./sindri sync --check
+      - name: Stage the sync resolver cache
+        id: sync-stage
+        if: steps.sync-cache.outputs.restored == 'false' && inputs.save-cache
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          DIR: ${{ steps.sync-cache.outputs.dir }}
+        run: |
+          set -euo pipefail
+          bun .github/actions/sync-cache/sync-cache.mjs save --disk "$DIR"
+          echo "::notice::Sync resolver cache: $(du -sh "$DIR" | cut -f1)"
+      - name: Save the sync resolver cache
+        if: steps.sync-stage.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.sync-cache.outputs.key }}
+          path: ${{ steps.sync-cache.outputs.dir }}
+      # Tests first, then checks; a failed test does not skip the checks.
+      # //:test reruns every package's Bun tests in one process; the package
+      # targets already run them, and with it the full run nears the timeout.
+      - name: Affected checks
+        if: inputs.affected
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          PROFILE_DIR: ${{ runner.temp }}/sindri-profile
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROFILE_DIR"
+          echo "Affected targets:"
+          ./sindri query --affected --allow-empty --provides TestInfo --provides CheckInfo //... -//:test
+          status=0
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-affected-test.json" ./sindri test --affected --allow-empty //... -//:test || status=1
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/3-affected-check.json" ./sindri check --affected --allow-empty //... || status=1
+          exit "$status"
+      - name: All checks
+        if: ${{ !inputs.affected }}
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          PROFILE_DIR: ${{ runner.temp }}/sindri-profile
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROFILE_DIR"
+          status=0
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-all-test.json" ./sindri test //... -//:test || status=1
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/3-all-check.json" ./sindri check //... || status=1
+          exit "$status"
+      # RUN_CHECKS, by label (see its comment); `--affected` on pull requests.
+      - name: Checks by label
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          SINDRI_PROFILE_JSON: ${{ runner.temp }}/sindri-profile/4-run-binary.json
+          AFFECTED: ${{ inputs.affected && '--affected --allow-empty' || '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$SINDRI_PROFILE_JSON")"
+          # shellcheck disable=SC2086 # Both are lists of words.
+          ./sindri run $AFFECTED $RUN_CHECKS
+      # Action counts, remote cache hits and uploads per step, for the job summary.
+      - name: Sindri profile
+        if: always()
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: bun .github/actions/setup-sindri/profile-summary.mjs "$RUNNER_TEMP/sindri-profile"
+      - name: Stage the Sindri binary for the benchmark
+        if: inputs.upload-sindri
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          # The launcher's cache layout (`ENTRY` and `cached_binary` in ./sindri).
+          entry="${XDG_CACHE_HOME:-$HOME/.cache}/sindri/launcher/$(./sindri --launcher-hash)-linux-x64"
+          for bin in "$entry/sindri-prebuilt" "$entry/sindri-compiled"; do
+            if [ -x "$bin" ]; then
+              mkdir -p "$RUNNER_TEMP/sindri-head"
+              cp -L "$bin" "$RUNNER_TEMP/sindri-head/sindri"
+              exit 0
+            fi
+          done
+          echo "::error::no Sindri binary in $entry"
+          exit 1
+      - name: Upload the Sindri binary for the benchmark
+        if: inputs.upload-sindri
+        uses: actions/upload-artifact@v7
+        with:
+          name: sindri-head
+          path: ${{ runner.temp }}/sindri-head/sindri
+          retention-days: 1
+          if-no-files-found: error

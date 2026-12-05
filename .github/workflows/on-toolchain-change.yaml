@@ -1,0 +1,29 @@
+name: Toolchains (macOS)
+# Lean macOS check of Sindri's pinned toolchains and action sandbox: only the
+# toolchain and sandbox Zig tests. On request only (decision 0086), for a
+# change to Sindri's toolchain or sandbox code, build.zig or WORKSPACE.kdl:
+#   gh workflow run on-toolchain-change.yaml --ref <branch>
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: on-toolchain-change-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-toolchains:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-sindri
+        with:
+          # //apps/sindri:test compiles Sindri (wasmtime.h).
+          compile-deps: always
+      - name: Toolchain and sandbox tests
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: ./sindri run //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox

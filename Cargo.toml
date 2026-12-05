@@ -1,0 +1,27 @@
+# The root Cargo workspace. Sindri actions see only the crates they build and
+# drop the `members` entries that match none of them
+# (docs/decisions/0196-rust-workspace-members-per-action.md).
+[workspace]
+resolver = "3"
+members = ["libs/rust/*", "libs/roc/build-rules/testdata/rust-member-fixture"]
+
+# Crates inherit these with `edition.workspace = true` and
+# `rust-version.workspace = true`. `version` and `publish` stay in each crate's
+# manifest: release-please's cargo-workspace plugin needs a literal version,
+# and scripts/release-config requires a literal `publish = false`.
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+
+# Shared crates.io versions: a crate names one with `x = { workspace = true }`
+# (adding `features` if it needs more).
+[workspace.dependencies]
+serde = "1"
+serde_json = "1"
+
+# Crates opt in with `[lints] workspace = true`. `rust_clippy` runs with
+# `-D warnings`, so every warning here fails `:clippy`.
+[workspace.lints.clippy]
+# Crates linked into Zig export `unsafe extern "C"` functions; every unsafe
+# block states why it is sound.
+undocumented_unsafe_blocks = "warn"

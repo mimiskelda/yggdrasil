@@ -1,0 +1,45 @@
+zig_library "lib" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/*.zig"
+    }
+}
+
+// The Zig cache every `zig_test` action starts from: the build runner's and
+// compiler_rt's objects, the standard library's ZIR, and the source tarballs
+// build.zig.zon pins. Built by this
+// package's tests, the only action with the network (to fetch those
+// hash-pinned tarballs).
+zig_cache "zig-cache" {
+    deps ":lib"
+    requires_network #true
+}
+
+// mbedtls, nghttp2 and curl, compiled once for the Zig tests that link them
+// (this package's and Sindri's), which get `-Dcurl-prebuilt=<prefix>`. Their
+// own build would recompile them in every action: Zig's cache misses on C
+// sources unpacked afresh (decision 0108). Baseline CPU, since a remote
+// cache hit may come from another machine.
+zig_install "c-libs" {
+    srcs "build.zig" "build.zig.zon"
+    deps ":zig-cache"
+    step "c-libs"
+    option "curl-prebuilt"
+    outs "lib/libmbedtls.a" "lib/libnghttp2.a" "lib/libcurl.a"
+    flags "-Dcpu=baseline"
+}
+
+zig_test "test" {
+    deps ":lib" ":zig-cache" ":c-libs"
+}
+
+zig_fmt "fmt" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+zig_fmt_check "fmt-check" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}

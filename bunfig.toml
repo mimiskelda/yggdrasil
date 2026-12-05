@@ -1,0 +1,27 @@
+# Bun's linter (`bun lint`, run by `//:lint`) and formatter (`bun fmt`, run by
+# `//:fmt`) settings.
+
+[lint]
+typeAware = false
+[lint.categories]
+correctness = "error"
+suspicious = "error"
+perf = "error"
+
+[lint.rules]
+"no-unused-vars" = "error"
+"no-console" = "off"
+"typescript/no-explicit-any" = "error"
+"typescript/consistent-type-imports" = "off"
+# Without type information these flag exhaustive `switch` returns and
+# fire-and-forget `void p.then(...)` handlers; `bun check` covers return paths.
+"consistent-return" = "off"
+"promise/always-return" = "off"
+
+[[lint.overrides]]
+files = ["**/*.test.ts"]
+rules = { "unicorn/consistent-function-scoping" = "off" }
+
+[fmt]
+printWidth = 160
+singleQuote = true

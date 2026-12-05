@@ -1,0 +1,159 @@
+{
+  "stores": [
+    {
+      "name": "CAS_MAIN_STORE",
+      "memory": {
+        "eviction_policy": {
+          "max_bytes": 536870912
+        }
+      }
+    },
+    {
+      "name": "AC_MAIN_STORE",
+      "memory": {
+        "eviction_policy": {
+          "max_bytes": 67108864
+        }
+      }
+    },
+    {
+      "name": "WORKER_FAST_SLOW_STORE",
+      "fast_slow": {
+        "fast": {
+          "filesystem": {
+            "content_path": "/tmp/nativelink/worker/cas",
+            "temp_path": "/tmp/nativelink/worker/tmp",
+            "eviction_policy": {
+              "max_bytes": 1073741824
+            }
+          }
+        },
+        "slow": {
+          "ref_store": {
+            "name": "CAS_MAIN_STORE"
+          }
+        }
+      }
+    }
+  ],
+  "schedulers": [
+    {
+      "name": "MAIN_SCHEDULER",
+      "simple": {
+        "supported_platform_properties": {
+          "cpu_count": "minimum",
+          "OSFamily": "exact",
+          "ISA": "exact",
+          "requires-network": "priority",
+          "sindri-worker-contract": "exact"
+        }
+      }
+    }
+  ],
+  "workers": [
+    {
+      "local": {
+        "worker_api_endpoint": {
+          "uri": "grpc://127.0.0.1:50061"
+        },
+        "cas_fast_slow_store": "WORKER_FAST_SLOW_STORE",
+        "upload_action_result": {
+          "ac_store": "AC_MAIN_STORE"
+        },
+        "work_directory": "/tmp/nativelink/work",
+        "platform_properties": {
+          "cpu_count": {
+            "values": ["1"]
+          },
+          "OSFamily": {
+            "values": ["linux"]
+          },
+          "ISA": {
+            "values": ["x86-64"]
+          },
+          "requires-network": {
+            "values": ["true"]
+          },
+          "sindri-worker-contract": {
+            "values": ["1"]
+          }
+        }
+      }
+    }
+  ],
+  "servers": [
+    {
+      "listener": {
+        "http": {
+          "socket_address": "0.0.0.0:50051"
+        }
+      },
+      "services": {
+        "cas": [
+          {
+            "instance_name": "main",
+            "cas_store": "CAS_MAIN_STORE"
+          },
+          {
+            "instance_name": "",
+            "cas_store": "CAS_MAIN_STORE"
+          }
+        ],
+        "ac": [
+          {
+            "instance_name": "main",
+            "ac_store": "AC_MAIN_STORE"
+          },
+          {
+            "instance_name": "",
+            "ac_store": "AC_MAIN_STORE"
+          }
+        ],
+        "execution": [
+          {
+            "instance_name": "main",
+            "cas_store": "CAS_MAIN_STORE",
+            "scheduler": "MAIN_SCHEDULER"
+          },
+          {
+            "instance_name": "",
+            "cas_store": "CAS_MAIN_STORE",
+            "scheduler": "MAIN_SCHEDULER"
+          }
+        ],
+        "bytestream": {
+          "cas_stores": {
+            "main": "CAS_MAIN_STORE",
+            "": "CAS_MAIN_STORE"
+          }
+        },
+        "capabilities": [
+          {
+            "instance_name": "main",
+            "remote_execution": {
+              "scheduler": "MAIN_SCHEDULER"
+            }
+          },
+          {
+            "instance_name": "",
+            "remote_execution": {
+              "scheduler": "MAIN_SCHEDULER"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "listener": {
+        "http": {
+          "socket_address": "127.0.0.1:50061"
+        }
+      },
+      "services": {
+        "worker_api": {
+          "scheduler": "MAIN_SCHEDULER"
+        }
+      }
+    }
+  ]
+}

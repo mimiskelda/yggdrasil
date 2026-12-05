@@ -1,0 +1,44 @@
+// A binary over a workspace library crate (library-fixture) and a crates.io
+// crate (serde_json), built and tested offline.
+rust_binary "binary-fixture" {
+    deps "//:cargo-workspace" "//libs/rust/library-fixture" "//:zig-cc-runtime" "//:cargo-deps-release"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs"
+    }
+    fresh_deps #true
+}
+
+rust_test "test" {
+    deps "//:cargo-workspace" "//libs/rust/library-fixture" "//:zig-cc-runtime" "//:cargo-deps-test"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs" "tests/**/*.rs"
+    }
+    fresh_deps #true
+}
+
+smoke_test "smoke" {
+    deps ":binary-fixture"
+    args "Sindri"
+    expected_output "{\"name\":\"Sindri\",\"text\":\"Hello, Sindri!\"}"
+}
+
+rust_fmt "fmt" {
+    srcs {
+        glob "src/**/*.rs" "tests/**/*.rs"
+    }
+}
+
+rust_fmt_check "fmt-check" {
+    deps "//:cargo-workspace"
+    srcs {
+        glob "src/**/*.rs" "tests/**/*.rs"
+    }
+}
+
+rust_clippy "clippy" {
+    deps "//:cargo-workspace" "//libs/rust/library-fixture" "//:zig-cc-runtime" "//:cargo-deps-clippy"
+    srcs "Cargo.toml" {
+        glob "src/**/*.rs" "tests/**/*.rs"
+    }
+    fresh_deps #true
+}

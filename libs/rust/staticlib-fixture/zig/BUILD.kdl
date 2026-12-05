@@ -1,0 +1,57 @@
+// A Zig program calling the Rust fixture (`..`), built and tested on the host
+// and cross-linked for both Linux targets.
+zig_library "src" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+zig_test "test" {
+    deps ":src" "//libs/rust/staticlib-fixture" "//libs/zig/curl:zig-cache"
+}
+
+zig_compile "bin" {
+    deps ":src" "//libs/rust/staticlib-fixture"
+    output_path "dist/libs/rust/staticlib-fixture/staticlib-fixture"
+}
+
+smoke_test "smoke" {
+    deps ":bin"
+}
+
+zig_compile "bin-linux-x64" {
+    deps ":src" "//libs/rust/staticlib-fixture:staticlib-fixture-linux-x64"
+    flags "-Dtarget=x86_64-linux-gnu.2.31"
+    binary "staticlib-fixture"
+    output_path "dist/libs/rust/staticlib-fixture/staticlib-fixture-linux-x64"
+}
+
+// The cross-linked program is an x86_64 ELF executable.
+run_test "check-linux-x64" {
+    deps ":bin-linux-x64"
+    entrypoint "/bin/sh" "-c" "set -eu; f=\"$SINDRI_WORKSPACE_ROOT/$1\"; [ \"$(od -An -tx1 -N4 \"$f\" | tr -d ' \\n')\" = 7f454c46 ] || { echo \"$1 is not ELF\" >&2; exit 1; }; [ \"$(od -An -tx1 -j18 -N2 \"$f\" | tr -d ' \\n')\" = 3e00 ] || { echo \"$1 is not x86_64\" >&2; exit 1; }; echo \"$1: ELF x86_64\"" "--" "dist/libs/rust/staticlib-fixture/staticlib-fixture-linux-x64"
+}
+
+zig_compile "bin-linux-arm64" {
+    deps ":src" "//libs/rust/staticlib-fixture:staticlib-fixture-linux-arm64"
+    flags "-Dtarget=aarch64-linux-gnu.2.31"
+    binary "staticlib-fixture"
+    output_path "dist/libs/rust/staticlib-fixture/staticlib-fixture-linux-arm64"
+}
+
+run_test "check-linux-arm64" {
+    deps ":bin-linux-arm64"
+    entrypoint "/bin/sh" "-c" "set -eu; f=\"$SINDRI_WORKSPACE_ROOT/$1\"; [ \"$(od -An -tx1 -N4 \"$f\" | tr -d ' \\n')\" = 7f454c46 ] || { echo \"$1 is not ELF\" >&2; exit 1; }; [ \"$(od -An -tx1 -j18 -N2 \"$f\" | tr -d ' \\n')\" = b700 ] || { echo \"$1 is not aarch64\" >&2; exit 1; }; echo \"$1: ELF aarch64\"" "--" "dist/libs/rust/staticlib-fixture/staticlib-fixture-linux-arm64"
+}
+
+zig_fmt "fmt" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+zig_fmt_check "fmt-check" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}

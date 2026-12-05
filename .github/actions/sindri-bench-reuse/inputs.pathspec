@@ -1,0 +1,11 @@
+sindri
+apps/sindri
+libs/zig
+libs/roc/build-rules
+:(exclude,glob)**/*.md
+:(exclude,glob)**/*.test.ts
+:(exclude,glob)**/*.test.mjs
+:(exclude,glob)**/release-please.json
+:(exclude)apps/sindri/testdata
+:(exclude)apps/sindri/docker-compose.reapi.yml
+:(exclude)apps/sindri/nativelink-config.json

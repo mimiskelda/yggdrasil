@@ -1,0 +1,4 @@
+# rustfmt settings for every crate in the Cargo workspace (`rust_fmt`,
+# libs/roc/build-rules/README.md). rustfmt run on a file does not read the
+# edition from Cargo.toml, so it is set here.
+edition = "2024"

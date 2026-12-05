@@ -1,0 +1,2093 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const label_mod = @import("../loader/label.zig");
+const glob_match = @import("../loader/glob_match.zig");
+const workspace_mod = @import("../loader/workspace.zig");
+const select_mod = @import("../loader/select.zig");
+const build_file = @import("../loader/build_file.zig");
+const fs_mod = @import("../loader/fs.zig");
+const graph_mod = @import("graph.zig");
+const ir = @import("ir.zig");
+const executor_mod = @import("executor.zig");
+const scheduler_mod = @import("scheduler.zig");
+const keep_going_mod = @import("keep_going.zig");
+const test_report = @import("test_report.zig");
+const failure_report = @import("failure_report.zig");
+const digest_mod = @import("../cas/digest.zig");
+const local_cas = @import("../cas/local_cas.zig");
+const source_cache = @import("../cas/source_cache.zig");
+const action_cache = @import("../cas/action_cache.zig");
+const store_dir = @import("../cas/store_dir.zig");
+const depset_mod = @import("../depset/depset.zig");
+const rule_cache = @import("../roc_host/rule_cache.zig");
+const wasm_host = @import("../roc_host/wasm_host.zig");
+const grpc_mod = @import("../remote/grpc.zig");
+const remote_exec = @import("../remote/executor.zig");
+const cache_client = @import("../remote/cache_client.zig");
+const caching_exec = @import("../remote/caching_executor.zig");
+const http_blobs = @import("../remote/http_blobs.zig");
+const externals_mod = @import("externals.zig");
+const toolchains_mod = @import("toolchains.zig");
+const execution_platform = @import("execution_platform.zig");
+const diagnostic = @import("diagnostic.zig");
+const rule_decl = @import("../loader/rule_decl.zig");
+const rule_decls = @import("rule_decls.zig");
+const rules_source = @import("rules_source.zig");
+const process_group = @import("process_group.zig");
+const timeout_mod = @import("../loader/timeout.zig");
+const profile_mod = @import("profile.zig");
+const trace_mod = @import("trace.zig");
+const progress_mod = @import("progress.zig");
+pub const DownloadOutputs = enum {
+    toplevel,
+    all,
+    minimal,
+};
+
+pub const RemoteConfig = struct {
+    endpoint: ?[]const u8 = null,
+    transport: ?grpc_mod.Transport = null,
+    instance_name: []const u8 = "",
+    download_outputs: DownloadOutputs = .toplevel,
+    ci_mode: bool = false,
+    platform: ?toolchains_mod.Platform = null,
+    cache: RemoteCacheConfig = .{},
+};
+
+pub const RemoteCacheConfig = struct {
+    endpoint: ?[]const u8 = null,
+    wire: grpc_mod.Wire = .grpc,
+    token: ?[]const u8 = null,
+    transport: ?grpc_mod.Transport = null,
+    blob_store: ?http_blobs.BlobStore = null,
+    batch_blob_threshold: ?usize = null,
+    max_upload_blob_bytes: ?u64 = null,
+    upload: bool = false,
+    platform: ?toolchains_mod.Platform = null,
+
+    pub fn enabled(self: RemoteCacheConfig) bool {
+        return self.endpoint != null or self.transport != null;
+    }
+};
+
+const remote_cache_timeout_ms = 120_000;
+const remote_cache_connect_timeout_ms = 10_000;
+
+pub const grpc_web_max_upload_bytes: u64 = 95 * 1024 * 1024;
+
+pub fn maxUploadBlobBytes(cache: RemoteCacheConfig) ?u64 {
+    return cache.max_upload_blob_bytes orelse switch (cache.wire) {
+        .grpc => null,
+        .grpc_web => grpc_web_max_upload_bytes,
+    };
+}
+
+const RemoteBackend = struct {
+    grpc: ?grpc_mod.GrpcClient = null,
+    http: ?http_blobs.HttpBlobClient = null,
+    executor: ?remote_exec.RemoteExecutor = null,
+    cache: ?cache_client.CacheClient = null,
+
+    fn init(self: *RemoteBackend, gpa: Allocator, remote: RemoteConfig, cas: *LocalCas) !void {
+        self.* = .{};
+        errdefer self.deinit();
+        const executor_mode = remote.endpoint != null or remote.transport != null;
+        if (executor_mode and remote.cache.enabled()) return error.ConflictingRemoteModes;
+        if (executor_mode) {
+            const tr = remote.transport orelse blk: {
+                self.grpc = try grpc_mod.GrpcClient.init(gpa, remote.endpoint.?);
+                break :blk self.grpc.?.transport();
+            };
+            self.executor = try remote_exec.RemoteExecutor.init(gpa, tr, cas, .{ .instance_name = remote.instance_name });
+        } else if (remote.cache.enabled()) {
+            const c = remote.cache;
+            const tr = c.transport orelse blk: {
+                self.grpc = try grpc_mod.GrpcClient.initWithOptions(gpa, c.endpoint.?, .{
+                    .wire = c.wire,
+                    .bearer_token = c.token,
+                    .connect_timeout_ms = remote_cache_connect_timeout_ms,
+                    .timeout_ms = remote_cache_timeout_ms,
+                });
+                break :blk self.grpc.?.transport();
+            };
+            var config: cache_client.Config = .{
+                .instance_name = remote.instance_name,
+                .batch_blob_threshold = c.batch_blob_threshold orelse cache_client.default_batch_blob_threshold,
+            };
+            if (c.wire == .grpc_web) {
+                config.batch_request_bytes = cache_client.grpc_web_batch_request_bytes;
+                config.blob_store = c.blob_store orelse if (c.endpoint) |endpoint| blk: {
+                    self.http = try http_blobs.HttpBlobClient.init(gpa, endpoint, .{
+                        .bearer_token = c.token,
+                        .connect_timeout_ms = remote_cache_connect_timeout_ms,
+                    });
+                    break :blk self.http.?.store();
+                } else null;
+            }
+            self.cache = try cache_client.CacheClient.init(gpa, tr, config);
+        }
+    }
+
+    fn deinit(self: *RemoteBackend) void {
+        if (self.executor) |*e| e.deinit();
+        if (self.cache) |*c| c.deinit();
+        if (self.grpc) |*g| g.deinit();
+        if (self.http) |*h| h.deinit();
+        self.* = .{};
+    }
+
+    fn executorPtr(self: *RemoteBackend) ?*remote_exec.RemoteExecutor {
+        return if (self.executor) |*e| e else null;
+    }
+
+    fn cachePtr(self: *RemoteBackend) ?*cache_client.CacheClient {
+        return if (self.cache) |*c| c else null;
+    }
+};
+
+const RemoteCacheCounters = struct {
+    hits: usize = 0,
+    uploads: usize = 0,
+    blobs_downloaded: usize = 0,
+    blobs_uploaded: usize = 0,
+};
+pub const LocalCas = local_cas.LocalCas;
+pub const ActionCache = action_cache.ActionCache;
+pub const DepsetStore = depset_mod.DepsetStore;
+pub const DepsetId = depset_mod.DepsetId;
+pub const ArtifactId = depset_mod.ArtifactId;
+pub const ArtifactRegistry = scheduler_mod.ArtifactRegistry;
+pub const ScheduleStats = scheduler_mod.ScheduleStats;
+pub const BuildConfig = select_mod.BuildConfig;
+pub const Target = build_file.Target;
+pub const Diagnostic = diagnostic.Diagnostic;
+
+pub const PipelineError = error{
+    UnknownRule,
+    MissingRulesDir,
+    ConflictingRemoteModes,
+    NotRunnableTarget,
+    SourceFileNotFound,
+    MissingBuiltOutput,
+    EmptyEntrypoint,
+    NoTargets,
+    BuildFailed,
+    IncompatibleActions,
+};
+
+pub const BuildOptions = struct {
+    workspace_root: []const u8,
+    store_root: ?[]const u8 = null,
+    rules: ?*rules_source.Resolver = null,
+    target_labels: []const []const u8,
+    config: *const BuildConfig,
+    preloaded_graph: ?*const graph_mod.ResolvedGraph = null,
+    max_jobs: ?usize = null,
+    roc_bin: []const u8 = "roc",
+    rule_compiler: ?rule_cache.RuleCompiler = null,
+    diagnostic: ?*Diagnostic = null,
+    warn_writer: ?*Io.Writer = null,
+    action_output: ?*Io.Writer = null,
+    remote: RemoteConfig = .{},
+    profile: profile_mod.Sink = .{},
+    trace: ?*trace_mod.Trace = null,
+    progress: ?*progress_mod.Tree = null,
+    keep_going: bool = false,
+    tests_only: bool = false,
+    flaky_attempts: ?u32 = null,
+    skip_incompatible: bool = false,
+    run_steps: bool = false,
+};
+
+pub const BuildSummary = struct {
+    arena: std.heap.ArenaAllocator,
+    root_labels: []const []const u8,
+    stats: ScheduleStats,
+    rule_stats: rule_cache.CacheStats = .{},
+    materialized_outputs: []const []const u8,
+    root_outputs: []const []const []const u8,
+    incompatible_roots: []const []const u8 = &.{},
+    remote_blobs_downloaded: usize = 0,
+    remote_cache_hits: usize = 0,
+    remote_cache_uploads: usize = 0,
+    remote_blobs_uploaded: usize = 0,
+    remote_executions: usize = 0,
+
+    pub fn deinit(self: *BuildSummary) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub const RunOptions = struct {
+    workspace_root: []const u8,
+    store_root: ?[]const u8 = null,
+    rules: ?*rules_source.Resolver = null,
+    target_labels: []const []const u8,
+    config: *const BuildConfig,
+    preloaded_graph: ?*const graph_mod.ResolvedGraph = null,
+    extra_args: []const []const u8 = &.{},
+    host_env: *const std.process.Environ.Map,
+    max_jobs: ?usize = null,
+    roc_bin: []const u8 = "roc",
+    rule_compiler: ?rule_cache.RuleCompiler = null,
+    diagnostic: ?*Diagnostic = null,
+    warn_writer: ?*Io.Writer = null,
+    action_output: ?*Io.Writer = null,
+    capture_output: bool = false,
+    remote: RemoteConfig = .{},
+    profile: profile_mod.Sink = .{},
+    trace: ?*trace_mod.Trace = null,
+    progress: ?*progress_mod.Tree = null,
+    keep_going: bool = false,
+    flaky_attempts: ?u32 = null,
+    dry_run: bool = false,
+    skip_incompatible: bool = false,
+};
+
+pub const RunResult = struct {
+    label: []u8,
+    exit_code: i32,
+    stdout: []u8,
+    stderr: []u8,
+    timed_out: bool = false,
+
+    fn deinit(self: *RunResult, allocator: Allocator) void {
+        allocator.free(self.label);
+        allocator.free(self.stdout);
+        allocator.free(self.stderr);
+        self.* = undefined;
+    }
+};
+
+pub const RunSummary = struct {
+    allocator: Allocator,
+    root_labels: [][]u8,
+    build_stats: ScheduleStats,
+    results: []RunResult,
+    exit_code: i32,
+
+    pub fn deinit(self: *RunSummary) void {
+        for (self.results) |*r| r.deinit(self.allocator);
+        self.allocator.free(self.results);
+        for (self.root_labels) |l| self.allocator.free(l);
+        self.allocator.free(self.root_labels);
+        self.* = undefined;
+    }
+};
+
+pub fn filterPassThroughEnv(
+    allocator: Allocator,
+    host_env: *const std.process.Environ.Map,
+    pass_through_env: []const []const u8,
+) Allocator.Error!std.process.Environ.Map {
+    var filtered = std.process.Environ.Map.init(allocator);
+    errdefer filtered.deinit();
+
+    const keys = host_env.keys();
+    const vals = host_env.values();
+    for (keys, vals) |k, v| {
+        if (std.mem.eql(u8, k, rules_source.override_env)) continue;
+        if (matchesAnyEnvPattern(k, pass_through_env)) {
+            try filtered.put(k, v);
+        }
+    }
+    return filtered;
+}
+
+pub fn matchesAnyEnvPattern(key: []const u8, patterns: []const []const u8) bool {
+    for (patterns) |pat| {
+        if (matchEnvPattern(pat, key)) return true;
+    }
+    return false;
+}
+
+pub fn matchEnvPattern(pattern: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ti: usize = 0;
+
+    while (ti < text.len) {
+        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if (pi < pattern.len and pattern[pi] == '*') {
+            star_pi = pi;
+            star_ti = ti;
+            pi += 1;
+        } else if (star_pi) |sp| {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while (pi < pattern.len and pattern[pi] == '*') : (pi += 1) {}
+    return pi == pattern.len;
+}
+
+pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
+    defer if (opts.progress) |p| p.stop();
+    var cas = try LocalCas.openFor(io, gpa, opts.workspace_root, opts.store_root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.open(io, gpa, cas.store_path);
+    defer ac.deinit(io);
+
+    var backend: RemoteBackend = undefined;
+    try backend.init(gpa, opts.remote, &cas);
+    defer backend.deinit();
+    const remote_ptr = backend.executorPtr();
+
+    var state = try executeHermeticPhase(io, gpa, opts, &cas, &ac, remote_ptr, backend.cachePtr());
+    defer state.deinit();
+
+    if (remote_ptr) |re| {
+        if (opts.remote.download_outputs == .all) {
+            var it = state.rule_outputs.valueIterator();
+            while (it.next()) |ro| {
+                for (ro.actions) |act| {
+                    for (act.outputs) |out_path| {
+                        if (state.artifacts.getByPath(out_path)) |entry| {
+                            if (entry.digest) |d| {
+                                try re.ensureBlobInLocalCas(io, gpa, d);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const t_materialize = if (opts.trace != null) nowNs(io) else 0;
+    var materialize_traced = false;
+    errdefer if (!materialize_traced) if (opts.trace) |t| t.span("materialize", .phase, t_materialize, nowNs(io), .{});
+    var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
+    defer ws_dir.close(io);
+    try ws_dir.createDirPath(io, "sindri-out");
+    var out_dir = try ws_dir.openDir(io, "sindri-out", .{ .iterate = true });
+    defer out_dir.close(io);
+
+    var summary_arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer summary_arena.deinit();
+    const a = summary_arena.allocator();
+
+    var materialized: std.ArrayList([]const u8) = .empty;
+    var seen_outputs: std.StringHashMapUnmanaged(void) = .empty;
+    const skip_download = remote_ptr != null and opts.remote.download_outputs == .minimal;
+    const root_outputs = try a.alloc([]const []const u8, state.root_labels.len);
+    for (state.root_labels, root_outputs) |root_label, *root_out| {
+        root_out.* = &.{};
+        const root_rule_out = state.rule_outputs.get(root_label) orelse return error.MissingBuiltOutput;
+        if (skip_download or state.broken.contains(root_label) or state.incompatible.contains(root_label)) continue;
+        var own: std.ArrayList([]const u8) = .empty;
+        defer root_out.* = own.items;
+        for (root_rule_out.actions) |act| {
+            for (act.outputs) |out_path| {
+                const gop = try seen_outputs.getOrPut(a, out_path);
+                if (gop.found_existing) {
+                    try own.append(a, gop.key_ptr.*);
+                    continue;
+                }
+                const entry = state.artifacts.getByPath(out_path) orelse return error.MissingBuiltOutput;
+                const digest = entry.digest orelse return error.MissingBuiltOutput;
+                if (remote_ptr) |re| {
+                    try re.downloadBlobToFile(io, gpa, digest, out_dir, out_path, entry.is_executable);
+                } else {
+                    try executor_mod.materializeFile(io, gpa, &cas, out_dir, out_path, digest, entry.is_executable, .{
+                        .read_only = false,
+                        .prefer_hardlink = false,
+                    });
+                }
+                const owned = try a.dupe(u8, out_path);
+                gop.key_ptr.* = owned;
+                try materialized.append(a, owned);
+                try own.append(a, owned);
+            }
+        }
+    }
+
+    if (opts.trace) |t| t.span("materialize", .phase, t_materialize, nowNs(io), .{});
+    materialize_traced = true;
+
+    if (state.summary.failed()) {
+        reportSummary(gpa, opts.diagnostic, state.summary);
+        return error.BuildFailed;
+    }
+
+    const root_labels = try a.alloc([]const u8, state.root_labels.len);
+    for (state.root_labels, root_labels) |src, *dst| dst.* = try a.dupe(u8, src);
+    const materialized_outputs = try materialized.toOwnedSlice(a);
+    var incompatible_roots: std.ArrayList([]const u8) = .empty;
+    if (state.incompatible.count() > 0) {
+        var blocked: RunBlocked = .{ .gpa = gpa, .state = &state };
+        defer blocked.deinit();
+        for (root_labels) |label| {
+            if (try blocked.depsBad(label) == .incompatible) try incompatible_roots.append(a, label);
+        }
+    }
+    return .{
+        .arena = summary_arena,
+        .root_labels = root_labels,
+        .incompatible_roots = incompatible_roots.items,
+        .stats = state.stats,
+        .rule_stats = state.rule_stats,
+        .materialized_outputs = materialized_outputs,
+        .root_outputs = root_outputs,
+        .remote_blobs_downloaded = if (remote_ptr) |re| re.client.stats.blobs_downloaded.load(.monotonic) else state.remote_cache.blobs_downloaded,
+        .remote_cache_hits = if (remote_ptr) |re| re.stats.remote_cache_hits.load(.monotonic) else state.remote_cache.hits,
+        .remote_cache_uploads = state.remote_cache.uploads,
+        .remote_blobs_uploaded = state.remote_cache.blobs_uploaded,
+        .remote_executions = if (remote_ptr) |re| re.stats.remote_executions.load(.monotonic) else 0,
+    };
+}
+
+pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
+    defer if (opts.progress) |p| p.stop();
+    var cas = try LocalCas.openFor(io, gpa, opts.workspace_root, opts.store_root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.open(io, gpa, cas.store_path);
+    defer ac.deinit(io);
+
+    var backend: RemoteBackend = undefined;
+    try backend.init(gpa, opts.remote, &cas);
+    defer backend.deinit();
+    const remote_ptr = backend.executorPtr();
+
+    var state = try executeHermeticPhase(io, gpa, .{
+        .workspace_root = opts.workspace_root,
+        .rules = opts.rules,
+        .target_labels = opts.target_labels,
+        .config = opts.config,
+        .preloaded_graph = opts.preloaded_graph,
+        .max_jobs = opts.max_jobs,
+        .roc_bin = opts.roc_bin,
+        .rule_compiler = opts.rule_compiler,
+        .diagnostic = opts.diagnostic,
+        .warn_writer = opts.warn_writer,
+        .action_output = opts.action_output,
+        .remote = opts.remote,
+        .profile = opts.profile,
+        .trace = opts.trace,
+        .progress = opts.progress,
+        .keep_going = opts.keep_going,
+        .skip_incompatible = opts.skip_incompatible,
+        .run_steps = true,
+    }, &cas, &ac, remote_ptr, backend.cachePtr());
+    defer state.deinit();
+
+    {
+        var not_runnable: std.ArrayList([]const u8) = .empty;
+        defer not_runnable.deinit(gpa);
+        for (state.root_labels) |label| {
+            const ro = state.rule_outputs.get(label) orelse return error.MissingBuiltOutput;
+            const rs = ro.run_spec orelse {
+                try not_runnable.append(gpa, label);
+                continue;
+            };
+            if (rs.entrypoint.len == 0) try not_runnable.append(gpa, label);
+        }
+        if (not_runnable.items.len > 0) {
+            const joined = try std.mem.join(gpa, ", ", not_runnable.items);
+            defer gpa.free(joined);
+            if (not_runnable.items.len == 1) {
+                diagnostic.report(opts.diagnostic, "target {s} is not runnable: its rule returned no run_spec with an entrypoint", .{joined});
+            } else {
+                diagnostic.report(opts.diagnostic, "{d} targets are not runnable (their rules returned no run_spec with an entrypoint): {s}", .{ not_runnable.items.len, joined });
+            }
+            return error.NotRunnableTarget;
+        }
+    }
+
+    const root_labels = try gpa.alloc([]u8, state.root_labels.len);
+    var labels_done: usize = 0;
+    errdefer {
+        for (root_labels[0..labels_done]) |l| gpa.free(l);
+        gpa.free(root_labels);
+    }
+    for (state.root_labels) |label| {
+        root_labels[labels_done] = try gpa.dupe(u8, label);
+        labels_done += 1;
+    }
+
+    const order = try runOrder(gpa, state.root_labels, &state.target_deps, &state.rule_outputs);
+    defer gpa.free(order);
+    const running = try stepsToRun(gpa, &state, order);
+    defer if (running.ptr != order.ptr) gpa.free(running);
+    try checkBehaviours(gpa, order, running, &state.rule_outputs, opts.dry_run, opts.diagnostic);
+
+    var results: std.ArrayList(RunResult) = .empty;
+    errdefer {
+        for (results.items) |*r| r.deinit(gpa);
+        results.deinit(gpa);
+    }
+    var first_failure: i32 = 0;
+    var blocked: RunBlocked = .{ .gpa = gpa, .state = &state };
+    defer blocked.deinit();
+    var failed_runs: std.ArrayList(keep_going_mod.RunFailure) = .empty;
+    defer failed_runs.deinit(gpa);
+    var skipped_runs: std.ArrayList([]const u8) = .empty;
+    defer skipped_runs.deinit(gpa);
+    var incompatible_runs: std.ArrayList([]const u8) = .empty;
+    defer incompatible_runs.deinit(gpa);
+    const check_blocked = opts.keep_going or state.incompatible.count() > 0;
+    if (opts.progress) |p| p.stop();
+    for (order) |step| {
+        if (check_blocked) switch (try blocked.depsBad(step.label)) {
+            .no => {},
+            .failed => {
+                try blocked.bad.put(gpa, step.label, .failed);
+                try skipped_runs.append(gpa, step.label);
+                continue;
+            },
+            .incompatible => {
+                try blocked.bad.put(gpa, step.label, .incompatible);
+                try incompatible_runs.append(gpa, step.label);
+                continue;
+            },
+        };
+        try results.ensureUnusedCapacity(gpa, 1);
+        const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
+        var step_opts = opts;
+        if (!step.is_root) step_opts.extra_args = &.{};
+        step_opts.dry_run = opts.dry_run and behaviourOfOutput(state.rule_outputs.getPtr(step.label).?) == .publish;
+        const t_run = if (opts.trace != null) nowNs(io) else 0;
+        const timeout_s = state.target_timeouts.get(step.label).?;
+        var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, timeout_s);
+        if (opts.trace) |t| t.span(step.label, .run, t_run, nowNs(io), .{ .target = step.label });
+        if (res.timed_out) {
+            if (opts.keep_going) {
+                results.appendAssumeCapacity(res);
+                try blocked.bad.put(gpa, step.label, .failed);
+                try failed_runs.append(gpa, .{ .label = step.label, .exit_code = null });
+                if (first_failure == 0) first_failure = 1;
+                continue;
+            }
+            defer res.deinit(gpa);
+            diagnostic.report(opts.diagnostic, "run target {s} timed out after {f} and was killed (its output is above; `timeout` on the target or in WORKSPACE.kdl sets the limit)", .{ step.label, timeout_mod.fmt(timeout_s.?) });
+            return error.RunTimedOut;
+        }
+        results.appendAssumeCapacity(res);
+        if (res.exit_code != 0) {
+            if (first_failure == 0) first_failure = res.exit_code;
+            if (!opts.keep_going) break;
+            try blocked.bad.put(gpa, step.label, .failed);
+            try failed_runs.append(gpa, .{ .label = step.label, .exit_code = res.exit_code });
+        } else if (check_blocked) {
+            try blocked.bad.put(gpa, step.label, .no);
+        }
+    }
+
+    if (opts.keep_going) {
+        var summary = state.summary;
+        summary.failed_runs = failed_runs.items;
+        summary.skipped_runs = skipped_runs.items;
+        summary.incompatible_runs = incompatible_runs.items;
+        if (summary.failed()) {
+            reportSummary(gpa, opts.diagnostic, summary);
+            if (first_failure == 0) first_failure = 1;
+        }
+    }
+
+    const owned_results = try results.toOwnedSlice(gpa);
+    return .{
+        .allocator = gpa,
+        .root_labels = root_labels,
+        .build_stats = state.stats,
+        .results = owned_results,
+        .exit_code = first_failure,
+    };
+}
+
+const RunBlocked = struct {
+    gpa: Allocator,
+    state: *const HermeticState,
+    bad: std.StringHashMapUnmanaged(test_report.Blocked) = .empty,
+
+    fn deinit(self: *RunBlocked) void {
+        self.bad.deinit(self.gpa);
+    }
+
+    fn depsBad(self: *RunBlocked, label: []const u8) Allocator.Error!test_report.Blocked {
+        if (self.state.broken.contains(label)) return .failed;
+        var worst: test_report.Blocked = if (self.state.incompatible.contains(label)) .incompatible else .no;
+        const ds = self.state.target_deps.get(label) orelse return worst;
+        for (ds) |d| switch (try self.isBad(d)) {
+            .no => {},
+            .failed => return .failed,
+            .incompatible => worst = .incompatible,
+        };
+        return worst;
+    }
+
+    fn isBad(self: *RunBlocked, label: []const u8) Allocator.Error!test_report.Blocked {
+        if (self.bad.get(label)) |b| return b;
+        const b = try self.depsBad(label);
+        try self.bad.put(self.gpa, label, b);
+        return b;
+    }
+};
+
+fn reportSummary(gpa: Allocator, diag: ?*Diagnostic, summary: keep_going_mod.Summary) void {
+    const d = diag orelse return;
+    var buf: Io.Writer.Allocating = .init(gpa);
+    defer buf.deinit();
+    keep_going_mod.writeSummary(&buf.writer, summary) catch return;
+    const text = std.mem.trimEnd(u8, buf.written(), "\n");
+    if (summary.failed_actions > 0) if (d.get()) |reports| {
+        d.set("{s}\n\nerror: {s}", .{ reports, text });
+        return;
+    };
+    d.set("{s}", .{text});
+}
+
+pub const TestSummary = struct {
+    arena: std.heap.ArenaAllocator,
+    results: []const test_report.Result,
+    dependency_failures: []const test_report.Result,
+    build_stats: ScheduleStats,
+
+    pub fn failed(self: *const TestSummary) bool {
+        if (self.dependency_failures.len > 0) return true;
+        for (self.results) |r| if (r.fails()) return true;
+        return false;
+    }
+
+    pub fn deinit(self: *TestSummary) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
+    defer if (opts.progress) |p| p.stop();
+    var cas = try LocalCas.openFor(io, gpa, opts.workspace_root, opts.store_root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.open(io, gpa, cas.store_path);
+    defer ac.deinit(io);
+
+    var backend: RemoteBackend = undefined;
+    try backend.init(gpa, opts.remote, &cas);
+    defer backend.deinit();
+    const remote_ptr = backend.executorPtr();
+
+    var state = try executeHermeticPhase(io, gpa, .{
+        .workspace_root = opts.workspace_root,
+        .rules = opts.rules,
+        .target_labels = opts.target_labels,
+        .config = opts.config,
+        .preloaded_graph = opts.preloaded_graph,
+        .max_jobs = opts.max_jobs,
+        .roc_bin = opts.roc_bin,
+        .rule_compiler = opts.rule_compiler,
+        .diagnostic = opts.diagnostic,
+        .warn_writer = opts.warn_writer,
+        .remote = opts.remote,
+        .profile = opts.profile,
+        .trace = opts.trace,
+        .progress = opts.progress,
+        .keep_going = true,
+        .tests_only = true,
+        .flaky_attempts = opts.flaky_attempts,
+        .skip_incompatible = opts.skip_incompatible,
+        .run_steps = true,
+        .action_output = opts.action_output,
+    }, &cas, &ac, remote_ptr, backend.cachePtr());
+    defer state.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const results = try a.alloc(test_report.Result, state.root_labels.len);
+    var index: std.StringHashMapUnmanaged(usize) = .empty;
+    defer index.deinit(gpa);
+    for (state.root_labels, results, 0..) |label, *r, i| {
+        r.* = .{ .label = try a.dupe(u8, label), .status = .passed };
+        try index.put(gpa, label, i);
+    }
+    var dependency_failures: std.ArrayList(test_report.Result) = .empty;
+
+    const order = try runOrder(gpa, state.root_labels, &state.target_deps, &state.rule_outputs);
+    defer gpa.free(order);
+    var decided: std.StringHashMapUnmanaged(void) = .empty;
+    defer decided.deinit(gpa);
+    var blocked: RunBlocked = .{ .gpa = gpa, .state = &state };
+    defer blocked.deinit();
+    if (opts.progress) |p| p.setPhase(.@"test", order.len);
+    for (order) |step| {
+        defer if (opts.progress) |p| p.phaseStep();
+        const own = state.build_states.get(step.label) orelse test_report.BuildState{};
+        const result: ?*test_report.Result = if (index.get(step.label)) |i| &results[i] else null;
+        try decided.put(gpa, step.label, {});
+        const deps = try blocked.depsBad(step.label);
+        if (deps != .no) {
+            try blocked.bad.put(gpa, step.label, deps);
+            if (result) |r| {
+                r.status = own.status(deps).?;
+                r.failed_attempts = try dupeAttempts(a, own.failed_attempts);
+            }
+            continue;
+        }
+        const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
+        var step_opts = opts;
+        step_opts.capture_output = true;
+        if (!step.is_root) step_opts.extra_args = &.{};
+        const attempts = if (result != null) state.test_attempts.get(step.label) orelse 1 else 1;
+        var tries: std.ArrayList(test_report.Attempt) = .empty;
+        try tries.appendSlice(a, try dupeAttempts(a, own.failed_attempts));
+        var number: u32 = 1;
+        const outcome: test_report.Result = while (true) : (number += 1) {
+            const t_run = if (opts.trace != null) nowNs(io) else 0;
+            var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, state.target_timeouts.get(step.label).?);
+            defer res.deinit(gpa);
+            if (opts.trace) |t| t.span(step.label, .run, t_run, nowNs(io), .{ .target = step.label });
+            if (!res.timed_out and res.exit_code == 0) break .{
+                .label = step.label,
+                .status = if (tries.items.len > 0) .flaky else .passed,
+                .cached = own.allCached() and step_opts.extra_args.len == 0 and tries.items.len == 0,
+            };
+            const failed: test_report.Result = .{
+                .label = try a.dupe(u8, step.label),
+                .status = if (res.timed_out) .timed_out else .failed,
+                .exit_code = if (res.timed_out) null else res.exit_code,
+                .output = try std.mem.concat(a, u8, &.{ res.stdout, res.stderr }),
+            };
+            if (number >= attempts) break failed;
+            try tries.append(a, .{
+                .id = failed.label,
+                .number = number,
+                .timed_out = res.timed_out,
+                .log_path = try writeRunAttemptLog(io, a, opts.workspace_root, failed, number),
+            });
+        };
+        try blocked.bad.put(gpa, step.label, if (outcome.ok()) .no else .failed);
+        if (result) |r| {
+            r.status = outcome.status;
+            r.cached = outcome.cached;
+            r.exit_code = outcome.exit_code;
+            r.output = outcome.output;
+            r.failed_attempts = tries.items;
+        } else if (!outcome.ok()) try dependency_failures.append(a, outcome);
+    }
+    for (state.root_labels, results) |label, *r| {
+        if (decided.contains(label)) continue;
+        const own = state.build_states.get(label) orelse test_report.BuildState{};
+        r.failed_attempts = try dupeAttempts(a, own.failed_attempts);
+        if (own.status(try blocked.depsBad(label))) |st| {
+            r.status = st;
+        } else if (own.failed_attempts.len > 0) {
+            r.status = .flaky;
+        } else {
+            r.cached = own.allCached();
+        }
+    }
+
+    return .{
+        .arena = arena,
+        .results = results,
+        .dependency_failures = try dependency_failures.toOwnedSlice(a),
+        .build_stats = state.stats,
+    };
+}
+
+fn dupeAttempts(arena: Allocator, attempts: []const test_report.Attempt) Allocator.Error![]const test_report.Attempt {
+    const copy = try arena.alloc(test_report.Attempt, attempts.len);
+    for (attempts, copy) |t, *dst| dst.* = .{
+        .id = try arena.dupe(u8, t.id),
+        .number = t.number,
+        .timed_out = t.timed_out,
+        .log_path = if (t.log_path) |p| try arena.dupe(u8, p) else null,
+    };
+    return copy;
+}
+
+fn writeRunAttemptLog(io: Io, arena: Allocator, ws_root: []const u8, failed: test_report.Result, number: u32) Allocator.Error!?[]const u8 {
+    var buf: Io.Writer.Allocating = .init(arena);
+    test_report.writeRunAttemptLog(&buf.writer, failed, number) catch return null;
+    const run_label = try std.fmt.allocPrint(arena, "{s}#run", .{failed.label});
+    const name = try failure_report.attemptLogFileName(arena, run_label, number);
+    const rel = try Io.Dir.path.join(arena, &.{ ".sindri", "logs", name });
+    var ws_dir = Io.Dir.openDirAbsolute(io, ws_root, .{}) catch return null;
+    defer ws_dir.close(io);
+    ws_dir.createDirPath(io, ".sindri/logs") catch return null;
+    ws_dir.writeFile(io, .{ .sub_path = rel, .data = buf.written() }) catch return null;
+    return try Io.Dir.path.join(arena, &.{ ws_root, rel });
+}
+
+fn unionIndices(arena: Allocator, scratch: Allocator, lists: []const []const usize) Allocator.Error![]const usize {
+    if (lists.len == 0) return &.{};
+    var longest = lists[0];
+    for (lists[1..]) |l| if (l.len > longest.len) {
+        longest = l;
+    };
+    var merged: std.ArrayList(usize) = .empty;
+    defer merged.deinit(scratch);
+    var next: std.ArrayList(usize) = .empty;
+    defer next.deinit(scratch);
+    try merged.appendSlice(scratch, longest);
+    for (lists) |l| {
+        if (l.ptr == longest.ptr and l.len == longest.len) continue;
+        next.clearRetainingCapacity();
+        try next.ensureTotalCapacity(scratch, merged.items.len + l.len);
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < merged.items.len or j < l.len) {
+            if (j == l.len or (i < merged.items.len and merged.items[i] < l[j])) {
+                next.appendAssumeCapacity(merged.items[i]);
+                i += 1;
+            } else {
+                if (i < merged.items.len and merged.items[i] == l[j]) i += 1;
+                next.appendAssumeCapacity(l[j]);
+                j += 1;
+            }
+        }
+        std.mem.swap(std.ArrayList(usize), &merged, &next);
+    }
+    if (merged.items.len == longest.len) return longest;
+    return arena.dupe(usize, merged.items);
+}
+
+pub fn behaviourOfOutput(out: *const ir.RuleOutput) ?rule_decl.Behaviour {
+    for (out.providers) |p| if (rule_decl.Behaviour.fromProvider(p.name)) |b| return b;
+    return null;
+}
+
+fn stepsToRun(gpa: Allocator, state: *const HermeticState, order: []const RunStep) ![]const RunStep {
+    if (state.incompatible.count() == 0) return order;
+    var blocked: RunBlocked = .{ .gpa = gpa, .state = state };
+    defer blocked.deinit();
+    var out: std.ArrayList(RunStep) = .empty;
+    errdefer out.deinit(gpa);
+    for (order) |step| if (try blocked.depsBad(step.label) != .incompatible) try out.append(gpa, step);
+    return out.toOwnedSlice(gpa);
+}
+
+fn checkBehaviours(
+    gpa: Allocator,
+    order: []const RunStep,
+    running: []const RunStep,
+    outputs: *const std.StringHashMapUnmanaged(ir.RuleOutput),
+    dry_run: bool,
+    diag: ?*Diagnostic,
+) !void {
+    var publishes = false;
+    for (order) |step| {
+        const b = behaviourOfOutput(outputs.getPtr(step.label).?) orelse continue;
+        if (b == .publish and step.is_root) publishes = true;
+    }
+    for (running) |step| {
+        const b = behaviourOfOutput(outputs.getPtr(step.label).?) orelse continue;
+        if (b == .serve and running.len > 1) {
+            var others: std.ArrayList([]const u8) = .empty;
+            defer others.deinit(gpa);
+            for (running) |o| if (o.label.ptr != step.label.ptr) try others.append(gpa, o.label);
+            const joined = try std.mem.join(gpa, ", ", others.items);
+            defer gpa.free(joined);
+            diagnostic.report(diag, "{s} serves (its rule declares ServeInfo) and never finishes, so it runs alone; this run also has {s}", .{ step.label, joined });
+            return error.ServeRunsAlone;
+        }
+    }
+    if (dry_run and !publishes) {
+        diagnostic.report(diag, "--dry-run applies to publish targets (their rule declares PublishInfo), and none of the selected targets is one", .{});
+        return error.NothingToDryRun;
+    }
+}
+
+pub const RunStep = struct {
+    label: []const u8,
+    is_root: bool,
+};
+
+pub fn runOrder(
+    gpa: Allocator,
+    roots: []const []const u8,
+    deps: *const std.StringHashMapUnmanaged([]const []const u8),
+    outputs: *const std.StringHashMapUnmanaged(ir.RuleOutput),
+) ![]RunStep {
+    var out: std.ArrayList(RunStep) = .empty;
+    errdefer out.deinit(gpa);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(gpa);
+    var root_set: std.StringHashMapUnmanaged(void) = .empty;
+    defer root_set.deinit(gpa);
+    for (roots) |r| try root_set.put(gpa, r, {});
+
+    const Walk = struct {
+        gpa: Allocator,
+        deps: *const std.StringHashMapUnmanaged([]const []const u8),
+        outputs: *const std.StringHashMapUnmanaged(ir.RuleOutput),
+        seen: *std.StringHashMapUnmanaged(void),
+        roots: *const std.StringHashMapUnmanaged(void),
+        out: *std.ArrayList(RunStep),
+
+        fn visit(w: *@This(), label: []const u8) !void {
+            if ((try w.seen.getOrPut(w.gpa, label)).found_existing) return;
+            if (w.deps.get(label)) |ds| {
+                const sorted = try w.gpa.dupe([]const u8, ds);
+                defer w.gpa.free(sorted);
+                std.mem.sort([]const u8, sorted, {}, fs_mod.lessThanStr);
+                for (sorted) |d| try w.visit(d);
+            }
+            const ro = w.outputs.get(label) orelse return;
+            const rs = ro.run_spec orelse return;
+            if (rs.entrypoint.len == 0) return;
+            try w.out.append(w.gpa, .{ .label = label, .is_root = w.roots.contains(label) });
+        }
+    };
+    var w: Walk = .{ .gpa = gpa, .deps = deps, .outputs = outputs, .seen = &seen, .roots = &root_set, .out = &out };
+    for (roots) |r| try w.visit(r);
+    return out.toOwnedSlice(gpa);
+}
+
+fn runOne(
+    io: Io,
+    gpa: Allocator,
+    opts: RunOptions,
+    state: *HermeticState,
+    cas: *LocalCas,
+    remote_ptr: ?*remote_exec.RemoteExecutor,
+    label: []const u8,
+    run_spec: ir.RunSpec,
+    timeout_s: ?u64,
+) !RunResult {
+    if (remote_ptr) |re| {
+        const run_ids = try state.depsets.flatten(gpa, run_spec.input_depset, .postorder);
+        defer gpa.free(run_ids);
+        for (run_ids) |aid| {
+            if (state.artifacts.get(aid)) |entry| {
+                if (entry.digest) |d| {
+                    try re.ensureBlobInLocalCas(io, gpa, d);
+                }
+            }
+        }
+    }
+
+    var run_tree = try state.artifacts.buildMerkleTreeForDepset(gpa, &state.depsets, run_spec.input_depset);
+    defer run_tree.deinit();
+    const run_root_digest = try run_tree.storeInto(io, cas);
+
+    var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
+    defer ws_dir.close(io);
+    try ws_dir.createDirPath(io, ".sindri/run");
+    var run_parent = try ws_dir.openDir(io, ".sindri/run", .{ .iterate = true });
+    defer run_parent.close(io);
+
+    var run_name_buf: [64]u8 = undefined;
+    const run_dir_name = LocalCas.nextTempName("run", &run_name_buf);
+    try run_parent.createDir(io, run_dir_name, .default_dir);
+    defer executor_mod.cleanupSandboxDir(io, run_parent, run_dir_name);
+
+    var run_dir = try run_parent.openDir(io, run_dir_name, .{ .iterate = true });
+    defer run_dir.close(io);
+
+    try executor_mod.materializeTree(io, gpa, cas, run_root_digest, run_dir, .{
+        .read_only = false,
+        .prefer_hardlink = false,
+        .fresh_dest = true,
+    });
+
+    const run_abs = try Io.Dir.path.join(gpa, &.{ opts.workspace_root, ".sindri", "run", run_dir_name });
+    defer gpa.free(run_abs);
+    var filtered_env = try filterPassThroughEnv(gpa, opts.host_env, run_spec.pass_through_env);
+    defer filtered_env.deinit();
+    try filtered_env.put("SINDRI_WORKSPACE_ROOT", opts.workspace_root);
+    try filtered_env.put(store_dir.env_var, cas.store_path);
+    if (opts.dry_run) try filtered_env.put("SINDRI_DRY_RUN", "1");
+    const mounts = try state.toolchains.host.ensure(io, gpa, run_spec.toolchains, opts.diagnostic);
+    defer gpa.free(mounts);
+    try toolchains_mod.applyEnv(gpa, &filtered_env, mounts, {}, struct {
+        fn root(_: void, m: toolchains_mod.Mount, _: []u8) []const u8 {
+            return m.root_abs;
+        }
+    }.root);
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, run_spec.entrypoint);
+    try argv.appendSlice(gpa, opts.extra_args);
+    const argv0 = try toolchains_mod.resolveArgv0(io, gpa, &filtered_env, run_abs, argv.items[0]);
+    defer if (argv0) |p| gpa.free(p);
+    if (argv0) |p| argv.items[0] = p;
+
+    const label_copy = try gpa.dupe(u8, label);
+    errdefer gpa.free(label_copy);
+
+    const res = try process_group.run(gpa, io, .{
+        .argv = argv.items,
+        .cwd = run_abs,
+        .environ_map = &filtered_env,
+        .stdio = if (opts.capture_output) .capture else .inherit,
+        .timeout_s = timeout_s,
+    });
+    return .{
+        .label = label_copy,
+        .exit_code = exitCodeOf(res.term),
+        .stdout = res.stdout,
+        .stderr = res.stderr,
+        .timed_out = res.timed_out,
+    };
+}
+
+fn exitCodeOf(term: std.process.Child.Term) i32 {
+    return switch (term) {
+        .exited => |code| @intCast(code),
+        .signal => |sig| -@as(i32, @intCast(@backingInt(sig))),
+        else => -1,
+    };
+}
+
+const PhaseProfile = profile_mod.BuildPhases;
+
+fn profileSink(sink: profile_mod.Sink, execution: execution_platform.Selection) profile_mod.Sink {
+    var out = sink;
+    if (execution.platform()) |p| out.execution_platform = .{ .os = p.os, .arch = p.arch };
+    return out;
+}
+
+fn nowNs(io: Io) i96 {
+    return Io.Timestamp.now(io, .awake).nanoseconds;
+}
+
+const ToolchainSets = struct {
+    gpa: Allocator,
+    ws_config: *workspace_mod.WorkspaceConfig,
+    host: *toolchains_mod.Set,
+    remote: ?*toolchains_mod.Set,
+    rule_scripts: *toolchains_mod.RuleScripts,
+    execution: execution_platform.Selection,
+
+    fn init(
+        io: Io,
+        gpa: Allocator,
+        ws_root: []const u8,
+        ws_source: []const u8,
+        is_remote: bool,
+        remote_platform: ?toolchains_mod.Platform,
+        target: toolchains_mod.Platform,
+        diag: ?*Diagnostic,
+    ) !ToolchainSets {
+        const own = try gpa.create(workspace_mod.WorkspaceConfig);
+        errdefer gpa.destroy(own);
+        own.* = try workspace_mod.parse(gpa, ws_source);
+        errdefer own.deinit();
+        const executor: execution_platform.Executor = if (is_remote)
+            .{ .remote = .{ .declared = own.execution_platforms, .flag = remote_platform } }
+        else
+            .local;
+        const execution = try execution_platform.select(own.arena.allocator(), executor, target, diag);
+        const bun_locks = try gpa.alloc(?[32]u8, own.bun_packages.len);
+        defer gpa.free(bun_locks);
+        for (own.bun_packages, bun_locks) |b, *l| l.* = lockfileSha256(io, gpa, ws_root, b.lockfile);
+        const cargo_locks = try gpa.alloc(?[32]u8, own.cargo_crates.len);
+        defer gpa.free(cargo_locks);
+        for (own.cargo_crates, cargo_locks) |c, *l| l.* = lockfileSha256(io, gpa, ws_root, c.lockfile);
+        const lockfiles: toolchains_mod.Lockfiles = .{ .bun = bun_locks, .cargo = cargo_locks };
+        const rs = try gpa.create(toolchains_mod.RuleScripts);
+        errdefer gpa.destroy(rs);
+        rs.* = .{};
+        const host = try gpa.create(toolchains_mod.Set);
+        errdefer gpa.destroy(host);
+        host.* = try toolchains_mod.Set.initWithLockfiles(gpa, own, toolchains_mod.Platform.host, lockfiles);
+        errdefer host.deinit();
+        var remote: ?*toolchains_mod.Set = null;
+        if (is_remote) {
+            const r = try gpa.create(toolchains_mod.Set);
+            errdefer gpa.destroy(r);
+            r.* = try toolchains_mod.Set.initWithLockfiles(gpa, own, execution.platform(), lockfiles);
+            remote = r;
+        }
+        host.attachRuleScripts(rs);
+        if (remote) |r| r.attachRuleScripts(rs);
+        return .{ .gpa = gpa, .ws_config = own, .host = host, .remote = remote, .rule_scripts = rs, .execution = execution };
+    }
+
+    fn setRulesScripts(self: *ToolchainSets, ws_root: []const u8, scripts_abs: []const u8) !void {
+        const next: toolchains_mod.RuleScripts = try .init(self.gpa, ws_root, scripts_abs);
+        self.rule_scripts.deinit(self.gpa);
+        self.rule_scripts.* = next;
+    }
+
+    fn lockfileSha256(io: Io, gpa: Allocator, ws_root: []const u8, rel: []const u8) ?[32]u8 {
+        var dir = Io.Dir.openDirAbsolute(io, ws_root, .{}) catch return null;
+        defer dir.close(io);
+        const bytes = dir.readFileAlloc(io, rel, gpa, .limited(64 * 1024 * 1024)) catch return null;
+        defer gpa.free(bytes);
+        var h: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &h, .{});
+        return h;
+    }
+
+    fn attach(self: *ToolchainSets, ws_root: []const u8, cas: *LocalCas) void {
+        self.host.attach(ws_root, cas);
+        if (self.remote) |r| r.attach(ws_root, cas);
+    }
+
+    fn exec(self: *const ToolchainSets) *toolchains_mod.Set {
+        return self.remote orelse self.host;
+    }
+
+    fn deinit(self: *ToolchainSets) void {
+        self.rule_scripts.deinit(self.gpa);
+        self.gpa.destroy(self.rule_scripts);
+        if (self.remote) |r| {
+            r.deinit();
+            self.gpa.destroy(r);
+        }
+        self.host.deinit();
+        self.gpa.destroy(self.host);
+        self.ws_config.deinit();
+        self.gpa.destroy(self.ws_config);
+        self.* = undefined;
+    }
+};
+
+const HermeticState = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    root_labels: []const []const u8,
+    depsets: DepsetStore,
+    artifacts: ArtifactRegistry,
+    rule_outputs: std.StringHashMapUnmanaged(ir.RuleOutput),
+    stats: ScheduleStats,
+    rule_stats: rule_cache.CacheStats,
+    toolchains: ToolchainSets,
+    remote_cache: RemoteCacheCounters,
+    target_deps: std.StringHashMapUnmanaged([]const []const u8),
+    target_timeouts: std.StringHashMapUnmanaged(?u64),
+    summary: keep_going_mod.Summary = .{},
+    broken: std.StringHashMapUnmanaged(void) = .empty,
+    incompatible: std.StringHashMapUnmanaged(void) = .empty,
+    build_states: std.StringHashMapUnmanaged(test_report.BuildState) = .empty,
+    test_attempts: std.StringHashMapUnmanaged(u32) = .empty,
+
+    fn deinit(self: *HermeticState) void {
+        self.broken.deinit(self.gpa);
+        self.incompatible.deinit(self.gpa);
+        self.toolchains.deinit();
+        self.target_deps.deinit(self.gpa);
+        self.target_timeouts.deinit(self.gpa);
+        var it = self.rule_outputs.valueIterator();
+        while (it.next()) |ro| ro.deinit();
+        self.rule_outputs.deinit(self.gpa);
+        self.artifacts.deinit();
+        self.depsets.deinit();
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+fn executeHermeticPhase(
+    io: Io,
+    gpa: Allocator,
+    opts: BuildOptions,
+    cas: *LocalCas,
+    ac: *ActionCache,
+    remote_ptr: ?*remote_exec.RemoteExecutor,
+    cache: ?*cache_client.CacheClient,
+) !HermeticState {
+    const ws_path = try Io.Dir.path.join(gpa, &.{ opts.workspace_root, fs_mod.workspace_filename });
+    defer gpa.free(ws_path);
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(4 * 1024 * 1024));
+    defer gpa.free(ws_source);
+
+    var toolchains = try ToolchainSets.init(
+        io,
+        gpa,
+        opts.workspace_root,
+        ws_source,
+        remote_ptr != null,
+        opts.remote.platform,
+        .{ .os = opts.config.os, .arch = opts.config.arch },
+        opts.diagnostic,
+    );
+    errdefer toolchains.deinit();
+    toolchains.attach(opts.workspace_root, cas);
+    if (remote_ptr) |r| try r.setPlatformProperties(if (toolchains.execution.chosen) |c| c.properties else &.{});
+    const ws_config: *const workspace_mod.WorkspaceConfig = toolchains.ws_config;
+
+    if (opts.target_labels.len == 0) {
+        diagnostic.report(opts.diagnostic, "no targets to build", .{});
+        return error.NoTargets;
+    }
+
+    var prof: PhaseProfile = .{};
+    if (opts.progress) |p| p.setPhase(.load, 0);
+    const t_load = nowNs(io);
+    var loaded: ?graph_mod.ResolvedGraph = null;
+    defer if (loaded) |*g| g.deinit();
+    const resolved: *const graph_mod.ResolvedGraph = if (opts.preloaded_graph) |g| g else blk: {
+        loaded = graph_mod.loadTargetGraphRoots(io, gpa, opts.workspace_root, opts.target_labels, opts.config) catch |err| {
+            if (opts.trace) |t| t.span("load_graph", .phase, t_load, nowNs(io), .{});
+            return err;
+        };
+        break :blk &loaded.?;
+    };
+    prof.load_graph = nowNs(io) - t_load;
+    const t_analysis = nowNs(io);
+    if (opts.trace) |t| t.span("load_graph", .phase, t_load, t_analysis, .{});
+    if (opts.progress) |p| p.setPhase(.analysis, 0);
+    var analysis_traced = false;
+    errdefer if (!analysis_traced) if (opts.trace) |t| t.span("analysis", .phase, t_analysis, nowNs(io), .{});
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    const root_labels = try canonicalRootLabels(a, opts.target_labels);
+
+    var depsets = DepsetStore.init(gpa);
+    errdefer depsets.deinit();
+
+    var artifacts = ArtifactRegistry.init(gpa);
+    errdefer artifacts.deinit();
+
+    var rule_outputs: std.StringHashMapUnmanaged(ir.RuleOutput) = .empty;
+    errdefer {
+        var it = rule_outputs.valueIterator();
+        while (it.next()) |ro| ro.deinit();
+        rule_outputs.deinit(gpa);
+    }
+
+    var target_map: std.StringHashMapUnmanaged(*const Target) = .empty;
+    defer target_map.deinit(gpa);
+    for (resolved.targets) |*t| {
+        try target_map.put(gpa, t.label, t);
+    }
+    for (root_labels) |label| {
+        if (!target_map.contains(label)) {
+            diagnostic.report(opts.diagnostic, "target {s} not found", .{label});
+            return error.TargetNotFound;
+        }
+    }
+
+    var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
+    defer ws_dir.close(io);
+    var sources = try source_cache.SourceCache.load(io, gpa, ws_dir);
+    defer sources.deinit();
+
+    var own_rules = rules_source.Resolver.init(gpa, opts.workspace_root, cas.store_path, null);
+    defer own_rules.deinit();
+    const rules_root = try (opts.rules orelse &own_rules).root(io, ws_config, opts.diagnostic) orelse {
+        diagnostic.report(
+            opts.diagnostic,
+            "WORKSPACE.kdl names no rules source; add a top-level `rules_dir \"<path>\"` node (the directory containing <rule>.roc files, relative to the workspace root or absolute) or a `rules {{ http_archive url=\"<url>\" sha256=\"<sha256>\" }}` block to {s}",
+            .{ws_path},
+        );
+        return error.MissingRulesDir;
+    };
+    const rules_dir = rules_root.dir;
+    const rules_dir_abs = try Io.Dir.path.resolve(gpa, &.{ opts.workspace_root, rules_dir });
+    defer gpa.free(rules_dir_abs);
+    const rule_scripts_abs = try rules_root.scriptsDir(gpa, opts.workspace_root);
+    defer gpa.free(rule_scripts_abs);
+    try toolchains.setRulesScripts(opts.workspace_root, rule_scripts_abs);
+    var decls = try rule_decls.Cache.openRoot(gpa, io, opts.workspace_root, rules_root, opts.diagnostic);
+    defer decls.deinit();
+
+    var maybe_caching: ?caching_exec.CachingExecutor = null;
+    if (remote_ptr == null) {
+        if (cache) |client| {
+            maybe_caching = .init(client, undefined, cas, ac, .{
+                .upload = opts.remote.cache.upload,
+                .platform = opts.remote.cache.platform orelse .host,
+                .max_upload_blob_bytes = maxUploadBlobBytes(opts.remote.cache),
+                .warn_writer = opts.warn_writer,
+            });
+        }
+    }
+
+    var host = try wasm_host.WasmHost.init(gpa);
+    defer host.deinit();
+    var engine = try rule_cache.RuleEngine.init(io, gpa, cas, &host);
+    defer engine.deinit();
+    engine.compiler = opts.rule_compiler;
+    if (maybe_caching) |*c| engine.remote = remoteRules(c);
+    engine.roc_bin = opts.roc_bin;
+    engine.max_jobs = opts.max_jobs;
+    engine.context_digest = try computeRuleContextDigest(io, gpa, opts, rules_root, rules_dir_abs);
+
+    const external_dirs = try externals_mod.buildExternalDirs(a, ws_config);
+    const target_platform: toolchains_mod.Platform = .{ .os = opts.config.os, .arch = opts.config.arch };
+
+    var scheduled_nodes: std.ArrayList(scheduler_mod.ScheduledAction) = .empty;
+    defer scheduled_nodes.deinit(gpa);
+
+    var target_action_indices: std.StringHashMapUnmanaged([]const usize) = .empty;
+    defer target_action_indices.deinit(gpa);
+    var target_deps: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    errdefer target_deps.deinit(gpa);
+    var target_timeouts: std.StringHashMapUnmanaged(?u64) = .empty;
+    errdefer target_timeouts.deinit(gpa);
+
+    const EvalCtx = struct {
+        io: Io,
+        gpa: Allocator,
+        arena: Allocator,
+        ws_dir: Io.Dir,
+        ws_root: []const u8,
+        ws_config: *const workspace_mod.WorkspaceConfig,
+        rules_dir: []const u8,
+        rules_origin: []const u8,
+        external_dirs: []const wasm_host.ExternalDir,
+        cas: *LocalCas,
+        sources: *source_cache.SourceCache,
+        depsets: *DepsetStore,
+        artifacts: *ArtifactRegistry,
+        target_map: *const std.StringHashMapUnmanaged(*const Target),
+        rule_outputs: *std.StringHashMapUnmanaged(ir.RuleOutput),
+        scheduled: *std.ArrayList(scheduler_mod.ScheduledAction),
+        target_action_indices: *std.StringHashMapUnmanaged([]const usize),
+        engine: *rule_cache.RuleEngine,
+        diag: ?*Diagnostic,
+        prof: *PhaseProfile,
+        trace: ?*trace_mod.Trace,
+        progress: ?*progress_mod.Tree,
+        toolchains: *ToolchainSets,
+        target_deps: *std.StringHashMapUnmanaged([]const []const u8),
+        target_timeouts: *std.StringHashMapUnmanaged(?u64),
+        decls: *rule_decls.Cache,
+        runs_target: bool,
+        target_is_host: bool,
+
+        fn evalTarget(ctx: *@This(), label: []const u8) anyerror!void {
+            if (ctx.rule_outputs.contains(label)) return;
+            const target = ctx.target_map.get(label) orelse return error.TargetNotFound;
+
+            var dep_action_indices: std.ArrayList([]const usize) = .empty;
+            defer dep_action_indices.deinit(ctx.gpa);
+            var dep_providers: std.ArrayList(wasm_host.DepProviders) = .empty;
+            defer dep_providers.deinit(ctx.gpa);
+
+            for (target.deps) |dep_label| {
+                try ctx.evalTarget(dep_label);
+                if (ctx.target_action_indices.get(dep_label)) |idxs| {
+                    if (idxs.len > 0) try dep_action_indices.append(ctx.gpa, idxs);
+                }
+                const dep_ro = ctx.rule_outputs.getPtr(dep_label).?;
+                try dep_providers.append(ctx.gpa, .{
+                    .label = dep_label,
+                    .providers = dep_ro.providers,
+                });
+            }
+
+            const t_ingest = nowNs(ctx.io);
+            const src_ids = try ctx.gpa.alloc(ArtifactId, target.srcs.len);
+            defer ctx.gpa.free(src_ids);
+            for (target.srcs, 0..) |src, i| {
+                const rel_path = if (target.package.len == 0)
+                    try ctx.gpa.dupe(u8, src)
+                else
+                    try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ target.package, src });
+                defer ctx.gpa.free(rel_path);
+
+                const src_file = ctx.sources.ingest(ctx.io, ctx.cas, ctx.ws_dir, rel_path) catch |err| switch (err) {
+                    error.FileNotFound => {
+                        diagnostic.report(ctx.diag, "source file {s} of {s} not found", .{ rel_path, target.label });
+                        return error.SourceFileNotFound;
+                    },
+                    else => return err,
+                };
+                const is_exec = executor_mod.isExecutableMode(src_file.permissions);
+                src_ids[i] = try ctx.artifacts.registerSource(rel_path, src_file.digest, is_exec);
+            }
+            const t_ingested = nowNs(ctx.io);
+            ctx.prof.ingest_srcs += t_ingested - t_ingest;
+            if (ctx.trace) |t| t.span("ingest_srcs", .target, t_ingest, t_ingested, .{ .target = target.label });
+            defer if (ctx.trace) |t| t.span(target.label, .target, t_ingest, nowNs(ctx.io), .{ .target = target.label });
+
+            var rule_out = try evaluateTargetRule(ctx, target, src_ids, dep_providers.items);
+            errdefer rule_out.deinit();
+            if (target.runs_on) |runs_on| rule_out.overrideExec(runs_on);
+            const t_ext = nowNs(ctx.io);
+            defer {
+                const t_ext_end = nowNs(ctx.io);
+                ctx.prof.externals += t_ext_end - t_ext;
+                if (ctx.trace) |t| t.span("externals", .target, t_ext, t_ext_end, .{ .target = target.label });
+            }
+            try externals_mod.ensureRequested(
+                ctx.io,
+                ctx.gpa,
+                ctx.ws_root,
+                ctx.ws_config,
+                ctx.cas,
+                rule_out.externals,
+                target.label,
+                ctx.diag,
+            );
+            for (rule_out.actions) |act| {
+                if (act.exec == .target and !ctx.runs_target) continue;
+                if (ctx.toolchains.remote != null) if (ctx.toolchains.execution.chosen) |c| {
+                    try execution_platform.checkProperties(c, act.platform_properties, target.label, ctx.diag);
+                };
+                try ctx.toolchains.exec().check(act.toolchains, target.label, ctx.diag);
+                try ctx.toolchains.exec().resolveRequested(ctx.io, ctx.sources, ctx.ws_dir, act.toolchains, target.label, ctx.diag);
+            }
+            if (rule_out.run_spec) |rs| {
+                if (rs.exec == .any or ctx.target_is_host) {
+                    try ctx.toolchains.host.check(rs.toolchains, target.label, ctx.diag);
+                    try ctx.toolchains.host.resolveRequested(ctx.io, ctx.sources, ctx.ws_dir, rs.toolchains, target.label, ctx.diag);
+                }
+            }
+
+            const label_copy = try ctx.arena.dupe(u8, target.label);
+            var my_indices: std.ArrayList(usize) = .empty;
+            defer my_indices.deinit(ctx.gpa);
+
+            const base_deps = try unionIndices(ctx.arena, ctx.gpa, dep_action_indices.items);
+            const timeout_s = if (behaviourOfOutput(&rule_out) == .serve)
+                ctx.ws_config.timeouts.resolveExplicit(target.rule, target.timeout)
+            else
+                ctx.ws_config.timeouts.resolve(target.rule, target.timeout);
+
+            for (rule_out.actions, 0..) |act, act_i| {
+                for (act.outputs) |out_path| {
+                    _ = try ctx.artifacts.registerGenerated(out_path);
+                }
+
+                var act_deps: std.ArrayList(usize) = .empty;
+                defer act_deps.deinit(ctx.gpa);
+                try act_deps.appendSlice(ctx.gpa, base_deps);
+                if (act_i > 0) {
+                    try act_deps.append(ctx.gpa, my_indices.items[act_i - 1]);
+                }
+                const act_deps_owned = try ctx.arena.dupe(usize, act_deps.items);
+
+                const node_id = try std.fmt.allocPrint(ctx.arena, "{s}#{d}", .{ label_copy, act_i });
+                const idx = ctx.scheduled.items.len;
+                try ctx.scheduled.append(ctx.gpa, .{
+                    .id = node_id,
+                    .action = act,
+                    .depends_on = act_deps_owned,
+                    .timeout_s = timeout_s,
+                });
+                try my_indices.append(ctx.gpa, idx);
+            }
+
+            const deps_copy = try ctx.arena.alloc([]const u8, target.deps.len);
+            for (target.deps, deps_copy) |d, *dst| dst.* = try ctx.arena.dupe(u8, d);
+            try ctx.target_deps.put(ctx.gpa, label_copy, deps_copy);
+            try ctx.target_timeouts.put(ctx.gpa, label_copy, timeout_s);
+            const producing = if (my_indices.items.len == 0) base_deps else try ctx.arena.dupe(usize, my_indices.items);
+            try ctx.target_action_indices.put(ctx.gpa, label_copy, producing);
+            try ctx.rule_outputs.put(ctx.gpa, label_copy, rule_out);
+            if (ctx.progress) |p| p.phaseStep();
+        }
+    };
+
+    var eval_ctx = EvalCtx{
+        .io = io,
+        .gpa = gpa,
+        .arena = a,
+        .ws_dir = ws_dir,
+        .ws_root = opts.workspace_root,
+        .ws_config = ws_config,
+        .rules_dir = rules_dir,
+        .rules_origin = rules_root.origin,
+        .external_dirs = external_dirs,
+        .cas = cas,
+        .sources = &sources,
+        .depsets = &depsets,
+        .artifacts = &artifacts,
+        .target_map = &target_map,
+        .rule_outputs = &rule_outputs,
+        .scheduled = &scheduled_nodes,
+        .target_action_indices = &target_action_indices,
+        .engine = &engine,
+        .diag = opts.diagnostic,
+        .prof = &prof,
+        .trace = opts.trace,
+        .progress = opts.progress,
+        .toolchains = &toolchains,
+        .target_deps = &target_deps,
+        .target_timeouts = &target_timeouts,
+        .decls = &decls,
+        .runs_target = execution_platform.runsTarget(toolchains.execution, target_platform),
+        .target_is_host = isHost(target_platform),
+    };
+    var built_roots = root_labels;
+    if (opts.tests_only) {
+        var tests: std.ArrayList([]const u8) = .empty;
+        for (root_labels) |label| {
+            const t = target_map.get(label) orelse return error.TargetNotFound;
+            if (rule_decl.declares(try decls.get(io, t.rule, label, opts.diagnostic), rule_decl.test_info)) try tests.append(a, label);
+        }
+        built_roots = tests.items;
+    }
+    {
+        const t_prefetch = nowNs(io);
+        const rule_paths = try usedRulePaths(a, &target_map, built_roots, opts.workspace_root, rules_dir);
+        try engine.prefetchRemote(rule_paths);
+        const t_compile = nowNs(io);
+        if (opts.trace) |t| if (engine.remote != null) t.span("rule_prefetch", .phase, t_prefetch, t_compile, .{});
+        try engine.compileRules(rule_paths);
+        const t_done = nowNs(io);
+        if (opts.trace) |t| t.span("rule_compile_all", .phase, t_compile, t_done, .{});
+        prof.rule_compile += t_done - t_prefetch;
+    }
+    for (built_roots) |label| try eval_ctx.evalTarget(label);
+    var nodes: []const scheduler_mod.ScheduledAction = scheduled_nodes.items;
+    var test_attempts: std.StringHashMapUnmanaged(u32) = .empty;
+    if (opts.tests_only) {
+        const keep = try test_report.cone(a, built_roots, &target_deps);
+        const pruned = try test_report.prune(a, nodes, &keep);
+        for (built_roots) |label| {
+            const t = target_map.get(label).?;
+            try test_attempts.put(a, label, opts.flaky_attempts orelse ws_config.flaky_attempts.resolve(t.rule, t.flaky_attempts));
+        }
+        for (pruned) |*node| node.attempts = test_attempts.get(scheduler_mod.actionTarget(node.id)) orelse 1;
+        nodes = pruned;
+    }
+    engine.persist() catch {};
+    sources.save(io, ws_dir) catch {};
+    prof.analysis = nowNs(io) - t_analysis;
+    if (opts.trace) |t| t.span("analysis", .phase, t_analysis, t_analysis + prof.analysis, .{});
+    analysis_traced = true;
+
+    var incompatible_nodes: []const usize = &.{};
+    var incompatible: execution_platform.Incompatible = .{};
+    if (!eval_ctx.runs_target) {
+        incompatible_nodes = try targetActions(a, nodes);
+        if (incompatible_nodes.len > 0) incompatible.actions = try ownerTargets(a, nodes, incompatible_nodes);
+    }
+    if (opts.run_steps and !eval_ctx.target_is_host) {
+        const order = try runOrder(gpa, built_roots, &target_deps, &rule_outputs);
+        defer gpa.free(order);
+        incompatible.run_steps = try targetRunSteps(a, order, &rule_outputs, incompatible.actions);
+    }
+    if (incompatible.any()) {
+        if (!opts.skip_incompatible) {
+            if (opts.diagnostic) |d| {
+                var buf: Io.Writer.Allocating = .init(gpa);
+                defer buf.deinit();
+                try execution_platform.writeIncompatible(&buf.writer, incompatible, target_platform, toolchains.execution, toolchains_mod.Platform.host);
+                d.set("{s}", .{buf.written()});
+            }
+            return error.IncompatibleActions;
+        }
+        if (opts.warn_writer) |w| {
+            w.writeAll("warning: ") catch {};
+            execution_platform.writeSkipNotice(w, incompatible, target_platform, toolchains.execution, toolchains_mod.Platform.host) catch {};
+            w.flush() catch {};
+        }
+    }
+
+    var maybe_sb: ?executor_mod.SandboxExecutor = null;
+    defer if (maybe_sb) |*sb| sb.deinit(io);
+
+    const exec_iface: executor_mod.Executor = if (remote_ptr) |re|
+        re.executor()
+    else blk: {
+        maybe_sb = try executor_mod.SandboxExecutor.init(io, gpa, opts.workspace_root, cas, ac);
+        maybe_sb.?.warn_writer = opts.warn_writer;
+        if (maybe_caching) |*c| {
+            c.inner = maybe_sb.?.executor();
+            break :blk c.executor();
+        }
+        break :blk maybe_sb.?.executor();
+    };
+
+    var sched = scheduler_mod.Scheduler.init(gpa, cas, ac, exec_iface, .{
+        .max_jobs = opts.max_jobs,
+        .skip_local_action_cache = (remote_ptr != null) or opts.remote.ci_mode,
+        .local_action_cache_first = maybe_caching != null,
+        .diagnostic = opts.diagnostic,
+        .log_root = opts.workspace_root,
+        .truncate_failure_output = !opts.remote.ci_mode,
+        .toolchains = toolchains.exec(),
+        .trace = opts.trace,
+        .keep_going = opts.keep_going,
+        .action_output = opts.action_output,
+        .events = if (opts.progress) |p| p.listener() else null,
+        .child_progress = opts.progress,
+        .incompatible = incompatible_nodes,
+    });
+    if (opts.progress) |p| p.setPhase(.execute, 0);
+    const t_exec = nowNs(io);
+    var report = sched.run(io, nodes, &depsets, &artifacts) catch |err| {
+        if (opts.trace) |t| t.span("execute", .phase, t_exec, nowNs(io), .{});
+        return err;
+    };
+    defer report.deinit();
+    prof.execute = nowNs(io) - t_exec;
+    const remote_cache: RemoteCacheCounters = if (maybe_caching) |*c| .{
+        .hits = c.stats.remote_hits.load(.monotonic),
+        .uploads = c.stats.uploads.load(.monotonic),
+        .blobs_downloaded = c.client.stats.blobs_downloaded.load(.monotonic),
+        .blobs_uploaded = c.client.stats.blobsUploaded(),
+    } else .{};
+    if (opts.trace) |t| t.span("execute", .phase, t_exec, t_exec + prof.execute, .{});
+    if (opts.profile.enabled()) try profile_mod.emit(profileSink(opts.profile, toolchains.execution), profile_mod.BuildCounters{
+        .targets = resolved.targets.len,
+        .actions = nodes.len,
+        .actions_executed = report.stats.executed,
+        .action_cache_hits = report.stats.cache_hits,
+        .actions_incompatible = report.stats.incompatible,
+        .files_ingested = sources.ingested.count(),
+        .files_hashed = sources.files_hashed,
+        .rule_compile_hits = engine.stats.compile_hits,
+        .rule_compile_misses = engine.stats.compile_misses,
+        .rule_compile_remote_hits = engine.stats.compile_remote_hits,
+        .rule_eval_hits = engine.stats.eval_hits,
+        .rule_eval_misses = engine.stats.eval_misses,
+        .module_compiles = engine.stats.module_compiles,
+        .module_loads = engine.stats.module_loads,
+        .remote_cache_hits = remote_cache.hits,
+        .remote_cache_uploads = remote_cache.uploads,
+        .remote_blobs_downloaded = remote_cache.blobs_downloaded,
+        .remote_blobs_uploaded = remote_cache.blobs_uploaded,
+    }, prof);
+
+    var summary: keep_going_mod.Summary = .{};
+    var broken: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer broken.deinit(gpa);
+    var incompatible_targets: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer incompatible_targets.deinit(gpa);
+    for (incompatible.run_steps) |t| try incompatible_targets.put(gpa, t, {});
+    if (report.stats.failed > 0 or report.stats.incompatible > 0) {
+        const targets = try keep_going_mod.failedTargets(a, nodes, report.outcomes);
+        summary = .{
+            .failed_actions = report.stats.failed,
+            .skipped_actions = report.stats.skipped,
+            .failed_targets = targets.failed,
+            .skipped_targets = targets.skipped,
+            .incompatible_actions = report.stats.incompatible,
+            .incompatible_targets = targets.incompatible,
+        };
+        for (targets.failed) |t| try broken.put(gpa, t, {});
+        for (targets.skipped) |t| try broken.put(gpa, t, {});
+        for (targets.incompatible) |t| try incompatible_targets.put(gpa, t, {});
+    }
+
+    const build_states: std.StringHashMapUnmanaged(test_report.BuildState) = if (opts.tests_only) try test_report.buildStates(a, nodes, report.outcomes, report.failed_attempts) else .empty;
+    return .{
+        .gpa = gpa,
+        .arena = arena,
+        .root_labels = built_roots,
+        .depsets = depsets,
+        .artifacts = artifacts,
+        .rule_outputs = rule_outputs,
+        .stats = report.stats,
+        .rule_stats = engine.stats,
+        .toolchains = toolchains,
+        .remote_cache = remote_cache,
+        .target_deps = target_deps,
+        .target_timeouts = target_timeouts,
+        .summary = summary,
+        .broken = broken,
+        .incompatible = incompatible_targets,
+        .build_states = build_states,
+        .test_attempts = test_attempts,
+    };
+}
+
+fn targetActions(arena: Allocator, nodes: []const scheduler_mod.ScheduledAction) Allocator.Error![]const usize {
+    var out: std.ArrayList(usize) = .empty;
+    for (nodes, 0..) |node, i| if (node.action.exec == .target) try out.append(arena, i);
+    return out.items;
+}
+
+fn targetRunSteps(
+    arena: Allocator,
+    order: []const RunStep,
+    outputs: *const std.StringHashMapUnmanaged(ir.RuleOutput),
+    actions: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (order) |step| {
+        if (outputs.get(step.label).?.run_spec.?.exec != .target) continue;
+        if (std.sort.binarySearch([]const u8, actions, step.label, orderStr) != null) continue;
+        try out.append(arena, step.label);
+    }
+    std.mem.sort([]const u8, out.items, {}, fs_mod.lessThanStr);
+    return out.items;
+}
+
+fn orderStr(key: []const u8, item: []const u8) std.math.Order {
+    return std.mem.order(u8, key, item);
+}
+
+fn isHost(p: toolchains_mod.Platform) bool {
+    const host = toolchains_mod.Platform.host;
+    return std.mem.eql(u8, p.os, host.os) and std.mem.eql(u8, p.arch, host.arch);
+}
+
+fn ownerTargets(arena: Allocator, nodes: []const scheduler_mod.ScheduledAction, indices: []const usize) Allocator.Error![]const []const u8 {
+    var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
+    for (indices) |i| try seen.put(arena, scheduler_mod.actionTarget(nodes[i].id), {});
+    const labels = try arena.dupe([]const u8, seen.keys());
+    std.mem.sort([]const u8, labels, {}, fs_mod.lessThanStr);
+    return labels;
+}
+
+fn canonicalRootLabels(arena: Allocator, raw_labels: []const []const u8) ![]const []const u8 {
+    const out = try arena.alloc([]const u8, raw_labels.len);
+    for (raw_labels, out) |raw, *dst| {
+        const lbl = try label_mod.Label.parseCanonical(raw);
+        dst.* = try lbl.formatAlloc(arena);
+    }
+    std.mem.sort([]const u8, out, {}, fs_mod.lessThanStr);
+    var unique: usize = 0;
+    for (out) |l| {
+        if (unique > 0 and std.mem.eql(u8, out[unique - 1], l)) continue;
+        out[unique] = l;
+        unique += 1;
+    }
+    return out[0..unique];
+}
+
+fn remoteRules(caching: *caching_exec.CachingExecutor) rule_cache.RemoteRules {
+    const Adapter = struct {
+        fn fetch(ctx: *anyopaque, io: Io, allocator: Allocator, key: rule_cache.Digest) Allocator.Error!?rule_cache.Digest {
+            const c: *caching_exec.CachingExecutor = @ptrCast(@alignCast(ctx));
+            return c.fetchOutput(io, allocator, key, rule_cache.remote_rule_output);
+        }
+        fn store(ctx: *anyopaque, io: Io, allocator: Allocator, key: rule_cache.Digest, wasm: rule_cache.Digest) void {
+            const c: *caching_exec.CachingExecutor = @ptrCast(@alignCast(ctx));
+            c.storeOutput(io, allocator, key, rule_cache.remote_rule_output, wasm);
+        }
+    };
+    return .{ .ctx = caching, .fetchFn = Adapter.fetch, .storeFn = Adapter.store };
+}
+
+fn computeRuleContextDigest(
+    io: Io,
+    gpa: Allocator,
+    opts: BuildOptions,
+    rules_root: rules_source.Root,
+    rules_dir_abs: []const u8,
+) ![32]u8 {
+    const roc_version = if (opts.rule_compiler != null)
+        try gpa.dupe(u8, "")
+    else
+        try rule_cache.queryRocVersion(io, gpa, opts.roc_bin, opts.diagnostic);
+    defer gpa.free(roc_version);
+
+    return rule_cache.computeRulesContextDigest(io, gpa, rules_dir_abs, roc_version) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => {
+            diagnostic.report(opts.diagnostic, "rules directory '{s}' ({s}) is not a directory ({s})", .{ rules_root.dir, rules_root.origin, rules_dir_abs });
+            return error.MissingRulesDir;
+        },
+        else => return err,
+    };
+}
+
+fn usedRulePaths(
+    a: Allocator,
+    target_map: *const std.StringHashMapUnmanaged(*const Target),
+    roots: []const []const u8,
+    ws_root: []const u8,
+    rules_dir: []const u8,
+) Allocator.Error![]const []const u8 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var rules: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var stack: std.ArrayList([]const u8) = .empty;
+    try stack.appendSlice(a, roots);
+    while (stack.pop()) |label| {
+        if ((try seen.getOrPut(a, label)).found_existing) continue;
+        const target = target_map.get(label) orelse continue;
+        try rules.put(a, target.rule, {});
+        try stack.appendSlice(a, target.deps);
+    }
+    const paths = try a.alloc([]const u8, rules.count());
+    for (rules.keys(), paths) |rule, *path| {
+        path.* = try Io.Dir.path.resolve(a, &.{ ws_root, try ruleSourceRel(a, rules_dir, rule) });
+    }
+    return paths;
+}
+
+pub fn ruleSourceRel(allocator: Allocator, rules_dir: []const u8, rule: []const u8) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/{s}.roc", .{ rules_dir, rule });
+}
+
+fn collectDepDepsetIds(allocator: Allocator, deps: []const wasm_host.DepProviders) ![]DepsetId {
+    var ids: std.ArrayList(DepsetId) = .empty;
+    errdefer ids.deinit(allocator);
+    for (deps) |dep| {
+        for (dep.providers) |p| {
+            for (p.fields) |f| switch (f.value) {
+                .depset => |id| try ids.append(allocator, id),
+                else => {},
+            };
+        }
+    }
+    std.mem.sort(DepsetId, ids.items, {}, std.sort.asc(DepsetId));
+    var unique: usize = 0;
+    for (ids.items) |id| {
+        if (unique > 0 and ids.items[unique - 1] == id) continue;
+        ids.items[unique] = id;
+        unique += 1;
+    }
+    ids.shrinkRetainingCapacity(unique);
+    return ids.toOwnedSlice(allocator);
+}
+
+fn buildDepsetFiles(
+    arena: Allocator,
+    depsets: *const DepsetStore,
+    artifacts: *const ArtifactRegistry,
+    deps: []const wasm_host.DepProviders,
+) ![]wasm_host.DepsetFiles {
+    const ids = try collectDepDepsetIds(arena, deps);
+    const out = try arena.alloc(wasm_host.DepsetFiles, ids.len);
+    for (ids, 0..) |id, i| {
+        const flat = try depsets.flatten(arena, id, .postorder);
+        const paths = try arena.alloc([]const u8, flat.len);
+        for (flat, 0..) |aid, j| {
+            const entry = artifacts.get(aid) orelse return error.MissingArtifact;
+            paths[j] = entry.exec_path;
+        }
+        out[i] = .{ .id = id, .paths = paths };
+    }
+    return out;
+}
+
+pub fn ruleInputFor(
+    target: *const Target,
+    src_ids: []const ArtifactId,
+    dep_providers: []const wasm_host.DepProviders,
+    external_dirs: []const wasm_host.ExternalDir,
+    depset_files: []const wasm_host.DepsetFiles,
+) wasm_host.RuleInput {
+    return .{
+        .label = target.label,
+        .package = target.package,
+        .name = target.name,
+        .rule = target.rule,
+        .srcs = target.srcs,
+        .src_artifact_ids = src_ids,
+        .deps = dep_providers,
+        .attrs = target.attrs,
+        .externals = external_dirs,
+        .depset_files = depset_files,
+    };
+}
+
+fn evaluateTargetRule(
+    ctx: anytype,
+    target: *const Target,
+    src_ids: []const ArtifactId,
+    dep_providers: []const wasm_host.DepProviders,
+) !ir.RuleOutput {
+    const roc_rel = try ruleSourceRel(ctx.gpa, ctx.rules_dir, target.rule);
+    defer ctx.gpa.free(roc_rel);
+    const roc_abs = try Io.Dir.path.resolve(ctx.gpa, &.{ ctx.ws_root, roc_rel });
+    defer ctx.gpa.free(roc_abs);
+    Io.Dir.accessAbsolute(ctx.io, roc_abs, .{}) catch {
+        const shown = if (std.mem.startsWith(u8, ctx.rules_dir, "..")) roc_abs else roc_rel;
+        diagnostic.report(
+            ctx.diag,
+            "no rule '{s}' for target {s}: {s} not found ({s}: {s})",
+            .{ target.rule, target.label, shown, ctx.rules_origin, ctx.rules_dir },
+        );
+        return error.UnknownRule;
+    };
+
+    var input_arena = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer input_arena.deinit();
+    const t_depsets = nowNs(ctx.io);
+    const depset_files = try buildDepsetFiles(input_arena.allocator(), ctx.depsets, ctx.artifacts, dep_providers);
+    const t_compile = nowNs(ctx.io);
+    ctx.prof.depset_files += t_compile - t_depsets;
+    if (ctx.trace) |t| t.span("depset_files", .target, t_depsets, t_compile, .{ .target = target.label });
+
+    const wasm_digest = ctx.engine.compileRule(roc_abs, ctx.diag) catch |err| {
+        if (err != error.RocNotFound) wrapRuleDiagnostic(ctx.diag, err, target);
+        return err;
+    };
+    const t_eval = nowNs(ctx.io);
+    ctx.prof.rule_compile += t_eval - t_compile;
+    if (ctx.trace) |t| t.span("rule_compile", .target, t_compile, t_eval, .{ .target = target.label });
+    defer {
+        const t_evaluated = nowNs(ctx.io);
+        ctx.prof.rule_eval += t_evaluated - t_eval;
+        if (ctx.trace) |t| t.span("rule_eval", .target, t_eval, t_evaluated, .{ .target = target.label });
+    }
+    const input = ruleInputFor(target, src_ids, dep_providers, ctx.external_dirs, depset_files);
+    var out = ctx.engine.evaluateRule(wasm_digest, input, ctx.depsets, ctx.artifacts, ctx.diag) catch |err| {
+        wrapRuleDiagnostic(ctx.diag, err, target);
+        return err;
+    };
+    errdefer out.deinit();
+    try checkDeclaredProviders(ctx, target, &out);
+    return out;
+}
+
+fn checkDeclaredProviders(ctx: anytype, target: *const Target, out: *const ir.RuleOutput) !void {
+    const declared = try ctx.decls.get(ctx.io, target.rule, target.label, ctx.diag);
+    const diff = rule_decl.firstDifference(ir.Provider, declared, out.providers) orelse return;
+    diagnostic.report(
+        ctx.diag,
+        "rule '{s}' for {s}: its result {s} provider {s}, which the rule's `" ++ rule_decl.declaration ++ "` {s}",
+        .{ target.rule, target.label, if (diff.declared) "lacks" else "carries", diff.name, if (diff.declared) "lists" else "does not list" },
+    );
+    return error.InvalidRuleOutput;
+}
+
+fn wrapRuleDiagnostic(diag: ?*Diagnostic, err: anyerror, target: *const Target) void {
+    const d = diag orelse return;
+    const inner = d.get() orelse @errorName(err);
+    if (err == error.RuleFailed) {
+        d.set("rule '{s}' failed for {s}: {s}", .{ target.rule, target.label, inner });
+    } else {
+        d.set("rule '{s}' for {s}: {s}", .{ target.rule, target.label, inner });
+    }
+}
+
+test "checkBehaviours: a serve target runs alone and --dry-run needs a publish target" {
+    const gpa = std.testing.allocator;
+    var outputs: std.StringHashMapUnmanaged(ir.RuleOutput) = .empty;
+    defer outputs.deinit(gpa);
+    const out = struct {
+        fn f(providers: []const ir.Provider) ir.RuleOutput {
+            return .{ .arena = undefined, .actions = &.{}, .run_spec = null, .providers = providers };
+        }
+    }.f;
+    try outputs.put(gpa, "//a:dev", out(&.{ .{ .name = "DefaultInfo", .fields = &.{} }, .{ .name = "ServeInfo", .fields = &.{} } }));
+    try outputs.put(gpa, "//a:publish", out(&.{ .{ .name = "DefaultInfo", .fields = &.{} }, .{ .name = "PublishInfo", .fields = &.{} } }));
+    try outputs.put(gpa, "//a:gen", out(&.{.{ .name = "DefaultInfo", .fields = &.{} }}));
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    const dev_alone = [_]RunStep{.{ .label = "//a:dev", .is_root = true }};
+    try checkBehaviours(gpa, &dev_alone, &dev_alone, &outputs, false, &diag);
+    const gen_dev = [_]RunStep{ .{ .label = "//a:gen", .is_root = false }, .{ .label = "//a:dev", .is_root = true } };
+    try std.testing.expectError(error.ServeRunsAlone, checkBehaviours(gpa, &gen_dev, &gen_dev, &outputs, false, &diag));
+    try std.testing.expectEqualStrings("//a:dev serves (its rule declares ServeInfo) and never finishes, so it runs alone; this run also has //a:gen", diag.get().?);
+    try checkBehaviours(gpa, &gen_dev, gen_dev[1..], &outputs, false, &diag);
+
+    const gen_publish = [_]RunStep{ .{ .label = "//a:gen", .is_root = true }, .{ .label = "//a:publish", .is_root = true } };
+    try checkBehaviours(gpa, &gen_publish, &gen_publish, &outputs, true, &diag);
+    try checkBehaviours(gpa, &gen_publish, gen_publish[0..1], &outputs, true, &diag);
+    const publish_gen = [_]RunStep{ .{ .label = "//a:publish", .is_root = false }, .{ .label = "//a:gen", .is_root = true } };
+    try std.testing.expectError(error.NothingToDryRun, checkBehaviours(gpa, &publish_gen, &publish_gen, &outputs, true, &diag));
+    try std.testing.expectError(error.NothingToDryRun, checkBehaviours(gpa, publish_gen[1..], publish_gen[1..], &outputs, true, &diag));
+}
+
+test "filterPassThroughEnv allows exact names and AWS_* wildcards while blocking others" {
+    const gpa = std.testing.allocator;
+    var host = std.process.Environ.Map.init(gpa);
+    defer host.deinit();
+
+    try host.put("PULUMI_ACCESS_TOKEN", "pul-secret");
+    try host.put("AWS_ACCESS_KEY_ID", "AKIA123");
+    try host.put("AWS_REGION", "us-east-1");
+    try host.put("UNRELATED_SECRET", "must-not-leak");
+    try host.put("HOME", "/Users/dev");
+
+    var filtered = try filterPassThroughEnv(gpa, &host, &.{ "PULUMI_ACCESS_TOKEN", "AWS_*" });
+    defer filtered.deinit();
+
+    try std.testing.expectEqualStrings("pul-secret", filtered.get("PULUMI_ACCESS_TOKEN").?);
+    try std.testing.expectEqualStrings("AKIA123", filtered.get("AWS_ACCESS_KEY_ID").?);
+    try std.testing.expectEqualStrings("us-east-1", filtered.get("AWS_REGION").?);
+    try std.testing.expect(filtered.get("UNRELATED_SECRET") == null);
+    try std.testing.expect(filtered.get("HOME") == null);
+}
+
+test "target tags and runs_on never reach the rule input JSON nor the eval memoization key" {
+    const gpa = std.testing.allocator;
+    const attrs = [_]build_file.AttrEntry{.{ .key = "cmd", .value = .{ .string = "echo hi" } }};
+    const base: Target = .{
+        .label = "//pkg:x",
+        .package = "pkg",
+        .name = "x",
+        .rule = "genrule",
+        .srcs = &.{"a.txt"},
+        .deps = &.{},
+        .attrs = &attrs,
+        .tags = &.{"fast"},
+    };
+    var retagged = base;
+    retagged.tags = &.{ "slow", "integration" };
+    var untagged = base;
+    untagged.tags = &.{};
+    var native = base;
+    native.runs_on = .target;
+
+    const ids = [_]ArtifactId{7};
+    const exts = [_]wasm_host.ExternalDir{.{ .name = "tool", .dir = ".sindri/ext/tool" }};
+    var jsons: [4][]u8 = undefined;
+    for ([_]*const Target{ &base, &retagged, &untagged, &native }, &jsons) |t, *j| {
+        j.* = try ruleInputFor(t, &ids, &.{}, &exts, &.{}).toJsonAlloc(gpa);
+    }
+    defer for (jsons) |j| gpa.free(j);
+
+    try std.testing.expectEqualStrings(jsons[0], jsons[1]);
+    try std.testing.expectEqualStrings(jsons[0], jsons[2]);
+    try std.testing.expectEqualStrings(jsons[0], jsons[3]);
+    try std.testing.expect(std.mem.indexOf(u8, jsons[0], "fast") == null);
+    try std.testing.expect(std.mem.indexOf(u8, jsons[0], "echo hi") != null);
+    const wasm_digest = digest_mod.Digest.fromBytes("rule.wasm");
+    try std.testing.expectEqualSlices(
+        u8,
+        &rule_cache.computeEvalCacheKey(wasm_digest, jsons[0]),
+        &rule_cache.computeEvalCacheKey(wasm_digest, jsons[1]),
+    );
+}
+
+test "unionIndices merges sorted lists without duplicates, reusing a list that covers the union" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqualSlices(usize, &.{}, try unionIndices(arena, gpa, &.{}));
+    const one: []const usize = &.{ 2, 5 };
+    try std.testing.expectEqual(one.ptr, (try unionIndices(arena, gpa, &.{one})).ptr);
+    try std.testing.expectEqual(one.ptr, (try unionIndices(arena, gpa, &.{ &.{5}, one, one, &.{2} })).ptr);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 2, 3, 5, 8 }, try unionIndices(arena, gpa, &.{ &.{ 3, 8 }, one, &.{ 1, 2, 5 } }));
+}
+
+test "analysis gives every action and the run spec the target's runs_on, else the rule's exec" {
+    const wat_fixture = @import("../roc_host/wat_fixture.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"exec-fixture\"\nrules_dir \"rules\"\n" });
+    try wat_fixture.writeRuleProtocol(io, tmp.dir, "rules");
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/native.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\"", "{\"depsets\":[{\"direct\":[],\"generated\":[],\"transitive\":[]}]," ++
+        "\"actions\":[{\"argv\":[\"/bin/sh\",\"-c\",\"true\"],\"env\":[{\"key\":\"PATH\",\"value\":\"/usr/bin:/bin\"}],\"input_depset\":0,\"outputs\":[],\"exec\":\"target\"}]," ++
+        "\"run_spec\":{\"entrypoint\":[\"true\"],\"input_depset\":0,\"exec\":\"target\"}," ++
+        "\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[]}]}") });
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/BUILD.kdl", .data =
+        \\native "from_rule"
+        \\native "overridden" {
+        \\    runs_on "any"
+        \\}
+        \\
+    });
+
+    var cfg = BuildConfig.init(gpa, toolchains_mod.Platform.host.os, toolchains_mod.Platform.host.arch);
+    defer cfg.deinit();
+    var rules_compiler: wat_fixture.TemplateCompiler = .{};
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+
+    var cas = try LocalCas.openFor(io, gpa, root, null);
+    defer cas.deinit(io);
+    var ac = try ActionCache.open(io, gpa, cas.store_path);
+    defer ac.deinit(io);
+    var state = try executeHermeticPhase(io, gpa, .{
+        .workspace_root = root,
+        .target_labels = &.{ "//pkg:from_rule", "//pkg:overridden" },
+        .config = &cfg,
+        .rule_compiler = rules_compiler.compiler(),
+        .warn_writer = &warn_buf.writer,
+    }, &cas, &ac, null, null);
+    defer state.deinit();
+
+    const from_rule = state.rule_outputs.get("//pkg:from_rule").?;
+    try std.testing.expectEqual(ir.Exec.target, from_rule.actions[0].exec);
+    try std.testing.expectEqual(ir.Exec.target, from_rule.run_spec.?.exec);
+    const overridden = state.rule_outputs.get("//pkg:overridden").?;
+    try std.testing.expectEqual(ir.Exec.any, overridden.actions[0].exec);
+    try std.testing.expectEqual(ir.Exec.any, overridden.run_spec.?.exec);
+}

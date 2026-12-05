@@ -1,0 +1,14 @@
+{
+  "files": [],
+  "references": [
+    {
+      "path": "./scripts/tsconfig.json"
+    },
+    {
+      "path": "./libs/roc/build-rules/tsconfig.json"
+    },
+    {
+      "path": "./apps/sindri/bench/tsconfig.json"
+    }
+  ]
+}

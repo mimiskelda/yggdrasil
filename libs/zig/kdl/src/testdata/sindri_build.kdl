@@ -1,0 +1,23 @@
+zig_binary "sindri" {
+    srcs "src/cli/main.zig" "src/root.zig" {
+        glob "src/loader/*.zig" "src/engine/*.zig" "src/cas/*.zig" "src/depset/*.zig" "src/roc_host/*.zig" "src/remote/*.zig"
+    }
+    deps "//libs/zig/kdl:lib"
+}
+
+zig_test "test" {
+    deps ":sindri"
+}
+
+zig_fmt "fmt" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+zig_fmt "fmt-check" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+    check #true
+}

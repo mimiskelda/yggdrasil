@@ -1,0 +1,21 @@
+buf_lint "lint" {
+    srcs {
+        glob "**/*.proto"
+    }
+    deps "//:buf-workspace"
+}
+
+buf_generate "generate" {
+    srcs {
+        glob "**/*.proto"
+    }
+    scope "acme"
+}
+
+buf_generate_check "generate-check" {
+    srcs {
+        glob "**/*.proto"
+    }
+    deps "//:bun-workspace" "//:buf-workspace" "//gen:tree"
+    scope "acme"
+}

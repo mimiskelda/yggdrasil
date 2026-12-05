@@ -1,0 +1,416 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const qe = @import("query_expr.zig");
+const qg = @import("query_graph.zig");
+const selection = @import("selection.zig");
+const graph_mod = @import("graph.zig");
+const select_mod = @import("../loader/select.zig");
+const workspace_mod = @import("../loader/workspace.zig");
+const tags_mod = @import("../loader/target_tags.zig");
+const pattern_mod = @import("../loader/pattern.zig");
+const fs_mod = @import("../loader/fs.zig");
+const diagnostic = @import("diagnostic.zig");
+const rule_decls = @import("rule_decls.zig");
+const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const rules_source = @import("rules_source.zig");
+
+pub const isExpression = qe.isExpression;
+
+pub const Request = struct {
+    expression: []const u8,
+    kinds: []const []const u8 = &.{},
+    providers: []const []const u8 = &.{},
+    tag_filters: []const []const u8 = &.{},
+    excludes: []const []const u8 = &.{},
+    affected: ?selection.AffectedRequest = null,
+    allow_empty: bool = false,
+    want_edges: bool = false,
+    rules: ?*rules_source.Resolver = null,
+};
+
+pub const Stats = struct {
+    selections: usize = 0,
+    packages_loaded: usize = 0,
+    rule_declarations_read: usize = 0,
+};
+
+pub const Result = struct {
+    arena: std.heap.ArenaAllocator,
+    resolved: ?graph_mod.ResolvedGraph = null,
+    graph: *const qg.Graph,
+    has_edges: bool,
+    value: qe.Value,
+    labels: []const []const u8,
+    stats: Stats = .{},
+
+    pub fn deinit(self: *Result) void {
+        if (self.resolved) |*r| r.deinit();
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+pub fn run(
+    io: Io,
+    gpa: Allocator,
+    workspace_root: []const u8,
+    cwd_abs: []const u8,
+    config: *const select_mod.BuildConfig,
+    env: *const std.process.Environ.Map,
+    req: Request,
+    diag: ?*diagnostic.Diagnostic,
+) !Result {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var own_rules = rules_source.Resolver.init(gpa, workspace_root, null, null);
+    defer own_rules.deinit();
+    const rules = req.rules orelse &own_rules;
+
+    var failure: qe.Failure = .{};
+    var expr = qe.parse(a, req.expression, &failure) catch |err| {
+        if (err == error.InvalidQuery) diagnostic.report(diag, "invalid query at column {d}: {s}\n  {s}\n  {s}^", .{
+            failure.pos + 1,
+            failure.message,
+            req.expression,
+            try spaces(a, failure.pos),
+        });
+        return err;
+    };
+    expr = try applyFlags(a, expr, req);
+
+    var needs: qe.Needs = .{};
+    try qe.collect(a, expr, &needs);
+    if (req.want_edges) needs.graph = true;
+
+    if (needs.tag_filters.items.len > 0) {
+        const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(4 * 1024 * 1024));
+        var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
+        defer ws_config.deinit();
+        for (needs.tag_filters.items) |raw| {
+            var clauses: std.ArrayList(tags_mod.Clause) = .empty;
+            tags_mod.parseFilterInto(a, &clauses, raw) catch |err| {
+                diagnostic.report(diag, "invalid tag filter '{s}'", .{raw});
+                return err;
+            };
+            const filter: tags_mod.Filter = .{ .clauses = clauses.items };
+            if (tags_mod.firstUndeclaredTerm(filter, &ws_config.tags)) |term| {
+                diagnostic.report(diag, "tag filter term '{s}{s}{s}' is not declared in the WORKSPACE.kdl `tags` block", .{ term.key, if (term.value != null) "=" else "", term.value orelse "" });
+                return error.UndeclaredTag;
+            }
+        }
+    }
+
+    var stats: Stats = .{};
+    var roots: std.ArrayList([]const u8) = .empty;
+    var pattern_labels: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    for (needs.patterns.items) |p| {
+        if (pattern_labels.contains(p)) continue;
+        const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, .{ .patterns = &.{p}, .allow_empty = true, .wildcard_providers = needs.provider_names.items }, diag);
+        stats.selections += 1;
+        try pattern_labels.put(a, p, ls);
+        try roots.appendSlice(a, ls);
+    }
+    var affected_labels: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    for (needs.affected.items) |ref| {
+        const key = ref orelse "";
+        if (affected_labels.contains(key)) continue;
+        const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, .{ .affected = .{ .base_ref = ref }, .allow_empty = true, .wildcard_providers = needs.provider_names.items }, diag);
+        stats.selections += 1;
+        try affected_labels.put(a, key, ls);
+        try roots.appendSlice(a, ls);
+    }
+    var owner_files: std.StringHashMapUnmanaged([]const u8) = .empty;
+    if (needs.owner_files.items.len > 0) {
+        const cwd_pkg = (try pattern_mod.cwdPackage(a, workspace_root, cwd_abs)) orelse "";
+        for (needs.owner_files.items) |raw| {
+            if (owner_files.contains(raw)) continue;
+            const path = if (std.mem.startsWith(u8, raw, "//"))
+                raw[2..]
+            else if (cwd_pkg.len == 0) raw else try std.fmt.allocPrint(a, "{s}/{s}", .{ cwd_pkg, raw });
+            try owner_files.put(a, raw, path);
+            const pkg = try selection.ownerPackage(io, a, workspace_root, path) orelse continue;
+            const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, .{
+                .patterns = &.{try std.fmt.allocPrint(a, "//{s}:all", .{pkg})},
+                .allow_empty = true,
+                .wildcard_providers = needs.provider_names.items,
+            }, diag);
+            stats.selections += 1;
+            try roots.appendSlice(a, ls);
+        }
+    }
+
+    var resolved: ?graph_mod.ResolvedGraph = null;
+    errdefer if (resolved) |*r| r.deinit();
+    var has_edges = false;
+
+    var nodes: std.ArrayList(qg.Node) = .empty;
+    if (needs.graph and roots.items.len > 0) {
+        resolved = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, roots.items, config, .{ .check_visibility = false }) catch |err| {
+            diagnostic.report(diag, "failed to load the dependency graph of the query ({s})", .{@errorName(err)});
+            return err;
+        };
+        const r = &resolved.?;
+        stats.packages_loaded = r.parsed_packages.len;
+        try nodes.ensureTotalCapacity(a, r.targets.len);
+        for (r.targets) |t| nodes.appendAssumeCapacity(.{
+            .label = t.label,
+            .package = t.package,
+            .srcs = t.srcs,
+            .deps = t.deps,
+            .rule = t.rule,
+            .tags = t.tags,
+            .attrs = t.attrs,
+        });
+        if (needs.providers) {
+            const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(4 * 1024 * 1024));
+            var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
+            defer ws_config.deinit();
+            var decls = try rule_decls.Cache.openRoot(a, io, workspace_root, try selection.requireRules(io, rules, &ws_config, diag), diag);
+            for (nodes.items) |*n| n.providers = try decls.get(io, n.rule, n.label, diag);
+            stats.rule_declarations_read = decls.reads;
+        }
+        has_edges = true;
+    } else {
+        for (roots.items) |l| try nodes.append(a, .{ .label = l });
+    }
+    const graph = try a.create(qg.Graph);
+    graph.* = try qg.Graph.init(a, nodes.items);
+
+    var pattern_sets: std.StringHashMapUnmanaged(qg.Set) = .empty;
+    var pit = pattern_labels.iterator();
+    while (pit.next()) |e| try pattern_sets.put(a, e.key_ptr.*, try graph.setOf(a, e.value_ptr.*));
+    var affected_sets: std.StringHashMapUnmanaged(qg.Set) = .empty;
+    var ait = affected_labels.iterator();
+    while (ait.next()) |e| try affected_sets.put(a, e.key_ptr.*, try graph.setOf(a, e.value_ptr.*));
+
+    const value = try qe.eval(a, .{
+        .graph = graph,
+        .patterns = &pattern_sets,
+        .affected = &affected_sets,
+        .owner_files = &owner_files,
+    }, expr);
+    const labels = switch (value) {
+        .set => |s| try graph.labels(a, s),
+        .path => |p| blk: {
+            const out = try a.alloc([]const u8, p.len);
+            for (out, p) |*o, i| o.* = graph.nodes[i].label;
+            break :blk out;
+        },
+    };
+    if (labels.len == 0 and !req.allow_empty) {
+        diagnostic.report(diag, "the query matched no targets (pass --allow-empty to accept an empty result)", .{});
+        return error.NoTargetsMatched;
+    }
+    return .{
+        .arena = arena,
+        .resolved = resolved,
+        .graph = graph,
+        .has_edges = has_edges,
+        .value = value,
+        .labels = labels,
+        .stats = stats,
+    };
+}
+
+fn applyFlags(a: Allocator, expr: *const qe.Expr, req: Request) Allocator.Error!*const qe.Expr {
+    var e = expr;
+    if (req.kinds.len > 0) e = try newExpr(a, .{ .kind = .{ .rules = req.kinds, .x = e } });
+    if (req.providers.len > 0) e = try newExpr(a, .{ .provides = .{ .providers = req.providers, .x = e } });
+    for (req.tag_filters) |f| e = try newExpr(a, .{ .tags = .{ .filter = f, .x = e } });
+    for (req.excludes) |p| e = try newExpr(a, .{ .set_op = .{ .op = .except, .lhs = e, .rhs = try newExpr(a, .{ .pattern = p }) } });
+    if (req.affected) |aff| e = try newExpr(a, .{ .set_op = .{ .op = .intersect, .lhs = e, .rhs = try newExpr(a, .{ .affected = aff.base_ref }) } });
+    return e;
+}
+
+fn newExpr(a: Allocator, e: qe.Expr) Allocator.Error!*const qe.Expr {
+    const p = try a.create(qe.Expr);
+    p.* = e;
+    return p;
+}
+
+fn spaces(a: Allocator, n: usize) Allocator.Error![]const u8 {
+    const s = try a.alloc(u8, n);
+    @memset(s, ' ');
+    return s;
+}
+
+fn selectLabels(
+    io: Io,
+    gpa: Allocator,
+    a: Allocator,
+    workspace_root: []const u8,
+    cwd_abs: []const u8,
+    config: *const select_mod.BuildConfig,
+    env: *const std.process.Environ.Map,
+    rules: *rules_source.Resolver,
+    req: selection.Request,
+    diag: ?*diagnostic.Diagnostic,
+) ![]const []const u8 {
+    var with_rules = req;
+    with_rules.rules = rules;
+    var sel = try selection.select(io, gpa, workspace_root, cwd_abs, config, env, with_rules, diag);
+    defer sel.deinit();
+    const out = try a.alloc([]const u8, sel.labels.len);
+    for (out, sel.labels) |*o, l| o.* = try a.dupe(u8, l);
+    return out;
+}
+
+const Fixture = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    cfg: select_mod.BuildConfig,
+    env: std.process.Environ.Map,
+
+    fn create() !Fixture {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        const files = [_][2][]const u8{
+            .{
+                "WORKSPACE.kdl",
+                \\workspace "t"
+                \\rules_dir "rules"
+                \\tags {
+                \\    tag "slow"
+                \\}
+                \\visibility {
+                \\    allow_deps from="apps/**" to="libs/**"
+                \\    allow_deps from="libs/**" to="libs/**"
+                \\}
+                \\
+            },
+            .{ "rules/platform/Rule.roc", wat_fixture.rule_protocol_source },
+            .{ "rules/lib.roc", "declared_providers = [\"DefaultInfo\"]\n" },
+            .{ "rules/test.roc", "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" },
+            .{ "rules/bin.roc", "declared_providers = [\"DefaultInfo\", \"ExecutableInfo\"]\n" },
+            .{ "rules/pub.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n" },
+            .{ "libs/base/BUILD.kdl", "lib \"base\" {\n    srcs \"base.c\"\n}\npub \"release\" {\n    deps \":base\"\n}\n" },
+            .{ "libs/base/base.c", "" },
+            .{
+                "libs/core/BUILD.kdl",
+                \\lib "core" {
+                \\    srcs "core.c" "sub/util.c"
+                \\    deps "//libs/base:base"
+                \\}
+                \\test "core-test" {
+                \\    tags "slow"
+                \\    deps ":core"
+                \\}
+                \\
+            },
+            .{ "libs/core/core.c", "" },
+            .{ "libs/core/sub/util.c", "" },
+            .{ "apps/x/BUILD.kdl", "bin \"x\" {\n    srcs \"main.c\"\n    deps \"//libs/core:core\"\n}\n" },
+            .{ "apps/x/main.c", "" },
+            .{ "apps/y/BUILD.kdl", "bin \"y\" {\n    deps \"//apps/x:x\"\n}\n" },
+        };
+        for (files) |f| {
+            if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+            try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+        }
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        return .{
+            .tmp = tmp,
+            .root = root,
+            .cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64"),
+            .env = std.process.Environ.Map.init(gpa),
+        };
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.env.deinit();
+        self.cfg.deinit();
+        std.testing.allocator.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn run(self: *Fixture, cwd_rel: []const u8, req: Request, diag: ?*diagnostic.Diagnostic) !Result {
+        const gpa = std.testing.allocator;
+        const cwd = if (cwd_rel.len == 0) try gpa.dupe(u8, self.root) else try std.fs.path.join(gpa, &.{ self.root, cwd_rel });
+        defer gpa.free(cwd);
+        return run_(std.testing.io, gpa, self.root, cwd, &self.cfg, &self.env, req, diag);
+    }
+
+    fn expect(self: *Fixture, req: Request, expected: []const []const u8) !void {
+        var r = try self.run("", req, null);
+        defer r.deinit();
+        errdefer {
+            std.debug.print("query {s}:\n", .{req.expression});
+            for (r.labels) |l| std.debug.print("  {s}\n", .{l});
+        }
+        try std.testing.expectEqual(expected.len, r.labels.len);
+        for (expected, r.labels) |e, l| try std.testing.expectEqualStrings(e, l);
+    }
+};
+
+const run_ = run;
+
+test "graph functions over the loaded graph, with selector flags filtering the result" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.expect(.{ .expression = "rdeps(//..., //libs/base:base)" }, &.{ "//apps/x:x", "//apps/y:y", "//libs/base:base", "//libs/core:core", "//libs/core:core-test" });
+    try fx.expect(.{ .expression = "rdeps(//..., //libs/base:base)", .kinds = &.{"bin"}, .excludes = &.{"//apps/y:y"} }, &.{"//apps/x:x"});
+    try fx.expect(.{ .expression = "rdeps(//libs/..., //libs/base:base, 1)", .tag_filters = &.{"!slow"} }, &.{ "//libs/base:base", "//libs/core:core" });
+    try fx.expect(.{ .expression = "deps(//apps/y:y) ^ //libs/...", .kinds = &.{ "lib", "test" } }, &.{ "//libs/base:base", "//libs/core:core" });
+    try fx.expect(.{ .expression = "somepath(//apps/y:y, //libs/base:base)" }, &.{ "//apps/y:y", "//apps/x:x", "//libs/core:core", "//libs/base:base" });
+    try fx.expect(.{ .expression = "allpaths(//libs/..., //libs/base:base) - //libs/base:base" }, &.{ "//libs/core:core", "//libs/core:core-test" });
+}
+
+test "wildcards reach publish targets only when the query asks for PublishInfo" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.expect(.{ .expression = "//libs/..." }, &.{ "//libs/base:base", "//libs/core:core", "//libs/core:core-test" });
+    try fx.expect(.{ .expression = "//libs/base:release" }, &.{"//libs/base:release"});
+    try fx.expect(.{ .expression = "//libs/...", .providers = &.{"PublishInfo"} }, &.{"//libs/base:release"});
+    try fx.expect(.{ .expression = "provides(PublishInfo, rdeps(//..., //libs/base:base))" }, &.{"//libs/base:release"});
+}
+
+test "provides() and --provides keep the targets whose rule declares a provider" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.expect(.{ .expression = "provides(TestInfo, //...)" }, &.{"//libs/core:core-test"});
+    try fx.expect(.{ .expression = "rdeps(//..., //libs/base:base)", .providers = &.{ "ExecutableInfo", "TestInfo" }, .excludes = &.{"//apps/y:y"} }, &.{ "//apps/x:x", "//libs/core:core-test" });
+    var r = try fx.run("", .{ .expression = "provides(ExecutableInfo, deps(//apps/y:y))" }, null);
+    defer r.deinit();
+    try std.testing.expectEqual(@as(usize, 2), r.stats.rule_declarations_read);
+}
+
+test "plain set operations need no graph; owner resolves paths against the cwd" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    {
+        var r = try fx.run("", .{ .expression = "//apps/... + //libs/base:base -//apps/y:y" }, null);
+        defer r.deinit();
+        try std.testing.expect(!r.has_edges);
+        try std.testing.expectEqual(@as(usize, 0), r.stats.packages_loaded);
+        try std.testing.expectEqual(@as(usize, 2), r.labels.len);
+    }
+    {
+        var r = try fx.run("libs/core", .{ .expression = "owner(sub/util.c) + owner(//libs/base/base.c, //apps/x/missing.c)" }, null);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 2), r.labels.len);
+        try std.testing.expectEqualStrings("//libs/base:base", r.labels[0]);
+        try std.testing.expectEqualStrings("//libs/core:core", r.labels[1]);
+    }
+}
+
+test "errors: syntax, undeclared tags, empty results" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    var diag = diagnostic.Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    try std.testing.expectError(error.InvalidQuery, fx.run("", .{ .expression = "deps(//apps/x:x" }, &diag));
+    try std.testing.expectEqualStrings(
+        \\invalid query at column 16: expected ')'
+        \\  deps(//apps/x:x
+        \\                 ^
+    , diag.get().?);
+    try std.testing.expectError(error.UndeclaredTag, fx.run("", .{ .expression = "tags(fast, //...)" }, null));
+    try std.testing.expectError(error.NoTargetsMatched, fx.run("", .{ .expression = "somepath(//libs/base:base, //apps/x:x)" }, null));
+    try fx.expect(.{ .expression = "somepath(//libs/base:base, //apps/x:x)", .allow_empty = true }, &.{});
+    try std.testing.expectError(error.TargetNotFound, fx.run("", .{ .expression = "deps(//apps/x:nope)" }, null));
+}

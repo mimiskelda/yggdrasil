@@ -1,0 +1,54 @@
+# yggdrasil
+
+mimiskelda's public polyglot monorepo, managed with Sindri (`./sindri`). Projects move here from hoddmimir, a private monorepo, one at a time. The first is Sindri, a hermetic build system written in Zig with declarative KDL build files and pure Roc build rules, with its build rules and the libraries it is built from.
+
+## Applications
+
+Applications live under `apps/`.
+
+- [Sindri](apps/sindri/README.md)
+
+## Libraries
+
+Libraries live under `libs/<lang>/<lib-name>/`.
+
+### Zig (`libs/zig/`)
+
+- [curl](libs/zig/curl/README.md)
+- [KDL](libs/zig/kdl/README.md)
+- [Sindri sync Rust resolver](libs/zig/sync-rust/README.md)
+- [Sindri sync TypeScript resolver](libs/zig/sync-typescript/README.md)
+
+### Roc (`libs/roc/`)
+
+- [Build Rules](libs/roc/build-rules/README.md)
+
+### Rust (`libs/rust/`)
+
+One root Cargo workspace (`Cargo.toml`, `Cargo.lock`; the target `//:cargo-workspace`), built offline through Sindri ([Rust rules](libs/roc/build-rules/README.md#rust)). Each crate has `:test`, `:fmt-check` and `:clippy` targets, and `//:cargo-lock` checks the lockfile. Crates are released with release-please and never published to crates.io (`publish = false`). [Adding a crate](CONTRIBUTING.md#rust-crates).
+
+- [Binary fixture](libs/rust/binary-fixture/README.md) (test fixture of the `rust_binary` and `rust_test` rules)
+- [Cross fixture](libs/rust/cross-fixture/README.md) (test fixture of Rust cross-compilation, `cc`-crate C sources and Rust release assets)
+- [Library fixture](libs/rust/library-fixture/README.md) (test fixture of the `rust_library` and `rust_test` rules)
+- [Static library fixture](libs/rust/staticlib-fixture/README.md) (test fixture of the `rust_static_library` rule)
+
+## Toolchains
+
+Bun canary, Zig, Roc, Rust and Buf are pinned in two places, for two consumers:
+
+- `mise.toml`: `mise install` provisions them for interactive shells, and the `./sindri` launcher uses mise's `zig` to build Sindri and mise's `roc` (as `SINDRI_ROC`) to compile the build rules.
+- `WORKSPACE.kdl` `toolchain` nodes: build rules request toolchains by name, and Sindri downloads, verifies and mounts them read-only into each action itself, so actions do not depend on what is installed on the host (see [Sindri toolchains](apps/sindri/README.md#toolchains)).
+
+Keep both in sync when bumping a toolchain (see [CONTRIBUTING.md](CONTRIBUTING.md#developer-setup)). The drift test `scripts/toolchain-pins.test.ts` (`./sindri run //:test-scripts`) fails when their versions, or the Bun archive URLs and checksums, differ.
+
+## Decision records
+
+Design decisions and the alternatives they rejected are recorded in [docs/decisions/](docs/decisions/README.md). Records that came from hoddmimir keep their hoddmimir numbers.
+
+## Contributing
+
+Only the owner contributes to this repository; it does not accept outside pull requests. See [CONTRIBUTING.md](CONTRIBUTING.md) for developer setup, validation and releases.
+
+## License
+
+[MIT](LICENSE).

@@ -1,0 +1,45 @@
+name: Release please
+on:
+  workflow_call:
+    outputs:
+      releases_created:
+        description: Whether release-please created releases ('true'/'false').
+        value: ${{ jobs.release-please.outputs.releases_created }}
+      paths_released:
+        description: JSON array of released package paths.
+        value: ${{ jobs.release-please.outputs.paths_released }}
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    outputs:
+      releases_created: ${{ steps.release-please.outputs.releases_created }}
+      paths_released: ${{ steps.release-please.outputs.paths_released }}
+    steps:
+      - uses: actions/checkout@v7
+      # Only the pinned Bun: the drift check is the command //:release-config-check
+      # runs (a Bun-built-ins script), run without ./sindri, which compiles Sindri
+      # on a push that changes its sources (no prebuilt for the new hash yet).
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Check release configuration drift
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: >-
+          "$(mise which bun)" scripts/release-config.ts --check
+      - uses: googleapis/release-please-action@v5
+        id: release-please
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

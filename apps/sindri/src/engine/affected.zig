@@ -1,0 +1,1427 @@
+const std = @import("std");
+const kdl = @import("kdl");
+const glob_match = @import("../loader/glob_match.zig");
+const bun_lock = @import("bun_lock.zig");
+const diagnostic = @import("diagnostic.zig");
+const Allocator = std.mem.Allocator;
+
+pub const ChangeKind = enum { added, modified, deleted };
+
+pub const ChangedFile = struct {
+    path: []const u8,
+    kind: ChangeKind,
+    owner_package: ?[]const u8 = null,
+};
+
+pub const GitOutputError = error{InvalidGitOutput};
+
+pub fn parseNameStatusZ(allocator: Allocator, out: []const u8) (GitOutputError || Allocator.Error)![]ChangedFile {
+    var list: std.ArrayList(ChangedFile) = .empty;
+    errdefer list.deinit(allocator);
+
+    var it = std.mem.splitScalar(u8, out, 0);
+    while (it.next()) |status| {
+        if (status.len == 0) {
+            if (it.peek() == null) break;
+            return error.InvalidGitOutput;
+        }
+        const kind: ChangeKind = switch (status[0]) {
+            'A' => .added,
+            'M', 'T', 'U' => .modified,
+            'D' => .deleted,
+            else => return error.InvalidGitOutput,
+        };
+        const path = it.next() orelse return error.InvalidGitOutput;
+        if (path.len == 0) return error.InvalidGitOutput;
+        try list.append(allocator, .{ .path = path, .kind = kind });
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+pub fn parseNulPathsZ(allocator: Allocator, out: []const u8, kind: ChangeKind) Allocator.Error![]ChangedFile {
+    var list: std.ArrayList(ChangedFile) = .empty;
+    errdefer list.deinit(allocator);
+    var it = std.mem.splitScalar(u8, out, 0);
+    while (it.next()) |path| {
+        if (path.len == 0) continue;
+        try list.append(allocator, .{ .path = path, .kind = kind });
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn combineKinds(a: ChangeKind, b: ChangeKind) ChangeKind {
+    if (a == b) return a;
+    if ((a == .added and b == .deleted) or (a == .deleted and b == .added)) return .modified;
+    if (a == .deleted or b == .deleted) return .deleted;
+    return .added;
+}
+
+pub fn mergeChanges(allocator: Allocator, lists: []const []const ChangedFile) Allocator.Error![]ChangedFile {
+    var index = std.StringHashMap(usize).init(allocator);
+    defer index.deinit();
+    var merged: std.ArrayList(ChangedFile) = .empty;
+    errdefer merged.deinit(allocator);
+
+    for (lists) |list| {
+        for (list) |cf| {
+            const gop = try index.getOrPut(cf.path);
+            if (gop.found_existing) {
+                const existing = &merged.items[gop.value_ptr.*];
+                existing.kind = combineKinds(existing.kind, cf.kind);
+                if (existing.owner_package == null) existing.owner_package = cf.owner_package;
+            } else {
+                gop.value_ptr.* = merged.items.len;
+                try merged.append(allocator, cf);
+            }
+        }
+    }
+
+    std.mem.sort(ChangedFile, merged.items, {}, struct {
+        fn lessThan(_: void, x: ChangedFile, y: ChangedFile) bool {
+            return std.mem.order(u8, x.path, y.path) == .lt;
+        }
+    }.lessThan);
+    return merged.toOwnedSlice(allocator);
+}
+
+pub const BaseRefEnv = struct {
+    github_base_ref: ?[]const u8 = null,
+    gitlab_target: ?[]const u8 = null,
+    buildkite_base: ?[]const u8 = null,
+};
+
+fn usableBranch(v: ?[]const u8) ?[]const u8 {
+    const s = v orelse return null;
+    const trimmed = std.mem.trim(u8, s, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "false")) return null;
+    return trimmed;
+}
+
+pub fn defaultBaseRef(allocator: Allocator, env: BaseRefEnv) Allocator.Error![]const u8 {
+    const branch = usableBranch(env.github_base_ref) orelse
+        usableBranch(env.gitlab_target) orelse
+        usableBranch(env.buildkite_base) orelse
+        "main";
+    return std.fmt.allocPrint(allocator, "origin/{s}", .{branch});
+}
+
+pub fn firstGlobalInput(changed: []const ChangedFile, patterns: []const []const u8) ?[]const u8 {
+    for (changed) |cf| {
+        for (patterns) |pat| {
+            if (glob_match.match(pat, cf.path)) return cf.path;
+        }
+    }
+    return null;
+}
+
+const Hasher = std.hash.Wyhash;
+
+fn hashBytes(h: *Hasher, bytes: []const u8) void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, bytes.len, .little);
+    h.update(&len_buf);
+    h.update(bytes);
+}
+
+fn hashOptBytes(h: *Hasher, bytes: ?[]const u8) void {
+    if (bytes) |b| {
+        h.update(&.{1});
+        hashBytes(h, b);
+    } else {
+        h.update(&.{0});
+    }
+}
+
+fn hashValue(h: *Hasher, v: kdl.Value) void {
+    switch (v) {
+        .string => |s| {
+            h.update(&.{'s'});
+            hashBytes(h, s);
+        },
+        .integer => |n| {
+            h.update(&.{'i'});
+            var buf: [16]u8 = undefined;
+            std.mem.writeInt(i128, &buf, n, .little);
+            h.update(&buf);
+        },
+        .float => |f| {
+            h.update(&.{'f'});
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, @bitCast(f), .little);
+            h.update(&buf);
+        },
+        .boolean => |b| h.update(&.{ 'b', @intFromBool(b) }),
+        .null => h.update(&.{'n'}),
+    }
+}
+
+const SkipChildren = enum { none, tags };
+
+fn fingerprintNode(allocator: Allocator, node: kdl.Node, skip: SkipChildren) Allocator.Error!u64 {
+    var h = Hasher.init(0);
+    hashBytes(&h, node.name);
+    hashOptBytes(&h, node.type_annotation);
+
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, node.args.len, .little);
+    h.update(&len_buf);
+    for (node.args, 0..) |arg, i| {
+        hashValue(&h, arg);
+        const ann: ?[]const u8 = if (i < node.typed_args.len) node.typed_args[i].type_annotation else null;
+        hashOptBytes(&h, ann);
+    }
+
+    const props = try allocator.alloc(kdl.Property, node.properties.len);
+    defer allocator.free(props);
+    var n_props: usize = 0;
+    outer: for (node.properties, 0..) |p, i| {
+        for (node.properties[i + 1 ..]) |later| {
+            if (std.mem.eql(u8, later.key, p.key)) continue :outer;
+        }
+        props[n_props] = p;
+        n_props += 1;
+    }
+    std.mem.sort(kdl.Property, props[0..n_props], {}, struct {
+        fn lessThan(_: void, x: kdl.Property, y: kdl.Property) bool {
+            return std.mem.order(u8, x.key, y.key) == .lt;
+        }
+    }.lessThan);
+    std.mem.writeInt(u64, &len_buf, n_props, .little);
+    h.update(&len_buf);
+    for (props[0..n_props]) |p| {
+        hashBytes(&h, p.key);
+        hashValue(&h, p.value);
+        hashOptBytes(&h, p.type_annotation);
+    }
+
+    var n_children: u64 = 0;
+    for (node.children) |child| {
+        if (skip == .tags and std.mem.eql(u8, child.name, "tags")) continue;
+        n_children += 1;
+    }
+    std.mem.writeInt(u64, &len_buf, n_children, .little);
+    h.update(&len_buf);
+    for (node.children) |child| {
+        if (skip == .tags and std.mem.eql(u8, child.name, "tags")) continue;
+        const child_fp = try fingerprintNode(allocator, child, .none);
+        var fp_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &fp_buf, child_fp, .little);
+        h.update(&fp_buf);
+    }
+    return h.final();
+}
+
+fn targetName(node: kdl.Node) ?[]const u8 {
+    if (node.args.len != 1) return null;
+    return node.args[0].asString();
+}
+
+fn isPackageBlock(node: kdl.Node) bool {
+    return node.args.len == 0 and std.mem.eql(u8, node.name, "package");
+}
+
+const BuildSummary = struct {
+    targets: std.StringArrayHashMapUnmanaged(u64) = .empty,
+    others: std.ArrayList(u64) = .empty,
+    duplicate: bool = false,
+
+    fn deinit(self: *BuildSummary, allocator: Allocator) void {
+        self.targets.deinit(allocator);
+        self.others.deinit(allocator);
+    }
+};
+
+fn summarizeBuild(allocator: Allocator, doc: kdl.Document) Allocator.Error!BuildSummary {
+    var s: BuildSummary = .{};
+    errdefer s.deinit(allocator);
+    for (doc.nodes) |node| {
+        if (isPackageBlock(node)) continue;
+        if (targetName(node)) |name| {
+            const gop = try s.targets.getOrPut(allocator, name);
+            if (gop.found_existing) s.duplicate = true;
+            gop.value_ptr.* = try fingerprintNode(allocator, node, .tags);
+        } else {
+            try s.others.append(allocator, try fingerprintNode(allocator, node, .none));
+        }
+    }
+    return s;
+}
+
+pub const BuildFileDiff = union(enum) {
+    all,
+    targets: []const []const u8,
+};
+
+pub fn diffBuildFile(allocator: Allocator, old_source: ?[]const u8, new_source: []const u8) Allocator.Error!BuildFileDiff {
+    var new_doc = kdl.parse(allocator, new_source) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .all,
+    };
+    defer new_doc.deinit();
+    var new_sum = try summarizeBuild(allocator, new_doc);
+    defer new_sum.deinit(allocator);
+    if (new_sum.duplicate) return .all;
+
+    var old_sum: ?BuildSummary = null;
+    var old_doc: ?kdl.Document = null;
+    defer if (old_doc) |*d| d.deinit();
+    defer if (old_sum) |*s| s.deinit(allocator);
+    if (old_source) |src| {
+        old_doc = kdl.parse(allocator, src) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .all,
+        };
+        old_sum = try summarizeBuild(allocator, old_doc.?);
+        if (old_sum.?.duplicate) return .all;
+        if (!std.mem.eql(u64, old_sum.?.others.items, new_sum.others.items)) return .all;
+    }
+
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer names.deinit(allocator);
+    var it = new_sum.targets.iterator();
+    while (it.next()) |entry| {
+        const changed = if (old_sum) |*os| blk: {
+            const old_fp = os.targets.get(entry.key_ptr.*) orelse break :blk true;
+            break :blk old_fp != entry.value_ptr.*;
+        } else true;
+        if (changed) try names.append(allocator, try allocator.dupe(u8, entry.key_ptr.*));
+    }
+    sortStrings(names.items);
+    return .{ .targets = try names.toOwnedSlice(allocator) };
+}
+
+fn workspaceFingerprints(allocator: Allocator, doc: kdl.Document) Allocator.Error![]u64 {
+    var list: std.ArrayList(u64) = .empty;
+    errdefer list.deinit(allocator);
+    for (doc.nodes) |node| {
+        if (std.mem.eql(u8, node.name, "tags") or std.mem.eql(u8, node.name, "sync")) continue;
+        try list.append(allocator, try fingerprintNode(allocator, node, .none));
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+pub fn workspaceChangedIgnoringTags(allocator: Allocator, old_source: ?[]const u8, new_source: []const u8) Allocator.Error!bool {
+    const old_src = old_source orelse return true;
+    var old_doc = kdl.parse(allocator, old_src) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    defer old_doc.deinit();
+    var new_doc = kdl.parse(allocator, new_source) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return true,
+    };
+    defer new_doc.deinit();
+
+    const a = try workspaceFingerprints(allocator, old_doc);
+    defer allocator.free(a);
+    const b = try workspaceFingerprints(allocator, new_doc);
+    defer allocator.free(b);
+    return !std.mem.eql(u64, a, b);
+}
+
+pub const IndexTarget = struct {
+    label: []const u8,
+    package: []const u8,
+    srcs: []const []const u8,
+    src_globs: []const glob_match.Glob = &.{},
+    deps: []const []const u8,
+    all_packages: bool = false,
+};
+
+pub const BuildFileChange = struct {
+    package: []const u8,
+    diff: BuildFileDiff,
+};
+
+fn sortStrings(items: [][]const u8) void {
+    std.mem.sort([]const u8, items, {}, struct {
+        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lessThan);
+}
+
+fn isBuildFile(path: []const u8) bool {
+    return std.mem.eql(u8, path, "BUILD.kdl") or std.mem.endsWith(u8, path, "/BUILD.kdl");
+}
+
+fn targetNameOf(label: []const u8) []const u8 {
+    const idx = std.mem.lastIndexOfScalar(u8, label, ':') orelse return label;
+    return label[idx + 1 ..];
+}
+
+pub fn directlyAffected(
+    allocator: Allocator,
+    targets: []const IndexTarget,
+    changed: []const ChangedFile,
+    build_changes: []const BuildFileChange,
+) Allocator.Error![]const []const u8 {
+    var by_src = std.StringHashMap(std.ArrayList(usize)).init(allocator);
+    defer {
+        var vit = by_src.iterator();
+        while (vit.next()) |e| {
+            e.value_ptr.deinit(allocator);
+            allocator.free(e.key_ptr.*);
+        }
+        by_src.deinit();
+    }
+    for (targets, 0..) |t, ti| {
+        for (t.srcs) |src| {
+            const full = if (t.package.len == 0)
+                try allocator.dupe(u8, src)
+            else
+                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ t.package, src });
+            const gop = try by_src.getOrPut(full);
+            if (gop.found_existing) {
+                allocator.free(full);
+            } else {
+                gop.value_ptr.* = .empty;
+            }
+            try gop.value_ptr.append(allocator, ti);
+        }
+    }
+
+    const hit = try allocator.alloc(bool, targets.len);
+    defer allocator.free(hit);
+    @memset(hit, false);
+
+    for (changed) |cf| {
+        if (cf.kind == .deleted) markGlobMatches(targets, cf.path, hit);
+        if (isBuildFile(cf.path)) {
+            if (by_src.get(cf.path)) |idxs| for (idxs.items) |ti| {
+                hit[ti] = true;
+            };
+            continue;
+        }
+        if (by_src.get(cf.path)) |idxs| {
+            for (idxs.items) |ti| hit[ti] = true;
+        } else if (cf.kind == .deleted) {
+            if (cf.owner_package) |pkg| {
+                for (targets, 0..) |t, ti| {
+                    if (std.mem.eql(u8, t.package, pkg)) hit[ti] = true;
+                }
+            }
+        }
+    }
+
+    for (build_changes) |bc| {
+        for (targets, 0..) |t, ti| {
+            if (!std.mem.eql(u8, t.package, bc.package)) continue;
+            switch (bc.diff) {
+                .all => hit[ti] = true,
+                .targets => |names| {
+                    const name = targetNameOf(t.label);
+                    for (names) |n| {
+                        if (std.mem.eql(u8, n, name)) {
+                            hit[ti] = true;
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (targets, 0..) |t, ti| {
+        if (hit[ti]) try out.append(allocator, t.label);
+    }
+    sortStrings(out.items);
+    return dedupeSorted(allocator, &out);
+}
+
+fn markGlobMatches(targets: []const IndexTarget, path: []const u8, hit: []bool) void {
+    for (targets, 0..) |t, ti| {
+        if (hit[ti] or t.src_globs.len == 0) continue;
+        const rel = if (t.package.len == 0)
+            path
+        else if (path.len > t.package.len and path[t.package.len] == '/' and std.mem.startsWith(u8, path, t.package))
+            path[t.package.len + 1 ..]
+        else
+            continue;
+        for (t.src_globs) |g| if (g.matchesPath(rel)) {
+            hit[ti] = true;
+            break;
+        };
+    }
+}
+
+fn dedupeSorted(allocator: Allocator, list: *std.ArrayList([]const u8)) Allocator.Error![]const []const u8 {
+    var w: usize = 0;
+    for (list.items, 0..) |item, i| {
+        if (i > 0 and std.mem.eql(u8, item, list.items[w - 1])) continue;
+        list.items[w] = item;
+        w += 1;
+    }
+    list.shrinkRetainingCapacity(w);
+    return list.toOwnedSlice(allocator);
+}
+
+pub fn affectedAmong(
+    allocator: Allocator,
+    targets: []const IndexTarget,
+    direct: []const []const u8,
+    candidates: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    var graph = try ReverseGraph.init(allocator, targets);
+    defer graph.deinit(allocator);
+
+    var direct_set = std.StringHashMap(void).init(allocator);
+    defer direct_set.deinit();
+    for (direct) |d| try direct_set.put(d, {});
+
+    const marked = try allocator.alloc(bool, targets.len);
+    defer allocator.free(marked);
+    @memset(marked, false);
+    for (direct) |d| {
+        if (graph.by_label.get(d)) |ti| marked[ti] = true;
+    }
+    try graph.markDependents(allocator, marked);
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (candidates) |c| {
+        const is_affected = direct_set.contains(c) or if (graph.by_label.get(c)) |ti| marked[ti] else false;
+        if (is_affected) try out.append(allocator, c);
+    }
+    sortStrings(out.items);
+    return dedupeSorted(allocator, &out);
+}
+
+const ReverseGraph = struct {
+    by_label: std.StringHashMap(usize),
+    rdeps: []std.ArrayList(usize),
+
+    fn init(allocator: Allocator, targets: []const IndexTarget) Allocator.Error!ReverseGraph {
+        var by_label = std.StringHashMap(usize).init(allocator);
+        errdefer by_label.deinit();
+        for (targets, 0..) |t, ti| try by_label.put(t.label, ti);
+        const rdeps = try allocator.alloc(std.ArrayList(usize), targets.len);
+        @memset(rdeps, .empty);
+        var g: ReverseGraph = .{ .by_label = by_label, .rdeps = rdeps };
+        errdefer g.deinit(allocator);
+        for (targets, 0..) |t, ti| {
+            for (t.deps) |dep| {
+                const di = by_label.get(dep) orelse continue;
+                try rdeps[di].append(allocator, ti);
+            }
+        }
+        return g;
+    }
+
+    fn deinit(self: *ReverseGraph, allocator: Allocator) void {
+        for (self.rdeps) |*r| r.deinit(allocator);
+        allocator.free(self.rdeps);
+        self.by_label.deinit();
+    }
+
+    fn markDependents(self: *const ReverseGraph, allocator: Allocator, marked: []bool) Allocator.Error!void {
+        var queue: std.ArrayList(usize) = .empty;
+        defer queue.deinit(allocator);
+        for (marked, 0..) |m, ti| if (m) try queue.append(allocator, ti);
+        var head: usize = 0;
+        while (head < queue.items.len) : (head += 1) {
+            for (self.rdeps[queue.items[head]].items) |dependent| {
+                if (marked[dependent]) continue;
+                marked[dependent] = true;
+                try queue.append(allocator, dependent);
+            }
+        }
+    }
+};
+
+pub const BunChange = union(enum) {
+    packages: []const []const u8,
+    global: []const u8,
+};
+
+fn hashLen(h: *Hasher, n: usize) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, n, .little);
+    h.update(&buf);
+}
+
+fn hashJson(h: *Hasher, v: std.json.Value) void {
+    switch (v) {
+        .null => h.update("n"),
+        .bool => |b| h.update(&.{ 'b', @intFromBool(b) }),
+        .integer => |n| {
+            h.update("i");
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(i64, &buf, n, .little);
+            h.update(&buf);
+        },
+        .float => |f| {
+            h.update("f");
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, @bitCast(f), .little);
+            h.update(&buf);
+        },
+        .number_string => |s| {
+            h.update("d");
+            hashBytes(h, s);
+        },
+        .string => |s| {
+            h.update("s");
+            hashBytes(h, s);
+        },
+        .array => |arr| {
+            h.update("a");
+            hashLen(h, arr.items.len);
+            for (arr.items) |item| hashJson(h, item);
+        },
+        .object => |obj| {
+            h.update("o");
+            hashLen(h, obj.count());
+            var sum: u64 = 0;
+            var it = obj.iterator();
+            while (it.next()) |e| {
+                var eh = Hasher.init(0);
+                hashBytes(&eh, e.key_ptr.*);
+                hashJson(&eh, e.value_ptr.*);
+                sum +%= eh.final();
+            }
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, sum, .little);
+            h.update(&buf);
+        },
+    }
+}
+
+fn jsonFingerprint(v: std.json.Value) u64 {
+    var h = Hasher.init(0);
+    hashJson(&h, v);
+    return h.final();
+}
+
+fn installedName(key: []const u8) []const u8 {
+    const last = std.mem.lastIndexOfScalar(u8, key, '/') orelse return key;
+    const before = key[0..last];
+    const prev = if (std.mem.lastIndexOfScalar(u8, before, '/')) |i| i + 1 else 0;
+    if (prev < before.len and before[prev] == '@') return key[prev..];
+    return key[last + 1 ..];
+}
+
+const LockWorkspace = struct {
+    fingerprint: u64,
+    deps: std.ArrayList([]const u8) = .empty,
+};
+
+const LockName = struct {
+    fingerprint: u64 = 0,
+    deps: std.ArrayList([]const u8) = .empty,
+    links: std.ArrayList([]const u8) = .empty,
+};
+
+const LockSide = struct {
+    top: std.StringArrayHashMapUnmanaged(u64) = .empty,
+    workspaces: std.StringArrayHashMapUnmanaged(LockWorkspace) = .empty,
+    workspace_by_name: std.StringHashMapUnmanaged([]const u8) = .empty,
+    names: std.StringHashMapUnmanaged(LockName) = .empty,
+};
+
+const workspace_dep_fields = [_][]const u8{ "dependencies", "devDependencies", "optionalDependencies", "peerDependencies" };
+const package_dep_fields = [_][]const u8{ "dependencies", "optionalDependencies", "peerDependencies" };
+
+const Unattributable = error{Unattributable} || Allocator.Error;
+
+fn appendDepNames(a: Allocator, out: *std.ArrayList([]const u8), obj: std.json.ObjectMap, fields: []const []const u8, reason: *[]const u8, what: []const u8) Unattributable!void {
+    for (fields) |field| {
+        const v = obj.get(field) orelse continue;
+        if (v != .object) {
+            reason.* = try std.fmt.allocPrint(a, "\"{s}\": \"{s}\" is not an object", .{ what, field });
+            return error.Unattributable;
+        }
+        for (v.object.keys()) |name| try out.append(a, name);
+    }
+}
+
+fn loadLockSide(a: Allocator, bytes: []const u8, reason: *[]const u8) Unattributable!LockSide {
+    var diag = diagnostic.Diagnostic.init(a);
+    const root = bun_lock.parseDocument(a, bytes, &diag) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            reason.* = diag.get() orelse @errorName(err);
+            return error.Unattributable;
+        },
+    };
+    var side: LockSide = .{};
+    var it = root.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        if (std.mem.eql(u8, key, "workspaces") or std.mem.eql(u8, key, "packages")) continue;
+        try side.top.put(a, key, jsonFingerprint(e.value_ptr.*));
+    }
+
+    const workspaces = root.get("workspaces") orelse {
+        reason.* = "missing \"workspaces\"";
+        return error.Unattributable;
+    };
+    if (workspaces != .object) {
+        reason.* = "\"workspaces\" is not an object";
+        return error.Unattributable;
+    }
+    var wit = workspaces.object.iterator();
+    while (wit.next()) |e| {
+        const path = e.key_ptr.*;
+        const v = e.value_ptr.*;
+        if (v != .object) {
+            reason.* = try std.fmt.allocPrint(a, "workspace \"{s}\" is not an object", .{path});
+            return error.Unattributable;
+        }
+        var ws: LockWorkspace = .{ .fingerprint = jsonFingerprint(v) };
+        try appendDepNames(a, &ws.deps, v.object, &workspace_dep_fields, reason, path);
+        try side.workspaces.put(a, path, ws);
+        if (v.object.get("name")) |n| {
+            if (n == .string) try side.workspace_by_name.put(a, n.string, path);
+        }
+    }
+
+    const packages = root.get("packages") orelse {
+        reason.* = "missing \"packages\"";
+        return error.Unattributable;
+    };
+    if (packages != .object) {
+        reason.* = "\"packages\" is not an object";
+        return error.Unattributable;
+    }
+    var pit = packages.object.iterator();
+    while (pit.next()) |e| {
+        const key = e.key_ptr.*;
+        const v = e.value_ptr.*;
+        if (v != .array or v.array.items.len == 0 or v.array.items[0] != .string) {
+            reason.* = try std.fmt.allocPrint(a, "package \"{s}\": expected an array starting with \"<name>@<version>\"", .{key});
+            return error.Unattributable;
+        }
+        const gop = try side.names.getOrPut(a, installedName(key));
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const group = gop.value_ptr;
+        var eh = Hasher.init(0);
+        hashBytes(&eh, key);
+        hashJson(&eh, v);
+        group.fingerprint +%= eh.final();
+
+        const id = v.array.items[0].string;
+        if (id.len > 1) {
+            if (std.mem.lastIndexOfScalar(u8, id[1..], '@')) |at| {
+                const resolution = id[at + 2 ..];
+                if (std.mem.startsWith(u8, resolution, "workspace:"))
+                    try group.links.append(a, resolution["workspace:".len..]);
+            }
+        }
+        for (v.array.items[1..]) |item| {
+            if (item != .object) continue;
+            try appendDepNames(a, &group.deps, item.object, &package_dep_fields, reason, key);
+            break;
+        }
+    }
+    return side;
+}
+
+fn enterWorkspace(a: Allocator, side: *const LockSide, path: []const u8, seen: *std.StringHashMapUnmanaged(void), queue: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if ((try seen.getOrPut(a, path)).found_existing) return;
+    const ws = side.workspaces.get(path) orelse return;
+    try queue.appendSlice(a, ws.deps.items);
+}
+
+fn closureChanged(
+    a: Allocator,
+    side: *const LockSide,
+    start: []const u8,
+    changed_names: *const std.StringHashMapUnmanaged(void),
+    changed_workspaces: *const std.StringHashMapUnmanaged(void),
+) Allocator.Error!bool {
+    var seen_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_names.deinit(a);
+    var seen_ws: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_ws.deinit(a);
+    var queue: std.ArrayList([]const u8) = .empty;
+    defer queue.deinit(a);
+
+    try enterWorkspace(a, side, start, &seen_ws, &queue);
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        const name = queue.items[head];
+        if ((try seen_names.getOrPut(a, name)).found_existing) continue;
+        if (changed_names.contains(name)) return true;
+        if (side.workspace_by_name.get(name)) |path| {
+            if (changed_workspaces.contains(path)) return true;
+            try enterWorkspace(a, side, path, &seen_ws, &queue);
+        }
+        const group = side.names.get(name) orelse continue;
+        try queue.appendSlice(a, group.deps.items);
+        for (group.links.items) |path| {
+            if (changed_workspaces.contains(path)) return true;
+            try enterWorkspace(a, side, path, &seen_ws, &queue);
+        }
+    }
+    return false;
+}
+
+pub fn diffBunLockfile(allocator: Allocator, old_source: ?[]const u8, new_source: ?[]const u8) Allocator.Error!BunChange {
+    const old_src = old_source orelse return .{ .global = "the lockfile is new" };
+    const new_src = new_source orelse return .{ .global = "the lockfile was deleted" };
+    var reason: []const u8 = "";
+    const base = loadLockSide(allocator, old_src, &reason) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unattributable => return .{ .global = try std.fmt.allocPrint(allocator, "cannot read the base version: {s}", .{reason}) },
+    };
+    const head = loadLockSide(allocator, new_src, &reason) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Unattributable => return .{ .global = try std.fmt.allocPrint(allocator, "cannot read it: {s}", .{reason}) },
+    };
+
+    for (head.top.keys(), head.top.values()) |key, fp| {
+        const old_fp = base.top.get(key);
+        if (old_fp == null or old_fp.? != fp) return .{ .global = try std.fmt.allocPrint(allocator, "\"{s}\" changed", .{key}) };
+    }
+    for (base.top.keys()) |key| {
+        if (!head.top.contains(key)) return .{ .global = try std.fmt.allocPrint(allocator, "\"{s}\" changed", .{key}) };
+    }
+
+    var changed_names: std.StringHashMapUnmanaged(void) = .empty;
+    var bit = base.names.iterator();
+    while (bit.next()) |e| {
+        const other = head.names.get(e.key_ptr.*);
+        if (other == null or other.?.fingerprint != e.value_ptr.fingerprint) try changed_names.put(allocator, e.key_ptr.*, {});
+    }
+    var hit = head.names.iterator();
+    while (hit.next()) |e| {
+        if (!base.names.contains(e.key_ptr.*)) try changed_names.put(allocator, e.key_ptr.*, {});
+    }
+
+    var changed_workspaces: std.StringHashMapUnmanaged(void) = .empty;
+    for (base.workspaces.keys(), base.workspaces.values()) |path, ws| {
+        const other = head.workspaces.get(path);
+        if (other == null or other.?.fingerprint != ws.fingerprint) try changed_workspaces.put(allocator, path, {});
+    }
+    for (head.workspaces.keys()) |path| {
+        if (!base.workspaces.contains(path)) try changed_workspaces.put(allocator, path, {});
+    }
+
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_]*const LockSide{ &base, &head }, 0..) |side, si| {
+        for (side.workspaces.keys()) |path| {
+            if (si == 1 and base.workspaces.contains(path)) continue;
+            const changed = changed_workspaces.contains(path) or
+                try closureChanged(allocator, &base, path, &changed_names, &changed_workspaces) or
+                try closureChanged(allocator, &head, path, &changed_names, &changed_workspaces);
+            if (changed) try out.append(allocator, path);
+        }
+    }
+    sortStrings(out.items);
+    return .{ .packages = try out.toOwnedSlice(allocator) };
+}
+
+pub fn diffRootManifest(allocator: Allocator, old_source: ?[]const u8, new_source: ?[]const u8) Allocator.Error!BunChange {
+    const old_src = old_source orelse return .{ .global = "the root manifest is new" };
+    const new_src = new_source orelse return .{ .global = "the root manifest was deleted" };
+    const old_v = std.json.parseFromSliceLeaky(std.json.Value, allocator, old_src, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .global = "the base version is not valid JSON" },
+    };
+    const new_v = std.json.parseFromSliceLeaky(std.json.Value, allocator, new_src, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .global = "it is not valid JSON" },
+    };
+    if (jsonFingerprint(old_v) == jsonFingerprint(new_v)) return .{ .packages = &.{} };
+    const root = try allocator.alloc([]const u8, 1);
+    root[0] = "";
+    return .{ .packages = root };
+}
+
+fn isAtOrBelow(pkg: []const u8, dir: []const u8) bool {
+    if (dir.len == 0) return true;
+    if (!std.mem.startsWith(u8, pkg, dir)) return false;
+    return pkg.len == dir.len or pkg[dir.len] == '/';
+}
+
+fn listsSrc(t: IndexTarget, path: []const u8) bool {
+    for (t.srcs) |src| {
+        if (t.package.len == 0) {
+            if (std.mem.eql(u8, src, path)) return true;
+        } else if (path.len == t.package.len + 1 + src.len and std.mem.startsWith(u8, path, t.package) and
+            path[t.package.len] == '/' and std.mem.endsWith(u8, path, src))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn bunAffected(
+    allocator: Allocator,
+    targets: []const IndexTarget,
+    input: []const u8,
+    packages: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    if (packages.len == 0) return &.{};
+    var graph = try ReverseGraph.init(allocator, targets);
+    defer graph.deinit(allocator);
+
+    const reads = try allocator.alloc(bool, targets.len);
+    defer allocator.free(reads);
+    const in_scope = try allocator.alloc(bool, targets.len);
+    defer allocator.free(in_scope);
+    for (targets, reads, in_scope) |t, *r, *s| {
+        r.* = listsSrc(t, input);
+        s.* = t.all_packages;
+        for (packages) |p| {
+            if (s.*) break;
+            if (isAtOrBelow(t.package, p)) {
+                s.* = true;
+                break;
+            }
+        }
+    }
+    try graph.markDependents(allocator, reads);
+    try graph.markDependents(allocator, in_scope);
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (targets, reads, in_scope) |t, r, s| {
+        if (r and s) try out.append(allocator, t.label);
+    }
+    sortStrings(out.items);
+    return dedupeSorted(allocator, &out);
+}
+
+const testing = std.testing;
+
+fn expectStrings(expected: []const []const u8, actual: []const []const u8) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| try testing.expectEqualStrings(e, a);
+}
+
+fn expectTargets(expected: []const []const u8, diff: BuildFileDiff) !void {
+    switch (diff) {
+        .all => return error.TestExpectedTargets,
+        .targets => |names| try expectStrings(expected, names),
+    }
+}
+
+test "parseNameStatusZ maps git status letters and borrows paths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const out = "M\x00src/a.zig\x00A\x00new file.txt\x00D\x00gone.zig\x00T\x00link\x00U\x00conflict.zig\x00";
+    const files = try parseNameStatusZ(a, out);
+    try testing.expectEqual(@as(usize, 5), files.len);
+    try testing.expectEqualStrings("src/a.zig", files[0].path);
+    try testing.expectEqual(ChangeKind.modified, files[0].kind);
+    try testing.expectEqualStrings("new file.txt", files[1].path);
+    try testing.expectEqual(ChangeKind.added, files[1].kind);
+    try testing.expectEqual(ChangeKind.deleted, files[2].kind);
+    try testing.expectEqual(ChangeKind.modified, files[3].kind);
+    try testing.expectEqual(ChangeKind.modified, files[4].kind);
+    try testing.expect(files[0].owner_package == null);
+
+    try testing.expectEqual(@as(usize, 0), (try parseNameStatusZ(a, "")).len);
+    try testing.expectError(error.InvalidGitOutput, parseNameStatusZ(a, "M\x00"));
+    try testing.expectError(error.InvalidGitOutput, parseNameStatusZ(a, "X\x00path\x00"));
+}
+
+test "parseNulPathsZ reads untracked paths" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try parseNulPathsZ(arena.allocator(), "a.txt\x00dir/b c.zig\x00", .added);
+    try testing.expectEqual(@as(usize, 2), files.len);
+    try testing.expectEqualStrings("dir/b c.zig", files[1].path);
+    try testing.expectEqual(ChangeKind.added, files[1].kind);
+    try testing.expectEqual(@as(usize, 0), (try parseNulPathsZ(arena.allocator(), "", .added)).len);
+}
+
+test "mergeChanges dedupes by path, combines kinds, and sorts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const committed = [_]ChangedFile{
+        .{ .path = "z.txt", .kind = .modified },
+        .{ .path = "re.txt", .kind = .deleted, .owner_package = "pkg" },
+        .{ .path = "new.zig", .kind = .added },
+        .{ .path = "both.zig", .kind = .modified },
+    };
+    const worktree = [_]ChangedFile{
+        .{ .path = "re.txt", .kind = .added },
+        .{ .path = "new.zig", .kind = .modified },
+        .{ .path = "both.zig", .kind = .deleted },
+        .{ .path = "a.txt", .kind = .added },
+    };
+    const merged = try mergeChanges(arena.allocator(), &.{ &committed, &worktree });
+    try testing.expectEqual(@as(usize, 5), merged.len);
+    try testing.expectEqualStrings("a.txt", merged[0].path);
+    try testing.expectEqualStrings("both.zig", merged[1].path);
+    try testing.expectEqual(ChangeKind.deleted, merged[1].kind);
+    try testing.expectEqualStrings("new.zig", merged[2].path);
+    try testing.expectEqual(ChangeKind.added, merged[2].kind);
+    try testing.expectEqualStrings("re.txt", merged[3].path);
+    try testing.expectEqual(ChangeKind.modified, merged[3].kind);
+    try testing.expectEqualStrings("pkg", merged[3].owner_package.?);
+    try testing.expectEqualStrings("z.txt", merged[4].path);
+}
+
+test "defaultBaseRef precedence across CI providers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("origin/main", try defaultBaseRef(a, .{}));
+    try testing.expectEqualStrings("origin/develop", try defaultBaseRef(a, .{ .github_base_ref = "develop", .gitlab_target = "x", .buildkite_base = "y" }));
+    try testing.expectEqualStrings("origin/x", try defaultBaseRef(a, .{ .github_base_ref = "", .gitlab_target = "x", .buildkite_base = "y" }));
+    try testing.expectEqualStrings("origin/y", try defaultBaseRef(a, .{ .buildkite_base = "y" }));
+    try testing.expectEqualStrings("origin/main", try defaultBaseRef(a, .{ .buildkite_base = "false" }));
+}
+
+test "firstGlobalInput reports the first matching changed path" {
+    const patterns = [_][]const u8{ "WORKSPACE.kdl", "libs/roc/build-rules/**", "mise.toml" };
+    const none = [_]ChangedFile{
+        .{ .path = "apps/sindri/src/main.zig", .kind = .modified },
+        .{ .path = "libs/roc/other/x.roc", .kind = .modified },
+        .{ .path = "apps/WORKSPACE.kdl", .kind = .modified },
+    };
+    try testing.expect(firstGlobalInput(&none, &patterns) == null);
+    const some = [_]ChangedFile{
+        .{ .path = "apps/sindri/src/main.zig", .kind = .modified },
+        .{ .path = "libs/roc/build-rules/rules/zig.roc", .kind = .deleted },
+        .{ .path = "mise.toml", .kind = .modified },
+    };
+    try testing.expectEqualStrings("libs/roc/build-rules/rules/zig.roc", firstGlobalInput(&some, &patterns).?);
+}
+
+test "diffBuildFile ignores tags, package block, formatting, comments, and target order" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old =
+        \\package { tags "team-a" }
+        \\zig_library "lib" {
+        \\    srcs "a.zig" "b.zig"
+        \\    deps "//libs/zig/kdl:lib"
+        \\    tags "fast"
+        \\}
+        \\zig_test "test" visibility="public" opt="fast" { srcs "t.zig"; }
+    ;
+    const new =
+        \\// a comment
+        \\package {
+        \\    tags "team-b" "core"
+        \\}
+        \\zig_test "test"   opt="fast" visibility="public" {
+        \\    srcs "t.zig" /* inline */
+        \\}
+        \\zig_library "lib" {
+        \\    tags "slow"
+        \\    srcs "a.zig" \
+        \\         "b.zig"
+        \\    deps "//libs/zig/kdl:lib"
+        \\}
+    ;
+    try expectTargets(&.{}, try diffBuildFile(a, old, new));
+}
+
+test "diffBuildFile catches attr, srcs, deps, and rule changes plus new targets" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old =
+        \\zig_library "attr" { opt "debug" }
+        \\zig_library "srcs" { srcs "a.zig" "b.zig" }
+        \\zig_library "deps" { deps ":x" }
+        \\zig_library "rule" { srcs "r.zig" }
+        \\zig_library "same" { srcs "s.zig" }
+        \\zig_library "removed" { srcs "gone.zig" }
+    ;
+    const new =
+        \\zig_library "attr" { opt "release" }
+        \\zig_library "srcs" { srcs "b.zig" "a.zig" }
+        \\zig_library "deps" { deps ":x" ":y" }
+        \\zig_test "rule" { srcs "r.zig" }
+        \\zig_library "same" { srcs "s.zig" }
+        \\zig_library "fresh" { srcs "f.zig" }
+    ;
+    try expectTargets(&.{ "attr", "deps", "fresh", "rule", "srcs" }, try diffBuildFile(a, old, new));
+}
+
+test "diffBuildFile handles new files and parse failures" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\package { tags "x" }
+        \\zig_library "b" {}
+        \\zig_library "a" {}
+    ;
+    try expectTargets(&.{ "a", "b" }, try diffBuildFile(a, null, src));
+    try testing.expect(try diffBuildFile(a, "zig_library \"a\" {", src) == .all);
+    try testing.expect(try diffBuildFile(a, src, "zig_library \"a\" {") == .all);
+}
+
+test "a toolchain pin change in WORKSPACE.kdl affects every target, like Sindri's own sources" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pin =
+        \\toolchain "bun" version="1.0" strip_components=1 {{
+        \\    path "bin"
+        \\    platform os="linux" arch="x86_64" url="https://e.invalid/b.tgz" sha256="{s}"
+        \\}}
+    ;
+    const old = try std.fmt.allocPrint(a, pin, .{"1111111111111111111111111111111111111111111111111111111111111111"});
+    const repinned = try std.fmt.allocPrint(a, pin, .{"2222222222222222222222222222222222222222222222222222222222222222"});
+    const reformatted = try std.fmt.allocPrint(a, "// pinned\n" ++ pin, .{"1111111111111111111111111111111111111111111111111111111111111111"});
+    try testing.expect(try workspaceChangedIgnoringTags(a, old, repinned));
+    try testing.expect(!try workspaceChangedIgnoringTags(a, old, reformatted));
+}
+
+test "workspaceChangedIgnoringTags ignores the tag vocabulary only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old =
+        \\workspace "mono"
+        \\tags { tag "fast"; }
+        \\toolchain "zig" version="0.17.0"
+    ;
+    const retagged =
+        \\workspace   "mono" // comment
+        \\tags {
+        \\    tag "fast"
+        \\    tag "slow"
+        \\}
+        \\toolchain "zig" version="0.17.0"
+    ;
+    const bumped =
+        \\workspace "mono"
+        \\tags { tag "fast"; }
+        \\toolchain "zig" version="0.18.0"
+    ;
+    try testing.expect(!try workspaceChangedIgnoringTags(a, old, retagged));
+    const synced = old ++ "\nsync {\n    resolver \"ts\" wasm=\"r.wasm\" { include \"**\" }\n}\n";
+    try testing.expect(!try workspaceChangedIgnoringTags(a, old, synced));
+    try testing.expect(try workspaceChangedIgnoringTags(a, old, bumped));
+    try testing.expect(try workspaceChangedIgnoringTags(a, null, old));
+    try testing.expect(try workspaceChangedIgnoringTags(a, old, "workspace {"));
+}
+
+const sample_targets = [_]IndexTarget{
+    .{ .label = "//:root", .package = "", .srcs = &.{"root.txt"}, .deps = &.{} },
+    .{ .label = "//libs/a:lib", .package = "libs/a", .srcs = &.{ "src/a.zig", "src/shared.zig" }, .deps = &.{} },
+    .{ .label = "//libs/a:test", .package = "libs/a", .srcs = &.{ "test/a_test.zig", "src/shared.zig" }, .deps = &.{"//libs/a:lib"} },
+    .{ .label = "//libs/b:lib", .package = "libs/b", .srcs = &.{"b.zig"}, .deps = &.{"//libs/a:lib"} },
+    .{ .label = "//apps/x:bin", .package = "apps/x", .srcs = &.{"main.zig"}, .deps = &.{ "//libs/b:lib", "//external:thing" } },
+    .{ .label = "//apps/y:bin", .package = "apps/y", .srcs = &.{"main.zig"}, .deps = &.{} },
+};
+
+test "directlyAffected matches srcs, widens deleted non-srcs to owner package, applies BUILD diffs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const changed = [_]ChangedFile{
+        .{ .path = "libs/a/src/shared.zig", .kind = .modified, .owner_package = "libs/a" },
+        .{ .path = "root.txt", .kind = .added, .owner_package = "" },
+        .{ .path = "apps/y/README.md", .kind = .modified, .owner_package = "apps/y" },
+        .{ .path = "libs/b/data.json", .kind = .deleted, .owner_package = "libs/b" },
+        .{ .path = "notes.txt", .kind = .deleted },
+        .{ .path = "apps/y/BUILD.kdl", .kind = .deleted, .owner_package = "apps/y" },
+    };
+    const direct = try directlyAffected(a, &sample_targets, &changed, &.{});
+    try expectStrings(&.{ "//:root", "//libs/a:lib", "//libs/a:test", "//libs/b:lib" }, direct);
+
+    const build_changes = [_]BuildFileChange{
+        .{ .package = "apps/x", .diff = .{ .targets = &.{"bin"} } },
+        .{ .package = "libs/a", .diff = .{ .targets = &.{} } },
+        .{ .package = "apps/y", .diff = .all },
+    };
+    const via_build = try directlyAffected(a, &sample_targets, &.{}, &build_changes);
+    try expectStrings(&.{ "//apps/x:bin", "//apps/y:bin" }, via_build);
+
+    const checker = [_]IndexTarget{.{ .label = "//:conventions", .package = "", .srcs = &.{"apps/y/BUILD.kdl"}, .deps = &.{} }};
+    const edited = [_]ChangedFile{.{ .path = "apps/y/BUILD.kdl", .kind = .modified, .owner_package = "apps/y" }};
+    try expectStrings(&.{"//:conventions"}, try directlyAffected(a, &checker, &edited, &.{}));
+}
+
+test "directlyAffected matches a deleted file against srcs globs, honouring excludes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stacks_glob = [_]glob_match.Glob{.{ .patterns = &.{"stacks/*/*/*"}, .excludes = &.{"**/README.md"} }};
+    const own_glob = [_]glob_match.Glob{.{ .patterns = &.{"src/**/*.ts"}, .excludes = &.{} }};
+    const targets = [_]IndexTarget{
+        .{ .label = "//:test-stacks", .package = "", .srcs = &.{"stacks/g/p/index.ts"}, .src_globs = &stacks_glob, .deps = &.{} },
+        .{ .label = "//stacks/g/p:lib", .package = "stacks/g/p", .srcs = &.{"index.ts"}, .deps = &.{} },
+        .{ .label = "//stacks/g/p:other", .package = "stacks/g/p", .srcs = &.{}, .deps = &.{} },
+        .{ .label = "//libs/t:lib", .package = "libs/t", .srcs = &.{"src/a.ts"}, .src_globs = &own_glob, .deps = &.{} },
+        .{ .label = "//libs/t:docs", .package = "libs/t", .srcs = &.{"docs.md"}, .deps = &.{} },
+        .{ .label = "//libs/tx:lib", .package = "libs/tx", .srcs = &.{}, .src_globs = &own_glob, .deps = &.{} },
+    };
+
+    try expectStrings(
+        &.{ "//:test-stacks", "//stacks/g/p:lib", "//stacks/g/p:other" },
+        try directlyAffected(a, &targets, &.{.{ .path = "stacks/g/p/Pulumi.yaml", .kind = .deleted, .owner_package = "stacks/g/p" }}, &.{}),
+    );
+    try expectStrings(
+        &.{"//:test-stacks"},
+        try directlyAffected(a, &targets, &.{.{ .path = "stacks/g/q/main.ts", .kind = .deleted }}, &.{}),
+    );
+    try expectStrings(
+        &.{ "//stacks/g/p:lib", "//stacks/g/p:other" },
+        try directlyAffected(a, &targets, &.{.{ .path = "stacks/g/p/README.md", .kind = .deleted, .owner_package = "stacks/g/p" }}, &.{}),
+    );
+    try expectStrings(
+        &.{},
+        try directlyAffected(a, &targets, &.{.{ .path = "stacks/g/p/deep/x.ts", .kind = .deleted }}, &.{}),
+    );
+    try expectStrings(
+        &.{ "//libs/t:docs", "//libs/t:lib" },
+        try directlyAffected(a, &targets, &.{.{ .path = "libs/t/src/gone.ts", .kind = .deleted, .owner_package = "libs/t" }}, &.{}),
+    );
+    try expectStrings(
+        &.{},
+        try directlyAffected(a, &targets, &.{.{ .path = "stacks/g/q/main.ts", .kind = .modified }}, &.{}),
+    );
+    try expectStrings(
+        &.{ "//:test-stacks", "//stacks/g/p:lib" },
+        try directlyAffected(a, &targets, &.{
+            .{ .path = "stacks/g/p/index.ts", .kind = .added, .owner_package = "stacks/g/p" },
+            .{ .path = "stacks/g/q/old.ts", .kind = .deleted },
+        }, &.{}),
+    );
+    try expectStrings(
+        &.{"//:test-stacks"},
+        try directlyAffected(a, &targets, &.{
+            .{ .path = "stacks/g/q/old.ts", .kind = .deleted },
+            .{ .path = "elsewhere/new.ts", .kind = .added },
+        }, &.{}),
+    );
+}
+
+test "affectedAmong follows multi-level reverse closure and leaves unrelated targets out" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var all: [sample_targets.len][]const u8 = undefined;
+    for (sample_targets, 0..) |t, i| all[i] = t.label;
+
+    const result = try affectedAmong(a, &sample_targets, &.{"//libs/a:lib"}, &all);
+    try expectStrings(&.{ "//apps/x:bin", "//libs/a:lib", "//libs/a:test", "//libs/b:lib" }, result);
+
+    const leaf_only = try affectedAmong(a, &sample_targets, &.{"//apps/x:bin"}, &all);
+    try expectStrings(&.{"//apps/x:bin"}, leaf_only);
+
+    const subset = try affectedAmong(a, &sample_targets, &.{"//libs/a:lib"}, &.{ "//apps/y:bin", "//apps/x:bin", "//apps/x:bin" });
+    try expectStrings(&.{"//apps/x:bin"}, subset);
+}
+
+test "affectedAmong handles diamond deps and tolerates cycles" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const diamond = [_]IndexTarget{
+        .{ .label = "//:top", .package = "", .srcs = &.{}, .deps = &.{ "//:left", "//:right" } },
+        .{ .label = "//:left", .package = "", .srcs = &.{}, .deps = &.{"//:base"} },
+        .{ .label = "//:right", .package = "", .srcs = &.{}, .deps = &.{"//:base"} },
+        .{ .label = "//:base", .package = "", .srcs = &.{}, .deps = &.{} },
+        .{ .label = "//:other", .package = "", .srcs = &.{}, .deps = &.{} },
+    };
+    const all = [_][]const u8{ "//:top", "//:left", "//:right", "//:base", "//:other" };
+    try expectStrings(
+        &.{ "//:base", "//:left", "//:right", "//:top" },
+        try affectedAmong(a, &diamond, &.{"//:base"}, &all),
+    );
+    try expectStrings(&.{ "//:right", "//:top" }, try affectedAmong(a, &diamond, &.{"//:right"}, &all));
+
+    const cyclic = [_]IndexTarget{
+        .{ .label = "//:p", .package = "", .srcs = &.{}, .deps = &.{"//:q"} },
+        .{ .label = "//:q", .package = "", .srcs = &.{}, .deps = &.{ "//:p", "//:r" } },
+        .{ .label = "//:r", .package = "", .srcs = &.{}, .deps = &.{} },
+        .{ .label = "//:s", .package = "", .srcs = &.{}, .deps = &.{"//:p"} },
+    };
+    const cyc_all = [_][]const u8{ "//:p", "//:q", "//:r", "//:s" };
+    try expectStrings(&.{ "//:p", "//:q", "//:r", "//:s" }, try affectedAmong(a, &cyclic, &.{"//:r"}, &cyc_all));
+
+    const loop = [_]IndexTarget{
+        .{ .label = "//:p", .package = "", .srcs = &.{}, .deps = &.{ "//:q", "//:r" } },
+        .{ .label = "//:q", .package = "", .srcs = &.{}, .deps = &.{"//:p"} },
+        .{ .label = "//:r", .package = "", .srcs = &.{}, .deps = &.{} },
+    };
+    try expectStrings(&.{ "//:p", "//:q", "//:r" }, try affectedAmong(a, &loop, &.{"//:r"}, &.{ "//:q", "//:p", "//:r" }));
+}
+
+const lock_base =
+    \\{
+    \\  "lockfileVersion": 1,
+    \\  "workspaces": {
+    \\    "": { "name": "root", "devDependencies": { "typescript": "^5", }, },
+    \\    "apps/a": { "name": "a", "dependencies": { "@x/lib": "workspace:*", "left-pad": "^1", }, },
+    \\    "apps/b": { "name": "b", "dependencies": { "chalk": "^5", }, },
+    \\    "libs/lib": { "name": "@x/lib", "dependencies": { "ms": "^2", }, },
+    \\  },
+    \\  "packages": {
+    \\    "@x/lib": ["@x/lib@workspace:libs/lib"],
+    \\    "ansi": ["ansi@6.0.0", "", {}, "sha512-ansi6"],
+    \\    "chalk": ["chalk@5.0.0", "", { "dependencies": { "ansi": "^6" } }, "sha512-chalk5"],
+    \\    "chalk/ansi": ["ansi@5.0.0", "", {}, "sha512-ansi5"],
+    \\    "left-pad": ["left-pad@1.3.0", "", {}, "sha512-leftpad"],
+    \\    "ms": ["ms@2.1.3", "", {}, "sha512-ms2"],
+    \\    "typescript": ["typescript@5.9.3", "", {}, "sha512-ts5"],
+    \\  },
+    \\}
+;
+
+fn lockVariant(a: Allocator, edits: []const [2][]const u8) ![]const u8 {
+    var out: []const u8 = lock_base;
+    for (edits) |e| {
+        if (std.mem.find(u8, out, e[0]) == null) return error.TestEditNotFound;
+        out = try std.mem.replaceOwned(u8, a, out, e[0], e[1]);
+    }
+    return out;
+}
+
+fn expectPackages(expected: []const []const u8, change: BunChange) !void {
+    switch (change) {
+        .global => |why| {
+            std.debug.print("unexpected global change: {s}\n", .{why});
+            return error.TestExpectedPackages;
+        },
+        .packages => |pkgs| try expectStrings(expected, pkgs),
+    }
+}
+
+fn expectGlobal(needle: []const u8, change: BunChange) !void {
+    switch (change) {
+        .packages => return error.TestExpectedGlobal,
+        .global => |why| if (std.mem.find(u8, why, needle) == null) {
+            std.debug.print("reason \"{s}\" lacks \"{s}\"\n", .{ why, needle });
+            return error.TestUnexpectedReason;
+        },
+    }
+}
+
+test "diffBunLockfile: a dependency added to one package changes that package only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const added = try lockVariant(a, &.{
+        .{ "\"chalk\": \"^5\", }", "\"chalk\": \"^5\", \"zod\": \"^4\", }" },
+        .{ "    \"typescript\": [", "    \"zod\": [\"zod@4.0.0\", \"\", {}, \"sha512-zod4\"],\n    \"typescript\": [" },
+    });
+    try expectPackages(&.{"apps/b"}, try diffBunLockfile(a, lock_base, added));
+    try expectPackages(&.{}, try diffBunLockfile(a, lock_base, "\n\n" ++ lock_base ++ "\n"));
+}
+
+test "diffBunLockfile: a transitive re-pin changes exactly the packages whose closure reaches it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ansi = try lockVariant(a, &.{.{ "\"ansi@5.0.0\", \"\", {}, \"sha512-ansi5\"", "\"ansi@5.0.1\", \"\", {}, \"sha512-ansi51\"" }});
+    try expectPackages(&.{"apps/b"}, try diffBunLockfile(a, lock_base, ansi));
+    const ms = try lockVariant(a, &.{.{ "\"sha512-ms2\"", "\"sha512-ms2-other\"" }});
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, lock_base, ms));
+    const ts = try lockVariant(a, &.{.{ "typescript@5.9.3", "typescript@5.9.4" }});
+    try expectPackages(&.{""}, try diffBunLockfile(a, lock_base, ts));
+    const dep = try lockVariant(a, &.{.{ "\"ms@2.1.3\", \"\", {}", "\"ms@2.1.3\", \"\", { \"dependencies\": { \"ansi\": \"^6\" } }" }});
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, lock_base, dep));
+}
+
+test "diffBunLockfile: changes it cannot attribute and lockfiles it cannot read are global" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const overrides = try lockVariant(a, &.{.{ "  \"packages\": {", "  \"overrides\": { \"ms\": \"2.0.0\" },\n  \"packages\": {" }});
+    try expectGlobal("\"overrides\" changed", try diffBunLockfile(a, lock_base, overrides));
+    const config = try lockVariant(a, &.{.{ "\"lockfileVersion\": 1,", "\"lockfileVersion\": 1, \"configVersion\": 1," }});
+    try expectGlobal("\"configVersion\" changed", try diffBunLockfile(a, lock_base, config));
+    try expectGlobal("unsupported lockfileVersion 9", try diffBunLockfile(a, lock_base, try lockVariant(a, &.{.{ "\"lockfileVersion\": 1", "\"lockfileVersion\": 9" }})));
+    try expectGlobal("not valid JSON", try diffBunLockfile(a, lock_base, "{ \"lockfileVersion\": 1, "));
+    try expectGlobal("missing \"workspaces\"", try diffBunLockfile(a, lock_base, "{ \"lockfileVersion\": 1, \"packages\": { \"ms\": [\"ms@2.1.3\", \"\", {}, \"sha512-x\"] } }"));
+    try expectGlobal("base version", try diffBunLockfile(a, "<<<<<<< conflict", lock_base));
+    try expectGlobal("new", try diffBunLockfile(a, null, lock_base));
+    try expectGlobal("deleted", try diffBunLockfile(a, lock_base, null));
+}
+
+test "diffRootManifest attributes structural changes to the root package" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old = "{ \"name\": \"root\", \"workspaces\": [\"apps/*\"] }";
+    try expectPackages(&.{}, try diffRootManifest(a, old, "{\n  \"workspaces\": [\"apps/*\"],\n  \"name\": \"root\"\n}\n"));
+    try expectPackages(&.{""}, try diffRootManifest(a, old, "{ \"name\": \"root\", \"workspaces\": [\"apps/*\", \"libs/*\"] }"));
+    try expectGlobal("not valid JSON", try diffRootManifest(a, old, "{ \"name\": "));
+    try expectGlobal("deleted", try diffRootManifest(a, old, null));
+}
+
+test "installedName takes the last, possibly scoped, component of a packages key" {
+    try testing.expectEqualStrings("ms", installedName("ms"));
+    try testing.expectEqualStrings("@s/a", installedName("@s/a"));
+    try testing.expectEqualStrings("ansi", installedName("chalk/ansi"));
+    try testing.expectEqualStrings("@t/a", installedName("@s/p/@t/a"));
+    try testing.expectEqualStrings("a", installedName("@s/p/a"));
+}
+
+const bun_targets = [_]IndexTarget{
+    .{ .label = "//:bun-workspace", .package = "", .srcs = &.{ "package.json", "bun.lock" }, .deps = &.{} },
+    .{ .label = "//:test-scripts", .package = "", .srcs = &.{ "bun.lock", "scripts/x.test.ts" }, .deps = &.{} },
+    .{ .label = "//apps/a:lib", .package = "apps/a", .srcs = &.{"index.ts"}, .deps = &.{"//libs/lib:lib"} },
+    .{ .label = "//apps/a:test", .package = "apps/a", .srcs = &.{}, .deps = &.{ "//:bun-workspace", "//apps/a:lib" } },
+    .{ .label = "//apps/b:test", .package = "apps/b", .srcs = &.{}, .deps = &.{"//:bun-workspace"} },
+    .{ .label = "//apps/c:deploy", .package = "apps/c", .srcs = &.{"deploy.sh"}, .deps = &.{"//apps/a:test"} },
+    .{ .label = "//libs/lib:lib", .package = "libs/lib", .srcs = &.{"lib.ts"}, .deps = &.{} },
+    .{ .label = "//libs/lib:test", .package = "libs/lib", .srcs = &.{}, .deps = &.{ "//:bun-workspace", "//libs/lib:lib" } },
+    .{ .label = "//libs/zig/k:test", .package = "libs/zig/k", .srcs = &.{"k.zig"}, .deps = &.{} },
+    .{ .label = "//libs/roc/r:check", .package = "libs/roc/r", .srcs = &.{"r.roc"}, .deps = &.{} },
+};
+
+fn bunSelection(a: Allocator, packages: []const []const u8) ![]const []const u8 {
+    var all: [bun_targets.len][]const u8 = undefined;
+    for (bun_targets, 0..) |t, i| all[i] = t.label;
+    const direct = try bunAffected(a, &bun_targets, "bun.lock", packages);
+    return affectedAmong(a, &bun_targets, direct, &all);
+}
+
+test "bunAffected: a package's change affects its Bun targets and their dependents only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectStrings(&.{"//apps/b:test"}, try bunSelection(a, &.{"apps/b"}));
+    try expectStrings(&.{ "//apps/a:test", "//apps/c:deploy", "//libs/lib:test" }, try bunSelection(a, &.{"libs/lib"}));
+    try expectStrings(&.{}, try bunSelection(a, &.{}));
+}
+
+test "bunAffected: a root package change affects every Bun target and no Zig or Roc target" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectStrings(&.{
+        "//:bun-workspace",
+        "//:test-scripts",
+        "//apps/a:test",
+        "//apps/b:test",
+        "//apps/c:deploy",
+        "//libs/lib:test",
+    }, try bunSelection(a, &.{""}));
+    const sibling = [_]IndexTarget{
+        .{ .label = "//:ws", .package = "", .srcs = &.{"bun.lock"}, .deps = &.{} },
+        .{ .label = "//apps/bx:test", .package = "apps/bx", .srcs = &.{}, .deps = &.{"//:ws"} },
+        .{ .label = "//apps/b/sub:test", .package = "apps/b/sub", .srcs = &.{}, .deps = &.{"//:ws"} },
+    };
+    try expectStrings(&.{"//apps/b/sub:test"}, try bunAffected(a, &sibling, "bun.lock", &.{"apps/b"}));
+}
+
+test "bunAffected: an AllPackagesInfo target is reached by every package's change" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const targets = [_]IndexTarget{
+        .{ .label = "//:bun-workspace", .package = "", .srcs = &.{"bun.lock"}, .deps = &.{} },
+        .{ .label = "//:install", .package = "", .srcs = &.{"bun.lock"}, .deps = &.{}, .all_packages = true },
+        .{ .label = "//:check", .package = "", .srcs = &.{"bun.lock"}, .deps = &.{} },
+        .{ .label = "//:release", .package = "", .srcs = &.{}, .deps = &.{"//:install"} },
+        .{ .label = "//:docs", .package = "", .srcs = &.{"docs.md"}, .deps = &.{}, .all_packages = true },
+        .{ .label = "//apps/a:test", .package = "apps/a", .srcs = &.{}, .deps = &.{"//:bun-workspace"} },
+        .{ .label = "//apps/b:test", .package = "apps/b", .srcs = &.{}, .deps = &.{"//:bun-workspace"} },
+    };
+    try expectStrings(&.{ "//:install", "//:release", "//apps/b:test" }, try bunAffected(a, &targets, "bun.lock", &.{"apps/b"}));
+    try expectStrings(&.{}, try bunAffected(a, &targets, "bun.lock", &.{}));
+}

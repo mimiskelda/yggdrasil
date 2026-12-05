@@ -1,0 +1,12 @@
+# Paths `bun fmt` (//:fmt) leaves alone.
+# release-please writes the changelogs and the manifest; `//:release-config`
+# generates release-please-config.json.
+CHANGELOG.md
+.release-please-manifest.json
+release-please-config.json
+# Prose is wrapped by hand.
+*.md
+bun.lock
+# Generated code (gen/, such as the Buf rules' consumer fixture) is never
+# formatted by hand.
+gen/

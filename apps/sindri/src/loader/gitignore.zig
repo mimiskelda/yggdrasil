@@ -1,0 +1,249 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+pub const Rule = struct {
+    base: []const u8,
+    pattern: []const u8,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+};
+
+pub fn parse(a: Allocator, base: []const u8, source: []const u8) ![]const Rule {
+    var rules: std.ArrayList(Rule) = .empty;
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |raw| {
+        var line = std.mem.trimEnd(u8, raw, "\r");
+        line = trimTrailingSpaces(line);
+        if (line.len == 0 or line[0] == '#') continue;
+        var rule: Rule = .{ .base = base, .pattern = line, .negated = false, .dir_only = false, .anchored = false };
+        if (rule.pattern[0] == '!') {
+            rule.negated = true;
+            rule.pattern = rule.pattern[1..];
+        }
+        if (rule.pattern.len > 0 and rule.pattern[rule.pattern.len - 1] == '/') {
+            rule.dir_only = true;
+            rule.pattern = rule.pattern[0 .. rule.pattern.len - 1];
+        }
+        if (std.mem.indexOfScalar(u8, rule.pattern, '/')) |_| rule.anchored = true;
+        if (rule.pattern.len > 0 and rule.pattern[0] == '/') rule.pattern = rule.pattern[1..];
+        if (rule.pattern.len == 0) continue;
+        try rules.append(a, rule);
+    }
+    return rules.items;
+}
+
+fn trimTrailingSpaces(line: []const u8) []const u8 {
+    var end = line.len;
+    while (end > 0 and line[end - 1] == ' ') {
+        if (end >= 2 and line[end - 2] == '\\') break;
+        end -= 1;
+    }
+    return line[0..end];
+}
+
+pub fn isIgnored(rules: []const Rule, path: []const u8, is_dir: bool) bool {
+    var i = rules.len;
+    while (i > 0) {
+        i -= 1;
+        if (matches(rules[i], path, is_dir)) return !rules[i].negated;
+    }
+    return false;
+}
+
+fn matches(rule: Rule, path: []const u8, is_dir: bool) bool {
+    if (rule.dir_only and !is_dir) return false;
+    const rel = if (rule.base.len == 0) path else blk: {
+        if (path.len <= rule.base.len or !std.mem.startsWith(u8, path, rule.base) or path[rule.base.len] != '/') return false;
+        break :blk path[rule.base.len + 1 ..];
+    };
+    if (!rule.anchored) {
+        const base_name = if (std.mem.lastIndexOfScalar(u8, rel, '/')) |s| rel[s + 1 ..] else rel;
+        return matchSegment(rule.pattern, base_name);
+    }
+    var pat_buf: [64][]const u8 = undefined;
+    var path_buf: [256][]const u8 = undefined;
+    const pat = split(rule.pattern, &pat_buf) orelse return false;
+    const segs = split(rel, &path_buf) orelse return false;
+    return matchSegments(pat, segs);
+}
+
+fn split(s: []const u8, out: [][]const u8) ?[]const []const u8 {
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, s, '/');
+    while (it.next()) |seg| {
+        if (n == out.len) return null;
+        out[n] = seg;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn matchSegments(pat: []const []const u8, path: []const []const u8) bool {
+    if (pat.len == 0) return path.len == 0;
+    if (std.mem.eql(u8, pat[0], "**")) {
+        if (pat.len == 1) return path.len > 0;
+        var i: usize = 0;
+        while (i <= path.len) : (i += 1) {
+            if (matchSegments(pat[1..], path[i..])) return true;
+        }
+        return false;
+    }
+    if (path.len == 0 or !matchSegment(pat[0], path[0])) return false;
+    return matchSegments(pat[1..], path[1..]);
+}
+
+fn matchSegment(pat: []const u8, text: []const u8) bool {
+    var pi: usize = 0;
+    var ti: usize = 0;
+    var star_pi: ?usize = null;
+    var star_ti: usize = 0;
+    while (ti < text.len) {
+        if (pi < pat.len and pat[pi] == '*') {
+            while (pi < pat.len and pat[pi] == '*') pi += 1;
+            star_pi = pi;
+            star_ti = ti;
+            continue;
+        }
+        if (pi < pat.len) {
+            if (matchOne(pat, pi, text[ti])) |next| {
+                pi = next;
+                ti += 1;
+                continue;
+            }
+        }
+        const sp = star_pi orelse return false;
+        star_ti += 1;
+        ti = star_ti;
+        pi = sp;
+    }
+    while (pi < pat.len and pat[pi] == '*') pi += 1;
+    return pi == pat.len;
+}
+
+fn matchOne(pat: []const u8, pi: usize, c: u8) ?usize {
+    switch (pat[pi]) {
+        '?' => return pi + 1,
+        '\\' => {
+            if (pi + 1 < pat.len) return if (pat[pi + 1] == c) pi + 2 else null;
+            return if (c == '\\') pi + 1 else null;
+        },
+        '[' => if (matchClass(pat, pi, c)) |r| return if (r.matched) r.next else null,
+        else => {},
+    }
+    return if (pat[pi] == c) pi + 1 else null;
+}
+
+const ClassMatch = struct { matched: bool, next: usize };
+
+fn matchClass(pat: []const u8, open: usize, c: u8) ?ClassMatch {
+    var i = open + 1;
+    var negate = false;
+    if (i < pat.len and (pat[i] == '!' or pat[i] == '^')) {
+        negate = true;
+        i += 1;
+    }
+    var matched = false;
+    var first = true;
+    while (i < pat.len) {
+        if (pat[i] == ']' and !first) return .{ .matched = matched != negate, .next = i + 1 };
+        first = false;
+        var lo = pat[i];
+        if (lo == '\\' and i + 1 < pat.len) {
+            i += 1;
+            lo = pat[i];
+        }
+        i += 1;
+        var hi = lo;
+        if (i + 1 < pat.len and pat[i] == '-' and pat[i + 1] != ']') {
+            hi = pat[i + 1];
+            if (hi == '\\' and i + 2 < pat.len) {
+                i += 1;
+                hi = pat[i + 1];
+            }
+            i += 2;
+        }
+        if (lo <= c and c <= hi) matched = true;
+    }
+    return null;
+}
+
+const testing = std.testing;
+
+fn ignored(source: []const u8, path: []const u8, is_dir: bool) !bool {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    return isIgnored(try parse(arena.allocator(), "", source), path, is_dir);
+}
+
+test "an unanchored pattern matches a basename at any depth" {
+    try testing.expect(try ignored("dist\n", "dist", true));
+    try testing.expect(try ignored("dist\n", "libs/ts/a/dist", true));
+    try testing.expect(try ignored("*.log\n", "a/b/c.log", false));
+    try testing.expect(!try ignored("dist\n", "libs/distant", true));
+    try testing.expect(!try ignored("*.log\n", "a/b/c.log.txt", false));
+}
+
+test "a trailing slash matches directories only" {
+    try testing.expect(try ignored("out/\n", "a/out", true));
+    try testing.expect(!try ignored("out/\n", "a/out", false));
+}
+
+test "a leading or middle slash anchors the pattern to its file's directory" {
+    try testing.expect(try ignored("/build\n", "build", true));
+    try testing.expect(!try ignored("/build\n", "a/build", true));
+    try testing.expect(try ignored("a/*.ts\n", "a/x.ts", false));
+    try testing.expect(!try ignored("a/*.ts\n", "a/b/x.ts", false));
+    try testing.expect(!try ignored("a/*.ts\n", "z/a/x.ts", false));
+    try testing.expect(try ignored(".vuepress/dist\n", ".vuepress/dist", true));
+}
+
+test "double-star segments" {
+    try testing.expect(try ignored("**/cache\n", "cache", true));
+    try testing.expect(try ignored("**/cache\n", "x/y/cache", true));
+    try testing.expect(try ignored("a/**/b\n", "a/b", true));
+    try testing.expect(try ignored("a/**/b\n", "a/x/y/b", true));
+    try testing.expect(try ignored("a/**\n", "a/x/y", false));
+    try testing.expect(!try ignored("a/**\n", "a", true));
+    try testing.expect(try ignored("**/dist/**\n", "libs/a/dist/x.d.ts", false));
+}
+
+test "the last matching rule wins, so a negation re-includes" {
+    try testing.expect(!try ignored(".env.*\n!.env.example\n", ".env.example", false));
+    try testing.expect(try ignored(".env.*\n!.env.example\n", ".env.local", false));
+    try testing.expect(try ignored("!keep.ts\n*.ts\n", "keep.ts", false));
+}
+
+test "comments, blank lines, escapes and trailing spaces" {
+    try testing.expect(!try ignored("# dist\n\n", "dist", true));
+    try testing.expect(try ignored("\\#hash\n", "#hash", false));
+    try testing.expect(try ignored("\\!bang\n", "!bang", false));
+    try testing.expect(try ignored("dist   \r\n", "dist", true));
+    try testing.expect(try ignored("sp\\ \n", "sp ", false));
+    try testing.expect(!try ignored("sp\\ \n", "sp", false));
+}
+
+test "character classes and question marks" {
+    try testing.expect(try ignored("report.[0-9]*.json\n", "report.2024.json", false));
+    try testing.expect(!try ignored("report.[0-9]*.json\n", "report.x.json", false));
+    try testing.expect(try ignored("[!a]b\n", "cb", false));
+    try testing.expect(!try ignored("[!a]b\n", "ab", false));
+    try testing.expect(try ignored("f?o\n", "fxo", false));
+    try testing.expect(try ignored("[ab\n", "[ab", false));
+}
+
+test "a nested file's rules apply under its directory and override its parents'" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rules = try std.mem.concat(a, Rule, &.{
+        try parse(a, "", "*.gen.ts\n"),
+        try parse(a, "libs/a", "!keep.gen.ts\n/local\n"),
+    });
+    try testing.expect(isIgnored(rules, "libs/b/keep.gen.ts", false));
+    try testing.expect(!isIgnored(rules, "libs/a/keep.gen.ts", false));
+    try testing.expect(!isIgnored(rules, "libs/a/sub/keep.gen.ts", false));
+    try testing.expect(isIgnored(rules, "libs/a/local", true));
+    try testing.expect(!isIgnored(rules, "libs/a/sub/local", true));
+    try testing.expect(!isIgnored(rules, "libs/ab/local", true));
+}

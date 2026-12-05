@@ -1,0 +1,176 @@
+// Repository workflow targets. Every JavaScript/TypeScript operation runs on
+// the pinned Bun toolchain (WORKSPACE.kdl; see libs/roc/build-rules/README.md).
+//
+// Bun targets that declare their inputs are cached, sandboxed actions. The
+// whole-tree checks below (`bun_*_workspace`, `release_config_check`) read
+// files no srcs can list: they run in the workspace, uncached, and their rules
+// declare WorkspaceInfo, so `--affected` always selects them.
+
+// The workspace files every cached Bun action needs: the root manifest and
+// lockfile (`bun install --frozen-lockfile` inside the action), plus the lint
+// and format settings. Bun targets in packages depend on it.
+ts_library "bun-workspace" {
+    srcs "package.json" "bun.lock" "bunfig.toml" ".prettierignore"
+}
+
+// The root Cargo workspace (manifest, lockfile and rustfmt settings) every
+// Rust action reads: Rust targets depend on it (libs/roc/build-rules/README.md,
+// Rust rules).
+ts_library "cargo-workspace" {
+    srcs "Cargo.toml" "Cargo.lock" "rustfmt.toml"
+}
+
+// The `zig cc` runtime (compiler_rt, and on Linux the glibc stubs and
+// libunwind) for every Cargo target, prebuilt once so Rust actions unpack it
+// instead of building it (docs/decisions/0096-prebuilt-zig-cc-runtime.md).
+// Rust targets depend on it.
+zig_cc_runtime "zig-cc-runtime"
+
+// The crates.io dependencies of every workspace crate, prebuilt once per
+// lockfile for each kind of Rust action, so the crates' actions unpack them
+// instead of compiling them (docs/decisions/0144-prebuilt-cargo-dependencies.md).
+// `./sindri sync` lists the member manifests and adds the targets to the Rust
+// targets. The release archive covers the host and the Linux targets the
+// crates cross-compile for.
+rust_deps "cargo-deps-test" {
+    deps ":cargo-workspace" ":zig-cc-runtime"
+    mode "test"
+    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/roc/build-rules/testdata/rust-member-fixture/Cargo.toml"
+}
+
+rust_deps "cargo-deps-clippy" {
+    deps ":cargo-workspace" ":zig-cc-runtime"
+    mode "clippy"
+    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/roc/build-rules/testdata/rust-member-fixture/Cargo.toml"
+}
+
+rust_deps "cargo-deps-release" {
+    deps ":cargo-workspace" ":zig-cc-runtime"
+    mode "build"
+    targets "host" "x86_64-unknown-linux-gnu" "aarch64-unknown-linux-gnu"
+    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/roc/build-rules/testdata/rust-member-fixture/Cargo.toml"
+}
+
+// Checks that Cargo.lock matches every workspace crate's manifest (`cargo
+// metadata --locked`). Rust build actions see only part of the workspace, so
+// they cannot use `--locked`; this is what catches a stale lockfile.
+cargo_lockfile "cargo-lock" {
+    deps ":cargo-workspace"
+    srcs "libs/rust/cross-fixture/build.rs" "libs/roc/build-rules/testdata/rust-member-fixture/Cargo.toml" "libs/rust/staticlib-fixture/build.rs" {
+        glob "libs/rust/*/Cargo.toml" "libs/rust/*/src/**/*.rs" "libs/roc/build-rules/testdata/rust-member-fixture/src/**/*.rs"
+    }
+}
+
+bun_install "install" {
+    srcs "package.json" "bun.lock"
+}
+
+bun_lint_workspace "lint" {
+    srcs "bunfig.toml"
+    paths "apps/sindri/bench" "scripts" \
+        "libs/roc/build-rules/scripts" "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" "libs/roc/build-rules/buf_breaking.test.mjs"
+}
+
+bun_fmt "fmt" {
+    srcs "bunfig.toml" ".prettierignore"
+}
+
+bun_fmt_check_workspace "fmt-check" {
+    srcs "bunfig.toml" ".prettierignore"
+}
+
+bun_check_workspace "check" {
+    srcs "package.json" "bun.lock" "tsconfig.json" "tsconfig.test.json"
+    tsconfigs "tsconfig.json" "tsconfig.test.json"
+}
+
+// The action scripts' tests.
+bun_test "test-actions" {
+    hermetic #false
+    deps ":bun-workspace"
+    srcs {
+        glob ".github/actions/**"
+    }
+    paths ".github/actions"
+}
+
+bun_test "test-build-rules" {
+    deps ":bun-workspace"
+    srcs "libs/roc/build-rules/rule-script.mjs" \
+        "libs/roc/build-rules/release_asset.roc" "libs/roc/build-rules/release_asset.test.mjs" \
+        "libs/roc/build-rules/smoke_test.roc" "libs/roc/build-rules/smoke_test.test.mjs" \
+        "libs/roc/build-rules/npm_publish.roc" "libs/roc/build-rules/npm_publish.test.mjs" \
+        "libs/roc/build-rules/github_release_asset.roc" "libs/roc/build-rules/github_release_asset.test.mjs" \
+        "libs/roc/build-rules/buf_breaking.roc" "libs/roc/build-rules/buf_breaking.test.mjs" \
+        "libs/roc/build-rules/platform/Zig.roc" "libs/roc/build-rules/zig_compile.roc" "libs/roc/build-rules/zig.test.mjs" \
+        "libs/roc/build-rules/platform/Rust.roc" "libs/roc/build-rules/rust.test.mjs" \
+        "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" {
+        glob "libs/roc/build-rules/scripts/**"
+    }
+    paths "libs/roc/build-rules"
+}
+
+// Builds a workspace outside this one (libs/roc/build-rules/testdata/consumer,
+// copied to a temporary directory) with these rules through `./sindri`, so it
+// runs in the workspace; srcs are what `--affected` selects it by.
+bun_test "test-rules-consumer" {
+    hermetic #false
+    deps ":bun-workspace"
+    srcs "sindri" "WORKSPACE.kdl" {
+        glob "libs/roc/build-rules/**"
+    }
+    paths "libs/roc/build-rules/consumer.test.ts"
+    // The launcher's resolved tools, for the inner `./sindri`: where mise does
+    // not trust this checkout (CI), its shims refuse to run.
+    pass_through_env "SINDRI_ROC" "SINDRI_ZIG" "SINDRI_BUN"
+}
+
+bun_test "test-scripts" {
+    deps ":bun-workspace" "//scripts:scripts"
+    srcs "bunfig.toml" "sindri" "mise.toml" "WORKSPACE.kdl" "apps/sindri/BUILD.kdl" "apps/sindri/wasmtime.version" "apps/sindri/README.md" "apps/sindri/nativelink-config.json"
+    paths "scripts"
+    // They read the whole tree; //:test-workflows and //:test-comments run them.
+    exclude "scripts/workflow-timeouts.test.ts" "scripts/comment-ratchet.test.ts"
+}
+
+bun_test "test-comments" {
+    hermetic #false
+    deps ":bun-workspace" "//scripts:scripts"
+    srcs "scripts/comment-baseline.json"
+    paths "scripts/comment-ratchet.test.ts"
+}
+
+// Checks that every job under .github/workflows/ sets a timeout.
+bun_test "test-workflows" {
+    deps ":bun-workspace" "//scripts:scripts"
+    srcs {
+        glob ".github/workflows/*"
+    }
+    paths "scripts/workflow-timeouts.test.ts"
+}
+
+release_config "release-config" {
+    deps "//scripts:scripts"
+    script "scripts/release-config.ts"
+}
+
+// Its own target so `sindri check` selects it (`sindri run` passes the same
+// `--` arguments to every selected target).
+release_config_check "release-config-check" {
+    deps "//scripts:scripts"
+    script "scripts/release-config.ts"
+}
+
+// The pinned Rust toolchain (WORKSPACE.kdl `rust`), checked hermetically: its
+// tools run from the merged read-only tree, the Linux gnu targets' std is in
+// its sysroot, and it holds no symlinks (remote execution cannot carry them).
+genrule "rust-toolchain" {
+    toolchains "rust"
+    outs "rust-toolchain.txt"
+    cmd "set -eu; export CARGO_HOME=\"$PWD/.cargo-home\"; for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do ls \"$(rustc --print target-libdir --target $t)\"/libstd-*.rlib >/dev/null; done; links=$(find \"$SINDRI_TOOLCHAIN_RUST/\" -type l); if [ -n \"$links\" ]; then echo \"symlinks in the rust toolchain: $links\" >&2; exit 1; fi; { rustc --version; cargo --version; rustfmt --version; cargo clippy --version; } > rust-toolchain.txt"
+}
+
+run_test "rust-toolchain-check" {
+    deps ":rust-toolchain"
+    entrypoint "/bin/sh" "-c" "cat \"$1\"" "--" "rust-toolchain.txt"
+}
