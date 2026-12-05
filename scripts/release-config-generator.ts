@@ -8,7 +8,7 @@ export const CARGO_MANIFEST = 'Cargo.toml';
 export const RUST_RELEASE_TYPE = 'rust';
 export const CARGO_WORKSPACE_PLUGIN = 'cargo-workspace';
 
-export const BOOTSTRAP_SHA = '92b96aecd2e5edce5b7dffc31a6e982616afc2b0';
+export const BOOTSTRAP_SHA = 'af6015e886e1eab40764289b3fabafb78ba3be38';
 
 const APPS_DIR = 'apps';
 const LIBS_DIR = 'libs';
