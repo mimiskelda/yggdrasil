@@ -81,6 +81,7 @@ jobs:
             --provides TestInfo --provides CheckInfo ${{ inputs.affected && '--affected' || '' }} //... -//:test
             ${{ inputs.affected && '--affected' || '' }} ${{ env.RUN_CHECKS }}
           remote-cache-token: ${{ secrets.remote-cache-token }}
+          remote-instance-name: yggdrasil
       - uses: ./.github/actions/sync-cache
         id: sync-cache
         with:
