@@ -1,5 +1,5 @@
 {
-  "bootstrap-sha": "92b96aecd2e5edce5b7dffc31a6e982616afc2b0",
+  "bootstrap-sha": "af6015e886e1eab40764289b3fabafb78ba3be38",
   "packages": {
     "apps/sindri": {
       "component": "sindri",
