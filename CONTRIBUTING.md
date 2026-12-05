@@ -2,6 +2,10 @@
 
 yggdrasil is mimiskelda's public polyglot monorepo. It is maintained by its owner alone and does not accept outside pull requests. The rest of this file describes how the owner and the agents working for the owner develop, validate and release it.
 
+## Layout
+
+Applications live under `apps/<name>` and libraries under `libs/<lang>/<name>`, as in hoddmimir, so projects keep their paths when they move here. `infra/<provider>/<name>` is reserved for reusable infrastructure components (Pulumi component packages), which will move here in time. Deployable stacks never live here: `stacks/**`, stack configuration, backend and state references and account identifiers stay in hoddmimir, which deploys the owner's infrastructure from these components.
+
 ## Developer setup
 
 Install [mise](https://mise.jdx.dev/) and run `mise install` to provision the pinned toolchain from `mise.toml` (Bun canary, Zig, Roc, Rust and Buf). Bun is the only JavaScript/TypeScript tool; run `bun install` at the root to install the Bun workspace (locked by `bun.lock`). Git is needed for repository tests.

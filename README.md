@@ -12,6 +12,8 @@ Applications live under `apps/`.
 
 Libraries live under `libs/<lang>/<lib-name>/`.
 
+Reusable infrastructure components (Pulumi component packages) will live under `infra/<provider>/<name>/` once they move here; none has yet. Deployed infrastructure is out of scope: stacks, their configuration, state references and account identifiers stay in hoddmimir, which builds its deployments from the components published here.
+
 ### Zig (`libs/zig/`)
 
 - [curl](libs/zig/curl/README.md)
