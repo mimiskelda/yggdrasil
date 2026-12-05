@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.8.0...sindri-v2.9.0) (2026-12-05)
+
+
+### Features
+
+* **build-rules:** build and publish the Sindri rules archive ([#5](https://github.com/mimiskelda/yggdrasil/issues/5)) ([8ebec1a](https://github.com/mimiskelda/yggdrasil/commit/8ebec1a3fb32673f81f4763399c282abc6083463))
+
 ## [2.8.0](https://github.com/mimiskelda/hoddmimir/compare/sindri-v2.7.0...sindri-v2.8.0) (2026-12-04)
 
 
