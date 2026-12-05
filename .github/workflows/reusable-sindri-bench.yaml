@@ -109,7 +109,7 @@ jobs:
     needs: sindri-bench-reuse
     if: ${{ !cancelled() && !(needs.sindri-bench-reuse.result == 'success' && needs.sindri-bench-reuse.outputs.run-id != '') }}
     runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     permissions:
       contents: read
       issues: write
