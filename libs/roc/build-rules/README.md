@@ -1,6 +1,6 @@
 # Sindri Roc Build Rules
 
-Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.roc` to Wasm with the mise-pinned `roc` and evaluates it in Wasmtime. `WORKSPACE.kdl` sets `rules_dir "libs/roc/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here (or, later, pin an archive of this directory) as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.roc` file, the build fails with an error that names the rule and the directory searched.
+Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.roc` to Wasm with the mise-pinned `roc` and evaluates it in Wasmtime. `WORKSPACE.kdl` sets `rules_dir "libs/roc/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here, or [pin a published archive](#pinning-the-published-archive) of this directory, as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.roc` file, the build fails with an error that names the rule and the directory searched.
 
 Rules are pure functions with no I/O. They receive the resolved target as data and return actions, an optional run spec, providers, and the depsets those refer to.
 
@@ -33,6 +33,26 @@ The rules assume nothing about the workspace they build beyond these conventions
 - `WORKSPACE.kdl` toolchains under the names the rules request: `bun` (with `bun_packages` for the lockfile), `buf`, `zig`, `roc`, `rust`, and the ones a target names itself. `rule_scripts` is reserved (below).
 - Policy the rules take as attributes with no default: `npm_package`'s `policy` (a module exporting `scope` and `registry`), `release_config`'s and `release_config_check`'s `script`, and `buf_generate`'s `scope`.
 - Layout the Buf rules fix: protos under `proto/<org>/<name>/v<N>/`, generated packages under `gen/<lang>/<name>` with `gen/BUILD.kdl` as `//gen:tree`. `npm_publish` reads `release-please-config.json` at the workspace root when there is one.
+
+## Pinning the published archive
+
+yggdrasil publishes these rules as an archive ([decision 0148](../../../docs/decisions/0148-sindri-rules-from-a-pinned-archive.md), [decision 0219](../../../docs/decisions/0219-publishing-the-rules-archive.md)). A workspace with no rules of its own pins one in `WORKSPACE.kdl`, in place of `rules_dir`:
+
+```kdl
+rules {
+    http_archive url="https://github.com/mimiskelda/yggdrasil/releases/download/build-rules-v<version>/sindri-rules-<hash>.tar.gz" sha256="<sha256>"
+}
+```
+
+- **A release** is the pin to use. Each `build-rules-v<version>` release carries `sindri-rules-<hash>.tar.gz` and `sindri-rules-<hash>.tar.gz.sha256`, whose first field is the `sha256` to pin. Release assets are never deleted.
+- **A commit on main**: every rules change on main is published as the prerelease `sindri-rules-<hash>` (`https://github.com/mimiskelda/yggdrasil/releases/download/sindri-rules-<hash>/sindri-rules-<hash>.tar.gz`), for trying a rule change before it is released. Only the five newest are kept; move the pin to a release before yours is pruned (a machine that already extracted it keeps building offline).
+- `<hash>` is the rules content hash: `bun libs/roc/build-rules/rules-archive.ts hash --zig-version <zig pin>` prints it from a checkout without building. A change to a rule, the platform, a script, this README, `platform/host.zig` or the Zig pin gives a new one; tests and the changelog do not.
+- The releases are public, so the fetch needs no token. Sindri's archive fetch sends no credentials, so a fork published from a private repository cannot be pinned this way; use the local override instead.
+- Pair the pin with a Sindri release whose rule protocol range contains `protocol_version` in `platform/Rule.roc`; a mismatch fails at load naming both versions.
+- **Local override**: to change a rule while working in the consuming workspace, run Sindri with `--rules-dir <path to a yggdrasil checkout>/libs/roc/build-rules` (or `SINDRI_RULES_DIR`). It replaces the pin for that command; run any `./sindri` command in the yggdrasil checkout first, which builds the platform host object the checkout does not commit.
+- **Compiling nothing**: the publishing job compiles every rule from the archive into yggdrasil's remote cache (instance `yggdrasil`). A consumer whose remote cache token can read that instance, and which runs the same Roc, fetches each compiled rule instead of compiling it. Without it, the first build on a machine compiles the rules it uses, once.
+
+The archive is built by `//libs/roc/build-rules:archive` (`rules-archive.ts pack`): the `*.roc` rules, `platform/*.roc`, `platform/targets/wasm32/host.wasm` built with the launcher's flags, `scripts/**` and this README, at the archive root, sorted, mtime 0, owner 0:0, modes 0644 or 0755, gzip with no name or time. The same sources give the same bytes. `consumer.test.ts` checks that its host object is byte-identical to the one the launcher builds in this repository (so both give the same compile keys), that a workspace pinned to it builds without compiling a rule the local tree already compiled, and that an archive for another rule protocol fails with both versions.
 
 ## Helper scripts (`rule_scripts`)
 

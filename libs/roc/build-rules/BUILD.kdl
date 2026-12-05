@@ -18,3 +18,12 @@ roc_check "check" {
     }
 }
 
+
+genrule "archive" {
+    srcs "rules-archive.ts" "README.md" "platform/host.zig" {
+        glob "*.roc" "platform/*.roc" "scripts/**"
+    }
+    toolchains "bun" "zig"
+    outs "sindri-rules.tar.gz" "sindri-rules.hash"
+    cmd "bun libs/roc/build-rules/rules-archive.ts pack --rules libs/roc/build-rules --out libs/roc/build-rules/sindri-rules.tar.gz --hash-out libs/roc/build-rules/sindri-rules.hash"
+}

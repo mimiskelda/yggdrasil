@@ -289,3 +289,125 @@ jobs:
           record --tag "$RELEASE_TAG" --version "$RELEASE_VERSION" --hash "$SOURCE_HASH"
           --head-sha "$HEAD_SHA" --head-ref release-please--branches--main
           --download-dir "$RUNNER_TEMP/sindri-draft"
+
+  rules-plan:
+    needs: release-please
+    if: always() && needs.release-please.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    outputs:
+      hash: ${{ steps.plan.outputs.hash }}
+      build: ${{ steps.plan.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Plan the rules archive for main's rules content hash
+        id: plan
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          zig_pin=$(sed -n 's/^zig[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' mise.toml | head -n 1)
+          hash=$("$(mise which bun)" libs/roc/build-rules/rules-archive.ts hash --zig-version "$zig_pin")
+          "$(mise which bun)" .github/actions/sindri-rules/sindri-rules.mjs plan --hash "$hash"
+
+  rules-build:
+    needs: [rules-plan, sindri-hash-upload]
+    if: always() && needs.rules-plan.result == 'success' && needs.rules-plan.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-sindri
+      - name: Build the rules archive
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: ./sindri build --ci //libs/roc/build-rules:archive
+      - name: Check the shipped host object is the one the in-repo build links
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          rules="$RUNNER_TEMP/rules"
+          mkdir -p "$rules"
+          tar -xzf sindri-out/libs/roc/build-rules/sindri-rules.tar.gz -C "$rules"
+          cmp "$rules/platform/targets/wasm32/host.wasm" libs/roc/build-rules/platform/targets/wasm32/host.wasm
+      - name: Compile every rule from the archive into the remote cache
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          SINDRI_REMOTE_CACHE: https://draupnir.mimiskelda.dev
+          SINDRI_REMOTE_CACHE_TRANSPORT: grpc-web
+          SINDRI_REMOTE_INSTANCE_NAME: yggdrasil
+          SINDRI_REMOTE_CACHE_TOKEN: ${{ secrets.DRAUPNIR_TOKEN_CI_MAIN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SINDRI_REMOTE_CACHE_TOKEN" ]; then
+            echo "::error::DRAUPNIR_TOKEN_CI_MAIN is not set; the rules would be published without their compiled Wasm in the remote cache"
+            exit 1
+          fi
+          SINDRI_CACHE_DIR="$RUNNER_TEMP/rules-store-warm" ./sindri build --ci --all-rules --rules-dir "$RUNNER_TEMP/rules"
+          summary=$(SINDRI_CACHE_DIR="$RUNNER_TEMP/rules-store-check" ./sindri build --ci --all-rules --rules-dir "$RUNNER_TEMP/rules" --no-remote-cache-upload | tee /dev/stderr | grep '^compiled ')
+          case "$summary" in
+            "compiled "*" rules (0 built, "*) ;;
+            *)
+              echo "::error::a fresh store still compiled rules after warming the remote cache: $summary"
+              exit 1
+              ;;
+          esac
+      - name: Upload the archive to the hash release
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          RULES_HASH: ${{ needs.rules-plan.outputs.hash }}
+        run: >-
+          bun .github/actions/sindri-rules/sindri-rules.mjs
+          upload --hash "$RULES_HASH" --built-hash-file sindri-out/libs/roc/build-rules/sindri-rules.hash
+          --head-sha "$GITHUB_SHA" --archive sindri-out/libs/roc/build-rules/sindri-rules.tar.gz
+          --assets-dir "$RUNNER_TEMP/rules-assets"
+
+  rules-publish:
+    needs: [release-please, verify, rules-plan, rules-build]
+    if: >-
+      always() && needs.release-please.result == 'success' && needs.verify.result == 'success' &&
+      needs.release-please.outputs.releases_created == 'true' &&
+      contains(fromJSON(needs.release-please.outputs.paths_released || '[]'), 'libs/roc/build-rules') &&
+      needs.rules-plan.result == 'success' &&
+      (needs.rules-build.result == 'success' || needs.rules-build.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Attach the rules archive to the build-rules release
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          RULES_HASH: ${{ needs.rules-plan.outputs.hash }}
+        run: >-
+          "$(mise which bun)" .github/actions/sindri-rules/sindri-rules.mjs
+          publish --hash "$RULES_HASH" --download-dir "$RUNNER_TEMP/rules-publish"

@@ -62,6 +62,7 @@ pub const CliArgs = struct {
     remote_cache_max_upload: ?u64 = null,
     trace_path: ?[]const u8 = null,
     check: bool = false,
+    all_rules: bool = false,
     run_args: []const []const u8,
 
     pub fn deinit(self: *CliArgs, allocator: Allocator) void {
@@ -116,6 +117,7 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
     var trace_path: ?[]const u8 = null;
     var allow_empty: bool = false;
     var check = false;
+    var all_rules = false;
     var output: OutputFormat = .label;
     var affected: ?sindri.selection.AffectedRequest = null;
     var patterns: std.ArrayList([]const u8) = .empty;
@@ -176,6 +178,9 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
         } else if (std.mem.eql(u8, arg, "--check")) {
             if (cmd != .sync) return error.UnknownFlag;
             check = true;
+        } else if (std.mem.eql(u8, arg, "--all-rules")) {
+            if (cmd != .build) return error.UnknownFlag;
+            all_rules = true;
         } else if (std.mem.eql(u8, arg, "--allow-empty")) {
             allow_empty = true;
         } else if (matchFlagValue(arg, "--output", argv, &i)) |v| {
@@ -276,7 +281,7 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
     for (patterns.items) |p| {
         if (!std.mem.startsWith(u8, p, "-")) has_include = true;
     }
-    if (!has_include and !has_filter and cmd != .sync) return error.MissingTarget;
+    if (!has_include and !has_filter and cmd != .sync and !all_rules) return error.MissingTarget;
     if (remote_executor != null and remote_cache != null) return error.ConflictingRemoteFlags;
 
     const owned_patterns = try patterns.toOwnedSlice(allocator);
@@ -324,6 +329,7 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
         .remote_cache_max_upload = remote_cache_max_upload,
         .trace_path = trace_path,
         .check = check,
+        .all_rules = all_rules,
         .run_args = try run_args.toOwnedSlice(allocator),
     };
 }
@@ -395,6 +401,7 @@ const Context = struct {
     const Options = struct {
         only: ?sindri.rule_decl.Behaviour = null,
         notice: ?*Io.Writer = null,
+        select: bool = true,
     };
 
     fn initWith(
@@ -426,6 +433,10 @@ const Context = struct {
         errdefer ctx.cfg.deinit();
         for (args.features) |feat| try ctx.cfg.addFeature(feat);
 
+        if (!opts.select) {
+            ctx.selection = .{ .arena = .init(gpa), .labels = &.{} };
+            return ctx;
+        }
         ctx.selection = try sindri.selection.select(io, gpa, workspace_root, cwd_abs, &ctx.cfg, env, .{
             .patterns = args.patterns,
             .excludes = args.excludes,
@@ -434,7 +445,7 @@ const Context = struct {
             .providers = args.providers,
             .only = opts.only,
             .affected = args.affected,
-            .allow_empty = args.allow_empty,
+            .allow_empty = args.allow_empty or args.all_rules,
             .rules = &ctx.rules,
         }, diag);
         return ctx;
@@ -751,10 +762,10 @@ pub fn runBuild(
 ) !?sindri.BuildSummary {
     defer if (progress) |p| p.stop();
     if (progress) |p| p.setPhase(.load, 0);
-    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer });
+    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .select = !args.all_rules or selectsTargets(args) });
     defer ctx.deinit();
     try printAffectedNotes(&ctx.selection, stderr_writer);
-    if (ctx.selection.labels.len == 0) {
+    if (ctx.selection.labels.len == 0 and !args.all_rules) {
         try stdout_writer.writeAll("no targets selected; nothing to build\n");
         try stdout_writer.flush();
         return null;
@@ -778,15 +789,30 @@ pub fn runBuild(
         .progress = progress,
         .keep_going = args.keep_going,
         .skip_incompatible = args.skip_incompatible,
+        .all_rules = args.all_rules,
     });
     errdefer summary.deinit();
-    try writeBuildSummary(stdout_writer, &summary);
+    if (args.all_rules) try writeAllRulesSummary(stdout_writer, &summary);
+    if (summary.root_labels.len > 0) try writeBuildSummary(stdout_writer, &summary);
     for (summary.materialized_outputs) |out_path| {
         try stdout_writer.print("  sindri-out/{s}\n", .{out_path});
     }
     try stdout_writer.flush();
 
     return summary;
+}
+
+fn selectsTargets(args: CliArgs) bool {
+    if (args.tag_filters.len > 0 or args.kinds.len > 0 or args.providers.len > 0 or args.affected != null) return true;
+    for (args.patterns) |p| {
+        if (!std.mem.startsWith(u8, p, "-")) return true;
+    }
+    return false;
+}
+
+fn writeAllRulesSummary(w: *Io.Writer, summary: *const sindri.BuildSummary) Io.Writer.Error!void {
+    const st = summary.rule_stats;
+    try w.print("compiled {d} rules ({d} built, {d} cached, {d} from the remote cache)\n", .{ summary.rules_compiled, st.compile_misses, st.compile_hits, st.compile_remote_hits });
 }
 
 fn writeBuildSummary(w: *Io.Writer, summary: *const sindri.BuildSummary) Io.Writer.Error!void {
@@ -1300,7 +1326,7 @@ fn printUsage(writer: *Io.Writer) !void {
     try writer.writeAll(
         \\Usage:
         \\  sindri query [selectors... | expression] [--output=label|json|graph|dot] [config flags]
-        \\  sindri build [selectors...] [-j <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
+        \\  sindri build [selectors...] [-j <N>] [-k] [--skip-incompatible] [--all-rules] [remote flags] [config flags]
         \\  sindri run   [selectors...] [-j <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
         \\  sindri check [selectors...] [-j <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
         \\  sindri test  [selectors...] [-j <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
@@ -1355,6 +1381,11 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  build or a runnable target it depends on failed, and a failed run does not stop
         \\  the others. Every failure is reported, then a summary of what failed and what was
         \\  skipped; the exit code is non-zero. Without it, the first failure stops everything.
+        \\
+        \\All rules (build): --all-rules compiles every rule in the rules root (each top-level
+        \\  <name>.roc) besides the selected targets' rules, fetching them from the remote cache
+        \\  first and uploading the ones it compiles; a rule that fails to compile fails the build.
+        \\  No selector is needed: `sindri build --all-rules` compiles the rules and builds nothing.
         \\
         \\Check: `run` of the selected targets whose rule declares CheckInfo (format, lint, type
         \\  and drift checks), e.g. sindri check --affected; a selection without a check fails
@@ -1636,6 +1667,29 @@ test "parseArgs takes repeated --provides as a filter that stands in for a patte
     }
     try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "query", "--provides=" }));
     try std.testing.expectError(error.MissingFlagValue, parseArgs(gpa, &.{ "sindri", "query", "--provides" }));
+}
+
+test "parseArgs takes --all-rules for build only, with or without a selector" {
+    const gpa = std.testing.allocator;
+    var bare = try parseArgs(gpa, &.{ "sindri", "build", "--all-rules" });
+    defer bare.deinit(gpa);
+    try std.testing.expect(bare.all_rules);
+    try std.testing.expectEqual(@as(usize, 0), bare.patterns.len);
+    try std.testing.expect(!selectsTargets(bare));
+    var with_pattern = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--all-rules" });
+    defer with_pattern.deinit(gpa);
+    try std.testing.expect(with_pattern.all_rules);
+    try std.testing.expect(selectsTargets(with_pattern));
+    var excluded = try parseArgs(gpa, &.{ "sindri", "build", "--all-rules", "-//a:b" });
+    defer excluded.deinit(gpa);
+    try std.testing.expect(!selectsTargets(excluded));
+    var plain = try parseArgs(gpa, &.{ "sindri", "build", "//a:b" });
+    defer plain.deinit(gpa);
+    try std.testing.expect(!plain.all_rules);
+    try std.testing.expectError(error.MissingTarget, parseArgs(gpa, &.{ "sindri", "build" }));
+    for ([_][]const u8{ "query", "run", "check", "test", "sync" }) |cmd| {
+        try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", cmd, "//a:b", "--all-rules" }));
+    }
 }
 
 test "parseArgs takes -k and --keep-going for build, run and test only" {

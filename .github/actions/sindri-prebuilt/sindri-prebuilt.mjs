@@ -163,8 +163,8 @@ export function planBuilds({ releaseAction, releaseHash, mainHash, present, rebu
   return { platforms, mainPlatforms };
 }
 
-export function pruneHashReleases(releases, keepHashes, keep = KEEP_HASH_RELEASES) {
-  const pattern = new RegExp(`^${HASH_RELEASE_PREFIX}([0-9a-f]{64})$`);
+export function pruneHashReleases(releases, keepHashes, keep = KEEP_HASH_RELEASES, prefix = HASH_RELEASE_PREFIX) {
+  const pattern = new RegExp(`^${prefix}([0-9a-f]{64})$`);
   const needed = new Set(keepHashes.filter(Boolean));
   const newestFirst = releases
     .filter((release) => pattern.test(release.tagName))
