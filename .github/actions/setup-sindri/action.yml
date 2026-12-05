@@ -52,6 +52,14 @@ inputs:
       and why the others do not, is decision 0084.
     required: false
     default: ''
+  remote-instance-name:
+    description: >-
+      The remote cache instance name exported as SINDRI_REMOTE_INSTANCE_NAME
+      when remote-cache-token is set. A Draupnir token may read and write only
+      the instances its entry lists (hoddmimir decision 0219), so a repository whose
+      token is scoped to its own instance sets that name here.
+    required: false
+    default: 'ci'
 outputs:
   remote-cache:
     description: "'true' when the job's later Sindri commands use the remote cache, else 'false'."
@@ -186,6 +194,7 @@ runs:
       shell: bash
       env:
         TOKEN: ${{ inputs.remote-cache-token }}
+        INSTANCE: ${{ inputs.remote-instance-name }}
       run: |
         set -euo pipefail
         if [ -z "$TOKEN" ]; then
@@ -197,7 +206,7 @@ runs:
         {
           echo "SINDRI_REMOTE_CACHE=https://draupnir.mimiskelda.dev"
           echo "SINDRI_REMOTE_CACHE_TRANSPORT=grpc-web"
-          echo "SINDRI_REMOTE_INSTANCE_NAME=ci"
+          echo "SINDRI_REMOTE_INSTANCE_NAME=$INSTANCE"
           echo "SINDRI_REMOTE_CACHE_TOKEN=$TOKEN"
         } >> "$GITHUB_ENV"
         echo "enabled=true" >> "$GITHUB_OUTPUT"
