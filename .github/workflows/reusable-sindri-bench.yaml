@@ -33,14 +33,14 @@ permissions:
 
 # Every BENCH_*, WALL_* and RSS_* value is part of the reuse key.
 env:
-  # Tuned from base-against-base runs on this runner; see apps/sindri/README.md.
+  # Tuned from base-against-base runs on ubuntu-24.04; see apps/sindri/README.md.
   BENCH_ROUNDS: '4'
   BENCH_RUNS: '5'
   BENCH_QUICK_RUNS: '30'
   BENCH_RUNNER: ${{ inputs.runs-on }}
-  WALL_THRESHOLD: '0.2'
+  WALL_THRESHOLD: '0.1'
   WALL_FLOOR_MS: '5'
-  RSS_THRESHOLD: '0.1'
+  RSS_THRESHOLD: '0.05'
 
 jobs:
   # Reuses the pull request's last benchmark when it passed the gate with
