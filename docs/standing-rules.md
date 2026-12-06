@@ -4,9 +4,8 @@ Every agent working in this repository follows these rules, including a worker d
 
 ## Merging
 
-- Local checks gate merges ([0086](decisions/0086-local-checks-gate-merges.md)). A worker squash-merges its own pull request after a clean run of `bun scripts/validate.ts` on the branch rebased on `origin/main`. It pastes the summary the script prints (the commands run and their results) into the pull request description, and validates again after any later rebase or change.
-- A change that can affect Sindri's performance (the launcher `sindri`, `apps/sindri`, `libs/zig`, `libs/roc/build-rules`) gets the benchmark before merging: `gh workflow run on-pull-request.yaml --ref <branch>`. It merges only when the `Sindri performance gate` passes.
-- A worker asks the owner before dispatching any other CI run, and asks for one for Linux-specific changes, native-build changes (Sindri, release asset rules, `build.zig`), toolchain pins, Sindri's toolchain or sandbox code (the macOS job, `on-toolchain-change.yaml`), workflow changes, and Rust changes that only Linux can check because its actions have no network (the Rust rules, the crate store, a new crates.io dependency with a build script or proc macro; [`CONTRIBUTING.md`](../CONTRIBUTING.md#validation)). It merges such a change only after that run passes.
+- Green CI gates merges ([0221](decisions/0221-ci-on-every-branch-push-gates-merges.md)). A worker rebases its branch on `origin/main`, pushes it, opens the pull request, waits for the required check `Required checks` to pass (`regent pr status --wait checks`), and squash-merges. Every push to a branch other than `main` starts the checks by itself: never dispatch them just to get a run. `bun scripts/validate.ts` is an optional local pre-flight before pushing; its summary is not needed in the pull request.
+- A change that can affect Sindri's performance (the launcher `sindri`, `apps/sindri`, `libs/zig`, `libs/roc/build-rules`) gets the benchmark and its `Sindri performance gate` automatically, and a change to Sindri's toolchain or sandbox code, `build.zig` or `WORKSPACE.kdl` gets the macOS toolchain job; `Required checks` fails when either fails. A failed performance gate is reported to the owner, and the worker waits.
 - Fix forward. A break on `main` is fixed by a new pull request.
 - A pull request body says `Closes #<N>` for the issue it finishes.
 
@@ -17,9 +16,9 @@ Every agent working in this repository follows these rules, including a worker d
 
 ## CI cost
 
-- No workflow runs on pull request events, and a merge to `main` runs only the release pipeline. Pull request checks, the benchmark and the macOS toolchain job run only when dispatched ([0086](decisions/0086-local-checks-gate-merges.md)). Never add a `pull_request` or per-merge trigger without the owner.
-- Workflows run on GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`). Dispatched checks run on Linux x64 only: no native build matrix. Check native builds locally on darwin instead ([`CONTRIBUTING.md`](../CONTRIBUTING.md#validation)).
-- Check the daily backstop's last run (`gh run list --workflow on-schedule-main.yaml --limit 1`) before starting work, and file an issue for a failure.
+- No workflow runs on `pull_request` or `pull_request_target` events: the repository is public, and a fork's code must never run with its secrets. Pull request checks run on `push` to every branch except `main`, and every push to `main` runs every check beside the release pipeline ([0221](decisions/0221-ci-on-every-branch-push-gates-merges.md)). Never add a `pull_request` trigger.
+- Workflows run on GitHub-hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`). Pull request checks run on Linux x64 only, plus the macOS toolchain job when its paths change: no native build matrix. Check native builds locally on darwin instead ([`CONTRIBUTING.md`](../CONTRIBUTING.md#validation)).
+- Check main's last checks run (`gh run list --workflow on-push-main.yaml --branch main --limit 1`) before starting work, and file an issue for a failure.
 - Never dispatch the release pipeline (`pipeline-release.yaml`) with `rebuild-sindri=true` without asking the owner.
 - Never apply the `perf-regression-accepted` label. Report the `Sindri performance gate` regression (the benchmark comment) to the owner and wait ([`AGENTS.md`](../AGENTS.md)).
 

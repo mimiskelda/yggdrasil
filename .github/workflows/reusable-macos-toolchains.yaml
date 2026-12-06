@@ -1,17 +1,12 @@
 name: Toolchains (macOS)
 # Lean macOS check of Sindri's pinned toolchains and action sandbox: only the
-# toolchain and sandbox Zig tests. On request only (decision 0086), for a
-# change to Sindri's toolchain or sandbox code, build.zig or WORKSPACE.kdl:
-#   gh workflow run on-toolchain-change.yaml --ref <branch>
+# toolchain and sandbox Zig tests. on-pull-request.yaml calls it when a branch
+# changes what they cover (decision 0221).
 on:
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
-
-concurrency:
-  group: on-toolchain-change-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   macos-toolchains:

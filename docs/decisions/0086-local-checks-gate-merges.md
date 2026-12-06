@@ -1,6 +1,6 @@
 # 0086. Local checks gate merges; pull request CI runs on request, main gets a daily flex backstop
 
-- Status: Accepted
+- Status: Superseded by [0221](0221-ci-on-every-branch-push-gates-merges.md)
 - Date: 2026-11-30
 
 ## Context

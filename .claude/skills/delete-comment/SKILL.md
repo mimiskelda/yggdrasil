@@ -20,7 +20,7 @@ Decision [0160](../../../docs/decisions/0160-no-code-comments.md) bans code comm
 4. For each **decision record**, search `docs/decisions/`, `CONTRIBUTING.md` and the READMEs next to the code first. When the decision is already written there, the comment is a duplicate: delete it. Otherwise add a record from `docs/decisions/TEMPLATE.md` with the next number, one record per decision or closely related group, and a row in `docs/decisions/README.md`. Write only what the comment recorded; where it gave no rationale for an alternative, write "rationale not recorded". Never edit an accepted record.
 5. Delete every comment under the path: `bun scripts/comment-ratchet.ts --strip <path>`. Then fix what a deletion leaves behind by hand: `{}` from a JSX comment, an empty `catch` or block the linter rejects, a doubled blank line in Zig, Roc, Rust or Lua. Do not change behaviour and do not rename things in the same pull request.
 6. Format and tighten: `./sindri run //:fmt`, the matching Zig, Roc or Rust `:fmt` target for the path, then `bun scripts/comment-ratchet.ts --update`. Commit `scripts/comment-baseline.json` with the change. `--update` never raises an entry; if it reports a file above its baseline, a comment was added and must go.
-7. Run the checks for the path from `AGENTS.md`, then `bun scripts/validate.ts` before merging.
+7. Run the checks for the path from `AGENTS.md` (`bun scripts/validate.ts` runs the local suite), then push and merge once the required check passes.
 8. Report: how many comments fell in each category, the issues filed, the records added, and the lines removed (`git diff --shortstat`).
 
 ## Rules
