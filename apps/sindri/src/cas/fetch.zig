@@ -76,6 +76,7 @@ pub const Fetcher = struct {
     retry_delay: Io.Duration = .fromMilliseconds(500),
     limits: Limits = .{},
     last_failure: Failure = .{},
+    mismatch_actual: ?[32]u8 = null,
 
     pub fn init(io: Io, allocator: Allocator, cas: *LocalCas) Fetcher {
         return .{
@@ -118,6 +119,7 @@ pub const Fetcher = struct {
 
         const actual = try local_cas.hashFile(self.io, self.cas.tmp_dir, tmp_name);
         if (!Digest.hashEql(actual.hash, expected_hash)) {
+            self.mismatch_actual = actual.hash;
             self.reportHashMismatch(spec.name, expected_hash, actual.hash);
             return error.HashMismatch;
         }

@@ -11,12 +11,14 @@ const fs_mod = @import("../loader/fs.zig");
 const wasm_host = @import("../roc_host/wasm_host.zig");
 const rule_cache = @import("../roc_host/rule_cache.zig");
 const LocalCas = @import("../cas/local_cas.zig").LocalCas;
+const fetch_mod = @import("../cas/fetch.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
 pub const RunnerError = error{
     NoResolvers,
     ResolverModuleMissing,
+    ResolverModuleCorrupt,
     ResolverTrapped,
     InvalidSourceFile,
 };
@@ -90,7 +92,10 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     const module_paths = try modulePaths(a, ws.sync_resolvers, opts.module_builder, diag);
     var resolved: std.ArrayList(sync.Resolved) = .empty;
     for (ws.sync_resolvers, scopes, module_paths) |r, scope, module_path| {
-        const module = try loadResolver(io, a, root, &cas, &engine, r.name, module_path, diag);
+        const module = if (module_path) |path|
+            try loadResolver(io, a, root, &cas, &engine, r.name, path, diag)
+        else
+            try fetchResolver(io, a, &cas, &engine, r.name, r.module.http, diag);
         const files_json = try callResolver(a, &host, module, r.name, try sync.filesRequestJson(a), diag);
         const globs = try sync.parseFilesResponse(a, r.name, files_json, diag);
 
@@ -205,28 +210,70 @@ fn ignoreRules(io: Io, a: Allocator, root: Io.Dir, dir: []const u8, inherited: [
     return std.mem.concat(a, gitignore.Rule, &.{ inherited, own });
 }
 
-fn modulePaths(a: Allocator, specs: []const workspace_mod.SyncResolverSpec, builder: ?ModuleBuilder, diag: ?*Diagnostic) ![]const []const u8 {
-    const paths = try a.alloc([]const u8, specs.len);
+fn modulePaths(a: Allocator, specs: []const workspace_mod.SyncResolverSpec, builder: ?ModuleBuilder, diag: ?*Diagnostic) ![]const ?[]const u8 {
+    const paths = try a.alloc(?[]const u8, specs.len);
     var labels: std.ArrayList([]const u8) = .empty;
     for (specs, paths) |spec, *path| {
-        path.* = spec.wasm;
-        if (!std.mem.startsWith(u8, spec.wasm, "//")) continue;
-        if (builder == null) {
-            diagnostic.report(diag, "resolver \"{s}\": cannot build {s} here", .{ spec.name, spec.wasm });
-            return error.ResolverModuleMissing;
-        }
-        try labels.append(a, spec.wasm);
+        path.* = switch (spec.module) {
+            .path => |p| p,
+            .http => null,
+            .label => |label| blk: {
+                if (builder == null) {
+                    diagnostic.report(diag, "resolver \"{s}\": cannot build {s} here", .{ spec.name, label });
+                    return error.ResolverModuleMissing;
+                }
+                try labels.append(a, label);
+                break :blk null;
+            },
+        };
     }
     if (labels.items.len == 0) return paths;
     const b = builder.?;
     const built = try b.buildFn(b.ctx, a, labels.items, diag);
     var next: usize = 0;
     for (specs, paths) |spec, *path| {
-        if (!std.mem.startsWith(u8, spec.wasm, "//")) continue;
+        if (spec.module != .label) continue;
         path.* = built[next];
         next += 1;
     }
     return paths;
+}
+
+fn fetchResolver(
+    io: Io,
+    a: Allocator,
+    cas: *LocalCas,
+    engine: *rule_cache.RuleEngine,
+    name: []const u8,
+    pin: workspace_mod.RulesArchive,
+    diag: ?*Diagnostic,
+) !*wasm_host.Module {
+    var fetcher = fetch_mod.Fetcher.init(io, a, cas);
+    var fetch_log: Io.Writer.Allocating = .init(a);
+    fetcher.diag_writer = &fetch_log.writer;
+    const fetched = fetcher.fetchHttpArchive(.{ .name = name, .url = pin.url, .sha256 = pin.sha256 }) catch |err| {
+        if (err == error.HashMismatch) {
+            if (fetcher.mismatch_actual) |actual| {
+                diagnostic.report(diag, "resolver \"{s}\": {s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ name, pin.url, pin.sha256, &std.fmt.bytesToHex(actual, .lower) });
+                return err;
+            }
+        }
+        diagnostic.report(diag, "resolver \"{s}\": failed to fetch {s}: {s}{f}", .{ name, pin.url, @errorName(err), fetcher.last_failure });
+        return err;
+    };
+    _ = cas.getBytesByHash(io, a, fetched.digest.hash) catch |err| {
+        if (err != error.CorruptBlob) {
+            diagnostic.report(diag, "resolver \"{s}\": cannot read the cached module of {s}: {s}", .{ name, pin.url, @errorName(err) });
+            return err;
+        }
+        cas.blobs_dir.deleteFile(io, &std.fmt.bytesToHex(fetched.digest.hash, .lower)) catch {};
+        diagnostic.report(diag, "resolver \"{s}\": the cached module of {s} does not match its pinned sha256; removed it from the CAS, rerun to download it again", .{ name, pin.url });
+        return error.ResolverModuleCorrupt;
+    };
+    return engine.loadModule(fetched.digest, diag) catch |err| {
+        if (diag) |d| d.set("resolver \"{s}\": {s}", .{ name, d.get() orelse @errorName(err) });
+        return err;
+    };
 }
 
 fn loadResolver(

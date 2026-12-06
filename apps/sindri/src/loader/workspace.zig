@@ -95,9 +95,15 @@ pub const ExternalSpec = union(enum) {
     }
 };
 
+pub const SyncResolverModule = union(enum) {
+    path: []const u8,
+    label: []const u8,
+    http: RulesArchive,
+};
+
 pub const SyncResolverSpec = struct {
     name: []const u8,
-    wasm: []const u8,
+    module: SyncResolverModule,
     include: []const []const u8,
     exclude: []const []const u8 = &.{},
 };
@@ -222,7 +228,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             vocab = try parseTagsBlock(a, node);
         } else if (std.mem.eql(u8, node.name, "sync")) {
             if (sync_resolvers != null) return error.InvalidWorkspace;
-            sync_resolvers = try parseSyncBlock(a, node);
+            sync_resolvers = try parseSyncBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "affected")) {
             if (global_inputs != null) return error.InvalidWorkspace;
             global_inputs = try parseAffectedBlock(a, node);
@@ -561,17 +567,14 @@ fn parseAffectedBlock(a: Allocator, node: kdl.Node) WorkspaceError![]const []con
     return inputs.toOwnedSlice(a);
 }
 
-fn parseSyncBlock(a: Allocator, node: kdl.Node) WorkspaceError![]const SyncResolverSpec {
+fn parseSyncBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError![]const SyncResolverSpec {
     if (node.args.len != 0 or node.properties.len != 0) return error.InvalidWorkspace;
     var out: std.ArrayList(SyncResolverSpec) = .empty;
     for (node.children) |child| {
-        if (!std.mem.eql(u8, child.name, "resolver") or child.args.len != 1 or child.properties.len != 1) {
-            return error.InvalidWorkspace;
-        }
+        if (!std.mem.eql(u8, child.name, "resolver") or child.args.len != 1) return error.InvalidWorkspace;
         const name = child.args[0].asString() orelse return error.InvalidWorkspace;
-        const wasm = child.getStringProperty("wasm") orelse return error.InvalidWorkspace;
-        if (name.len == 0 or wasm.len == 0) return error.InvalidWorkspace;
-        if (wasm[0] == '/' and !std.mem.startsWith(u8, wasm, "//")) return error.InvalidWorkspace;
+        if (name.len == 0) return error.InvalidWorkspace;
+        const module = try parseResolverModule(a, name, child, diag);
         for (out.items) |r| if (std.mem.eql(u8, r.name, name)) return error.InvalidWorkspace;
         var include: std.ArrayList([]const u8) = .empty;
         var exclude: std.ArrayList([]const u8) = .empty;
@@ -590,12 +593,49 @@ fn parseSyncBlock(a: Allocator, node: kdl.Node) WorkspaceError![]const SyncResol
         if (include.items.len == 0) return error.InvalidWorkspace;
         try out.append(a, .{
             .name = try a.dupe(u8, name),
-            .wasm = try a.dupe(u8, wasm),
+            .module = module,
             .include = include.items,
             .exclude = exclude.items,
         });
     }
     return out.toOwnedSlice(a);
+}
+
+fn parseResolverModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!SyncResolverModule {
+    const usage = "takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`";
+    var wasm: ?[]const u8 = null;
+    var url: ?[]const u8 = null;
+    var sha256: ?[]const u8 = null;
+    for (node.properties) |prop| {
+        const slot = if (std.mem.eql(u8, prop.key, "wasm"))
+            &wasm
+        else if (std.mem.eql(u8, prop.key, "url"))
+            &url
+        else if (std.mem.eql(u8, prop.key, "sha256"))
+            &sha256
+        else {
+            diagnostic.report(diag, "sync resolver \"{s}\" {s}; '{s}' is not one of its properties", .{ name, usage, prop.key });
+            return error.InvalidWorkspace;
+        };
+        if (slot.* != null) return error.InvalidWorkspace;
+        slot.* = prop.value.asString() orelse return error.InvalidWorkspace;
+    }
+    if (wasm) |w| {
+        if (url != null or sha256 != null) {
+            diagnostic.report(diag, "sync resolver \"{s}\" {s}, not both", .{ name, usage });
+            return error.InvalidWorkspace;
+        }
+        if (w.len == 0 or (w[0] == '/' and !std.mem.startsWith(u8, w, "//"))) return error.InvalidWorkspace;
+        const owned = try a.dupe(u8, w);
+        return if (std.mem.startsWith(u8, w, "//")) .{ .label = owned } else .{ .path = owned };
+    }
+    const u = url orelse "";
+    const sha = sha256 orelse "";
+    if (u.len == 0 or !isLowerHexSha256(sha)) {
+        diagnostic.report(diag, "sync resolver \"{s}\" {s}", .{ name, usage });
+        return error.InvalidWorkspace;
+    }
+    return .{ .http = .{ .url = try a.dupe(u8, u), .sha256 = try a.dupe(u8, sha) } };
 }
 
 fn normalizeRulesDir(a: Allocator, raw: []const u8) (error{InvalidWorkspace} || Allocator.Error)![]const u8 {
@@ -1451,16 +1491,23 @@ test "parse WORKSPACE.kdl sync resolvers" {
         \\    resolver "fixture" wasm="tools/fixture.wasm" {
         \\        include "**"
         \\    }
+        \\    resolver "pinned" url="https://example.com/sync-ts.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+        \\        include "tools/**"
+        \\    }
         \\}
     );
     defer ws.deinit();
-    try std.testing.expectEqual(2, ws.sync_resolvers.len);
+    try std.testing.expectEqual(3, ws.sync_resolvers.len);
     const ts = ws.sync_resolvers[0];
     try std.testing.expectEqualStrings("typescript", ts.name);
-    try std.testing.expectEqualStrings("//libs/zig/sync-ts:wasm", ts.wasm);
+    try std.testing.expectEqualStrings("//libs/zig/sync-ts:wasm", ts.module.label);
     try std.testing.expectEqualStrings("libs/ts/**", ts.include[1]);
     try std.testing.expectEqualStrings("apps/legacy/**", ts.exclude[0]);
-    try std.testing.expectEqualStrings("tools/fixture.wasm", ws.sync_resolvers[1].wasm);
+    try std.testing.expectEqualStrings("tools/fixture.wasm", ws.sync_resolvers[1].module.path);
+    const pinned = ws.sync_resolvers[2].module.http;
+    try std.testing.expectEqualStrings("https://example.com/sync-ts.wasm", pinned.url);
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", pinned.sha256);
+    try std.testing.expectEqualStrings("tools/**", ws.sync_resolvers[2].include[0]);
 
     const invalid = [_][]const u8{
         "sync {\n    resolver \"a\" wasm=\"a.wasm\"\n}",
@@ -1474,6 +1521,30 @@ test "parse WORKSPACE.kdl sync resolvers" {
     };
     for (invalid) |src| {
         try std.testing.expectError(error.InvalidWorkspace, parse(std.testing.allocator, src));
+    }
+}
+
+test "parse WORKSPACE.kdl refuses a sync resolver without exactly one well-formed module source" {
+    const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const cases = [_]struct { props: []const u8, msg: ?[]const u8 }{
+        .{ .props = "url=\"https://x/r.wasm\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
+        .{ .props = "sha256=\"" ++ sha ++ "\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
+        .{ .props = "url=\"\" sha256=\"" ++ sha ++ "\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
+        .{ .props = "url=\"https://x/r.wasm\" sha256=\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
+        .{ .props = "url=\"https://x/r.wasm\" sha256=\"0123\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
+        .{ .props = "wasm=\"r.wasm\" url=\"https://x/r.wasm\" sha256=\"" ++ sha ++ "\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`, not both" },
+        .{ .props = "wasm=\"r.wasm\" sha256=\"" ++ sha ++ "\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`, not both" },
+        .{ .props = "url=\"https://x/r.wasm\" sha256=\"" ++ sha ++ "\" checksum=\"x\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`; 'checksum' is not one of its properties" },
+        .{ .props = "url=\"https://x/r.wasm\" url=\"https://y/r.wasm\" sha256=\"" ++ sha ++ "\"", .msg = null },
+        .{ .props = "url=1 sha256=\"" ++ sha ++ "\"", .msg = null },
+    };
+    for (cases) |c| {
+        const src = try std.fmt.allocPrint(std.testing.allocator, "sync {{\n    resolver \"r\" {s} {{ include \"**\" }}\n}}", .{c.props});
+        defer std.testing.allocator.free(src);
+        var diag = diagnostic.Diagnostic.init(std.testing.allocator);
+        defer diag.deinit();
+        try std.testing.expectError(error.InvalidWorkspace, parseReporting(std.testing.allocator, src, &diag));
+        if (c.msg) |m| try std.testing.expectEqualStrings(m, diag.get().?);
     }
 }
 
