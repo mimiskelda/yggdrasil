@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v2.8.0...build-rules-v2.9.0) (2026-12-06)
+
+
+### Features
+
+* **build-rules:** check npm privacy once per release ([#9](https://github.com/mimiskelda/yggdrasil/issues/9)) ([a6a7d3c](https://github.com/mimiskelda/yggdrasil/commit/a6a7d3cab6a8b386ccf1770bb5e9d296b71546b1))
+
 ## [2.8.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v2.7.0...build-rules-v2.8.0) (2026-12-05)
 
 
