@@ -14,6 +14,21 @@ sync {
 
 `include` must cover the root package (`**` does), because the resolver reads the root `Cargo.toml` and returns the root `cargo_lockfile` target.
 
+## Pinning a released module
+
+A workspace without these sources pins the module a release carries instead of building it. Releases of `sync-rust` from the one after `1.1.0` on carry `sync-rust.wasm` and `sync-rust.wasm.sha256`; earlier ones have no assets ([decision 0222](../../../docs/decisions/0222-pinned-sync-resolver-modules.md)); the sha256 is the first word of the `.sha256` asset:
+
+```kdl
+// WORKSPACE.kdl
+sync {
+    resolver "rust" url="https://github.com/mimiskelda/yggdrasil/releases/download/sync-rust-v<version>/sync-rust.wasm" sha256="<sha256>" {
+        include "**"
+    }
+}
+```
+
+Sindri fetches it into its CAS on first use, checks the sha256 and then works offline ([`sync`](../../../apps/sindri/README.md#sync)).
+
 ## What it reads
 
 `Cargo.toml` and `BUILD.kdl` files, and the paths of `.rs` files. Deps come from `Cargo.toml` alone: `use` paths are not read, because Cargo already rejects an undeclared crate and warns about an unused one. The `.rs` files decide which targets a crate has and which files they own.

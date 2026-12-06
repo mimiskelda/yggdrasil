@@ -1416,7 +1416,8 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  the deps of the targets they derive (default: //...) in line with the sources,
         \\  creating missing targets; `(keep)` deps and `package { sync #false }` are left alone.
         \\  --check writes nothing, prints what would change and exits 1 on drift. Resolvers
-        \\  named by a label are built first, together, through the remote cache if one is set.
+        \\  named by a label are built first, together, through the remote cache if one is set;
+        \\  ones pinned by url= and sha256= are downloaded once, verified, into the store.
         \\
         \\Cache: builds keep the CAS, action cache, rule caches and toolchains in one store that
         \\  every worktree on the machine shares: $SINDRI_CACHE_DIR, else (outside CI)

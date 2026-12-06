@@ -447,3 +447,44 @@ jobs:
         run: >-
           "$(mise which bun)" .github/actions/sindri-rules/sindri-rules.mjs
           publish --hash "$RULES_HASH" --download-dir "$RUNNER_TEMP/rules-publish"
+
+  resolvers-publish:
+    needs: [release-please, verify]
+    if: >-
+      always() && needs.release-please.result == 'success' && needs.verify.result == 'success' &&
+      needs.release-please.outputs.releases_created == 'true' &&
+      (contains(fromJSON(needs.release-please.outputs.paths_released || '[]'), 'libs/zig/sync-typescript') ||
+      contains(fromJSON(needs.release-please.outputs.paths_released || '[]'), 'libs/zig/sync-rust'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-sindri
+      - name: Build the resolver modules twice from fresh stores
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          targets=(//libs/zig/sync-typescript:wasm //libs/zig/sync-rust:wasm)
+          SINDRI_CACHE_DIR="$RUNNER_TEMP/resolvers-store" ./sindri build --ci "${targets[@]}"
+          for name in sync-typescript sync-rust; do
+            mkdir -p "$RUNNER_TEMP/resolvers-built/libs/zig/$name"
+            cp -L "sindri-out/libs/zig/$name/$name.wasm" "$RUNNER_TEMP/resolvers-built/libs/zig/$name/"
+          done
+          SINDRI_CACHE_DIR="$RUNNER_TEMP/resolvers-store-check" ./sindri build --ci "${targets[@]}"
+      - name: Attach the resolver modules to their releases
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
+        run: >-
+          bun .github/actions/sync-resolvers/sync-resolvers.mjs
+          publish --paths-released "$PATHS_RELEASED" --built-dir "$RUNNER_TEMP/resolvers-built"
+          --check-dir sindri-out --assets-dir "$RUNNER_TEMP/resolvers-assets"
+          --download-dir "$RUNNER_TEMP/resolvers-published"

@@ -267,3 +267,175 @@ test "sync fails without a sync block, and builds every resolver named by a labe
     try testing.expectEqual(1, summary.files);
     try ws.expectFile("libs/a/BUILD.kdl", a_synced);
 }
+
+const Server = struct {
+    server: std.Io.net.Server,
+    payload: []const u8,
+    requests: std.atomic.Value(usize) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+    port: u16 = 0,
+    stopped: bool = false,
+
+    fn start(self: *Server, payload: []const u8) !void {
+        const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        self.* = .{ .server = try addr.listen(testing.io, .{ .reuse_address = true }), .payload = payload };
+        self.port = self.server.socket.address.getPort();
+        self.thread = try std.Thread.spawn(.{}, loop, .{self});
+    }
+
+    fn url(self: *const Server, buf: []u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, "http://127.0.0.1:{d}/sync-fixture.wasm", .{self.port});
+    }
+
+    fn stop(self: *Server) void {
+        if (self.stopped) return;
+        self.stopped = true;
+        const io = testing.io;
+        self.stopping.store(true, .release);
+        if (std.Io.net.IpAddress.parseIp4("127.0.0.1", self.port)) |addr| {
+            if (addr.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        } else |_| {}
+        self.thread.join();
+        self.server.deinit(io);
+    }
+
+    fn loop(self: *Server) void {
+        const io = testing.io;
+        while (true) {
+            var stream = self.server.accept(io) catch return;
+            defer stream.close(io);
+            if (self.stopping.load(.acquire)) return;
+            var recv_buf: [4096]u8 = undefined;
+            var send_buf: [4096]u8 = undefined;
+            var net_reader = stream.reader(io, &recv_buf);
+            var net_writer = stream.writer(io, &send_buf);
+            var http_server = std.http.Server.init(&net_reader.interface, &net_writer.interface);
+            var req = http_server.receiveHead() catch continue;
+            _ = self.requests.fetchAdd(1, .monotonic);
+            req.respond(self.payload, .{ .keep_alive = false }) catch {};
+        }
+    }
+};
+
+fn sha256Hex(bytes: []const u8) [64]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+fn pinResolver(ws: *Workspace, url: []const u8, sha256: []const u8) !void {
+    const src = try std.fmt.allocPrint(testing.allocator,
+        \\workspace "t"
+        \\sync {{
+        \\    resolver "fixture" url="{s}" sha256="{s}" {{
+        \\        include "libs/**"
+        \\        exclude "libs/vendor/**"
+        \\    }}
+        \\}}
+        \\
+    , .{ url, sha256 });
+    defer testing.allocator.free(src);
+    try write(ws.tmp.dir, "WORKSPACE.kdl", src);
+}
+
+test "a resolver pinned by url and sha256 is fetched, verified and synced like the same module by path" {
+    const files = standardFiles();
+    var ws = try Workspace.init(&files);
+    defer ws.deinit();
+    var server: Server = undefined;
+    try server.start(fixture.wasm);
+    defer server.stop();
+    var url_buf: [128]u8 = undefined;
+    try pinResolver(&ws, try server.url(&url_buf), &sha256Hex(fixture.wasm));
+    try ws.tmp.dir.deleteTree(testing.io, "resolvers");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+
+    const fixed = try ws.sync(.{}, &out.writer, &diag);
+    try testing.expectEqual(2, fixed.files);
+    try testing.expectEqual(3, fixed.changes);
+    try ws.expectFile("libs/a/BUILD.kdl", a_synced);
+    try ws.expectFile("libs/b/BUILD.kdl", b_synced);
+    try ws.expectFile("libs/c/BUILD.kdl", opted_out);
+    try testing.expectEqual(1, server.requests.load(.monotonic));
+}
+
+test "a pinned resolver is synced offline from the store once fetched" {
+    const files = standardFiles();
+    var ws = try Workspace.init(&files);
+    defer ws.deinit();
+    var server: Server = undefined;
+    try server.start(fixture.wasm);
+    defer server.stop();
+    var url_buf: [128]u8 = undefined;
+    try pinResolver(&ws, try server.url(&url_buf), &sha256Hex(fixture.wasm));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+    _ = try ws.sync(.{}, &out.writer, &diag);
+    try testing.expectEqual(1, server.requests.load(.monotonic));
+
+    server.stop();
+    try ws.tmp.dir.deleteFile(testing.io, "libs/a/BUILD.kdl");
+    out.clearRetainingCapacity();
+    const again = try ws.sync(.{}, &out.writer, &diag);
+    try testing.expectEqual(1, again.files);
+    try testing.expectEqualStrings("libs/a/BUILD.kdl (new)\n  //libs/a:a: + fixture_lib target\n", out.written());
+    try ws.expectFile("libs/a/BUILD.kdl", a_synced);
+}
+
+test "a pinned resolver whose download does not match its sha256 is refused, not cached, and writes nothing" {
+    const files = standardFiles();
+    var ws = try Workspace.init(&files);
+    defer ws.deinit();
+    var server: Server = undefined;
+    try server.start(fixture.wasm);
+    defer server.stop();
+    var url_buf: [128]u8 = undefined;
+    const url = try server.url(&url_buf);
+    const pinned = sha256Hex("other bytes");
+    try pinResolver(&ws, url, &pinned);
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+
+    try testing.expectError(error.HashMismatch, ws.sync(.{}, &out.writer, &diag));
+    const want = try std.fmt.allocPrint(testing.allocator, "resolver \"fixture\": {s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ url, &pinned, &sha256Hex(fixture.wasm) });
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, diag.get().?);
+    try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
+    try ws.expectFile("libs/b/BUILD.kdl", b_build);
+    try testing.expectEqualStrings("", out.written());
+    const blob = try std.fmt.allocPrint(testing.allocator, ".sindri/cas/blobs/{s}", .{&sha256Hex(fixture.wasm)});
+    defer testing.allocator.free(blob);
+    try testing.expectError(error.FileNotFound, ws.tmp.dir.statFile(testing.io, blob, .{}));
+    const pinned_blob = try std.fmt.allocPrint(testing.allocator, ".sindri/cas/blobs/{s}", .{&pinned});
+    defer testing.allocator.free(pinned_blob);
+    try testing.expectError(error.FileNotFound, ws.tmp.dir.statFile(testing.io, pinned_blob, .{}));
+    var tmp_dir = try ws.tmp.dir.openDir(testing.io, ".sindri/cas/tmp", .{ .iterate = true });
+    defer tmp_dir.close(testing.io);
+    var it = tmp_dir.iterate();
+    try testing.expect(try it.next(testing.io) == null);
+}
+
+test "a pinned resolver that cannot be fetched fails sync naming the resolver and the url" {
+    const files = standardFiles();
+    var ws = try Workspace.init(&files);
+    defer ws.deinit();
+    const url = "http://127.0.0.1:1/sync-fixture.wasm";
+    try pinResolver(&ws, url, &sha256Hex(fixture.wasm));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+
+    try testing.expectError(error.FetchFailed, ws.sync(.{}, &out.writer, &diag));
+    try testing.expect(std.mem.startsWith(u8, diag.get().?, "resolver \"fixture\": failed to fetch " ++ url ++ ": FetchFailed"));
+    try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
+    try ws.expectFile("libs/b/BUILD.kdl", b_build);
+}
