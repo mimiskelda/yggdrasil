@@ -5,7 +5,9 @@ name: Pull request
 # checks` job is the required status check on main.
 # The release pipeline dispatches this workflow on the release-please branch,
 # whose pushes (with GITHUB_TOKEN) start no workflow; with affected=false it
-# runs every check, and there neither path-filtered job.
+# runs every check, and there neither path-filtered job. A dispatched run's job
+# checks never count for a pull request, so there `Required checks` also posts
+# its result as a commit status (decision 0223).
 run-name: Pull request checks on ${{ github.ref_name }}
 on:
   push:
@@ -138,9 +140,11 @@ jobs:
     if: ${{ always() && !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      statuses: write
     steps:
       - name: Require every job that ran to pass
+        id: require
         shell: bash
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -156,3 +160,22 @@ jobs:
             echo "::error::A required job failed, was cancelled or did not run."
             exit 1
           }
+      - name: Report the result as a commit status on the release PR
+        if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-please--branches--main' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.require.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ "$OUTCOME" = success ]; then
+            state=success
+            description="Every required job passed."
+          else
+            state=failure
+            description="A required job failed, was cancelled or did not run."
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+            -f state="$state" -f context="Required checks" -f description="$description" -f target_url="$RUN_URL" >/dev/null
+          echo "Posted Required checks = $state on $GITHUB_SHA."
