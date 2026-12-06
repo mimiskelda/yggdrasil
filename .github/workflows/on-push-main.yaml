@@ -3,14 +3,24 @@ on:
   push:
     branches: [main]
 
-# Only the release pipeline runs on a merge (decision 0086); main's checks run
-# in the daily backstop (on-schedule-main.yaml).
+# Every check on main's head, beside the release pipeline (decision 0221).
+# No workflow-level concurrency: a run on main is never cancelled.
 permissions:
+  actions: write
   contents: write
   issues: write
   pull-requests: write
 
 jobs:
+  checks:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-ci.yaml
+    with:
+      save-cache: true
+    secrets:
+      remote-cache-token: ${{ secrets.DRAUPNIR_TOKEN_CI_MAIN }}
+
   release:
     uses: ./.github/workflows/pipeline-release.yaml
     secrets:

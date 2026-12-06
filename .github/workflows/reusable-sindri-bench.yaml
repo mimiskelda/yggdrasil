@@ -266,7 +266,9 @@ jobs:
           if-no-files-found: ignore
 
   # Fails on a regression until the owner adds the perf-regression-accepted
-  # label to the pull request and re-runs this job (it reads the labels live).
+  # label to the pull request and re-runs the failed jobs (it reads the labels
+  # live, and finds the branch's pull request when the run started before it
+  # was opened).
   # A reused benchmark passed the gate without a sign-off, so the gate passes.
   sindri-perf-gate:
     name: Sindri performance gate
@@ -298,6 +300,9 @@ jobs:
             exit 0
           fi
           printf '%s\n' "$REGRESSIONS" | jq -r '.[] | "regression: " + .'
+          if [ -z "$PR" ] && [ "$GITHUB_REF_NAME" != main ]; then
+            PR=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')
+          fi
           if [ -z "$PR" ]; then
             echo "::error::Benchmark regression (see the run summary). No pull request to sign off on: report it to the owner."
             exit 1

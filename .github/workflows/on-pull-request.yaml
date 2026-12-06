@@ -1,19 +1,23 @@
 name: Pull request
-# Pull request checks on request only (decision 0086): local checks gate
-# merges, and this run is for a change that needs Linux or the benchmark.
-# Dispatch it on the pull request's branch:
-#   gh workflow run on-pull-request.yaml --ref <branch>
-# With affected=false it runs every check (for example on the release-please
-# branch, which has no change of its own to select by).
+# Pull request checks on every push to a branch other than main (decision
+# 0221). Never on pull_request or pull_request_target: this repository is
+# public and a fork's code must never run with its secrets. The `Required
+# checks` job is the required status check on main.
+# The release pipeline dispatches this workflow on the release-please branch,
+# whose pushes (with GITHUB_TOKEN) start no workflow; with affected=false it
+# runs every check and neither path-filtered job.
 run-name: Pull request checks on ${{ github.ref_name }}
 on:
+  push:
+    branches-ignore: [main]
   workflow_dispatch:
     inputs:
       affected:
         description: >-
           Run only the tests and checks the change (against its merge base
-          with main) affects, and the benchmark only when it touches what
-          it covers. Off: every check, no benchmark.
+          with main) affects, and the benchmark and the macOS toolchain job
+          only when it touches what they cover. Off: every check, neither of
+          those jobs.
         type: boolean
         default: true
 permissions:
@@ -21,10 +25,11 @@ permissions:
 
 concurrency:
   group: on-pull-request-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   plan:
+    if: ${{ !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -34,6 +39,7 @@ jobs:
       base: ${{ steps.plan.outputs.base }}
       pr: ${{ steps.plan.outputs.pr }}
       sindri: ${{ steps.plan.outputs.sindri }}
+      macos: ${{ steps.plan.outputs.macos }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,33 +49,57 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          AFFECTED: ${{ inputs.affected }}
+          AFFECTED: ${{ github.event_name == 'push' || inputs.affected }}
         run: |
           set -euo pipefail
           base=$(git merge-base HEAD origin/main)
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')
           changed() { if git diff --quiet "$base" HEAD -- "$@"; then echo false; else echo true; fi; }
           sindri=false
+          macos=false
           if [ "$AFFECTED" = true ]; then
             # The benchmark's inputs: the launcher, Sindri, the Zig libraries
             # and the build rules, without their docs and tests.
             mapfile -t bench_inputs < .github/actions/sindri-bench-reuse/inputs.pathspec
             sindri=$(changed "${bench_inputs[@]}")
+            # What the macOS job's toolchain and sandbox tests run (decision 0221).
+            macos=$(changed \
+              apps/sindri/src/engine/executor.zig \
+              apps/sindri/src/engine/toolchains.zig \
+              apps/sindri/src/engine/externals.zig \
+              apps/sindri/src/engine/archive.zig \
+              apps/sindri/src/engine/scheduler.zig \
+              apps/sindri/src/engine/pipeline.zig \
+              apps/sindri/src/engine/process_group.zig \
+              apps/sindri/src/engine/affected.zig \
+              apps/sindri/src/engine/ir.zig \
+              apps/sindri/src/engine/phase4_e2e_test.zig \
+              apps/sindri/src/remote/executor.zig \
+              apps/sindri/src/remote/phase5_e2e_test.zig \
+              apps/sindri/src/loader/workspace.zig \
+              apps/sindri/src/cas/action_cache.zig \
+              apps/sindri/src/cas/store_dir.zig \
+              apps/sindri/build.zig \
+              apps/sindri/build.zig.zon \
+              WORKSPACE.kdl \
+              .github/workflows/reusable-macos-toolchains.yaml)
           fi
           {
             echo "base=$base"
             echo "pr=$pr"
             echo "sindri=$sindri"
+            echo "macos=$macos"
           } >> "$GITHUB_OUTPUT"
-          echo "Base $base, pull request ${pr:-none}, Sindri changed: $sindri"
+          echo "Base $base, pull request ${pr:-none}, Sindri changed: $sindri, macOS toolchains changed: $macos"
 
   checks:
+    if: ${{ !github.event.deleted }}
     permissions:
       contents: read
     uses: ./.github/workflows/reusable-ci.yaml
     with:
-      affected: ${{ inputs.affected }}
-      upload-sindri: ${{ inputs.affected }}
+      affected: ${{ github.event_name == 'push' || inputs.affected }}
+      upload-sindri: ${{ github.event_name == 'push' || inputs.affected }}
       save-cache: ${{ github.ref == 'refs/heads/main' }}
     # A pull request branch writes with the ci-pr token; main and the release
     # PR are main's code, with ci-main (decision 0084).
@@ -88,6 +118,41 @@ jobs:
       base-sha: ${{ needs.plan.outputs.base }}
       pr: ${{ needs.plan.outputs.pr }}
 
+  macos-toolchains:
+    needs: plan
+    if: needs.plan.outputs.macos == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-macos-toolchains.yaml
+
   # Native builds (reusable-native-build.yaml) are not run here: the author or
   # worker verifies them locally on darwin before pushing (see AGENTS.md).
   # Releases still build them in pipeline-release.yaml.
+
+  # The required status check. It always runs (a skipped required check
+  # counts as passed), even in a cancelled run, and passes only when the plan
+  # and the checks passed and every path-filtered job passed or was skipped.
+  required:
+    name: Required checks
+    needs: [plan, checks, sindri-bench, macos-toolchains]
+    if: ${{ always() && !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every job that ran to pass
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          jq -e '
+            (.plan.result == "success") and (.checks.result == "success") and
+            ([."sindri-bench".result, ."macos-toolchains".result] | all(. == "success" or . == "skipped")) and
+            (.plan.outputs.sindri != "true" or ."sindri-bench".result == "success") and
+            (.plan.outputs.macos != "true" or ."macos-toolchains".result == "success")
+          ' <<<"$NEEDS" >/dev/null || {
+            echo "::error::A required job failed, was cancelled or did not run."
+            exit 1
+          }
