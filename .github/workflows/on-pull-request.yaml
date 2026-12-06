@@ -5,7 +5,7 @@ name: Pull request
 # checks` job is the required status check on main.
 # The release pipeline dispatches this workflow on the release-please branch,
 # whose pushes (with GITHUB_TOKEN) start no workflow; with affected=false it
-# runs every check and neither path-filtered job.
+# runs every check, and there neither path-filtered job.
 run-name: Pull request checks on ${{ github.ref_name }}
 on:
   push:
@@ -15,9 +15,9 @@ on:
       affected:
         description: >-
           Run only the tests and checks the change (against its merge base
-          with main) affects, and the benchmark and the macOS toolchain job
-          only when it touches what they cover. Off: every check, neither of
-          those jobs.
+          with main) affects. Off: every check. The benchmark and the macOS
+          toolchain job run when the change touches what they cover, except
+          with this off on the release-please branch.
         type: boolean
         default: true
 permissions:
@@ -49,15 +49,15 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          AFFECTED: ${{ github.event_name == 'push' || inputs.affected }}
+          PATH_JOBS: ${{ github.event_name == 'push' || inputs.affected || github.ref != 'refs/heads/release-please--branches--main' }}
         run: |
           set -euo pipefail
           base=$(git merge-base HEAD origin/main)
-          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')
+          pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')
           changed() { if git diff --quiet "$base" HEAD -- "$@"; then echo false; else echo true; fi; }
           sindri=false
           macos=false
-          if [ "$AFFECTED" = true ]; then
+          if [ "$PATH_JOBS" = true ]; then
             # The benchmark's inputs: the launcher, Sindri, the Zig libraries
             # and the build rules, without their docs and tests.
             mapfile -t bench_inputs < .github/actions/sindri-bench-reuse/inputs.pathspec

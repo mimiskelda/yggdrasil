@@ -312,7 +312,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[0].head.sha // empty')
+          head=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[0].head.sha // empty')
           if [ -z "$head" ]; then
             echo "No open release PR."
             exit 0
