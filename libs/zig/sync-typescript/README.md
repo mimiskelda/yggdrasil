@@ -13,6 +13,21 @@ sync {
 
 `include` has to cover every directory an import can reach, `gen/**` and `scripts/**` included. The resolver sees only the files in scope, so an import of a package or file outside it produces no dep.
 
+## Pinning a released module
+
+A workspace without these sources pins the module a release carries instead of building it. Each `sync-typescript-v<version>` release has `sync-typescript.wasm` and `sync-typescript.wasm.sha256` ([decision 0222](../../../docs/decisions/0222-pinned-sync-resolver-modules.md)); the sha256 is the first word of the `.sha256` asset:
+
+```kdl
+// WORKSPACE.kdl
+sync {
+    resolver "typescript" url="https://github.com/mimiskelda/yggdrasil/releases/download/sync-typescript-v<version>/sync-typescript.wasm" sha256="<sha256>" {
+        include "apps/**"
+    }
+}
+```
+
+Sindri fetches it into its CAS on first use, checks the sha256 and then works offline ([`sync`](../../../apps/sindri/README.md#sync)).
+
 ## What it reads
 
 `package.json`, `BUILD.kdl` and `tsconfig*.json` files, and `.ts`, `.tsx`, `.mts` and `.cts` sources.
