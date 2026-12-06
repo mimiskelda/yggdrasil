@@ -339,10 +339,13 @@ test('a guarded publish looks up only its own package, and only after upload', a
   const record = await invoke(cwd[0], env, guarded(cwd[0], '--privacy-guard-record'));
   assert.equal(record.code, 0, record.stderr);
   fs.rmSync(env.GH_LOG);
-  const result = await invoke(cwd[1], env, guarded(cwd[1], '--privacy-guard'));
+  const events = { ...env, UPLOAD_LOG: env.GH_LOG };
+  const result = await invoke(cwd[1], events, guarded(cwd[1], '--privacy-guard'));
   assert.equal(result.code, 0, result.stderr);
-  assert.deepEqual(lines(env.GH_LOG), ['orgs/acme/packages/npm/result']);
-  assert.equal(lines(env.UPLOAD_LOG).length, 1);
+  const log = lines(env.GH_LOG);
+  assert.equal(log.length, 2);
+  assert.match(log[0]!, /--access restricted/);
+  assert.equal(log[1], 'orgs/acme/packages/npm/result');
   assert.match(result.stdout, /Published privately: @acme\/result@0\.2\.0-rc\.1 \(rc\) in \d+\.\ds \(checks/);
 });
 
@@ -425,6 +428,22 @@ test('verifying needs the recorded nonce and keeps a record of another nonce', a
   assert.deepEqual(lines(env.GH_LOG), []);
 });
 
+test('verifying refuses another repository than the recorded one and keeps the record', async (t) => {
+  const { root, cwd, env } = fixture(t);
+  const record = await invoke(cwd[0], env, guarded(cwd[0], '--privacy-guard-record'));
+  assert.equal(record.code, 0, record.stderr);
+  const calls = lines(env.GH_LOG).length;
+  const other = await invoke(cwd[1], { ...env, GITHUB_REPOSITORY: 'acme/other' }, guarded(cwd[1], '--privacy-guard-verify'));
+  assert.notEqual(other.code, 0);
+  assert.match(other.stderr, /recorded for acme\/widgets, not acme\/other/);
+  const { GITHUB_REPOSITORY: _repository, ...unset } = env;
+  const dry = await invoke(cwd[1], unset, [...guarded(cwd[1], '--privacy-guard-verify'), '--dry-run']);
+  assert.notEqual(dry.code, 0);
+  assert.match(dry.stderr, /recorded for acme\/widgets, not an unset GITHUB_REPOSITORY/);
+  assert.equal(fs.existsSync(guardFile(root)), true);
+  assert.equal(lines(env.GH_LOG).length, calls);
+});
+
 test('the privacy guard flags are exclusive and need a well-formed nonce', async (t) => {
   const { cwd, env } = fixture(t);
   const both = await invoke(cwd[0], env, [...guarded(cwd[0], '--privacy-guard-record'), '--privacy-guard-verify', nonce]);
@@ -433,6 +452,9 @@ test('the privacy guard flags are exclusive and need a well-formed nonce', async
   const short = await invoke(cwd[0], env, guarded(cwd[0], '--privacy-guard', 'short'));
   assert.notEqual(short.code, 0);
   assert.match(short.stderr, /invalid --privacy-guard nonce/);
+  const flag = await invoke(cwd[0], env, [...guarded(cwd[0], '--privacy-guard', '--dry-run'), '--dry-run']);
+  assert.notEqual(flag.code, 0);
+  assert.match(flag.stderr, /invalid --privacy-guard nonce/);
   assert.equal(fs.existsSync(env.UPLOAD_LOG), false);
   assert.deepEqual(lines(env.GH_LOG), []);
 });

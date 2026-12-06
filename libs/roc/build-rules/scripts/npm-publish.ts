@@ -81,7 +81,7 @@ function parseArgs(argv: readonly string[]): Arguments {
     else if (kind) {
       const nonce = args.next().value;
       if (!nonce) throw new Error(`missing value for ${arg}`);
-      if (!validNonce(nonce)) throw new Error(`invalid ${arg} nonce: expected 8 to 128 letters, digits or dashes`);
+      if (!validNonce(nonce)) throw new Error(`invalid ${arg} nonce: expected 8 to 128 letters, digits or dashes, starting with a letter or digit`);
       modes.push([arg, { kind, nonce }]);
     } else if (['--policy', '--release-config', '--name', '--version', '--tag', '--check-name'].includes(arg)) {
       const value = args.next().value;
@@ -103,7 +103,7 @@ function parseArgs(argv: readonly string[]): Arguments {
 }
 
 export function validNonce(nonce: string): boolean {
-  return /^[A-Za-z0-9-]{8,128}$/.test(nonce);
+  return /^[A-Za-z0-9][A-Za-z0-9-]{7,127}$/.test(nonce);
 }
 
 function stringList(value: unknown): value is string[] {
@@ -459,6 +459,11 @@ function runVerify(opts: PublishOptions, dir: string, nonce: string): void {
   const start = performance.now();
   const names = withLock(dir, queuedLockWaitMs, () => {
     const guard = readPrivacyGuard(dir, nonce);
+    const repository = process.env.GITHUB_REPOSITORY ?? null;
+    if (guard.repository !== repository)
+      throw new Error(
+        `privacy guard ${guardPath(dir)}: recorded for ${guard.repository ?? 'no repository'}, not ${repository ?? 'an unset GITHUB_REPOSITORY'}`,
+      );
     const checked = { ...opts, names: [...new Set([...opts.names, ...guard.names])] };
     try {
       failClosed(dir, opts.dryRun, () => privacyChecks(checked));
