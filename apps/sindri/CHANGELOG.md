@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.9.0...sindri-v2.10.0) (2026-12-06)
+
+
+### Features
+
+* **sindri:** pin sync resolver modules by url and sha256 and publish them with their releases ([#11](https://github.com/mimiskelda/yggdrasil/issues/11)) ([16d5ba3](https://github.com/mimiskelda/yggdrasil/commit/16d5ba377db47024044f2594685e765fdef2bc5b))
+
 ## [2.9.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.8.0...sindri-v2.9.0) (2026-12-05)
 
 

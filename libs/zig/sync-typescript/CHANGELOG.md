@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.0](https://github.com/mimiskelda/yggdrasil/compare/sync-typescript-v1.3.0...sync-typescript-v1.4.0) (2026-12-06)
+
+
+### Features
+
+* **sindri:** pin sync resolver modules by url and sha256 and publish them with their releases ([#11](https://github.com/mimiskelda/yggdrasil/issues/11)) ([16d5ba3](https://github.com/mimiskelda/yggdrasil/commit/16d5ba377db47024044f2594685e765fdef2bc5b))
+
 ## [1.3.0](https://github.com/mimiskelda/hoddmimir/compare/sync-typescript-v1.2.0...sync-typescript-v1.3.0) (2026-12-04)
 
 
