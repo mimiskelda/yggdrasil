@@ -414,6 +414,13 @@ test "a pinned resolver whose download does not match its sha256 is refused, not
     const blob = try std.fmt.allocPrint(testing.allocator, ".sindri/cas/blobs/{s}", .{&sha256Hex(fixture.wasm)});
     defer testing.allocator.free(blob);
     try testing.expectError(error.FileNotFound, ws.tmp.dir.statFile(testing.io, blob, .{}));
+    const pinned_blob = try std.fmt.allocPrint(testing.allocator, ".sindri/cas/blobs/{s}", .{&pinned});
+    defer testing.allocator.free(pinned_blob);
+    try testing.expectError(error.FileNotFound, ws.tmp.dir.statFile(testing.io, pinned_blob, .{}));
+    var tmp_dir = try ws.tmp.dir.openDir(testing.io, ".sindri/cas/tmp", .{ .iterate = true });
+    defer tmp_dir.close(testing.io);
+    var it = tmp_dir.iterate();
+    try testing.expect(try it.next(testing.io) == null);
 }
 
 test "a pinned resolver that cannot be fetched fails sync naming the resolver and the url" {

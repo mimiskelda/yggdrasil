@@ -15,7 +15,7 @@ sync {
 
 ## Pinning a released module
 
-A workspace without these sources pins the module a release carries instead of building it. Each `sync-typescript-v<version>` release has `sync-typescript.wasm` and `sync-typescript.wasm.sha256` ([decision 0222](../../../docs/decisions/0222-pinned-sync-resolver-modules.md)); the sha256 is the first word of the `.sha256` asset:
+A workspace without these sources pins the module a release carries instead of building it. Releases of `sync-typescript` from the one after `1.3.0` on carry `sync-typescript.wasm` and `sync-typescript.wasm.sha256`; earlier ones have no assets ([decision 0222](../../../docs/decisions/0222-pinned-sync-resolver-modules.md)); the sha256 is the first word of the `.sha256` asset:
 
 ```kdl
 // WORKSPACE.kdl

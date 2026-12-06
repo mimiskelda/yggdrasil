@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { RESOLVERS, publishResolvers, releasedResolvers, stageModule } from './sync-resolvers.mjs';
 
 const repo = 'acme/tools';
@@ -107,9 +108,14 @@ test('a released resolver gets its module and a checksum naming it on its own re
 test('a rerun over the same module uploads nothing and succeeds', (t) => {
   const ws = workspace(t);
   const releases = { 'sync-rust-v1.2.0': ['sync-rust.wasm', 'sync-rust.wasm.sha256'] };
-  const { gh, calls } = fakeGh(releases, { 'sync-rust-v1.2.0/sync-rust.wasm': wasm('rs') });
+  const sha = crypto.createHash('sha256').update(wasm('rs')).digest('hex');
+  const { gh, calls } = fakeGh(releases, {
+    'sync-rust-v1.2.0/sync-rust.wasm': wasm('rs'),
+    'sync-rust-v1.2.0/sync-rust.wasm.sha256': `${sha}  sync-rust.wasm\n`,
+  });
   const [r] = publishResolvers({ repo, pathsReleased: [rust.path], ...ws, gh, git: tagsAtHead });
   assert.equal(r.uploaded, false);
+  assert.equal(r.sha256, sha);
   assert.ok(!calls.some((args) => args[1] === 'upload'));
 });
 
@@ -127,4 +133,18 @@ test('a release tag that is not this checkout is refused before anything is uplo
   const git = (args) => (args[0] === 'rev-parse' && args.includes('HEAD') ? `${head}\n` : `${'c'.repeat(40)}\n`);
   assert.throws(() => publishResolvers({ repo, pathsReleased: [rust.path], ...ws, gh, git }), /mismatched release/);
   assert.equal(calls.length, 0);
+});
+
+test('a rerun repairs a checksum that does not name the published module', (t) => {
+  const ws = workspace(t);
+  const releases = { 'sync-rust-v1.2.0': ['sync-rust.wasm', 'sync-rust.wasm.sha256'] };
+  const { gh, calls } = fakeGh(releases, { 'sync-rust-v1.2.0/sync-rust.wasm': wasm('rs'), 'sync-rust-v1.2.0/sync-rust.wasm.sha256': '' });
+  const [r] = publishResolvers({ repo, pathsReleased: [rust.path], ...ws, gh, git: tagsAtHead });
+  assert.equal(r.uploaded, false);
+  const uploads = calls.filter((args) => args[1] === 'upload');
+  assert.equal(uploads.length, 1);
+  assert.deepEqual(
+    uploads[0].slice(3, -2).map((a) => path.basename(a)),
+    ['sync-rust.wasm.sha256', '--clobber'],
+  );
 });

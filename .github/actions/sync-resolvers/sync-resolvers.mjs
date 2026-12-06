@@ -61,6 +61,17 @@ function publishedSha256(rgh, tag, resolver, downloadDir) {
   return sha256Hex(path.join(dir, resolver.asset));
 }
 
+function sidecarMatches(rgh, tag, resolver, downloadDir, sha256) {
+  if (!new Set(listAssets(rgh, tag)).has(`${resolver.asset}.sha256`)) return false;
+  const dir = path.join(downloadDir, tag);
+  rgh(['release', 'download', tag, '--dir', dir, '--pattern', `${resolver.asset}.sha256`, '--clobber']);
+  try {
+    return parseSidecar(fs.readFileSync(path.join(dir, `${resolver.asset}.sha256`), 'utf8'), resolver.asset) === sha256;
+  } catch {
+    return false;
+  }
+}
+
 export function publishResolver({ repo, resolver, staged, downloadDir, root = process.cwd(), gh = defaultGh, git = defaultGit(root) }) {
   const settings = (readConfig(root).packages || {})[resolver.path] || {};
   const version = readManifest(root)[resolver.path];
@@ -79,7 +90,7 @@ export function publishResolver({ repo, resolver, staged, downloadDir, root = pr
         `${tag} already carries ${resolver.asset} with sha256 ${existing}, but this build is ${staged.sha256}; refusing to replace a published module`,
       );
     }
-    if (!before.has(`${resolver.asset}.sha256`)) rgh(['release', 'upload', tag, staged.sidecar]);
+    if (!sidecarMatches(rgh, tag, resolver, downloadDir, staged.sha256)) rgh(['release', 'upload', tag, staged.sidecar, '--clobber']);
     return { tag, url, sha256: staged.sha256, uploaded: false };
   }
   rgh(['release', 'upload', tag, staged.file, staged.sidecar, '--clobber']);
