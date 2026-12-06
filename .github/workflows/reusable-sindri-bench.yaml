@@ -117,15 +117,28 @@ jobs:
     outputs:
       regression: ${{ steps.compare.outputs.regression }}
       regressions: ${{ steps.compare.outputs.regressions }}
+      pr: ${{ steps.pr.outputs.pr }}
     steps:
-      # A sign-off covers only the numbers the owner saw; a new benchmark run
-      # produces new ones.
-      - name: Remove an earlier sign-off
-        if: inputs.pr != ''
+      - name: Find the pull request
+        id: pr
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PR" ] && [ "$GITHUB_REF_NAME" != main ]; then
+            PR=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')
+          fi
+          echo "pr=$PR" >> "$GITHUB_OUTPUT"
+      # A sign-off covers only the numbers the owner saw; a new benchmark run
+      # produces new ones.
+      - name: Remove an earlier sign-off
+        if: steps.pr.outputs.pr != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ steps.pr.outputs.pr }}
         run: |
           set -euo pipefail
           labels=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name')
@@ -149,7 +162,7 @@ jobs:
       - uses: ./.github/actions/setup-sindri
       - name: Compute the benchmark key
         id: key
-        if: inputs.pr != ''
+        if: steps.pr.outputs.pr != ''
         shell: bash
         run: bun .github/actions/sindri-bench-reuse/sindri-bench-reuse.mjs key
       - name: Check out the base
@@ -238,11 +251,11 @@ jobs:
           echo "regression=$(jq -r .regression "$out/verdict.json")" >> "$GITHUB_OUTPUT"
           echo "regressions=$(jq -c .regressions "$out/verdict.json")" >> "$GITHUB_OUTPUT"
       - name: Post or update the PR comment
-        if: inputs.pr != ''
+        if: steps.pr.outputs.pr != ''
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ inputs.pr }}
+          PR: ${{ steps.pr.outputs.pr }}
           KEY: ${{ steps.key.outputs.key }}
         run: |
           set -euo pipefail
@@ -266,7 +279,9 @@ jobs:
           if-no-files-found: ignore
 
   # Fails on a regression until the owner adds the perf-regression-accepted
-  # label to the pull request and re-runs this job (it reads the labels live).
+  # label to the pull request and re-runs the failed jobs (it reads the labels
+  # live, and finds the branch's pull request when the run started before it
+  # was opened).
   # A reused benchmark passed the gate without a sign-off, so the gate passes.
   sindri-perf-gate:
     name: Sindri performance gate
@@ -282,7 +297,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR: ${{ inputs.pr }}
+          PR: ${{ needs.sindri-bench.outputs.pr || inputs.pr }}
           REGRESSION: ${{ needs.sindri-bench.outputs.regression }}
           REGRESSIONS: ${{ needs.sindri-bench.outputs.regressions }}
           BENCHMARK_JOB: ${{ needs.sindri-bench.result }}
@@ -298,6 +313,9 @@ jobs:
             exit 0
           fi
           printf '%s\n' "$REGRESSIONS" | jq -r '.[] | "regression: " + .'
+          if [ -z "$PR" ] && [ "$GITHUB_REF_NAME" != main ]; then
+            PR=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')
+          fi
           if [ -z "$PR" ]; then
             echo "::error::Benchmark regression (see the run summary). No pull request to sign off on: report it to the owner."
             exit 1

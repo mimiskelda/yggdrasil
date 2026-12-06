@@ -13,6 +13,7 @@ on:
         default: false
 
 permissions:
+  actions: write
   contents: write
   issues: write
   pull-requests: write
@@ -30,10 +31,10 @@ jobs:
       pull-requests: write
     uses: ./.github/workflows/reusable-release-please.yaml
 
-  # Every check on the release commit before anything is published or built
-  # for the release (decision 0086): merges are gated on local darwin checks,
-  # so this is where a release is checked on Linux. Only when release-please
-  # cut releases.
+  # Every check on the release commit before anything is published for the
+  # release, only when release-please cut releases (decision 0221): main's own
+  # checks run in a sibling job of on-push-main.yaml, which publishing cannot
+  # wait on, and the release PR's required check may have run on an older main.
   verify:
     needs: release-please
     if: needs.release-please.result == 'success' && needs.release-please.outputs.releases_created == 'true'
@@ -289,6 +290,41 @@ jobs:
           record --tag "$RELEASE_TAG" --version "$RELEASE_VERSION" --hash "$SOURCE_HASH"
           --head-sha "$HEAD_SHA" --head-ref release-please--branches--main
           --download-dir "$RUNNER_TEMP/sindri-draft"
+
+  # The release-please branch is pushed with GITHUB_TOKEN (release-please, and
+  # sindri-record's prebuilt.json commit), which starts no workflow, so its
+  # pull request would never get the required check. Dispatch the checks on
+  # its head unless a run for that commit exists (decision 0221).
+  release-pr-checks:
+    needs: [release-please, sindri-record]
+    if: always() && needs.release-please.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      BRANCH: release-please--branches--main
+    steps:
+      - name: Dispatch the checks on the release PR
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[0].head.sha // empty')
+          if [ -z "$head" ]; then
+            echo "No open release PR."
+            exit 0
+          fi
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/on-pull-request.yaml/runs?head_sha=$head" \
+            --jq '[.workflow_runs[] | select(.conclusion != "cancelled")] | length')
+          if [ "$runs" != 0 ]; then
+            echo "The release PR head $head already has a checks run."
+            exit 0
+          fi
+          gh workflow run on-pull-request.yaml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f affected=false
+          echo "Dispatched the checks on $BRANCH ($head)."
 
   rules-plan:
     needs: release-please
