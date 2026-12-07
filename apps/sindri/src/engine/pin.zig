@@ -143,7 +143,15 @@ pub fn rewrite(a: Allocator, src: []const u8, target: Target, url: []const u8, s
     const old_sha256 = try a.dupe(u8, sha_prop.value.asString().?);
     const url_edit: Edit = .{ .span = url_prop.span, .text = url };
     const sha_edit: Edit = .{ .span = sha_prop.span, .text = sha256 };
-    const edits: [2]Edit = if (url_prop.span.start < sha_prop.span.start) .{ url_edit, sha_edit } else .{ sha_edit, url_edit };
+    const ordered: [2]Edit = if (url_prop.span.start < sha_prop.span.start) .{ url_edit, sha_edit } else .{ sha_edit, url_edit };
+    const olds: [2][]const u8 = if (url_prop.span.start < sha_prop.span.start) .{ old_url, old_sha256 } else .{ old_sha256, old_url };
+    var edits_buf: [2]Edit = undefined;
+    var n: usize = 0;
+    for (ordered, olds) |edit, old| if (!std.mem.eql(u8, edit.text, old)) {
+        edits_buf[n] = edit;
+        n += 1;
+    };
+    const edits = edits_buf[0..n];
 
     var out: Io.Writer.Allocating = .init(a);
     defer out.deinit();
@@ -201,7 +209,16 @@ fn lastProperty(node: kdl.Node, key: []const u8) ?kdl.Property {
 fn valueStart(src: []const u8, span: kdl.Span) usize {
     const eq = span.start + std.mem.indexOfScalar(u8, src[span.start..span.end], '=').?;
     var i = eq + 1;
-    while (i < span.end and (src[i] == ' ' or src[i] == '\t')) i += 1;
+    i = skipBlanks(src, i, span.end);
+    if (i < span.end and src[i] == '(') {
+        if (std.mem.indexOfScalarPos(u8, src[0..span.end], i, ')')) |close| i = skipBlanks(src, close + 1, span.end);
+    }
+    return i;
+}
+
+fn skipBlanks(src: []const u8, start: usize, end: usize) usize {
+    var i = start;
+    while (i < end and (src[i] == ' ' or src[i] == '\t')) i += 1;
     return i;
 }
 
@@ -232,6 +249,27 @@ pub fn protocolOf(source: ?[]const u8) Protocol {
         error.InvalidDeclaration => .invalid,
     };
     return .{ .speaks = v };
+}
+
+const max_checksum_bytes = 4096;
+
+fn replaceWorkspace(io: Io, a: Allocator, root: Io.Dir, expected: []const u8, text: []const u8, diag: ?*Diagnostic) !void {
+    const current = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(16 * 1024 * 1024));
+    if (!std.mem.eql(u8, current, expected)) {
+        diagnostic.report(diag, "{s} changed while the pin was downloading; it is unchanged, run the command again", .{fs_mod.workspace_filename});
+        return error.WorkspaceChanged;
+    }
+    var name_buf: [64]u8 = undefined;
+    const tmp = try std.fmt.allocPrint(a, "{s}.{s}", .{ fs_mod.workspace_filename, local_cas.LocalCas.nextTempName("pin", &name_buf) });
+    var file = try root.createFile(io, tmp, .{ .exclusive = true });
+    var keep = false;
+    defer if (!keep) root.deleteFile(io, tmp) catch {};
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, text);
+    }
+    try root.rename(tmp, root, fs_mod.workspace_filename, io);
+    keep = true;
 }
 
 pub const Options = struct {
@@ -277,6 +315,10 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
         diagnostic.report(diag, "{f}: no checksum file at {s} ({s}{f}); check the version or digest, or pass the archive's URL", .{ opts.target, p.checksum_url, @errorName(err), fetcher.last_failure });
         return err;
     };
+    if (checksum_digest.size_bytes > max_checksum_bytes) {
+        diagnostic.report(diag, "{f}: {s} is {d} bytes, too large for a checksum file", .{ opts.target, p.checksum_url, checksum_digest.size_bytes });
+        return error.InvalidChecksumFile;
+    }
     const checksum_bytes = try cas.getBytesByHash(io, a, checksum_digest.hash);
     const checksum = parseChecksum(checksum_bytes) catch |err| {
         diagnostic.report(diag, "{f}: {s} is not a checksum file (one line: `<sha256>  <file name>`)", .{ opts.target, p.checksum_url });
@@ -290,14 +332,15 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
         break :blk u;
     } else try siblingUrl(a, p.checksum_url, checksum.name);
 
-    const fetched = fetcher.fetchHttpArchive(.{ .name = checksum.name, .url = archive_url, .sha256 = checksum.sha256 }) catch |err| {
-        if (err == error.HashMismatch) if (fetcher.mismatch_actual) |actual| {
-            diagnostic.report(diag, "{f}: {s} does not match its published checksum (expected {s}, got {s}); {s} is unchanged", .{ opts.target, archive_url, checksum.sha256, &std.fmt.bytesToHex(actual, .lower), fs_mod.workspace_filename });
-            return err;
-        };
+    const fetched = fetcher.fetchUnpinned(archive_url) catch |err| {
         diagnostic.report(diag, "{f}: failed to fetch {s}: {s}{f}", .{ opts.target, archive_url, @errorName(err), fetcher.last_failure });
         return err;
     };
+    const actual = std.fmt.bytesToHex(fetched.hash, .lower);
+    if (!std.mem.eql(u8, &actual, checksum.sha256)) {
+        diagnostic.report(diag, "{f}: {s} does not match its published checksum (expected {s}, got {s}); {s} is unchanged", .{ opts.target, archive_url, checksum.sha256, &actual, fs_mod.workspace_filename });
+        return error.HashMismatch;
+    }
 
     var protocol: ?Protocol = null;
     switch (opts.target) {
@@ -322,7 +365,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
             protocol = protocolOf(rule_src);
         },
         .resolver => {
-            const bytes = try cas.getBytesByHash(io, a, fetched.digest.hash);
+            const bytes = try cas.getBytesByHash(io, a, fetched.hash);
             if (!std.mem.startsWith(u8, bytes, "\x00asm")) {
                 diagnostic.report(diag, "{f}: {s} is not a Wasm module; {s} is unchanged", .{ opts.target, archive_url, fs_mod.workspace_filename });
                 return error.NotAWasmModule;
@@ -332,11 +375,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
 
     const edited = try rewrite(a, src, opts.target, archive_url, checksum.sha256, diag);
     const changed = !std.mem.eql(u8, edited.text, src);
-    if (changed) {
-        const tmp = fs_mod.workspace_filename ++ ".pin-tmp";
-        try root.writeFile(io, .{ .sub_path = tmp, .data = edited.text });
-        try root.rename(tmp, root, fs_mod.workspace_filename, io);
-    }
+    if (changed) try replaceWorkspace(io, a, root, src, edited.text, diag);
 
     try out.print("{f}: {s}\n  sha256 {s}\n", .{ opts.target, archive_url, checksum.sha256 });
     if (protocol) |pr| switch (pr) {
@@ -391,4 +430,16 @@ test "a checksum URL names its archive beside it; an archive URL takes its .sha2
     defer a.free(p.checksum_url);
     defer a.free(p.archive_url.?);
     try std.testing.expectEqualStrings("https://h.example/v1/m.wasm.sha256", p.checksum_url);
+}
+
+test "rewrite keeps a type annotation and leaves a value that does not change as written" {
+    const a = std.testing.allocator;
+    const old_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    const new_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    const src = "rules {\n    http_archive url=#\"https://h.example/a\"# sha256=(sha)\"" ++ old_sha ++ "\"\n}\n";
+    const r = try rewrite(a, src, .rules, "https://h.example/a", new_sha, null);
+    defer a.free(r.text);
+    defer a.free(r.old_url);
+    defer a.free(r.old_sha256);
+    try std.testing.expectEqualStrings("rules {\n    http_archive url=#\"https://h.example/a\"# sha256=(sha)\"" ++ new_sha ++ "\"\n}\n", r.text);
 }
