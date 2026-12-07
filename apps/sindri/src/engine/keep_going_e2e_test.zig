@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
+const diagnostic = @import("diagnostic.zig");
 const wat_fixture = @import("../roc_host/wat_fixture.zig");
 
 fn writeWorkspace(io: Io, dir: Io.Dir) !void {
@@ -87,8 +88,8 @@ test "build --keep-going reports both failures, skips the dependent and builds t
         \\  build skipped: //c:top (a dependency failed)
     ));
     try std.testing.expect(std.mem.endsWith(u8, msg, "(a dependency failed)"));
-    try tmp.dir.access(io, ".sindri/logs/a_bad_0.log", .{});
-    try tmp.dir.access(io, ".sindri/logs/b_bad_0.log", .{});
+    try tmp.dir.access(io, ".sindri/logs/a+bad=0.log", .{});
+    try tmp.dir.access(io, ".sindri/logs/b+bad=0.log", .{});
 
     const ok = try tmp.dir.readFileAlloc(io, "sindri-out/ok/gen.out", gpa, .limited(64));
     defer gpa.free(ok);
@@ -266,4 +267,59 @@ test "build --keep-going skips an action whose producer, forwarded without actio
         \\  build skipped: //c:use (a dependency failed)
         \\  build skipped: //c:use2 (a dependency failed)
     ));
+}
+
+test "build --keep-going --ci prints each failure's own output for labels that differ only in separators" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"collide\"\nrules_dir \"rules\"\n" });
+    try wat_fixture.writeStubRules(io, tmp.dir, "rules");
+    const genrules = .{
+        .{ "a", "b_c", "echo output-of-a-b_c >&2; exit 3" },
+        .{ "a_b", "c", "echo output-of-a_b-c >&2; exit 4" },
+    };
+    inline for (genrules) |g| {
+        try tmp.dir.createDirPath(io, g[0]);
+        try tmp.dir.writeFile(io, .{ .sub_path = g[0] ++ "/src.txt", .data = g[0] });
+        try tmp.dir.writeFile(io, .{
+            .sub_path = g[0] ++ "/BUILD.kdl",
+            .data = "genrule \"" ++ g[1] ++ "\" {\n    srcs \"src.txt\"\n    outs \"" ++ g[1] ++ ".out\"\n    cmd \"" ++ g[2] ++ "\"\n}\n",
+        });
+    }
+
+    var cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    var compiler: wat_fixture.TemplateCompiler = .{};
+    var warn: Io.Writer.Allocating = .init(gpa);
+    defer warn.deinit();
+    var diag = pipeline.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.BuildFailed, pipeline.buildTarget(io, gpa, .{
+        .workspace_root = root,
+        .target_labels = &.{ "//a:b_c", "//a_b:c" },
+        .config = &cfg,
+        .rule_compiler = compiler.compiler(),
+        .max_jobs = 1,
+        .diagnostic = &diag,
+        .warn_writer = &warn.writer,
+        .keep_going = true,
+        .remote = .{ .ci_mode = true },
+    }));
+    var printed: Io.Writer.Allocating = .init(gpa);
+    defer printed.deinit();
+    try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
+    const msg = printed.written();
+
+    const first = std.mem.indexOf(u8, msg, "action //a:b_c#0 failed") orelse return error.TestUnexpectedResult;
+    const second = std.mem.indexOf(u8, msg, "action //a_b:c#0 failed") orelse return error.TestUnexpectedResult;
+    const first_report = msg[first..if (second > first) second else msg.len];
+    const second_report = msg[second..if (first > second) first else msg.len];
+    try std.testing.expect(contains(first_report, "output-of-a-b_c"));
+    try std.testing.expect(!contains(first_report, "output-of-a_b-c"));
+    try std.testing.expect(contains(second_report, "output-of-a_b-c"));
+    try std.testing.expect(!contains(second_report, "output-of-a-b_c"));
 }

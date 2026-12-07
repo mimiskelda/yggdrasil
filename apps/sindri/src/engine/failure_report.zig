@@ -226,17 +226,23 @@ pub fn writeShellQuoted(w: *Io.Writer, arg: []const u8) Io.Writer.Error!void {
 pub fn logFileName(allocator: Allocator, label: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    var pending_sep = false;
-    for (label) |c| {
-        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '.') {
-            if (pending_sep and out.items.len > 0) try out.append(allocator, '_');
-            pending_sep = false;
-            try out.append(allocator, c);
-        } else {
-            pending_sep = true;
-        }
+    var rest = label;
+    if (std.mem.startsWith(u8, label, "//")) {
+        rest = label[2..];
+        if (rest.len == 0) try out.append(allocator, '%');
+    } else if (std.mem.startsWith(u8, label, "@")) {
+        rest = label[1..];
+        try out.append(allocator, '@');
+    } else {
+        try out.appendSlice(allocator, "%%");
     }
-    if (out.items.len == 0 or out.items[0] == '.') try out.insert(allocator, 0, '_');
+    for (rest) |c| switch (c) {
+        'a'...'z', '0'...'9', '-' => try out.append(allocator, c),
+        '/' => try out.append(allocator, '_'),
+        ':' => try out.append(allocator, '+'),
+        '#' => try out.append(allocator, '='),
+        else => try out.print(allocator, "%{X:0>2}", .{c}),
+    };
     try out.appendSlice(allocator, ".log");
     return out.toOwnedSlice(allocator);
 }
@@ -357,7 +363,7 @@ test "writeReport shows label, quoted command, exit code and both streams" {
         .term = .{ .exited = 3 },
         .stdout = "",
         .stderr = "it's broken\n",
-        .log_path = "/ws/.sindri/logs/apps_c_out_0.log",
+        .log_path = "/ws/.sindri/logs/apps_c+out=0.log",
     });
     defer gpa.free(text);
     try std.testing.expectEqualStrings(
@@ -366,7 +372,7 @@ test "writeReport shows label, quoted command, exit code and both streams" {
         \\  stderr:
         \\    it's broken
         \\  stdout: (empty)
-        \\  full output: /ws/.sindri/logs/apps_c_out_0.log
+        \\  full output: /ws/.sindri/logs/apps_c+out=0.log
         \\
     , text);
 }
@@ -426,7 +432,7 @@ test "writeReport keeps the last lines of long output and points at the log" {
         .stdout = "",
         .stderr = long.items,
         .limits = .{ .max_lines = 3, .max_bytes = 1024 },
-        .log_path = "/ws/.sindri/logs/a_b_0.log",
+        .log_path = "/ws/.sindri/logs/a+b=0.log",
     });
     defer gpa.free(text);
 
@@ -438,7 +444,7 @@ test "writeReport keeps the last lines of long output and points at the log" {
         \\    line 98
         \\    line 99
         \\  stdout: (empty)
-        \\  full output: /ws/.sindri/logs/a_b_0.log
+        \\  full output: /ws/.sindri/logs/a+b=0.log
         \\
     , .{omitted});
     defer gpa.free(expected);
@@ -476,24 +482,48 @@ test "attemptLogFileName gives each try its own log" {
     const gpa = std.testing.allocator;
     const second = try attemptLogFileName(gpa, "//apps/c:out#0", 2);
     defer gpa.free(second);
-    try std.testing.expectEqualStrings("apps_c_out_0.attempt-2.log", second);
+    try std.testing.expectEqualStrings("apps_c+out=0.attempt-2.log", second);
     const plain = try attemptLogFileName(gpa, "//apps/c:out#0", null);
     defer gpa.free(plain);
-    try std.testing.expectEqualStrings("apps_c_out_0.log", plain);
+    try std.testing.expectEqualStrings("apps_c+out=0.log", plain);
 }
 
-test "logFileName flattens labels into one safe file name" {
+test "logFileName maps each label to a readable name of its own" {
     const gpa = std.testing.allocator;
     const cases = [_][2][]const u8{
-        .{ "//apps/c:out#0", "apps_c_out_0.log" },
-        .{ "@tools//bin:zig-cc#12", "tools_bin_zig-cc_12.log" },
-        .{ "//..:x", "_.._x.log" },
-        .{ "", "_.log" },
+        .{ "//apps/c:out#0", "apps_c+out=0.log" },
+        .{ "//apps/c:out#run", "apps_c+out=run.log" },
+        .{ "@tools//bin:zig-cc#12", "@tools__bin+zig-cc=12.log" },
+        .{ "//a:b_c#0", "a+b%5Fc=0.log" },
+        .{ "//a_b:c#0", "a%5Fb+c=0.log" },
+        .{ "//a:B.x", "a+%42%2Ex.log" },
+        .{ "//..:x", "%2E%2E+x.log" },
+        .{ "//", "%.log" },
+        .{ "", "%%.log" },
     };
     for (cases) |c| {
         const name = try logFileName(gpa, c[0]);
         defer gpa.free(name);
         try std.testing.expectEqualStrings(c[1], name);
+    }
+}
+
+test "logFileName gives labels that differ only in separators, case or prefix distinct names" {
+    const gpa = std.testing.allocator;
+    const labels = [_][]const u8{
+        "//a:b_c#0", "//a_b:c#0",  "//a/b:c#0",       "//a:b/c#0",       "//a:b:c#0",   "//a:b#c#0",
+        "//a:b-c#0", "//a:b.c#0",  "//a:b c#0",       "//a:bc#0",        "//a:b_c#run", "//a_b:c#run",
+        "//a:x#0",   "//a:X#0",    "//a:x",           "a:x",             "@a:x",        "//@a:x",
+        "@r//a:x#0", "//r//a:x#0", "///a:x",          "/a:x",            "//",          "",
+        "//a:x%41",  "//a:xA",     "//a:x.attempt-1", "//a:x+attempt-1",
+    };
+    var names: [labels.len][]u8 = undefined;
+    for (labels, &names) |l, *n| n.* = try logFileName(gpa, l);
+    defer for (names) |n| gpa.free(n);
+    for (names, 0..) |a, i| {
+        try std.testing.expect(!std.mem.startsWith(u8, a, "."));
+        try std.testing.expect(std.mem.indexOfScalar(u8, a[0 .. a.len - ".log".len], '.') == null);
+        for (names[i + 1 ..]) |b| try std.testing.expect(!std.ascii.eqlIgnoreCase(a, b));
     }
 }
 
@@ -522,9 +552,9 @@ test "persist writes the full log and records the truncated report" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "exit code 2") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "    last") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "first") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, ".sindri/logs/p_t_0.log") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, ".sindri/logs/p+t=0.log") != null);
 
-    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/p_t_0.log", gpa, .limited(1 << 20));
+    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/p+t=0.log", gpa, .limited(1 << 20));
     defer gpa.free(log);
     try std.testing.expect(std.mem.indexOf(u8, log, "    first\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, log, "    last\n") != null);
@@ -573,7 +603,7 @@ test "a file stream renders exactly as the same bytes in memory, in the log and 
             defer diag.deinit();
             persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:t#0", &.{"tool"}, f);
             texts[i][0] = try gpa.dupe(u8, diag.get().?);
-            texts[i][1] = try tmp.dir.readFileAlloc(io, ".sindri/logs/p_t_0.log", gpa, .unlimited);
+            texts[i][1] = try tmp.dir.readFileAlloc(io, ".sindri/logs/p+t=0.log", gpa, .unlimited);
             persist(io, gpa, &diag, .{ .workspace_root = root, .truncate = false }, "//p:t#0", &.{"tool"}, f);
             var ci: Io.Writer.Allocating = .init(gpa);
             defer ci.deinit();
@@ -586,7 +616,7 @@ test "a file stream renders exactly as the same bytes in memory, in the log and 
         const full = try renderAlloc(gpa, .{ .label = "//p:t#0", .argv = &.{"tool"}, .term = .{ .exited = 1 }, .stdout = out, .stderr = err, .limits = null });
         defer gpa.free(full);
         try std.testing.expectEqualStrings(full, texts[1][1]);
-        const log_line = try std.fmt.allocPrint(gpa, "  full output: {s}/.sindri/logs/p_t_0.log", .{root});
+        const log_line = try std.fmt.allocPrint(gpa, "  full output: {s}/.sindri/logs/p+t=0.log", .{root});
         defer gpa.free(log_line);
         const ci_report = try std.mem.concat(gpa, u8, &.{ full, log_line });
         defer gpa.free(ci_report);

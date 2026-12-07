@@ -163,8 +163,8 @@ test "Phase 4 integration: 3-step build pipeline (libs/ts/a -> infra/b -> apps/c
     try std.testing.expect(std.mem.indexOf(u8, report, "cat undeclared_secret.txt > apps/c/leaked.txt") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "  stderr:\n    cat: undeclared_secret.txt:") != null);
 
-    try std.testing.expect(std.mem.indexOf(u8, report, ".sindri/logs/apps_c_sneaky_0.log") != null);
-    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/apps_c_sneaky_0.log", gpa, .limited(64 * 1024));
+    try std.testing.expect(std.mem.indexOf(u8, report, ".sindri/logs/apps_c+sneaky=0.log") != null);
+    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/apps_c+sneaky=0.log", gpa, .limited(64 * 1024));
     defer gpa.free(log);
     try std.testing.expect(std.mem.indexOf(u8, log, "cat: undeclared_secret.txt:") != null);
 }

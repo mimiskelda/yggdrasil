@@ -1103,8 +1103,8 @@ test "keep_going runs every action not downstream of a failure and reports each 
     try std.testing.expect(std.mem.indexOf(u8, msg, "broken-a") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "broken-b") != null);
     try std.testing.expect(std.mem.indexOf(u8, msg, "//c:mid") == null);
-    try tmp.dir.access(io, ".sindri/logs/a_bad_0.log", .{});
-    try tmp.dir.access(io, ".sindri/logs/b_bad_0.log", .{});
+    try tmp.dir.access(io, ".sindri/logs/a+bad=0.log", .{});
+    try tmp.dir.access(io, ".sindri/logs/b+bad=0.log", .{});
 
     var fail_fast = Scheduler.init(gpa, &cas, &ac, sb.executor(), .{ .max_jobs = 1 });
     var artifacts2 = ArtifactRegistry.init(gpa);
@@ -1439,13 +1439,13 @@ test "an action with attempts is tried again past the caches until it passes, ke
     try std.testing.expectEqual(@as(usize, 2), tries.len);
     try std.testing.expect(tries[0].timed_out and !tries[1].timed_out);
     try std.testing.expectEqual(@as(u32, 2), tries[1].number);
-    try std.testing.expect(std.mem.endsWith(u8, tries[1].log_path.?, ".sindri/logs/p_flaky_0.attempt-2.log"));
-    try tmp.dir.access(io, ".sindri/logs/p_flaky_0.attempt-1.log", .{});
+    try std.testing.expect(std.mem.endsWith(u8, tries[1].log_path.?, ".sindri/logs/p+flaky=0.attempt-2.log"));
+    try tmp.dir.access(io, ".sindri/logs/p+flaky=0.attempt-1.log", .{});
 
     try std.testing.expectEqual(@as(usize, 1), rep.failed_attempts[1].len);
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, ".sindri/logs/p_broken_0.attempt-2.log") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, ".sindri/logs/p+broken=0.attempt-2.log") != null);
     try std.testing.expectEqual(@as(usize, 0), rep.failed_attempts[2].len);
-    try tmp.dir.access(io, ".sindri/logs/p_once_0.log", .{});
+    try tmp.dir.access(io, ".sindri/logs/p+once=0.log", .{});
 }
 
 test "a warning written while a large action output is replayed lands after the whole block" {
