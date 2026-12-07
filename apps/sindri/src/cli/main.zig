@@ -221,7 +221,7 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
             const val = v orelse return error.MissingFlagValue;
             remote_platform = sindri.toolchains.Platform.parse(val) orelse return error.InvalidFlagValue;
         } else if (matchFlagValue(arg, "--download-outputs", argv, &i)) |v| {
-            if (cmd == .query) return error.UnknownFlag;
+            if (cmd == .query or cmd == .sync) return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
             download_outputs = std.meta.stringToEnum(sindri.pipeline.DownloadOutputs, val) orelse return error.InvalidFlagValue;
         } else if (matchFlagValue(arg, "--trace", argv, &i)) |v| {
@@ -272,7 +272,7 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
     if (cmd == .sync) {
         const selection_or_executor = tag_filters.items.len > 0 or kinds.items.len > 0 or providers.items.len > 0 or affected != null or
             allow_empty or output != .label or remote_executor != null or remote_platform != null or
-            ci_mode or download_outputs != .toplevel or no_action_output;
+            ci_mode or no_action_output;
         if (selection_or_executor) return error.UnknownFlag;
     }
 
@@ -768,6 +768,7 @@ pub fn runBuild(
     if (ctx.selection.labels.len == 0 and !args.all_rules) {
         try stdout_writer.writeAll("no targets selected; nothing to build\n");
         try stdout_writer.flush();
+        if (profile.enabled()) try sindri.profile.emit(profile, sindri.profile.BuildCounters{}, sindri.profile.BuildPhases{});
         return null;
     }
 
@@ -856,6 +857,7 @@ pub fn runRun(
     if (ctx.selection.labels.len == 0) {
         try stderr_writer.writeAll(if (args.command == .check) "no check targets selected; nothing to check\n" else "no targets selected; nothing to run\n");
         try stderr_writer.flush();
+        if (profile.enabled()) try sindri.profile.emit(profile, sindri.profile.BuildCounters{}, sindri.profile.BuildPhases{});
         return null;
     }
 
@@ -1648,7 +1650,7 @@ test "parseArgs takes sync with no pattern, --check, --exclude, --trace and the 
         try std.testing.expectEqualStrings("ci", args.remote_instance_name);
         try std.testing.expectEqualStrings("t.json", args.trace_path.?);
     }
-    for ([_][]const u8{ "--tags=ci", "--affected", "--kind=ts_library", "--provides=TestInfo", "--remote-executor=grpc://e", "--remote-platform=linux-x64", "--ci", "--download-outputs=all", "--output=json", "--allow-empty" }) |flag| {
+    for ([_][]const u8{ "--tags=ci", "--affected", "--kind=ts_library", "--provides=TestInfo", "--remote-executor=grpc://e", "--remote-platform=linux-x64", "--ci", "--download-outputs=all", "--download-outputs=toplevel", "--output=json", "--allow-empty" }) |flag| {
         const argv = [_][]const u8{ "sindri", "sync", flag };
         try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &argv));
     }
@@ -2153,6 +2155,45 @@ test "runQuery discovers workspace root from nested subdir and writes determinis
     try std.testing.expectEqual(@as(usize, 2), web_srcs.len);
     try std.testing.expectEqualStrings("src/main.zig", web_srcs[0].string);
     try std.testing.expectEqualStrings("src/macos.zig", web_srcs[1].string);
+}
+
+test "build and run write a profile JSON when --allow-empty lets an empty selection through" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    for ([_][]const u8{ "build", "run" }) |command| {
+        var args = try parseArgs(gpa, &.{ "sindri", command, "//...", "--allow-empty", "--cwd", root });
+        defer args.deinit(gpa);
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        var diag = sindri.Diagnostic.init(gpa);
+        defer diag.deinit();
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var json: Io.Writer.Allocating = .init(gpa);
+        defer json.deinit();
+        const profile: sindri.profile.Sink = .{ .json = &json.writer, .command = command };
+
+        switch (args.command) {
+            .build => try std.testing.expectEqual(null, try runBuild(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, &out.writer, profile, null, null)),
+            .run => try std.testing.expectEqual(null, try runRun(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, false, profile, null, null)),
+            else => unreachable,
+        }
+
+        var parsed = std.json.parseFromSlice(std.json.Value, gpa, json.written(), .{}) catch |err| {
+            std.debug.print("{s}: profile JSON is {d} bytes\n", .{ command, json.written().len });
+            return err;
+        };
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(command, parsed.value.object.get("command").?.string);
+        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("counters").?.object.get("targets").?.integer);
+    }
 }
 
 test "runQuery reads an expression from the selectors and writes DOT for expressions and plain selectors" {
