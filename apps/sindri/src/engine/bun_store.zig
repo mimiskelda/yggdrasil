@@ -299,6 +299,55 @@ test "install refuses a tarball that does not match its bun.lock integrity" {
     try testing.expectError(error.FileNotFound, ws.store.statFile(io, spec.dest_rel, .{}));
 }
 
+test "install downloads a tarball again when its cached blob fails the integrity check, and repairs the blob" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const real = try archive.buildArchive(gpa, .tar_gz, &.{.{ .name = "package/index.js", .data = "real" }});
+    defer gpa.free(real);
+    const real_sri = try sri(gpa, real);
+    defer gpa.free(real_sri);
+
+    const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const registry = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    defer gpa.free(registry);
+    const lockfile = try std.fmt.allocPrint(gpa,
+        \\{{ "lockfileVersion": 1, "packages": {{ "a": ["a@1.0.0", "", {{}}, "{s}"] }} }}
+    , .{real_sri});
+    defer gpa.free(lockfile);
+    var ws = try TestWorkspace.init(gpa, "bun.lock", lockfile);
+    defer ws.deinit(gpa);
+    const spec = testSpec(lockfile, registry);
+
+    const digest = Digest.fromBytes(real);
+    const corrupt = try gpa.dupe(u8, real);
+    defer gpa.free(corrupt);
+    corrupt[corrupt.len - 1] ^= 0xff;
+    try ws.cas.blobs_dir.writeFile(io, .{ .sub_path = &digest.toHex(), .data = corrupt });
+    var h: [64]u8 = undefined;
+    Sha512.hash(real, &h, .{});
+    var index_buf: [index_dir.len + 1 + 128]u8 = undefined;
+    const index_rel = try std.fmt.bufPrint(&index_buf, index_dir ++ "/{s}", .{&std.fmt.bytesToHex(h, .lower)});
+    var line_buf: [96]u8 = undefined;
+    try ws.store.createDirPath(io, index_dir);
+    try ws.store.writeFile(io, .{ .sub_path = index_rel, .data = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ &digest.toHex(), digest.size_bytes }) });
+
+    var reg: TestRegistry = .{ .server = server, .io = io, .requests = 1, .routes = &.{.{ .path = "/a/-/a-1.0.0.tgz", .body = real }} };
+    {
+        const t = try std.Thread.spawn(.{}, TestRegistry.run, .{&reg});
+        defer t.join();
+        try install(io, gpa, ws.root, &ws.cas, spec, null);
+    }
+    try testing.expectEqual(@as(usize, 1), reg.served.load(.monotonic));
+    const index_js = try ws.tmp.dir.readFileAlloc(io, ".sindri/toolchains/store/a@1.0.0@@@1/index.js", gpa, .limited(64));
+    defer gpa.free(index_js);
+    try testing.expectEqualStrings("real", index_js);
+    const repaired = try ws.cas.getBytes(io, gpa, digest);
+    defer gpa.free(repaired);
+    try testing.expectEqualSlices(u8, real, repaired);
+}
+
 test "install reports a malformed or changed lockfile without fetching" {
     const gpa = testing.allocator;
     const io = testing.io;

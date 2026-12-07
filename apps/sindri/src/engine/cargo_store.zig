@@ -332,6 +332,9 @@ test "install re-checks a CAS blob before extracting it" {
     const lib = try ws.tmp.dir.readFileAlloc(io, ".sindri/toolchains/crates/a-1.0.0/src/lib.rs", gpa, .limited(64));
     defer gpa.free(lib);
     try testing.expectEqualStrings("real", lib);
+    const repaired = try ws.cas.getBytes(io, gpa, Digest.fromBytes(real));
+    defer gpa.free(repaired);
+    try testing.expectEqualSlices(u8, real, repaired);
 }
 
 test "install reports unsupported sources and a changed lockfile without fetching" {

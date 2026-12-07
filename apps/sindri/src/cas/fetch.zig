@@ -139,7 +139,8 @@ pub const Fetcher = struct {
         if (!std.mem.eql(u8, &got.pin, &expected)) return error.HashMismatch;
         const file = try self.cas.tmp_dir.openFile(self.io, tmp_name, .{});
         errdefer file.close(self.io);
-        try self.cas.commitTempFile(self.io, tmp_name, got.digest);
+        const hex = got.digest.toHex();
+        try Io.Dir.rename(self.cas.tmp_dir, tmp_name, self.cas.blobs_dir, &hex, self.io);
         cleanup_tmp = false;
         return .{ .digest = got.digest, .file = file };
     }
