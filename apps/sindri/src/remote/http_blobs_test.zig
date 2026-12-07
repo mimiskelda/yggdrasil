@@ -100,7 +100,7 @@ const BlobStub = struct {
             seen.body_len = try body_reader.streamRemaining(&file_writer.interface);
             try file_writer.interface.flush();
             copy(&self.stored_target, &self.stored_target_len, seen.targetSlice());
-        } else {
+        } else if (body_reader != Io.Reader.ending) {
             seen.body_len = try body_reader.discardRemaining();
         }
 

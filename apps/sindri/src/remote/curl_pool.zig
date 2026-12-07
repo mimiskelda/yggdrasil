@@ -73,7 +73,8 @@ pub const KeepAliveStub = struct {
                 if (std.ascii.eqlIgnoreCase(h.name, "authorization")) authorized.* = true;
             }
             var body_buf: [256]u8 = undefined;
-            _ = try req.readerExpectNone(&body_buf).discardRemaining();
+            const body_reader = req.readerExpectNone(&body_buf);
+            if (body_reader != std.Io.Reader.ending) _ = try body_reader.discardRemaining();
             if (i >= self.stall_from) {
                 _ = net_reader.interface.discardRemaining() catch {};
                 return;
