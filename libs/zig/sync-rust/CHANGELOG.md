@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/mimiskelda/yggdrasil/compare/sync-rust-v1.2.0...sync-rust-v1.3.0) (2026-12-07)
+
+
+### Features
+
+* **sindri:** bump rules and resolver pins with sindri pin ([#19](https://github.com/mimiskelda/yggdrasil/issues/19)) ([db3652a](https://github.com/mimiskelda/yggdrasil/commit/db3652afe0448742677a2c956542cc75be329a75))
+
 ## [1.2.0](https://github.com/mimiskelda/yggdrasil/compare/sync-rust-v1.1.0...sync-rust-v1.2.0) (2026-12-06)
 
 

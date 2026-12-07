@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.11.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.10.0...sindri-v2.11.0) (2026-12-07)
+
+
+### Features
+
+* **sindri:** bump rules and resolver pins with sindri pin ([#19](https://github.com/mimiskelda/yggdrasil/issues/19)) ([db3652a](https://github.com/mimiskelda/yggdrasil/commit/db3652afe0448742677a2c956542cc75be329a75))
+
+
+### Bug Fixes
+
+* **sindri:** name the target, dep and allowed patterns in a visibility violation ([#17](https://github.com/mimiskelda/yggdrasil/issues/17)) ([8768f4a](https://github.com/mimiskelda/yggdrasil/commit/8768f4a2e44eadeaba1bf9098db5d790bfecb6a2))
+
+
+### Performance Improvements
+
+* **sindri:** narrow --affected's rules_dir global input to evaluation inputs ([#20](https://github.com/mimiskelda/yggdrasil/issues/20)) ([ec54336](https://github.com/mimiskelda/yggdrasil/commit/ec54336cdcdd96edf52f713e0b613b364833d621))
+
 ## [2.10.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.9.0...sindri-v2.10.0) (2026-12-06)
 
 
