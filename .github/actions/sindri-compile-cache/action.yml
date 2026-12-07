@@ -1,9 +1,9 @@
 name: Sindri compile cache
 description: >-
   Actions caches for a job whose ./sindri launcher may compile Sindri
-  (decision 0237). `phase: launcher`, before setup-sindri: points the
-  launcher's binary cache at a directory under RUNNER_TEMP and restores it,
-  keyed by the launcher's source hash, so a job whose Sindri sources were
+  (decision 0237 and 2026-12-07-sindri-launcher-cache-in-default-directory). `phase: launcher`, before setup-sindri: restores
+  the launcher's binary cache in its default directory, keyed by the
+  launcher's source hash, so a job whose Sindri sources were
   compiled before (a re-run, a rebase that leaves them alone) finds the binary
   and setup-sindri reports it as ready. `phase: zig`, after setup-sindri and
   only when no binary was ready: restores Zig's global cache and
@@ -25,11 +25,14 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        dir="$RUNNER_TEMP/sindri-launcher"
+        if [ -n "${SINDRI_LAUNCHER_CACHE:-}" ]; then
+          echo "::error::SINDRI_LAUNCHER_CACHE is set; tests that run ./sindri without SINDRI_* variables would not find the binary"
+          exit 1
+        fi
+        dir="${XDG_CACHE_HOME:-$HOME/.cache}/sindri/launcher"
         hash=$(./sindri --launcher-hash)
         key="sindri-launcher-$RUNNER_OS-$RUNNER_ARCH-$hash"
         {
-          echo "SINDRI_LAUNCHER_CACHE=$dir"
           echo "SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY=$dir/$hash-*"
           echo "SINDRI_COMPILE_CACHE_LAUNCHER_KEY=$key"
         } >> "$GITHUB_ENV"
