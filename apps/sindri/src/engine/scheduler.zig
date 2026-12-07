@@ -695,6 +695,8 @@ pub fn writeActionOutput(w: *Io.Writer, id: []const u8, cached: bool, stdout: []
 
 fn writeActionOutputStreams(io: Io, w: *Io.Writer, id: []const u8, cached: bool, stdout: Stream, stderr: Stream) !void {
     if (stdout.len() == 0 and stderr.len() == 0) return;
+    _ = try io.lockStderr(&.{}, null);
+    defer io.unlockStderr();
     try w.print("From {s}{s}:\n", .{ id, if (cached) " (cached)" else "" });
     for ([_]Stream{ stdout, stderr }) |stream| {
         if (stream.len() == 0) continue;
@@ -1383,4 +1385,68 @@ test "an action with attempts is tried again past the caches until it passes, ke
     try std.testing.expect(std.mem.indexOf(u8, diag.get().?, ".sindri/logs/p_broken_0.attempt-2.log") != null);
     try std.testing.expectEqual(@as(usize, 0), rep.failed_attempts[2].len);
     try tmp.dir.access(io, ".sindri/logs/p_once_0.log", .{});
+}
+
+test "a warning written while a large action output is replayed lands after the whole block" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const chunk_size = @import("captured_stream.zig").chunk_size;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const content = try gpa.alloc(u8, 3 * chunk_size);
+    defer gpa.free(content);
+    @memset(content, 'a');
+    content[content.len - 1] = '\n';
+    try tmp.dir.writeFile(io, .{ .sub_path = "blob", .data = content });
+    var blob = try tmp.dir.openFile(io, "blob", .{});
+    defer blob.close(io);
+    const stream: Stream = .{ .file = .{ .file = blob, .digest = Digest.fromBytes(content) } };
+
+    const out = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer out.close(io);
+    var shared: progress.LockedWriter = .init(io, out, &.{});
+
+    const Gate = struct {
+        io: Io,
+        shared: *Io.Writer,
+        started: std.atomic.Value(bool) = .init(false),
+        warned: std.atomic.Value(bool) = .init(false),
+        thread: ?std.Thread = null,
+        interface: Io.Writer,
+
+        fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+            const self: *@This() = @alignCast(@fieldParentPtr("interface", w));
+            const n = try self.shared.writeSplat(data, splat);
+            if (self.thread == null) {
+                self.thread = std.Thread.spawn(.{}, warn, .{self}) catch return error.WriteFailed;
+                while (!self.started.load(.acquire)) std.Thread.yield() catch {};
+                for (0..100) |_| {
+                    if (self.warned.load(.acquire)) break;
+                    self.io.sleep(.fromMilliseconds(1), .awake) catch break;
+                }
+            }
+            return n;
+        }
+
+        fn warn(self: *@This()) void {
+            self.started.store(true, .release);
+            self.shared.writeAll("warning: fallback\n") catch {};
+            self.warned.store(true, .release);
+        }
+    };
+    var gate: Gate = .{ .io = io, .shared = &shared.interface, .interface = .{ .vtable = &.{ .drain = Gate.drain }, .buffer = &.{} } };
+    defer if (gate.thread) |t| t.join();
+
+    try writeActionOutputStreams(io, &gate.interface, "//p:big#0", false, stream, .empty);
+    gate.thread.?.join();
+    gate.thread = null;
+
+    const text = try tmp.dir.readFileAlloc(io, "out", gpa, .unlimited);
+    defer gpa.free(text);
+    const header = "From //p:big#0:\n";
+    try std.testing.expectEqual(header.len + content.len + "warning: fallback\n".len, text.len);
+    try std.testing.expectEqualStrings(header, text[0..header.len]);
+    try std.testing.expectEqualStrings(content, text[header.len..][0..content.len]);
+    try std.testing.expectEqualStrings("warning: fallback\n", text[header.len + content.len ..]);
 }
