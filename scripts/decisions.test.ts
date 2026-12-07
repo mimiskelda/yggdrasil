@@ -3,6 +3,8 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 
@@ -99,10 +101,33 @@ describe('decisionRecords', () => {
     assert.deepEqual(
       records.map((r) => [r.name, r.title, r.date, derivedStatus(r)]),
       [
-        ['0010-old-rule', 'The old rule', '2026-11-28', 'Accepted; superseded by 2026-12-07-new-rule'],
+        ['0010-old-rule', 'The old rule', '2026-11-28', 'Accepted; superseded by 2026-12-07-new-rule (decision 2 only)'],
         ['0011-retired', 'Retired', '2026-11-28', 'Superseded by 0012'],
         ['2026-12-07-new-rule', 'A new rule', '2026-12-07', 'Accepted; superseded by 2026-12-08-newer'],
         ['2026-12-08-newer', 'A new rule', '2026-12-08', 'Accepted'],
+      ],
+    );
+  });
+
+  test('names each part a record supersedes and keeps a dated title that starts with a number', () => {
+    const records = decisionRecords([
+      OLD,
+      RETIRED,
+      {
+        name: '2026-12-07-review.md',
+        content: record('2026. A year in review', {
+          Status: 'Accepted',
+          Date: '2026-12-07',
+          Supersedes: '[0010](0010-old-rule.md) (its merge gate), and [0011](0011-retired.md)',
+        }),
+      },
+    ]);
+    assert.deepEqual(
+      records.map((r) => [r.title, derivedStatus(r)]),
+      [
+        ['The old rule', 'Accepted; superseded by 2026-12-07-review (its merge gate)'],
+        ['Retired', 'Superseded by 0012; superseded by 2026-12-07-review'],
+        ['2026. A year in review', 'Accepted'],
       ],
     );
   });
@@ -125,4 +150,19 @@ test('the command lists the repository, passes --check and rejects an unknown ar
   const check = spawnSync(process.execPath, [script, '--check'], { encoding: 'utf8' });
   assert.equal(check.status, 0, check.stderr);
   assert.equal(spawnSync(process.execPath, [script, '--bogus'], { encoding: 'utf8' }).status, 2);
+});
+
+test('the command fails --check on an invalid record and names it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'decisions-'));
+  try {
+    mkdirSync(join(root, 'docs/decisions/drafts'), { recursive: true });
+    writeFileSync(join(root, 'docs/decisions/README.md'), '# Decision records\n');
+    writeFileSync(join(root, 'docs/decisions/0300-late.md'), record('0300. Late', { Status: 'Accepted', Date: '2026-12-09' }));
+    const check = spawnSync(process.execPath, [join(import.meta.dirname, 'decisions.ts'), '--check', '--root', root], { encoding: 'utf8' });
+    assert.equal(check.status, 1);
+    assert.match(check.stderr, /docs\/decisions\/0300-late\.md: numbered records end at 0237/);
+    assert.match(check.stderr, /docs\/decisions\/drafts: not a decision record name/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

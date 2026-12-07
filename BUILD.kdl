@@ -147,7 +147,7 @@ bun_test "test-scripts" {
 bun_test "test-decisions" {
     deps ":bun-workspace" "//scripts:scripts"
     srcs {
-        glob "docs/decisions/*"
+        glob "docs/decisions/**"
     }
     paths "scripts/decisions.test.ts"
 }

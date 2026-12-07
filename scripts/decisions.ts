@@ -23,21 +23,40 @@ export interface DecisionRecord {
   date: string | undefined;
   title: string;
   status: string;
-  supersedes: string[] | undefined;
-  supersededBy: string[];
+  supersedes: Supersession[] | undefined;
+  supersededBy: Supersession[];
+}
+
+export interface Supersession {
+  name: string;
+  part: string;
 }
 
 function header(content: string, key: string): string | undefined {
   return new RegExp(`^- ${key}:[ \\t]*(.*)$`, 'm').exec(content)?.[1]?.trim();
 }
 
-function title(content: string): string {
+function title(content: string, kind: DecisionRecord['kind']): string {
   const heading = /^# (.*)$/m.exec(content)?.[1]?.trim() ?? '';
-  return heading.replace(/^\d{4}\.\s+/, '');
+  return kind === 'legacy' ? heading.replace(/^\d{4}\.\s+/, '') : heading;
 }
 
 function linkTargets(line: string): string[] {
   return [...line.matchAll(LINK_TARGET)].map((match) => match[1]!.replace(/^\.\//, '').replace(/#.*$/, ''));
+}
+
+function supersessions(line: string): Supersession[] {
+  const links = [...line.matchAll(LINK_TARGET)];
+  return links.map((match, i) => {
+    const end = match.index + match[0].length;
+    const next = links[i + 1]?.index;
+    const between = line.slice(end, next === undefined ? undefined : line.lastIndexOf('[', next));
+    const part = between
+      .replace(/^[\s,;]+|[\s,;]+$/g, '')
+      .replace(/\s*,?\s*and$/, '')
+      .replace(/^\((.*)\)$/, '$1');
+    return { name: match[1]!.replace(/^\.\//, '').replace(/#.*$/, ''), part };
+  });
 }
 
 function parse(entry: Entry): DecisionRecord | undefined {
@@ -49,9 +68,9 @@ function parse(entry: Entry): DecisionRecord | undefined {
     name: entry.name.replace(/\.md$/, ''),
     kind,
     date: header(entry.content, 'Date'),
-    title: title(entry.content),
+    title: title(entry.content, kind),
     status: header(entry.content, 'Status') ?? '',
-    supersedes: supersedes === undefined ? undefined : linkTargets(supersedes),
+    supersedes: supersedes === undefined ? undefined : supersessions(supersedes),
     supersededBy: [],
   };
 }
@@ -63,16 +82,16 @@ export function decisionRecords(entries: readonly Entry[]): DecisionRecord[] {
     .toSorted((a, b) => a.name.localeCompare(b.name));
   const byFile = new Map(records.map((record) => [`${record.name}.md`, record]));
   for (const record of records) {
-    for (const target of record.supersedes ?? []) {
-      const superseded = byFile.get(target);
-      if (superseded !== undefined && superseded !== record && !superseded.supersededBy.includes(record.name)) superseded.supersededBy.push(record.name);
+    for (const { name, part } of record.supersedes ?? []) {
+      const superseded = byFile.get(name);
+      if (superseded !== undefined && superseded !== record) superseded.supersededBy.push({ name: record.name, part });
     }
   }
   return records;
 }
 
 export function derivedStatus(record: DecisionRecord): string {
-  const derived = record.supersededBy.map((name) => `superseded by ${name}`);
+  const derived = record.supersededBy.map(({ name, part }) => (part === '' ? `superseded by ${name}` : `superseded by ${name} (${part})`));
   return [record.status, ...derived].filter((part) => part !== '').join('; ');
 }
 
@@ -137,8 +156,10 @@ export function checkRepository(root: string): string[] {
 }
 
 if (import.meta.main) {
-  const root = join(import.meta.dirname, '..');
-  const [mode] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const rootAt = args.indexOf('--root');
+  const root = rootAt === -1 ? join(import.meta.dirname, '..') : args[rootAt + 1]!;
+  const mode = rootAt === -1 ? args[0] : args.find((_, i) => i !== rootAt && i !== rootAt + 1);
   if (mode === '--check') {
     const found = checkRepository(root);
     if (found.length > 0) {
@@ -148,7 +169,7 @@ if (import.meta.main) {
   } else if (mode === undefined) {
     console.log(listing(decisionRecords(readEntries(root))));
   } else {
-    console.error(`unknown argument ${mode}; expected --check or nothing`);
+    console.error(`unknown argument ${mode}; expected --check, --root <dir> or nothing`);
     process.exit(2);
   }
 }

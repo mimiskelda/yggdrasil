@@ -14,7 +14,7 @@ Records up to `0237` are numbered (`NNNN-short-title.md`) and keep their names; 
 
 ## Status and superseding
 
-A record is `Accepted` once merged, and an accepted record is never edited. To change a decision, add a new record that explains the change and names what it replaces in a `- Supersedes:` line in its header, next to `Status` and `Date`. The line links each superseded record by its file name, and may name several and say which part when only part is superseded, for example `- Supersedes: [0086](0086-local-checks-gate-merges.md) (its merge gate), [2026-12-07-conflict-free-decision-records](2026-12-07-conflict-free-decision-records.md)`. The superseded record is not edited: its "superseded by" is derived from the records that name it. Older records marked superseded in their own `Status` line (`Superseded by NNNN`) keep that line.
+A record is `Accepted` once merged, and an accepted record is never edited. To change a decision, add a new record that explains the change and names what it replaces in a `- Supersedes:` line in its header, next to `Status` and `Date`. The line links each superseded record by its file name, and may name several; when only part of a record is superseded, say which part in parentheses after its link, for example `- Supersedes: [0086](0086-local-checks-gate-merges.md) (its merge gate), [2026-12-07-conflict-free-decision-records](2026-12-07-conflict-free-decision-records.md)`. The superseded record is not edited: its "superseded by" is derived from the records that name it. Older records marked superseded in their own `Status` line (`Superseded by NNNN`) keep that line.
 
 ## Listing records
 
