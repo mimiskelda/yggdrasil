@@ -11,7 +11,7 @@ The owner's Sindri performance audit (hoddmimir issue 675, audit items 2.6 and 2
 
 - `LocalCas.putBytesWithDigest` stores bytes whose digest the caller already has. `BuiltTree.storeInto` uses it for the directory blobs the builder has just hashed: about 1.5 µs to 1.0 µs per already-stored 1 KiB blob.
 - `CacheClient.batchReadIntoCas` verifies each downloaded blob once and stores it with that digest (it hashed it twice: up to about 2.6 ms per 4 MiB batch), and checks the CAS at the end only for requested digests the response did not carry (up to 500 `fstatat` calls, about 3 ms, per batch).
-- `Fetcher` hashes a download while it streams to the temporary file, instead of reading the file back, and computes SHA-256 once when the pin is SHA-256 (Cargo). `fetchPinned` returns the open, verified file, which `cargo_store` and `bun_store` unpack on a fresh download instead of hashing the CAS blob again. A blob already in the store is still checked before unpacking, and `externals` keeps its documented check before extracting. 8 MiB download and pre-extraction check: Cargo 13–21 ms to 6–9 ms, Bun 36–41 ms to 20–25 ms.
+- `Fetcher` hashes a download while it streams to the temporary file, instead of reading the file back, and computes SHA-256 once when the pin is SHA-256 (Cargo). `fetchPinned` returns the open, verified file, which `cargo_store`, `bun_store` and `plugin_store` unpack on a fresh download instead of hashing the CAS blob again. A blob already in the store is still checked before unpacking, and `externals` keeps its documented check before extracting. 8 MiB download and pre-extraction check: Cargo 13–21 ms to 6–9 ms, Bun 36–41 ms to 20–25 ms.
 - `EvalPack` keeps the hash `lookup` verified, and hashes an added output once in `add`, so `encode` no longer hashes every used entry on save. A 42 MB pack of 17,507 entries: encode 37–46 ms to 17–28 ms, with identical bytes.
 
 Digests, CAS keys and the eval pack format are unchanged.
@@ -25,9 +25,9 @@ Digests, CAS keys and the eval pack format are unchanged.
 
 ## Consequences
 
-A Bun tarball or crate fetched in the same install is unpacked from the bytes that were hashed as they arrived; disk corruption between that write and the read is no longer caught in that call, but on any later use of the cached blob.
+A Bun tarball, crate or plugin archive fetched in the same install is unpacked from the bytes that were hashed as they arrived; disk corruption between that write and the read is no longer caught in that call, but on any later use of the cached blob.
 
 ## Links
 
 - hoddmimir issue 675.
-- `apps/sindri/src/cas/local_cas.zig`, `merkle.zig`, `fetch.zig`, `src/engine/cargo_store.zig`, `bun_store.zig`, `src/remote/cache_client.zig`, `src/roc_host/eval_pack.zig`.
+- `apps/sindri/src/cas/local_cas.zig`, `merkle.zig`, `fetch.zig`, `src/engine/cargo_store.zig`, `bun_store.zig`, `plugin_store.zig`, `src/remote/cache_client.zig`, `src/roc_host/eval_pack.zig`.
