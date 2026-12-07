@@ -123,6 +123,12 @@ const Fixture = struct {
     }
 
     fn build(self: *Fixture, gpa: Allocator, labels: []const []const u8, compiler: rule_cache.RuleCompiler, diag: ?*diagnostic.Diagnostic) !pipeline.BuildSummary {
+        return self.buildWith(gpa, labels, compiler, diag, .{});
+    }
+
+    const BuildExtra = struct { rules: ?*rules_source.Resolver = null, all_rules: bool = false };
+
+    fn buildWith(self: *Fixture, gpa: Allocator, labels: []const []const u8, compiler: rule_cache.RuleCompiler, diag: ?*diagnostic.Diagnostic, extra: BuildExtra) !pipeline.BuildSummary {
         var cfg = BuildConfig.init(gpa, "linux", "x86_64");
         defer cfg.deinit();
         var warn_buf: Io.Writer.Allocating = .init(gpa);
@@ -130,6 +136,8 @@ const Fixture = struct {
         return pipeline.buildTarget(testing.io, gpa, .{
             .workspace_root = self.root,
             .store_root = self.store,
+            .rules = extra.rules,
+            .all_rules = extra.all_rules,
             .target_labels = labels,
             .config = &cfg,
             .rule_compiler = compiler,
@@ -362,4 +370,64 @@ test "an overlay rule that does not compile against the base platform names the 
     try testing.expectError(error.RocCompileFailed, fx.build(gpa, &.{"//libs/a:stamp"}, compiler.compiler(), &diag));
     const want = std.fmt.comptimePrint("overlay rule 'stamp' (overlay/stamp.roc) for //libs/a:stamp does not compile against the platform of the base rules (rules_dir from WORKSPACE.kdl, rule protocol {d})", .{@import("../loader/rule_protocol.zig").supported.max});
     try testing.expect(std.mem.startsWith(u8, diag.get().?, want));
+}
+
+test "an overlay inside the base rules_dir, or a symlinked overlay rule, fails to load" {
+    const gpa = testing.allocator;
+    {
+        var fx = try Fixture.init(gpa, false);
+        defer fx.deinit(gpa);
+        try fx.tmp.dir.createDirPath(testing.io, "ws/rules/local");
+        try fx.workspace(gpa, "rules_overlay \"rules/local\"\n");
+        var compiler: wat_fixture.TemplateCompiler = .{};
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.get().?, "overlaps the base rules") != null);
+    }
+    {
+        var fx = try Fixture.init(gpa, false);
+        defer fx.deinit(gpa);
+        try fx.overlayFile("real.txt", overlayStamp("x"));
+        try fx.tmp.dir.symLink(testing.io, "real.txt", "ws/overlay/extra.roc", .{});
+        try fx.workspace(gpa, "rules_overlay \"overlay\"\n");
+        var compiler: wat_fixture.TemplateCompiler = .{};
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.get().?, "extra.roc is a symlink") != null);
+    }
+}
+
+test "an overlay applies over a base given only by the rules-dir override, and without any base fails naming the override" {
+    const gpa = testing.allocator;
+    var fx = try Fixture.init(gpa, false);
+    defer fx.deinit(gpa);
+    try fx.overlayFile("stamp.roc", overlayStamp("over-override"));
+    try fx.tmp.dir.writeFile(testing.io, .{ .sub_path = "ws/WORKSPACE.kdl", .data = "workspace \"overlay-fixture\"\n" ++ overlay_block });
+    var compiler: wat_fixture.TemplateCompiler = .{};
+    {
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:stamp"}, compiler.compiler(), &diag));
+        try testing.expect(std.mem.indexOf(u8, diag.get().?, "no base rules") != null);
+    }
+    var rules = rules_source.Resolver.init(gpa, fx.root, fx.store, rules_source.Override.select("rules", null));
+    defer rules.deinit();
+    var s = try fx.buildWith(gpa, &.{"//libs/a:stamp"}, compiler.compiler(), null, .{ .rules = &rules });
+    s.deinit();
+    try fx.expectOutput(gpa, "s.built", "[S:over-override]");
+}
+
+test "build --all-rules names a broken overlay rule by its overlay file" {
+    const gpa = testing.allocator;
+    var fx = try Fixture.init(gpa, false);
+    defer fx.deinit(gpa);
+    try fx.overlayFile("stamp.roc", overlayStamp("x"));
+    try fx.workspace(gpa, overlay_block);
+    var compiler: FailingCompiler = .{};
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.RocCompileFailed, fx.buildWith(gpa, &.{}, compiler.compiler(), &diag, .{ .all_rules = true }));
+    try testing.expect(std.mem.startsWith(u8, diag.get().?, "overlay rule 'stamp' (overlay/stamp.roc) does not compile against the platform of the base rules"));
 }

@@ -1548,7 +1548,11 @@ fn executeHermeticPhase(
         if (opts.trace) |t| if (engine.remote != null) t.span("rule_prefetch", .phase, t_prefetch, t_compile, .{});
         try engine.compileRules(rule_paths);
         if (opts.all_rules) {
-            for (rule_paths) |path| _ = try engine.compileRule(path, opts.diagnostic);
+            for (rule_paths) |path| _ = engine.compileRule(path, opts.diagnostic) catch |err| {
+                if (err == error.RocCompileFailed) if (rule_paths_of.overlayRuleOfPath(path)) |rule|
+                    try wrapOverlayCompileDiagnostic(gpa, opts.diagnostic, rule_paths_of, rules_root.origin, decls.protocol, rule, null);
+                return err;
+            };
             rules_compiled = rule_paths.len;
         }
         const t_done = nowNs(io);
@@ -1872,6 +1876,14 @@ const RulePaths = struct {
         return self.overlay_tree != null and o.has(rule);
     }
 
+    fn overlayRuleOfPath(self: RulePaths, path: []const u8) ?[]const u8 {
+        const tree = self.overlay_tree orelse return null;
+        if (path.len <= tree.len + 1 or !std.mem.startsWith(u8, path, tree) or path[tree.len] != '/') return null;
+        const name = path[tree.len + 1 ..];
+        if (!std.mem.endsWith(u8, name, ".roc")) return null;
+        return name[0 .. name.len - ".roc".len];
+    }
+
     fn abs(self: RulePaths, a: Allocator, rule: []const u8) Allocator.Error![]u8 {
         if (self.overlayRule(rule)) return std.fmt.allocPrint(a, "{s}/{s}.roc", .{ self.overlay_tree.?, rule });
         const rel = try ruleSourceRel(a, self.rules_dir, rule);
@@ -1977,7 +1989,7 @@ fn evaluateTargetRule(
 
     const wasm_digest = ctx.engine.compileRule(roc_abs, ctx.diag) catch |err| {
         if (err == error.RocCompileFailed and ctx.rule_paths.overlayRule(target.rule)) {
-            try wrapOverlayCompileDiagnostic(ctx.gpa, ctx.diag, ctx.rule_paths, ctx.rules_origin, ctx.decls.protocol, target);
+            try wrapOverlayCompileDiagnostic(ctx.gpa, ctx.diag, ctx.rule_paths, ctx.rules_origin, ctx.decls.protocol, target.rule, target.label);
         } else if (err != error.RocNotFound) wrapRuleDiagnostic(ctx.diag, err, target);
         return err;
     };
@@ -2016,7 +2028,8 @@ fn wrapOverlayCompileDiagnostic(
     paths_of: RulePaths,
     origin: []const u8,
     protocol: ?u32,
-    target: *const Target,
+    rule: []const u8,
+    label: ?[]const u8,
 ) Allocator.Error!void {
     const d = diag orelse return;
     const overlay = paths_of.overlay.?;
@@ -2024,7 +2037,9 @@ fn wrapOverlayCompileDiagnostic(
     defer gpa.free(inner);
     var protocol_buf: [32]u8 = undefined;
     const speaks = if (protocol) |p| std.fmt.bufPrint(&protocol_buf, ", rule protocol {d}", .{p}) catch "" else "";
-    d.set("overlay rule '{s}' ({s}/{s}.roc) for {s} does not compile against the platform of the base rules ({s}{s}): update the overlay rule for the base, or pin base rules it supports\n{s}", .{ target.rule, overlay.dir, target.rule, target.label, origin, speaks, inner });
+    var for_buf: [512]u8 = undefined;
+    const for_label = if (label) |l| std.fmt.bufPrint(&for_buf, " for {s}", .{l}) catch "" else "";
+    d.set("overlay rule '{s}' ({s}/{s}.roc){s} does not compile against the platform of the base rules ({s}{s}): update the overlay rule for the base, or pin base rules it supports\n{s}", .{ rule, overlay.dir, rule, for_label, origin, speaks, inner });
 }
 
 fn overlayPathsShown(gpa: Allocator, message: []const u8, tree: []const u8, shown: []const u8) Allocator.Error![]u8 {

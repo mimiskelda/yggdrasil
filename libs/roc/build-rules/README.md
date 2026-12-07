@@ -499,7 +499,7 @@ A consuming workspace can add rules of its own beside these, or replace one of t
 - A rule with a new name is added. A rule with the name of one here replaces it only when `WORKSPACE.kdl` lists `override "<name>"`; otherwise loading fails. Keeping the name keeps every `BUILD.kdl` and every `sindri sync` resolver working unchanged.
 - Scripts: the overlay's rules can request the `rule_scripts` mount like any rule. A script of the workspace's own reaches an action through a label attribute the target sets, as a declared input.
 
-To change only the command `terraform_plan` runs, copy `terraform_plan.roc` from the pinned rules into the overlay directory under the same name, keep its header, `declared_providers` and the attributes it reads, and change the command it builds:
+For example, a workspace whose pinned rules supply the stock `terraform_plan` (this package has only `terraform_module` so far) can change only the command it runs: copy `terraform_plan.roc` from the pinned rules into the overlay directory under the same name, keep its header, `declared_providers` and the attributes it reads, and change the command it builds:
 
 ```kdl
 rules_overlay "tools/sindri-rules" {

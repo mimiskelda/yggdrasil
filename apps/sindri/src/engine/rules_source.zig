@@ -134,6 +134,12 @@ fn lessThan(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.order(u8, x, y) == .lt;
 }
 
+fn within(path: []const u8, dir: []const u8) bool {
+    if (std.mem.eql(u8, path, dir)) return true;
+    if (std.mem.eql(u8, dir, "/")) return true;
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
 fn isModuleFile(stem: []const u8) bool {
     return stem.len > 0 and std.ascii.isUpper(stem[0]);
 }
@@ -152,6 +158,20 @@ pub fn loadOverlay(
         return error.InvalidRulesOverlay;
     };
     defer dir.close(io);
+    const base_abs = try Io.Dir.path.resolve(a, &.{ ws_root, base.dir });
+    {
+        const real_ws = try Io.Dir.cwd().realPathFileAlloc(io, ws_root, a);
+        const real_overlay = try dir.realPathFileAlloc(io, ".", a);
+        const lexical = try Io.Dir.path.resolve(a, &.{ real_ws, spec.dir });
+        if (!std.mem.eql(u8, real_overlay, lexical)) {
+            diagnostic.report(diag, "rules_overlay \"{s}\" from WORKSPACE.kdl reaches {s} through a symlink; name the directory itself, so --affected sees its changes", .{ spec.dir, real_overlay });
+            return error.InvalidRulesOverlay;
+        }
+        if (within(dir_abs, base_abs) or within(base_abs, dir_abs)) {
+            diagnostic.report(diag, "rules_overlay \"{s}\" overlaps the base rules at {s} ({s}); keep the overlay in a directory of its own", .{ spec.dir, base.dir, base.origin });
+            return error.InvalidRulesOverlay;
+        }
+    }
     var rules: std.ArrayList([]const u8) = .empty;
     var modules: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
@@ -161,8 +181,12 @@ pub fn loadOverlay(
             diagnostic.report(diag, "rules_overlay \"{s}\" contains platform/: an overlay adds or replaces rules and always compiles against the base rules' platform ({s}); remove it", .{ spec.dir, base.origin });
             return error.InvalidRulesOverlay;
         }
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (!std.mem.endsWith(u8, entry.name, ".roc")) continue;
+        if (entry.kind == .sym_link) {
+            diagnostic.report(diag, "rules_overlay \"{s}\": {s} is a symlink; overlay rules and modules must be regular files, so --affected sees their changes", .{ spec.dir, entry.name });
+            return error.InvalidRulesOverlay;
+        }
+        if (entry.kind != .file) continue;
         const stem = entry.name[0 .. entry.name.len - ".roc".len];
         if (isModuleFile(stem)) {
             try modules.append(a, try a.dupe(u8, entry.name));
@@ -173,7 +197,6 @@ pub fn loadOverlay(
     std.mem.sort([]const u8, rules.items, {}, lessThan);
     std.mem.sort([]const u8, modules.items, {}, lessThan);
 
-    const base_abs = try Io.Dir.path.resolve(a, &.{ ws_root, base.dir });
     const base_rules = ruleNamesIn(io, a, base_abs) catch |err| {
         diagnostic.report(diag, "rules directory '{s}' ({s}) is not a directory ({s})", .{ base.dir, base.origin, @errorName(err) });
         return error.MissingRulesDir;
@@ -194,12 +217,14 @@ pub fn loadOverlay(
             return error.InvalidRulesOverlay;
         }
     }
+    const overrides = try a.alloc([]const u8, spec.overrides.len);
+    for (overrides, spec.overrides) |*o, name| o.* = try a.dupe(u8, name);
     return .{
-        .dir = spec.dir,
+        .dir = try a.dupe(u8, spec.dir),
         .dir_abs = dir_abs,
         .rules = rules.items,
         .modules = modules.items,
-        .overrides = spec.overrides,
+        .overrides = overrides,
     };
 }
 
@@ -332,9 +357,13 @@ pub const Resolver = struct {
             .{ .dir = try self.ensureArchive(io, ar, diag), .origin = "the rules archive pinned in WORKSPACE.kdl" }
         else
             null;
-        if (resolved) |*r| if (ws_config.rules_overlay) |spec| {
+        if (ws_config.rules_overlay) |spec| {
+            const r = if (resolved) |*r| r else {
+                diagnostic.report(diag, "WORKSPACE.kdl names a `rules_overlay` but no base rules: add `rules_dir \"<path>\"` or a `rules {{ http_archive ... }}` block, or pass {s}=<dir>; overlay rules compile against the base rules' platform", .{override_flag});
+                return error.InvalidRulesOverlay;
+            };
             r.overlay = try loadOverlay(io, a, self.ws_root, r.*, spec, diag);
-        };
+        }
         self.state = if (resolved) |r| .{ .some = r } else .none;
         return resolved;
     }

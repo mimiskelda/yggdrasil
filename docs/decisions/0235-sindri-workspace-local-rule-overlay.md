@@ -25,8 +25,8 @@ rules_overlay "tools/sindri-rules" {
 }
 ```
 
-- One base stays (archive, `rules_dir`, or the `--rules-dir`/`SINDRI_RULES_DIR` override, which replaces the base only; the overlay still applies). At most one `rules_overlay`, and only with a base: otherwise "names a `rules_overlay` but no base rules".
-- The path is a directory inside the workspace, relative to its root: not absolute, no `..` escape, not `.`.
+- One base stays (archive, `rules_dir`, or the `--rules-dir`/`SINDRI_RULES_DIR` override, which replaces the base only; the overlay still applies). At most one `rules_overlay`. It needs a base, checked when the rules are resolved so that the override alone can supply it: otherwise "names a `rules_overlay` but no base rules".
+- The path is a directory inside the workspace, relative to its root: not absolute, no `..` escape, not `.`. It must be reached without a symlink and must neither contain nor lie inside the base rules directory: either would let a file change under another path than the one `--affected` classifies, or put overlay files into the base's context digest.
 - Children: only `override "<rule>"`, one rule name each (lowercase letters, digits, `_`, starting with a letter), no duplicates. The block is optional.
 
 **Overlay contents.**
@@ -35,6 +35,7 @@ rules_overlay "tools/sindri-rules" {
 - A top-level `.roc` file whose name starts with an uppercase letter is a helper module the overlay rules may import (`import Helper`); it is not a rule.
 - Dot files and non-`.roc` files are ignored by rule loading; they are ordinary workspace files.
 - A `platform` entry is an error: an overlay never replaces the platform or `host.wasm`.
+- A symlinked `.roc` file is an error, for the same `--affected` reason.
 
 **Resolution, per rule.** Every rule comes from the base unless listed.
 

@@ -307,3 +307,24 @@ test "open fails naming the file when the rules declare no protocol or a malform
         try std.testing.expectEqualStrings("rules/platform/Rule.roc must declare the rule protocol on exactly one line as `protocol_version = <integer>`", diag.get().?);
     }
 }
+
+test "Cache reads an overlay rule's declaration instead of the base rule's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "rules");
+    try tmp.dir.createDirPath(io, "overlay");
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/t.roc", .data = "declared_providers = [\"DefaultInfo\"]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/t.roc", .data = "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/added.roc", .data = "declared_providers = [\"DefaultInfo\", \"CheckInfo\"]\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const overlay_abs = try Io.Dir.path.join(gpa, &.{ root, "overlay" });
+    defer gpa.free(overlay_abs);
+    var cache = try Cache.init(gpa, root, "rules");
+    defer cache.deinit();
+    cache.overlay = .{ .dir = "overlay", .dir_abs = overlay_abs, .rules = &.{ "added", "t" }, .modules = &.{}, .overrides = &.{"t"} };
+    try std.testing.expectEqual(@as(?rule_decl.Behaviour, .@"test"), try cache.behaviourOrNull(io, "t"));
+    try std.testing.expectEqual(@as(?rule_decl.Behaviour, .check), try cache.behaviourOrNull(io, "added"));
+}

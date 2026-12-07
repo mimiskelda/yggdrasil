@@ -1205,6 +1205,20 @@ test "--affected: source changes propagate to dependents; tag-only edits do not 
     try std.testing.expectEqual(@as(usize, 4), sel.labels.len);
 }
 
+test "--provides reads the overlay's declaration of an overridden or added rule" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nrules_overlay \"overlay\" {\n    override \"stack\"\n}\ntags {\n    tag \"slow\"\n    key \"owner\"\n    key \"env\" \"dev\" \"prod\"\n    key \"project\"\n    derive \"stacks/projects/{project}/aws/{env}\"\n}\n");
+    try fx.tmp.dir.createDirPath(std.testing.io, "overlay");
+    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n");
+    try fx.write("overlay/smoke.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n");
+    try fx.write("modules/net/BUILD.kdl", "module \"mod\" {\n    srcs \"main.tf\"\n}\nsmoke \"smoke\" {}\n");
+    try fx.expectLabels(.{ .patterns = &.{ "//stacks/projects/billing/...", "//modules/..." }, .providers = &.{"PublishInfo"} }, &.{
+        "//modules/net:smoke",
+        "//stacks/projects/billing/aws/prod:plan",
+    });
+}
+
 test "--affected: an overlay rule file affects only the targets of that rule; an overlay helper module affects everything" {
     var fx = try Fixture.create();
     defer fx.deinit();

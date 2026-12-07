@@ -324,10 +324,6 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         diagnostic.report(diag, "WORKSPACE.kdl names two rules sources: keep either `rules_dir` or the `rules` block", .{});
         return error.InvalidWorkspace;
     }
-    if (rules_overlay != null and rules_dir == null and rules_archive == null) {
-        diagnostic.report(diag, "WORKSPACE.kdl names a `rules_overlay` but no base rules: add `rules_dir \"<path>\"` or a `rules {{ http_archive ... }}` block; overlay rules compile against the base rules' platform", .{});
-        return error.InvalidWorkspace;
-    }
     {
         var names = std.StringHashMapUnmanaged(void).empty;
         defer names.deinit(allocator);
@@ -1648,13 +1644,16 @@ test "parse WORKSPACE.kdl rules_overlay over either base" {
     try std.testing.expectEqual(@as(usize, 2), overlay.overrides.len);
     try std.testing.expect(overlay.replaces("terraform_plan") and overlay.replaces("zig_test") and !overlay.replaces("genrule"));
 
+    var bare = try parse(gpa, "rules_overlay \"overlay\"\n");
+    defer bare.deinit();
+    try std.testing.expectEqualStrings("overlay", bare.rules_overlay.?.dir);
+
     var archive = try parse(gpa, "rules { http_archive url=\"u\" sha256=\"" ++ sha ++ "\"; }\nrules_overlay \"overlay\"\n");
     defer archive.deinit();
     try std.testing.expectEqualStrings("overlay", archive.rules_overlay.?.dir);
     try std.testing.expectEqual(@as(usize, 0), archive.rules_overlay.?.overrides.len);
 
     const invalid = [_]struct { src: []const u8, message: []const u8 }{
-        .{ .src = "rules_overlay \"overlay\"", .message = "no base rules" },
         .{ .src = "rules_dir \"r\"\nrules_overlay \"a\"\nrules_overlay \"b\"", .message = "more than one `rules_overlay`" },
         .{ .src = "rules_dir \"r\"\nrules_overlay \"../outside\"", .message = "must be a directory inside the workspace" },
         .{ .src = "rules_dir \"r\"\nrules_overlay \"/abs\"", .message = "must be a directory inside the workspace" },

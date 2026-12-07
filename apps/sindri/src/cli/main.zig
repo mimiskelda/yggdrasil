@@ -2370,3 +2370,37 @@ test "runCli returns a failing exit code to main instead of exiting the process"
     defer parsed.deinit();
     try std.testing.expectEqualStrings("query", parsed.value.object.get("command").?.string);
 }
+
+test "query --rules prints each rule's source as text and as JSON" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "rules/platform");
+    try tmp.dir.createDirPath(io, "local");
+    try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"w\"\nrules_dir \"rules\"\nrules_overlay \"local\" {\n    override \"stamp\"\n}\n" });
+    for ([_][]const u8{ "rules/genrule.roc", "rules/stamp.roc", "local/stamp.roc", "local/extra.roc", "local/Helper.roc" }) |path|
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "declared_providers = [\"DefaultInfo\"]\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    const Case = struct { output: []const u8, want: []const u8 };
+    const cases = [_]Case{
+        .{ .output = "--output=label", .want = "extra\toverlay (added)\tlocal/extra.roc\ngenrule\tbase\trules/genrule.roc\nstamp\toverlay (overrides base)\tlocal/stamp.roc\n" },
+        .{ .output = "--output=json", .want = "[{\"rule\":\"extra\",\"source\":\"overlay\",\"file\":\"local/extra.roc\"},{\"rule\":\"genrule\",\"source\":\"base\",\"file\":\"rules/genrule.roc\"},{\"rule\":\"stamp\",\"source\":\"override\",\"file\":\"local/stamp.roc\"}]\n" },
+    };
+    for (cases) |c| {
+        var args = try parseArgs(gpa, &.{ "sindri", "query", "--rules", "--cwd", root, c.output });
+        defer args.deinit(gpa);
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var notes: Io.Writer.Allocating = .init(gpa);
+        defer notes.deinit();
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        var diag = sindri.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+        try std.testing.expectEqualStrings(c.want, out.written());
+    }
+}
