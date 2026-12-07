@@ -169,8 +169,13 @@ runs:
         done_ns=$(date +%s%N)
 
         /usr/bin/bwrap --unshare-net --ro-bind / / /bin/true
+        probe_start=$(date +%s%N)
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+          /usr/bin/bwrap --unshare-net --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --proc /proc --dev /dev --tmpfs /tmp /bin/true
+        done
+        probe_end=$(date +%s%N)
         echo "SINDRI_REQUIRE_SANDBOX=1" >> "$GITHUB_ENV"
-        echo "bubblewrap $(/usr/bin/bwrap --version | cut -d' ' -f2): install $(( (installed - start) / 1000000 )) ms, AppArmor $(( (done_ns - installed) / 1000000 )) ms"
+        echo "bubblewrap $(/usr/bin/bwrap --version | cut -d' ' -f2): install $(( (installed - start) / 1000000 )) ms, AppArmor $(( (done_ns - installed) / 1000000 )) ms, one sandboxed no-op $(( (probe_end - probe_start) / 10000000 )) ms"
 
     - name: Fetch a prebuilt Sindri binary
       id: prebuilt
