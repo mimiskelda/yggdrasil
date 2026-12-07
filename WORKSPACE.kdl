@@ -3,7 +3,7 @@ workspace "yggdrasil"
 rules_dir "libs/roc/build-rules"
 
 // `--affected`: changes here mark every target affected (Sindri itself is built from these).
-// mise.toml, rules_dir and WORKSPACE.kdl are always global, so changing a
+// mise.toml, rules_dir's .roc, platform/host.zig and scripts/ and WORKSPACE.kdl are global, so changing a
 // toolchain pin below marks every target affected.
 // The root package.json and the bun_packages lockfile are not listed: a change
 // to them affects only the Bun targets of the packages whose resolved

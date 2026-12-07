@@ -309,6 +309,16 @@ pub fn select(
     return result;
 }
 
+const rules_global_inputs = [_][]const u8{ "**/*.roc", "platform/host.zig", "platform/targets/**", "scripts/**" };
+
+fn rulesGlobalInputs(a: Allocator, rules_dir: []const u8) ![rules_global_inputs.len][]const u8 {
+    const dir = std.mem.trimEnd(u8, rules_dir, "/");
+    if (dir.len == 0 or std.mem.eql(u8, dir, ".")) return rules_global_inputs;
+    var out: [rules_global_inputs.len][]const u8 = undefined;
+    for (&out, rules_global_inputs) |*o, p| o.* = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, p });
+    return out;
+}
+
 fn narrowToAffected(
     io: Io,
     gpa: Allocator,
@@ -331,7 +341,7 @@ fn narrowToAffected(
     var globals: std.ArrayList([]const u8) = .empty;
     try globals.append(a, "mise.toml");
     const untracked_rules = rules.untracked(ws_config);
-    if (!untracked_rules) if (ws_config.rules_dir) |rd| try globals.append(a, try std.fmt.allocPrint(a, "{s}/**", .{rd}));
+    if (!untracked_rules) if (ws_config.rules_dir) |rd| try globals.appendSlice(a, &try rulesGlobalInputs(a, rd));
     try globals.appendSlice(a, ws_config.global_inputs);
 
     var global_input: ?[]const u8 = if (untracked_rules)
@@ -1166,6 +1176,61 @@ test "--affected: source changes propagate to dependents; tag-only edits do not 
     defer sel.deinit();
     try std.testing.expectEqualStrings("mise.toml", sel.affected.?.global_input.?);
     try std.testing.expectEqual(@as(usize, 4), sel.labels.len);
+}
+
+test "--affected: under rules_dir only .roc files, the platform host and scripts/ mark everything; other files there are package sources" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("rules/BUILD.kdl", "check \"test\" {\n    srcs \"README.md\" \"stack.test.mjs\"\n}\n");
+    try fx.write("rules/README.md", "# rules\n");
+    try fx.write("rules/CHANGELOG.md", "# changelog\n");
+    try fx.write("rules/stack.test.mjs", "// v1\n");
+    try fx.write("rules/platform/host.zig", "const v = 1;\n");
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const req: Request = .{ .patterns = &.{ "//stacks/...", "//rules/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
+
+    try fx.write("rules/CHANGELOG.md", "# changelog v2\n");
+    try fx.expectLabels(req, &.{});
+
+    for ([_][]const u8{ "rules/README.md", "rules/stack.test.mjs" }) |path| {
+        const original = try fx.tmp.dir.readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(original);
+        try fx.write(path, "v2\n");
+        {
+            var sel = try fx.run("", req);
+            defer sel.deinit();
+            try std.testing.expect(sel.affected.?.global_input == null);
+            try expectStrings(&.{"//rules:test"}, sel.labels);
+        }
+        try fx.write(path, original);
+    }
+
+    try fx.write("rules/platform/host.zig", "const v = 2;\n");
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try std.testing.expectEqualStrings("rules/platform/host.zig", sel.affected.?.global_input.?);
+        try std.testing.expectEqual(@as(usize, 5), sel.labels.len);
+    }
+    try fx.write("rules/platform/host.zig", "const v = 1;\n");
+
+    try fx.tmp.dir.createDirPath(std.testing.io, "rules/scripts");
+    try fx.write("rules/scripts/helper.ts", "export {};\n");
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try std.testing.expectEqualStrings("rules/scripts/helper.ts", sel.affected.?.global_input.?);
+        try std.testing.expectEqual(@as(usize, 5), sel.labels.len);
+    }
+    try fx.tmp.dir.deleteTree(std.testing.io, "rules/scripts");
+
+    try fx.write("rules/serve.roc", "declared_providers = [\"DefaultInfo\", \"ServeInfo\"]\n\n");
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try std.testing.expectEqualStrings("rules/serve.roc", sel.affected.?.global_input.?);
+        try std.testing.expectEqual(@as(usize, 5), sel.labels.len);
+    }
 }
 
 test "--affected fails loudly when the base ref does not exist" {
