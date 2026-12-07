@@ -75,6 +75,7 @@ fn respond(input: []const u8) ![]const u8 {
 
     if (lock.is("error")) return failure("registry is down", .{});
     if (lock.is("endless")) return "{\"protocol\":1,\"fetch\":[]}";
+    if (lock.is("file-url")) return "{\"protocol\":1,\"fetch\":[\"file:///etc/passwd\"]}";
     const round = request.get("round").?.integer;
     if (lock.is("too-many-urls")) {
         var urls: std.ArrayList([]const u8) = .empty;

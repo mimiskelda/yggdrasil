@@ -1143,7 +1143,7 @@ const ToolchainSets = struct {
     ) !ToolchainSets {
         const own = try gpa.create(workspace_mod.WorkspaceConfig);
         errdefer gpa.destroy(own);
-        own.* = try workspace_mod.parse(gpa, ws_source);
+        own.* = try workspace_mod.parseReporting(gpa, ws_source, diag);
         errdefer own.deinit();
         const executor: execution_platform.Executor = if (is_remote)
             .{ .remote = .{ .declared = own.execution_platforms, .flag = remote_platform } }

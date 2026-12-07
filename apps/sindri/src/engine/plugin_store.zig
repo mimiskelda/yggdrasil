@@ -158,6 +158,11 @@ pub fn parseReply(a: Allocator, who: Who, json: []const u8, diag: ?*Diagnostic) 
     const obj = value.object;
     const version = obj.get("protocol") orelse return who.broke(diag, "the reply has no \"protocol\"", .{});
     if (version != .integer or version.integer != protocol_version) return who.broke(diag, "the reply's protocol is not {d}", .{protocol_version});
+    var kinds: usize = 0;
+    for ([_][]const u8{ "error", "fetch", "store", "ok" }) |k| {
+        if (obj.contains(k)) kinds += 1;
+    }
+    if (kinds > 1) return who.broke(diag, "the reply has more than one of \"fetch\", \"store\", \"ok\" and \"error\"", .{});
     if (obj.get("error")) |e| {
         if (e != .string) return who.broke(diag, "\"error\" is not a string", .{});
         return .{ .failed = e.string };
@@ -246,7 +251,7 @@ pub fn isHttpUrl(url: []const u8) bool {
 pub fn isSafePath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/') return false;
     if (std.mem.findAny(u8, path, "\\:\x00") != null) return false;
-    if (std.mem.eql(u8, path, externals.marker_name)) return false;
+    if (std.mem.eql(u8, path, externals.marker_name) or (std.mem.startsWith(u8, path, externals.marker_name) and path[externals.marker_name.len] == '/')) return false;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |comp| {
         if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return false;
@@ -842,12 +847,13 @@ test "install refuses a dest or file path that leaves the store" {
     }
 }
 
-test "install refuses a fifth fetch round and a round of more than 64 URLs without fetching" {
+test "install refuses a fifth fetch round, a round of more than 64 URLs and a non-http URL without fetching" {
     const gpa = testing.allocator;
     const Case = struct { mode: []const u8, err: anyerror, msg: []const u8 };
     for ([_]Case{
         .{ .mode = "endless", .err = error.TooManyFetchRounds, .msg = "store \"pkgs\" (plugin \"fixture\"): asked to fetch in round 4; at most 4 fetch rounds are allowed" },
         .{ .mode = "too-many-urls", .err = error.TooManyUrls, .msg = "store \"pkgs\" (plugin \"fixture\"): asked to fetch 65 URLs in round 0; at most 64 are allowed" },
+        .{ .mode = "file-url", .err = error.PluginProtocol, .msg = "store \"pkgs\" (plugin \"fixture\"): asked to fetch file:///etc/passwd, which is not http or https" },
     }) |c| {
         const lock = try std.fmt.allocPrint(gpa, "base http://127.0.0.1:1\nmode {s}\n", .{c.mode});
         defer gpa.free(lock);
@@ -938,6 +944,8 @@ test "checkPlan refuses unsafe, nested and clashing paths and too many file byte
         .{ .plan = .{ .archives = &.{ar("a//b")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .archives = &.{ar("a/")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .files = &.{file("a\\b")} }, .err = error.UnsafeStorePath },
+        .{ .plan = .{ .archives = &.{ar(".extracted/x")} }, .err = error.UnsafeStorePath },
+        .{ .plan = .{ .files = &.{file(".extracted/x")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .files = &.{file("c:x")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .files = &.{file("a\x00b")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .files = &.{file("..")} }, .err = error.UnsafeStorePath },
@@ -996,6 +1004,8 @@ test "parseReply reads each reply kind and names what breaks the protocol" {
         "{\"protocol\":1,\"fetch\":[1]}",
         "{\"protocol\":1,\"store\":{\"archives\":[{\"url\":\"u\",\"sha256\":\"s\",\"format\":\"rar\",\"dest\":\"d\"}]}}",
         "{\"protocol\":1,\"store\":{\"archives\":[{\"url\":\"u\",\"sha256\":\"s\",\"format\":\"zip\",\"dest\":\"d\",\"strip_components\":17}]}}",
+        "{\"protocol\":1,\"fetch\":[],\"store\":{}}",
+        "{\"protocol\":1,\"ok\":true,\"error\":\"x\"}",
         "{\"protocol\":1,\"store\":{\"files\":[{\"path\":\"p\"}]}}",
     }) |json| try testing.expectError(error.PluginProtocol, parseReply(a, who, json, &diag));
     try testing.expectEqualStrings("store \"s\" (plugin \"p\"): broke store protocol 1: a file has no \"contents\"", diag.get().?);

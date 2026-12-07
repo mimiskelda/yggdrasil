@@ -47,7 +47,11 @@ pub fn query(a: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Module,
     var local = Diagnostic.init(a);
     defer local.deinit();
     const out = host.callEntry(a, module, entry, try requestJson(a), &local) catch |err| {
-        if (err == error.WasmMissingExport and missesEntry(local.get())) return Capabilities.legacy_resolver;
+        if (err == error.WasmMissingExport and missesEntry(local.get())) {
+            if (host.exportsFunc(module, Capability.sync.entryPoint())) return Capabilities.legacy_resolver;
+            diagnostic.report(diag, "plugin \"{s}\" exports neither `{s}` nor `{s}`", .{ name, entry, Capability.sync.entryPoint() });
+            return error.PluginCapabilityMissing;
+        }
         diagnostic.report(diag, "plugin \"{s}\": {s} failed: {s}", .{ name, entry, local.get() orelse @errorName(err) });
         return err;
     };
@@ -148,4 +152,12 @@ test "query reads a module without sindri_plugin as a sync resolver, but not one
     defer diag.deinit();
     try std.testing.expectError(error.WasmMissingExport, query(a, &host, try host.moduleFor(bare, null), "bare", &diag));
     try std.testing.expectEqualStrings("plugin \"bare\": sindri_plugin failed: rule Wasm module does not export `memory`", diag.get().?);
+
+    const rule = try wasm_host.wat2wasm(a,
+        \\(module (memory (export "memory") 1)
+        \\  (func (export "sindri_alloc") (param i32) (result i32) (i32.const 1024))
+        \\  (func (export "sindri_eval") (param i32 i32) (result i64) (i64.const 0)))
+    );
+    try std.testing.expectError(error.PluginCapabilityMissing, query(a, &host, try host.moduleFor(rule, null), "rule", &diag));
+    try std.testing.expectEqualStrings("plugin \"rule\" exports neither `sindri_plugin` nor `sindri_resolve`", diag.get().?);
 }
