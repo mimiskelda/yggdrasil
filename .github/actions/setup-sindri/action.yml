@@ -1,7 +1,9 @@
 name: Setup Sindri toolchain
 description: >-
   Install the toolchain needed to run the `./sindri` launcher in CI: the
-  pinned Bun canary/zig/roc/buf toolchain from mise.toml (via jdx/mise-action; roc
+  pinned Bun canary/zig/roc/buf toolchain from mise.toml (via jdx/mise-action,
+  without mise.toml's rust: Sindri's Rust rules use WORKSPACE.kdl's `rust`
+  toolchain, and rustup took 10 to 45 s a job; roc
   compiles the build rules in libs/roc/build-rules to Wasm and links them with
   zig, and the Bun rules run every JavaScript and TypeScript step). Then
   `./sindri --launcher-fetch` tries the prebuilt Sindri binary for the
@@ -77,6 +79,7 @@ runs:
       uses: jdx/mise-action@v5
       with:
         install: true
+        install_args: zig github:roc-lang/roc buf http:bun
         cache: true
         github_token: ${{ github.token }}
 
@@ -104,7 +107,7 @@ runs:
         # with the mise-pinned roc; the ./sindri launcher resolves it via
         # `mise which roc` and exports it as SINDRI_ROC.
         if ! mise which roc >/dev/null 2>&1; then
-          mise install
+          mise install github:roc-lang/roc
         fi
         "$(mise which roc)" version
 
@@ -115,7 +118,7 @@ runs:
         # The ./sindri launcher puts `mise which bun` first on PATH for the Bun
         # build rules (libs/roc/build-rules/bun_*.roc).
         if ! mise which bun >/dev/null 2>&1; then
-          mise install
+          mise install http:bun
         fi
         "$(mise which bun)" --revision
 

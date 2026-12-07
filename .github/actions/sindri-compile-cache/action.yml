@@ -1,0 +1,124 @@
+name: Sindri compile cache
+description: >-
+  Actions caches for a job whose ./sindri launcher may compile Sindri
+  (decision 0237). `phase: launcher`, before setup-sindri: points the
+  launcher's binary cache at a directory under RUNNER_TEMP and restores it,
+  keyed by the launcher's source hash, so a job whose Sindri sources were
+  compiled before (a re-run, a rebase that leaves them alone) finds the binary
+  and setup-sindri reports it as ready. `phase: zig`, after setup-sindri and
+  only when no binary was ready: restores Zig's global cache and
+  apps/sindri/.zig-cache (the build runner, the translate-c tool, the C
+  libraries and wasmtime.h's translation; about half of the compile's 3.5
+  minutes), keyed by the runner's CPU model because Zig builds the build
+  runner and the translate-c tool for the native CPU. `phase: save`, last:
+  saves what this job compiled into an entry it did not restore exactly.
+inputs:
+  phase:
+    description: "'launcher', 'zig' or 'save'."
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Locate the launcher's binary cache
+      if: inputs.phase == 'launcher'
+      id: launcher
+      shell: bash
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/sindri-launcher"
+        hash=$(./sindri --launcher-hash)
+        key="sindri-launcher-$RUNNER_OS-$RUNNER_ARCH-$hash"
+        {
+          echo "SINDRI_LAUNCHER_CACHE=$dir"
+          echo "SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY=$dir/$hash-*"
+          echo "SINDRI_COMPILE_CACHE_LAUNCHER_KEY=$key"
+        } >> "$GITHUB_ENV"
+        echo "entry=$dir/$hash-*" >> "$GITHUB_OUTPUT"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+    - name: Restore the Sindri binary for these sources
+      if: inputs.phase == 'launcher'
+      id: launcher-cache
+      uses: actions/cache/restore@v6
+      with:
+        key: ${{ steps.launcher.outputs.key }}
+        path: ${{ steps.launcher.outputs.entry }}
+    - name: Record the launcher cache result
+      if: inputs.phase == 'launcher'
+      shell: bash
+      env:
+        HIT: ${{ steps.launcher-cache.outputs.cache-hit == 'true' }}
+      run: echo "SINDRI_COMPILE_CACHE_LAUNCHER_HIT=$HIT" >> "$GITHUB_ENV"
+
+    - name: Name the runner's CPU
+      if: inputs.phase == 'zig'
+      id: cpu
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -r /proc/cpuinfo ]; then
+          model=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1)
+        else
+          model=$(sysctl -n machdep.cpu.brand_string)
+        fi
+        echo "CPU: $model"
+        echo "id=$(printf '%s' "$model" | shasum -a 256 | cut -c 1-12)" >> "$GITHUB_OUTPUT"
+    - name: Restore the Zig caches
+      if: inputs.phase == 'zig'
+      id: zig-cache
+      uses: actions/cache/restore@v6
+      with:
+        key: sindri-zig-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cpu.outputs.id }}-${{ hashFiles('mise.toml', 'apps/sindri/wasmtime.version', 'apps/sindri/build.zig', 'apps/sindri/build.zig.zon', 'libs/zig/curl/build.zig', 'libs/zig/curl/build.zig.zon', 'libs/zig/kdl/build.zig', 'libs/zig/kdl/build.zig.zon') }}
+        restore-keys: sindri-zig-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.cpu.outputs.id }}-
+        path: |
+          ~/.cache/zig
+          apps/sindri/.zig-cache
+    - name: Record the Zig cache result
+      if: inputs.phase == 'zig'
+      shell: bash
+      env:
+        KEY: ${{ steps.zig-cache.outputs.cache-primary-key }}
+        HIT: ${{ steps.zig-cache.outputs.cache-hit == 'true' }}
+      run: |
+        set -euo pipefail
+        {
+          echo "SINDRI_COMPILE_CACHE_ZIG_KEY=$KEY"
+          echo "SINDRI_COMPILE_CACHE_ZIG_HIT=$HIT"
+        } >> "$GITHUB_ENV"
+
+    - name: Find what this job compiled
+      if: inputs.phase == 'save'
+      id: compiled
+      shell: bash
+      run: |
+        set -euo pipefail
+        compiled=false
+        if [ -n "${SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY:-}" ] && compgen -G "$SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY/sindri-compiled" >/dev/null; then
+          compiled=true
+        fi
+        launcher=false
+        if [ "$compiled" = true ] && [ "${SINDRI_COMPILE_CACHE_LAUNCHER_HIT:-}" = false ]; then
+          launcher=true
+        fi
+        zig=false
+        if [ "$compiled" = true ] && [ "${SINDRI_COMPILE_CACHE_ZIG_HIT:-}" = false ]; then
+          zig=true
+        fi
+        echo "launcher=$launcher" >> "$GITHUB_OUTPUT"
+        echo "zig=$zig" >> "$GITHUB_OUTPUT"
+        echo "Compiled Sindri: $compiled; save the binary: $launcher; save the Zig caches: $zig"
+    - name: Save the Sindri binary for these sources
+      if: inputs.phase == 'save' && steps.compiled.outputs.launcher == 'true'
+      uses: actions/cache/save@v6
+      continue-on-error: true
+      with:
+        key: ${{ env.SINDRI_COMPILE_CACHE_LAUNCHER_KEY }}
+        path: ${{ env.SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY }}
+    - name: Save the Zig caches
+      if: inputs.phase == 'save' && steps.compiled.outputs.zig == 'true'
+      uses: actions/cache/save@v6
+      continue-on-error: true
+      with:
+        key: ${{ env.SINDRI_COMPILE_CACHE_ZIG_KEY }}
+        path: |
+          ~/.cache/zig
+          apps/sindri/.zig-cache

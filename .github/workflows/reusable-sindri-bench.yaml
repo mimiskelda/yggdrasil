@@ -1,9 +1,9 @@
 name: Sindri benchmark
 # The Sindri benchmark gate (apps/sindri/README.md, "Benchmark gate"):
 # benchmarks the base's Sindri against the head's on one runner, in rounds
-# that alternate their order. The head binary is the one the caller's checks
-# ran (`sindri-head`, reusable-ci.yaml upload-sindri); the base binary is the
-# base's prebuilt release, compiled here only when there is none. On a pull
+# that alternate their order. The launcher compiles the head here, beside
+# the caller's checks (decision 0237); the base binary is the base's prebuilt
+# release, compiled here only when there is none. On a pull
 # request whose last benchmark passed the gate with the same key, the run
 # reuses that result instead (decision 0157,
 # .github/actions/sindri-bench-reuse).
@@ -148,18 +148,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v8
+      - uses: ./.github/actions/sindri-compile-cache
         with:
-          name: sindri-head
-          path: ${{ runner.temp }}/sindri-head
-      - name: Put the head binary in the launcher cache
-        shell: bash
-        run: |
-          set -euo pipefail
-          entry="${XDG_CACHE_HOME:-$HOME/.cache}/sindri/launcher/$(./sindri --launcher-hash)-linux-x64"
-          mkdir -p "$entry"
-          install -m 755 "$RUNNER_TEMP/sindri-head/sindri" "$entry/sindri-compiled"
+          phase: launcher
       - uses: ./.github/actions/setup-sindri
+        id: setup
+      - uses: ./.github/actions/sindri-compile-cache
+        if: steps.setup.outputs.prebuilt != 'true'
+        with:
+          phase: zig
       - name: Compute the benchmark key
         id: key
         if: steps.pr.outputs.pr != ''
@@ -277,6 +274,10 @@ jobs:
           path: ${{ runner.temp }}/bench
           retention-days: 14
           if-no-files-found: ignore
+      - uses: ./.github/actions/sindri-compile-cache
+        if: ${{ !cancelled() }}
+        with:
+          phase: save
 
   # Fails on a regression until the owner adds the perf-regression-accepted
   # label to the pull request and re-runs the failed jobs (it reads the labels

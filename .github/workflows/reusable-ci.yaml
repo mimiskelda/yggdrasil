@@ -10,14 +10,6 @@ on:
         required: false
         type: boolean
         default: false
-      upload-sindri:
-        description: >-
-          Upload the Sindri binary the checks ran (the launcher's binary for
-          the checked-out sources) as the artifact `sindri-head`, for the
-          benchmark job.
-        required: false
-        type: boolean
-        default: false
       ref:
         description: >-
           The ref to check out; empty checks out the run's own ref.
@@ -71,6 +63,9 @@ jobs:
           ref: ${{ inputs.ref }}
           # `--affected` needs the base branch and the merge base with it.
           fetch-depth: 0
+      - uses: ./.github/actions/sindri-compile-cache
+        with:
+          phase: launcher
       - uses: ./.github/actions/setup-sindri
         id: setup
         with:
@@ -82,6 +77,10 @@ jobs:
             ${{ inputs.affected && '--affected' || '' }} ${{ env.RUN_CHECKS }}
           remote-cache-token: ${{ secrets.remote-cache-token }}
           remote-instance-name: yggdrasil
+      - uses: ./.github/actions/sindri-compile-cache
+        if: steps.setup.outputs.prebuilt != 'true'
+        with:
+          phase: zig
       - uses: ./.github/actions/sync-cache
         id: sync-cache
         with:
@@ -159,28 +158,7 @@ jobs:
         shell: bash
         working-directory: ${{ github.workspace }}
         run: bun .github/actions/setup-sindri/profile-summary.mjs "$RUNNER_TEMP/sindri-profile"
-      - name: Stage the Sindri binary for the benchmark
-        if: inputs.upload-sindri
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: |
-          set -euo pipefail
-          # The launcher's cache layout (`ENTRY` and `cached_binary` in ./sindri).
-          entry="${XDG_CACHE_HOME:-$HOME/.cache}/sindri/launcher/$(./sindri --launcher-hash)-linux-x64"
-          for bin in "$entry/sindri-prebuilt" "$entry/sindri-compiled"; do
-            if [ -x "$bin" ]; then
-              mkdir -p "$RUNNER_TEMP/sindri-head"
-              cp -L "$bin" "$RUNNER_TEMP/sindri-head/sindri"
-              exit 0
-            fi
-          done
-          echo "::error::no Sindri binary in $entry"
-          exit 1
-      - name: Upload the Sindri binary for the benchmark
-        if: inputs.upload-sindri
-        uses: actions/upload-artifact@v7
+      - uses: ./.github/actions/sindri-compile-cache
+        if: ${{ !cancelled() }}
         with:
-          name: sindri-head
-          path: ${{ runner.temp }}/sindri-head/sindri
-          retention-days: 1
-          if-no-files-found: error
+          phase: save
