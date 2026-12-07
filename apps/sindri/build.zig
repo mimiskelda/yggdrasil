@@ -39,9 +39,9 @@ pub fn build(b: *std.Build) void {
     });
     const curl_mod = curl_dep.module("curl");
 
-    const resolved_prefix = resolveWasmtimePrefix(b, wasmtime_prefix);
-    const wasmtime_inc = b.pathJoin(&.{ resolved_prefix, "include" });
-    const wasmtime_lib = b.pathJoin(&.{ resolved_prefix, "lib" });
+    const wasmtime = resolveWasmtimePrefix(b, wasmtime_prefix);
+    const wasmtime_inc = b.pathJoin(&.{ wasmtime.prefix, "include" });
+    const wasmtime_lib = b.pathJoin(&.{ wasmtime.prefix, "lib" });
     const wasmtime_header = b.pathJoin(&.{ wasmtime_inc, "wasmtime.h" });
 
     const wasmtime_tc = b.addTranslateC(.{
@@ -51,6 +51,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     wasmtime_tc.addIncludePath(.{ .cwd_relative = wasmtime_inc });
+    if (!wasmtime.found) {
+        wasmtime_tc.step.dependOn(&b.addFail(missingWasmtimeMessage(b, wasmtime)).step);
+    }
     const wasmtime_c_mod = wasmtime_tc.createModule();
 
     const sindri_mod = b.addModule("sindri", .{
@@ -150,20 +153,92 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_tests.step);
 }
 
-fn resolveWasmtimePrefix(b: *std.Build, wasmtime_prefix: ?[]const u8) []const u8 {
-    if (wasmtime_prefix) |prefix| return prefix;
-    const candidates = [_][]const u8{
-        "/opt/homebrew/opt/wasmtime",
-        "/usr/local/opt/wasmtime",
-        "/usr/local",
+const WasmtimeSource = enum { option, platform_default };
+
+const WasmtimePrefix = struct {
+    prefix: []const u8,
+    source: WasmtimeSource,
+    found: bool,
+    searched: []const []const u8,
+};
+
+const macos_wasmtime_prefixes = [_][]const u8{
+    "/opt/homebrew/opt/wasmtime",
+    "/usr/local/opt/wasmtime",
+    "/usr/local",
+};
+
+const other_wasmtime_prefixes = [_][]const u8{
+    "/usr/local",
+};
+
+fn defaultWasmtimePrefixes(os_tag: std.Target.Os.Tag) []const []const u8 {
+    return switch (os_tag) {
+        .macos => &macos_wasmtime_prefixes,
+        else => &other_wasmtime_prefixes,
     };
-    for (candidates) |cand| {
-        const header = b.pathJoin(&.{ cand, "include", "wasmtime.h" });
-        if (std.Io.Dir.accessAbsolute(b.graph.io, header, .{})) |_| {
-            return cand;
+}
+
+fn wasmtimeHeaderExists(b: *std.Build, prefix: []const u8) bool {
+    const header = b.pathJoin(&.{ prefix, "include", "wasmtime.h" });
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.access(b.graph.io, header, .{})) |_| {
+        b.dependOnFileMetadata(.{ .cwd_relative = header });
+        return true;
+    } else |_| {}
+    var dir = std.fs.path.dirname(header);
+    while (dir) |d| : (dir = std.fs.path.dirname(d)) {
+        if (cwd.access(b.graph.io, d, .{})) |_| {
+            b.dependOnDirectoryMetadata(.{ .cwd_relative = d });
+            return false;
         } else |_| {}
     }
-    return "/opt/homebrew/opt/wasmtime";
+    b.dependOnDirectoryMetadata(.{ .cwd_relative = "." });
+    return false;
+}
+
+fn resolveWasmtimePrefix(b: *std.Build, wasmtime_prefix: ?[]const u8) WasmtimePrefix {
+    if (wasmtime_prefix) |prefix| return .{
+        .prefix = prefix,
+        .source = .option,
+        .found = wasmtimeHeaderExists(b, prefix),
+        .searched = &.{},
+    };
+    const candidates = defaultWasmtimePrefixes(b.graph.host.result.os.tag);
+    for (candidates) |cand| {
+        if (wasmtimeHeaderExists(b, cand)) return .{
+            .prefix = cand,
+            .source = .platform_default,
+            .found = true,
+            .searched = candidates,
+        };
+    }
+    return .{
+        .prefix = candidates[0],
+        .source = .platform_default,
+        .found = false,
+        .searched = candidates,
+    };
+}
+
+fn missingWasmtimeMessage(b: *std.Build, wasmtime: WasmtimePrefix) []const u8 {
+    const os_name = @tagName(b.graph.host.result.os.tag);
+    const how = switch (wasmtime.source) {
+        .option => b.fmt(
+            "-Dwasmtime-prefix={s} was given, but {s} does not exist.",
+            .{ wasmtime.prefix, b.pathJoin(&.{ wasmtime.prefix, "include", "wasmtime.h" }) },
+        ),
+        .platform_default => b.fmt(
+            "No -Dwasmtime-prefix was given, and none of the {s} default prefixes has include/wasmtime.h: {s}.",
+            .{ os_name, std.mem.join(b.allocator, ", ", wasmtime.searched) catch @panic("OOM") },
+        ),
+    };
+    return b.fmt(
+        "Wasmtime C API not found. {s} Install the Wasmtime C API release named in apps/sindri/wasmtime.version " ++
+            "(macOS: brew install wasmtime; Linux: unpack wasmtime-v<version>-<arch>-linux-c-api into /usr/local), " ++
+            "or pass -Dwasmtime-prefix=<dir> naming a directory with include/wasmtime.h and lib/libwasmtime.",
+        .{how},
+    );
 }
 
 const WasmtimeLink = enum { static, dynamic };
