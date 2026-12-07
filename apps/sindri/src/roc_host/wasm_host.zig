@@ -669,8 +669,7 @@ fn memoryBytes(context: ?*c.wasmtime_context_t, memory: *const c.wasmtime_memory
 }
 
 fn guestLen(len: usize) WasmHostError!i32 {
-    const len32 = std.math.cast(u32, len) orelse return error.WasmInputTooLarge;
-    return @bitCast(len32);
+    return std.math.cast(i32, len) orelse error.WasmInputTooLarge;
 }
 
 fn valKindName(kind: c.wasmtime_valkind_t) []const u8 {
@@ -1025,10 +1024,11 @@ test "cBytes views a null C pointer of zero length as an empty slice" {
     try std.testing.expectEqualStrings("ab", cBytes(some, 2));
 }
 
-test "guestLen passes a length that fits a wasm32 i32 and refuses one that does not" {
+test "guestLen passes a length up to the largest i32 and refuses a larger one" {
     try std.testing.expectEqual(@as(i32, 3), try guestLen(3));
-    try std.testing.expectEqual(@as(i32, -1), try guestLen(std.math.maxInt(u32)));
-    try std.testing.expectError(error.WasmInputTooLarge, guestLen(@as(usize, std.math.maxInt(u32)) + 1));
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try guestLen(std.math.maxInt(i32)));
+    try std.testing.expectError(error.WasmInputTooLarge, guestLen(@as(usize, std.math.maxInt(i32)) + 1));
+    try std.testing.expectError(error.WasmInputTooLarge, guestLen(std.math.maxInt(u32)));
 }
 
 test "canonicalizeInput makes the input JSON independent of host id numbering" {
