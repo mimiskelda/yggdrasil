@@ -35,9 +35,19 @@ pub fn parse(a: Allocator, base: []const u8, source: []const u8) ![]const Rule {
 
 fn trimTrailingSpaces(line: []const u8) []const u8 {
     var end = line.len;
-    while (end > 0 and line[end - 1] == ' ') {
-        if (end >= 2 and line[end - 2] == '\\') break;
-        end -= 1;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        switch (line[i]) {
+            ' ' => if (end == line.len) {
+                end = i;
+            },
+            '\\' => {
+                i += 1;
+                if (i == line.len) return line;
+                end = line.len;
+            },
+            else => end = line.len,
+        }
     }
     return line[0..end];
 }
@@ -246,4 +256,11 @@ test "a nested file's rules apply under its directory and override its parents'"
     try testing.expect(isIgnored(rules, "libs/a/local", true));
     try testing.expect(!isIgnored(rules, "libs/a/sub/local", true));
     try testing.expect(!isIgnored(rules, "libs/ab/local", true));
+}
+
+test "an escaped backslash does not protect a trailing space" {
+    try testing.expect(try ignored("foo\\\\ \n", "foo\\", false));
+    try testing.expect(!try ignored("foo\\\\ \n", "foo\\ ", false));
+    try testing.expect(try ignored("foo\\  \n", "foo ", false));
+    try testing.expect(try ignored("foo\\\\\\  \n", "foo\\ ", false));
 }

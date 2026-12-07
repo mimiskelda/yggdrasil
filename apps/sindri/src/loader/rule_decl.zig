@@ -70,7 +70,7 @@ pub fn parse(a: Allocator, source: []const u8) ParseError![]const []const u8 {
     } else {
         at = (std.mem.indexOf(u8, source, "\n" ++ head) orelse return error.MissingDeclaration) + 1 + head.len;
     }
-    while (at < source.len and source[at] == ' ') at += 1;
+    while (at < source.len and std.mem.indexOfScalar(u8, " \t\r\n", source[at]) != null) at += 1;
     if (at == source.len or source[at] != '[') return error.InvalidDeclaration;
     const start = at + 1;
     var names: std.ArrayList([]const u8) = .empty;
@@ -165,4 +165,19 @@ test "firstDifference names an undeclared result provider, then a missing declar
     const missing = firstDifference(Named, &.{ "DefaultInfo", "ExecutableInfo" }, &.{.{ .name = "DefaultInfo" }}).?;
     try std.testing.expectEqualStrings("ExecutableInfo", missing.name);
     try std.testing.expect(missing.declared);
+}
+
+test "parse accepts any Roc whitespace between = and the list" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "declared_providers =\t[\"A\"]\n",
+        "x\ndeclared_providers =\n\t[\"A\"]\n",
+        "x\ndeclared_providers =\r\n\t[\"A\"]\n",
+    }) |source| {
+        const names = try parse(a, source);
+        try std.testing.expectEqual(@as(usize, 1), names.len);
+        try std.testing.expectEqualStrings("A", names[0]);
+    }
 }

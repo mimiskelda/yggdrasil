@@ -65,21 +65,20 @@ pub fn resolve(select_node: kdl.Node, config: *const BuildConfig) SelectError!kd
 }
 
 fn branchMatches(branch: kdl.Node, config: *const BuildConfig) SelectError!bool {
+    var matches = true;
     for (branch.properties) |prop| {
-        if (std.mem.eql(u8, prop.key, "os")) {
-            const expected = prop.value.asString() orelse return error.InvalidSelectBranch;
-            if (!std.mem.eql(u8, config.os, expected)) return false;
-        } else if (std.mem.eql(u8, prop.key, "arch")) {
-            const expected = prop.value.asString() orelse return error.InvalidSelectBranch;
-            if (!std.mem.eql(u8, config.arch, expected)) return false;
-        } else if (std.mem.eql(u8, prop.key, "feature")) {
-            const feat = prop.value.asString() orelse return error.InvalidSelectBranch;
-            if (!config.hasFeature(feat)) return false;
-        } else {
+        const value = prop.value.asString() orelse return error.InvalidSelectBranch;
+        const holds = if (std.mem.eql(u8, prop.key, "os"))
+            std.mem.eql(u8, config.os, value)
+        else if (std.mem.eql(u8, prop.key, "arch"))
+            std.mem.eql(u8, config.arch, value)
+        else if (std.mem.eql(u8, prop.key, "feature"))
+            config.hasFeature(value)
+        else
             return error.InvalidSelectBranch;
-        }
+        matches = matches and holds;
     }
-    return true;
+    return matches;
 }
 
 test "select exact match, multi-condition match, and default fallback" {
@@ -157,4 +156,21 @@ test "select returns NoSelectMatch when no branch matches and no default exists"
     var cfg = BuildConfig.init(std.testing.allocator, "windows", "x86_64");
     defer cfg.deinit();
     try std.testing.expectError(error.NoSelectMatch, resolve(doc.nodes[0], &cfg));
+}
+
+test "select validates every branch's conditions whichever branch matches" {
+    const srcs = [_][]const u8{
+        "select {\n    os=\"macos\" archh=\"aarch64\" \"src/a.zig\"\n    default \"src/b.zig\"\n}",
+        "select {\n    os=\"macos\" arch=1 \"src/a.zig\"\n    default \"src/b.zig\"\n}",
+        "select {\n    os=\"linux\" \"src/a.zig\"\n    os=\"macos\" feature=#true \"src/b.zig\"\n}",
+    };
+    for (srcs) |src| {
+        var doc = try kdl.parse(std.testing.allocator, src);
+        defer doc.deinit();
+        for ([_][]const u8{ "linux", "macos" }) |os| {
+            var cfg = BuildConfig.init(std.testing.allocator, os, "aarch64");
+            defer cfg.deinit();
+            try std.testing.expectError(error.InvalidSelectBranch, resolve(doc.nodes[0], &cfg));
+        }
+    }
 }
