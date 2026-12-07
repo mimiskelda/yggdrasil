@@ -6,6 +6,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 const LOCKED = 'HODDMIMIR_VALIDATE_LOCKED';
 const LOCK_FILE = '/tmp/hoddmimir-validate.lock';
+const SINDRI_TEST = '//apps/sindri:test';
+const MACOS_TOOLCHAIN_TESTS = ['./sindri', 'run', SINDRI_TEST, '--', '-Dtest-filter=toolchain', '-Dtest-filter=Sandbox'];
 
 export interface Options {
   all: boolean;
@@ -35,7 +37,11 @@ export function parseArgs(args: readonly string[]): Options {
   return options;
 }
 
-export function validationSteps(options: Options, platform: string, arch: string): Step[] {
+export function runsMacosToolchainTests(options: Options, platform: string, sindriTestAffected: boolean): boolean {
+  return platform === 'darwin' && (options.all || options.native || sindriTestAffected);
+}
+
+export function validationSteps(options: Options, platform: string, arch: string, sindriTestAffected = false): Step[] {
   const scope = options.all ? [] : ['--affected', '--allow-empty'];
   const steps: Step[] = [
     { name: 'BUILD.kdl deps in sync', argv: ['./sindri', 'sync', '--check'] },
@@ -43,6 +49,9 @@ export function validationSteps(options: Options, platform: string, arch: string
     { name: options.all ? 'Every test' : 'Affected tests', argv: ['./sindri', 'test', ...scope, '//...'] },
     { name: options.all ? 'Every check' : 'Affected checks', argv: ['./sindri', 'check', ...scope, '//...'] },
   ];
+  if (runsMacosToolchainTests(options, platform, sindriTestAffected)) {
+    steps.push({ name: 'macOS toolchain and sandbox tests', argv: MACOS_TOOLCHAIN_TESTS });
+  }
   if (options.native) {
     const native = ['bun', '.github/actions/native-build/native-build.mjs', '--os', platform, '--arch', arch, '--mode', 'check'];
     steps.push({ name: 'Native build (Sindri)', argv: [...native, '--project', 'sindri'] });
@@ -92,6 +101,11 @@ function output(argv: string[]): string {
   return run.status === 0 ? run.stdout.trim() : '';
 }
 
+function querySindriTestAffected(): boolean {
+  const query = spawnSync('./sindri', ['query', '--affected', '--allow-empty', SINDRI_TEST], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  return query.status !== 0 || query.stdout.split('\n').includes(SINDRI_TEST);
+}
+
 function lockPath(): string {
   return process.env.HODDMIMIR_VALIDATE_LOCK || LOCK_FILE;
 }
@@ -126,7 +140,8 @@ function runSuite(options: Options): number {
   writeFileSync(holderFile(lockPath()), `${process.cwd()} (pid ${process.pid}, since ${new Date().toISOString()})\n`);
   const arch = process.arch === 'x64' ? 'x64' : 'arm64';
   const results: Result[] = [];
-  for (const step of validationSteps(options, process.platform, arch)) {
+  const affected = process.platform === 'darwin' && !options.all && !options.native && querySindriTestAffected();
+  for (const step of validationSteps(options, process.platform, arch, affected)) {
     console.error(`\n==> ${step.name}: ${step.argv.join(' ')}`);
     const start = performance.now();
     const [cmd, ...args] = step.argv as [string, ...string[]];

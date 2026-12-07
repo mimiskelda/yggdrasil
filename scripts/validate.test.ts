@@ -9,7 +9,10 @@ import { join } from 'node:path';
 
 import { awakeCommand, lockedCommand, parseArgs, probeCommand, summary, validationSteps } from './validate.ts';
 
-const commands = (argv: readonly string[], platform = 'darwin') => validationSteps(parseArgs(argv), platform, 'arm64').map((s) => s.argv.join(' '));
+const commands = (argv: readonly string[], platform = 'darwin', sindriTestAffected = false) =>
+  validationSteps(parseArgs(argv), platform, 'arm64', sindriTestAffected).map((s) => s.argv.join(' '));
+
+const MACOS = './sindri run //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox';
 
 test('the default suite checks sync and the comment ratchet, then the affected tests and checks', () => {
   expect(commands([])).toEqual([
@@ -20,8 +23,22 @@ test('the default suite checks sync and the comment ratchet, then the affected t
   ]);
 });
 
-test('--all runs every test and check instead of the affected ones', () => {
-  expect(commands(['--all'])).toEqual(['./sindri sync --check', 'bun scripts/comment-ratchet.ts', './sindri test //...', './sindri check //...']);
+test('--all runs every test and check instead of the affected ones, and the macOS toolchain tests on darwin', () => {
+  expect(commands(['--all'])).toEqual(['./sindri sync --check', 'bun scripts/comment-ratchet.ts', './sindri test //...', './sindri check //...', MACOS]);
+  expect(commands(['--all'], 'linux')).not.toContain(MACOS);
+});
+
+test('on darwin the macOS toolchain tests run when the change affects Sindri tests', () => {
+  expect(commands([], 'darwin', true).at(-1)).toBe(MACOS);
+  expect(commands([], 'darwin', false)).not.toContain(MACOS);
+  expect(commands([], 'linux', true)).not.toContain(MACOS);
+});
+
+test('--native on darwin runs the macOS toolchain tests before the native build check', () => {
+  expect(commands(['--native'], 'darwin').slice(-2)).toEqual([
+    MACOS,
+    'bun .github/actions/native-build/native-build.mjs --os darwin --arch arm64 --mode check --project sindri',
+  ]);
 });
 
 test('--native adds the Sindri native build check for the host', () => {

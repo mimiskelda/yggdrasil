@@ -5,7 +5,7 @@ name: Pull request
 # checks` job is the required status check on main.
 # The release pipeline dispatches this workflow on the release-please branch,
 # whose pushes (with GITHUB_TOKEN) start no workflow; with affected=false it
-# runs every check, and there neither path-filtered job. A dispatched run's job
+# runs every check, and there no benchmark. A dispatched run's job
 # checks never count for a pull request, so there `Required checks` also posts
 # its result as a commit status (decision 0223).
 run-name: Pull request checks on ${{ github.ref_name }}
@@ -17,9 +17,9 @@ on:
       affected:
         description: >-
           Run only the tests and checks the change (against its merge base
-          with main) affects. Off: every check. The benchmark and the macOS
-          toolchain job run when the change touches what they cover, except
-          with this off on the release-please branch.
+          with main) affects. Off: every check. The benchmark runs when the
+          change touches what it covers, except with this off on the
+          release-please branch.
         type: boolean
         default: true
 permissions:
@@ -41,7 +41,6 @@ jobs:
       base: ${{ steps.plan.outputs.base }}
       pr: ${{ steps.plan.outputs.pr }}
       sindri: ${{ steps.plan.outputs.sindri }}
-      macos: ${{ steps.plan.outputs.macos }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -58,41 +57,18 @@ jobs:
           pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$GITHUB_REF_NAME" --jq '.[0].number // empty')
           changed() { if git diff --quiet "$base" HEAD -- "$@"; then echo false; else echo true; fi; }
           sindri=false
-          macos=false
           if [ "$PATH_JOBS" = true ]; then
             # The benchmark's inputs: the launcher, Sindri, the Zig libraries
             # and the build rules, without their docs and tests.
             mapfile -t bench_inputs < .github/actions/sindri-bench-reuse/inputs.pathspec
             sindri=$(changed "${bench_inputs[@]}")
-            # What the macOS job's toolchain and sandbox tests run (decision 0221).
-            macos=$(changed \
-              apps/sindri/src/engine/executor.zig \
-              apps/sindri/src/engine/toolchains.zig \
-              apps/sindri/src/engine/externals.zig \
-              apps/sindri/src/engine/archive.zig \
-              apps/sindri/src/engine/scheduler.zig \
-              apps/sindri/src/engine/pipeline.zig \
-              apps/sindri/src/engine/process_group.zig \
-              apps/sindri/src/engine/affected.zig \
-              apps/sindri/src/engine/ir.zig \
-              apps/sindri/src/engine/phase4_e2e_test.zig \
-              apps/sindri/src/remote/executor.zig \
-              apps/sindri/src/remote/phase5_e2e_test.zig \
-              apps/sindri/src/loader/workspace.zig \
-              apps/sindri/src/cas/action_cache.zig \
-              apps/sindri/src/cas/store_dir.zig \
-              apps/sindri/build.zig \
-              apps/sindri/build.zig.zon \
-              WORKSPACE.kdl \
-              .github/workflows/reusable-macos-toolchains.yaml)
           fi
           {
             echo "base=$base"
             echo "pr=$pr"
             echo "sindri=$sindri"
-            echo "macos=$macos"
           } >> "$GITHUB_OUTPUT"
-          echo "Base $base, pull request ${pr:-none}, Sindri changed: $sindri, macOS toolchains changed: $macos"
+          echo "Base $base, pull request ${pr:-none}, Sindri changed: $sindri"
 
   checks:
     if: ${{ !github.event.deleted }}
@@ -120,23 +96,16 @@ jobs:
       base-sha: ${{ needs.plan.outputs.base }}
       pr: ${{ needs.plan.outputs.pr }}
 
-  macos-toolchains:
-    needs: plan
-    if: needs.plan.outputs.macos == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/reusable-macos-toolchains.yaml
-
-  # Native builds (reusable-native-build.yaml) are not run here: the author or
-  # worker verifies them locally on darwin before pushing (see AGENTS.md).
-  # Releases still build them in pipeline-release.yaml.
+  # Native builds and the macOS toolchain tests are checked locally on darwin
+  # before pushing (AGENTS.md); releases build the native binaries and main
+  # runs the macOS toolchain job (decision 0231).
 
   # The required status check. It always runs (a skipped required check
   # counts as passed), even in a cancelled run, and passes only when the plan
-  # and the checks passed and every path-filtered job passed or was skipped.
+  # and the checks passed and the benchmark passed or was not needed.
   required:
     name: Required checks
-    needs: [plan, checks, sindri-bench, macos-toolchains]
+    needs: [plan, checks, sindri-bench]
     if: ${{ always() && !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -153,9 +122,8 @@ jobs:
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
           jq -e '
             (.plan.result == "success") and (.checks.result == "success") and
-            ([."sindri-bench".result, ."macos-toolchains".result] | all(. == "success" or . == "skipped")) and
-            (.plan.outputs.sindri != "true" or ."sindri-bench".result == "success") and
-            (.plan.outputs.macos != "true" or ."macos-toolchains".result == "success")
+            (."sindri-bench".result == "success" or ."sindri-bench".result == "skipped") and
+            (.plan.outputs.sindri != "true" or ."sindri-bench".result == "success")
           ' <<<"$NEEDS" >/dev/null || {
             echo "::error::A required job failed, was cancelled or did not run."
             exit 1
