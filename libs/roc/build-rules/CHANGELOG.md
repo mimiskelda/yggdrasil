@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v2.9.0...build-rules-v3.0.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* **build-rules:** npm_publish requires the npm policy module to export packageNames and no longer reads release-please-config.json; the script drops --release-config.
+
+### Features
+
+* **build-rules:** take npm_publish privacy-check names from the policy ([#16](https://github.com/mimiskelda/yggdrasil/issues/16)) ([5939608](https://github.com/mimiskelda/yggdrasil/commit/5939608aaee1ad1864e4a535f1dd949199e06259))
+* **sindri:** bump rules and resolver pins with sindri pin ([#19](https://github.com/mimiskelda/yggdrasil/issues/19)) ([db3652a](https://github.com/mimiskelda/yggdrasil/commit/db3652afe0448742677a2c956542cc75be329a75))
+
 ## [2.9.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v2.8.0...build-rules-v2.9.0) (2026-12-06)
 
 
