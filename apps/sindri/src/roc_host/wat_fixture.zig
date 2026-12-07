@@ -263,6 +263,36 @@ pub fn ruleErrorGuestWasm(allocator: Allocator, message: []const u8) ![]u8 {
     return wasm_host.wat2wasm(allocator, out.items);
 }
 
+pub fn pluginReplyWasm(allocator: Allocator, reply: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator,
+        \\(module
+        \\  (memory (export "memory") 2)
+        \\  (global $bump (mut i32) (i32.const 65536))
+        \\  (data (i32.const 16) "
+    );
+    try appendWatBytes(&out, allocator, reply);
+    try out.appendSlice(allocator, "\")\n");
+    try out.appendSlice(allocator,
+        \\  (func (export "sindri_alloc") (param $len i32) (result i32)
+        \\    (local $ptr i32)
+        \\    (local.set $ptr (global.get $bump))
+        \\    (global.set $bump (i32.add (local.get $ptr) (local.get $len)))
+        \\    (local.get $ptr)
+        \\  )
+        \\  (func (export "sindri_plugin") (param $in i32) (param $in_len i32) (result i64)
+        \\
+    );
+    try out.print(allocator, "    (i64.const {d})\n", .{(@as(u64, 16) << 32) | reply.len});
+    try out.appendSlice(allocator,
+        \\  )
+        \\)
+        \\
+    );
+    return wasm_host.wat2wasm(allocator, out.items);
+}
+
 pub const TemplateCompiler = struct {
     compiles: usize = 0,
 

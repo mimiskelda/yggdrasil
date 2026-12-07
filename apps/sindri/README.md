@@ -79,7 +79,7 @@ Nothing is evicted automatically:
 ## Architecture
 
 - `src/loader/`: Functional core for label parsing (`label.zig`, including `@repo//pkg:target`), target patterns (`pattern.zig`: `//pkg/...`, `*` segments, relative forms, exclusions), selection tags, the tag vocabulary, path-derived tags and the `--tags` filter (`target_tags.zig`), glob pattern matching (`glob_match.zig`), `WORKSPACE.kdl` `rules_dir`, visibility & `external` parsing (`workspace.zig`), `BuildConfig`/`select` resolution (`select.zig`), `BUILD.kdl` target evaluation and the parse-only selection index (`build_file.zig`), and workspace root discovery + `Io.Dir.walk` glob expansion (`fs.zig`).
-- `src/engine/`: Target selection (`selection.zig`: the I/O shell that walks directories, index-parses packages and runs git; `affected.zig`: the pure `--affected` core over a changed-file list and the dependency graph), query expressions (`query_expr.zig`: the pure parser and evaluator; `query_graph.zig`: the pure graph functions and DOT output; `query.zig`: the I/O shell, see [Graph queries](#graph-queries)), lazy, parallel multi-root package graph loader (`graph.zig`), canonical Action Graph IR (`ir.zig`), hermetic `SandboxExecutor` (`executor.zig`, Linux `bwrap --unshare-net` with isolated temp-dir fallback on macOS; mounts requested toolchains at `/sindri/toolchains/<name>` under bwrap, linked from `_toolchains/<name>`), parallel DAG `Scheduler` (`scheduler.zig`, `-j` concurrency), pinned `http_archive` tool resolution for rules (`externals.zig`: rules request tools by name in their output and the engine fetches and extracts them after evaluation), pinned hermetic toolchains (`toolchains.zig`: the toolchain digest, platform selection, lazy install into `<store>/toolchains/` and the action `PATH`, see [Toolchains](#toolchains)), the Bun package store (`bun_lock.zig`: the pure `bun.lock` parser, platform filter and Bun cache folder names; `bun_store.zig`: the fetch step that fills it, see [Bun packages](#bun-packages)), the Cargo crate store (`cargo_lock.zig`: the pure `Cargo.lock` parser; `cargo_store.zig`: the fetch step and directory-source layout, see [Cargo crates](#cargo-crates)) and the install, fetch and verify code both stores share (`package_store.zig`), native zip / tar / tar.gz / tar.xz / tar.zst extraction with path-traversal guards (`archive.zig`), `sindri sync` (`sync.zig`: the pure resolver protocol, label mapping and span-based `BUILD.kdl` rewriter; `sync_runner.zig`: its I/O shell, see [Sync](#sync)), user-facing error messages (`diagnostic.zig`), failed-action reports and `.sindri/logs/` (`failure_report.zig`), and end-to-end `build`/`run` orchestrator (`pipeline.zig`).
+- `src/engine/`: Target selection (`selection.zig`: the I/O shell that walks directories, index-parses packages and runs git; `affected.zig`: the pure `--affected` core over a changed-file list and the dependency graph), query expressions (`query_expr.zig`: the pure parser and evaluator; `query_graph.zig`: the pure graph functions and DOT output; `query.zig`: the I/O shell, see [Graph queries](#graph-queries)), lazy, parallel multi-root package graph loader (`graph.zig`), canonical Action Graph IR (`ir.zig`), hermetic `SandboxExecutor` (`executor.zig`, Linux `bwrap --unshare-net` with isolated temp-dir fallback on macOS; mounts requested toolchains at `/sindri/toolchains/<name>` under bwrap, linked from `_toolchains/<name>`), parallel DAG `Scheduler` (`scheduler.zig`, `-j` concurrency), pinned `http_archive` tool resolution for rules (`externals.zig`: rules request tools by name in their output and the engine fetches and extracts them after evaluation), pinned hermetic toolchains (`toolchains.zig`: the toolchain digest, platform selection, lazy install into `<store>/toolchains/` and the action `PATH`, see [Toolchains](#toolchains)), the Bun package store (`bun_lock.zig`: the pure `bun.lock` parser, platform filter and Bun cache folder names; `bun_store.zig`: the fetch step that fills it, see [Bun packages](#bun-packages)), the Cargo crate store (`cargo_lock.zig`: the pure `Cargo.lock` parser; `cargo_store.zig`: the fetch step and directory-source layout, see [Cargo crates](#cargo-crates)) and the install, fetch and verify code both stores share (`package_store.zig`), native zip / tar / tar.gz / tar.xz / tar.zst extraction with path-traversal guards (`archive.zig`), plugin capability discovery (`plugin.zig`, see [Plugins](#plugins)), `sindri sync` (`sync.zig`: the pure resolver protocol, label mapping and span-based `BUILD.kdl` rewriter; `sync_runner.zig`: its I/O shell, see [Sync](#sync)), user-facing error messages (`diagnostic.zig`), failed-action reports and `.sindri/logs/` (`failure_report.zig`), and end-to-end `build`/`run` orchestrator (`pipeline.zig`).
 - `src/cas/`: REAPI v2-compatible SHA-256 `Digest` (`digest.zig`), the store directory and `sindri cache` (`store_dir.zig`, see [The store](#the-store)), atomic `LocalCas` under `<store>/cas/` (`local_cas.zig`; files are hashed before anything is written, so storing a blob that already exists writes nothing), source ingestion cache (`source_cache.zig`, see [Source ingestion](#source-ingestion)), deterministic Merkle tree builder (`merkle.zig`), `ActionCache` under `<store>/cas/ac/` (`action_cache.zig`), and hash-pinned `http_archive` / `git_repo` `Fetcher` (`fetch.zig`).
 - `src/depset/`: Immutable persistent `depset` DAG (`depset.zig`) with O(1) creation/union and deduplicated post-order/pre-order flattening.
 - `src/roc_host/`: Wasmtime host for pure Wasm rules (`wasm_host.zig`, the [rule protocol](#rule-protocol): JSON in and out, depsets declared as data, the only import is `sindri.rule_error`, and every other import traps) and `LocalCas`-backed `.roc`->`.wasm` compilation cache, compiled-module cache (one Cranelift compile per rule per process, serialized modules reused across processes) and content-addressed evaluation memoization (`rule_cache.zig` and `eval_pack.zig`, under `<store>/cache/{rules,modules,eval}`).
@@ -770,25 +770,85 @@ bun apps/sindri/bench/main.ts --base-root . --base-sindri /path/to/base --base-o
 bun apps/sindri/bench/compare-main.ts --base base.json --head head.json
 ```
 
+## Plugins
+
+A plugin is one Wasm module per ecosystem, declared once in `WORKSPACE.kdl`, that gives Sindri one capability or more. Two exist: `sync`, which derives `BUILD.kdl` deps from the sources ([Sync](#sync)), and `store` ([Store capability](#store-capability)). A plugin declares the capabilities the workspace uses as children:
+
+```kdl
+plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="<64 lowercase hex>" {
+    sync {
+        include "infra/**"
+        exclude "infra/vendor/**"
+    }
+    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+}
+```
+
+- The module comes from `wasm=`, a workspace-relative `.wasm` file or the label of a target whose only `.wasm` output is the module, or from `url=` with `sha256=`, a released module. A plugin takes one or the other. Plugin names are unique.
+- The module says what it offers through an optional export, `sindri_plugin(ptr: i32, len: i32) -> i64`, with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)). Sindri sends `{"protocol": 1, "request": "plugin"}` and the module answers `{"protocol": 1, "capabilities": {"sync": 1, "store": 1}}`: each capability it offers and the protocol version it speaks for it. Sindri ignores a capability it does not know. A module without `sindri_plugin` offers `sync` at protocol 1, as every resolver released before plugins does.
+- Each capability is versioned on its own. Before using one, Sindri checks that the module offers it at the version this Sindri speaks (`sync` 1, `store` 1), and otherwise fails naming both sides: ``plugin "tf" offers `sync` protocol 2, but this Sindri speaks sync protocol 1; update Sindri``, or ``plugin "tf" has no `sync` capability, which this Sindri needs at protocol 1``.
+- `sindri pin plugin <name>` moves a plugin pinned by `url=` to another release and prints the capabilities the new module offers ([Pin](#pin)).
+- Plugins replace the `sync { resolver ... }` block of earlier releases, with no transition: `WORKSPACE.kdl` with a top-level `sync` block fails to load with the `plugin` node to write instead. Each `resolver "<name>" <module> { include ...; exclude ... }` becomes `plugin "<name>" <module> { sync { include ...; exclude ... } }`, and `sindri pin resolver` is now `sindri pin plugin`.
+
+### Store capability
+
+A plugin with the `store` capability turns a lock file into a package store, the way the engine-native [`bun_packages`](#bun-packages) and [`cargo_crates`](#cargo-crates) do, without Sindri knowing the ecosystem. The plugin reads the lock file and the registry's answers and says what to download; Sindri downloads, verifies and unpacks it. A plugin node declares each store:
+
+```kdl
+plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="<64 lowercase hex>" {
+    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+}
+```
+
+An action requests the store by name, like a toolchain (`toolchains: ["tf_live"]`), and sees it read-only at `<exec root>/_toolchains/tf_live`, with `SINDRI_TOOLCHAIN_TF_LIVE` set to it. Mounting, the action key and REAPI grafting work as for [toolchains](#what-actions-see), and nothing is added to `PATH`.
+
+- **Key.** `sha256("sindri-plugin-store-v1\0" ++ length-prefixed(plugin module sha256, store name, lock file sha256, execution os, execution arch))`. Computing it runs no plugin; registry answers are not in it. A plugin pinned by `url`/`sha256` contributes the pinned sha256; a `wasm="<workspace path>"` plugin is hashed once per build, like the lock file, and an install fails with "changed during the build" if the file changed since. A `wasm="//label"` plugin is not supported for stores, because its module is only known after a build: an action that requests such a store fails at analysis, asking for the plugin to be pinned by `url=`/`sha256=` or a workspace file path. A workspace without stores computes no store keys.
+- **Platform.** A store is per execution platform, like `bun_packages`: the plugin sees the os and arch and may pick per-platform archives. With remote execution and no execution platform chosen, a request for the store fails at analysis with the same hint as `bun_packages`. An unreadable lock file or plugin file fails at analysis naming it.
+- **Install.** It runs the first time an action that requests the store executes (once per process, under the toolchain lock), in a temp directory that is made read-only and renamed into place with its `.extracted` marker, so the store is complete or absent. The plugin module goes through the CAS, and its compiled code is cached under `<store>/cache/modules/`, as a resolver's is.
+
+**Store protocol v1.** Before the first call Sindri reads the plugin's capabilities (`sindri_plugin`) and requires `store` at protocol 1. It then calls the export `sindri_store`, with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)):
+
+```json
+{"protocol": 1, "request": "store", "store": "tf_live",
+ "lockfile": {"path": "infra/live/.terraform.lock.hcl", "contents": "<the lock file>"},
+ "platform": {"os": "linux", "arch": "x86_64"},
+ "round": 0, "responses": []}
+```
+
+`os` and `arch` are Zig's names (`linux` / `macos`, `x86_64` / `aarch64`). A lock file that is not UTF-8 fails the install. The plugin answers with exactly one of:
+
+- `{"protocol": 1, "fetch": ["https://…", …]}`. Sindri GETs every URL (http or https only), up to 16 at a time with up to 3 attempts on a transport failure, and calls again with `round` + 1 and `responses: [{"url", "status", "body"}, …]` in the same order. A non-2xx status is passed to the plugin, not treated as an error; a transport failure after the retries fails the install, naming the store and the URL.
+- `{"protocol": 1, "store": {"archives": [{"url", "sha256", "format", "strip_components", "dest"}, …], "files": [{"path", "contents", "executable"}, …], "check": false}}`. `format` is `zip`, `tar`, `tar_gz`, `tar_xz` or `tar_zst`; `strip_components` (0 to 16, default 0) drops leading path components as for toolchains; `dest` is the directory, relative to the store, the archive is unpacked into. Each file is written with its UTF-8 `contents`, executable if `executable` is true. `archives`, `files` and `check` may be omitted.
+- `{"protocol": 1, "error": "<message>"}`. The install fails with `store "<name>" (plugin "<plugin>"): <message>`.
+
+Verification stays in Sindri:
+
+- **Hash-in-lock rule.** Every archive's `sha256` (64 lowercase hex digits) must occur verbatim in the lock file's bytes. Otherwise Sindri refuses the store before downloading anything, naming the URL and the hash. A registry answer can therefore never introduce a pin: the lock file, which is reviewed and committed, pins every byte that enters the store.
+- **Download.** Each archive is looked up in the CAS by its sha256 first (no network). A missing one is fetched, 16 at a time with up to 3 attempts, and checked before it enters the CAS; every blob is checked again before it is unpacked. A mismatch fails the install, keeps the download out of the CAS and publishes nothing.
+- **Paths.** `dest` and file paths are relative, with no empty, `.` or `..` components, no leading `/`, and no `\`, `:` or NUL; `.extracted` at the root is reserved. Archive dests are distinct and not nested in each other; a file lies in no dest and is not another file or a directory of one.
+- **Check round.** With `"check": true`, after unpacking and writing the files, Sindri calls `sindri_store` once more with `"request": "check"` (same store, lock file and platform, `round` the next number) and `"listing": [{"path", "sha256", "executable"}, …]`: every regular file of the store, `/`-separated, sorted bytewise by path. Symlinks an archive created are not followed and not listed. The plugin answers `{"protocol": 1, "ok": true}` or `{"protocol": 1, "error": "…"}`; an error fails the install with `check failed: <message>` and nothing is published. This is how a plugin verifies unpacked contents, for example Terraform's `h1:` dirhash.
+
+**Limits.** At most 4 fetch rounds (a fifth `fetch` fails) and 64 URLs per round; each response body at most 1 MiB and UTF-8; at most 100000 archives and 100000 files, and 16 MiB of file contents in all. A reply that breaks the protocol fails with `store "<name>" (plugin "<plugin>"): broke store protocol 1: …`. The test plugin [`src/engine/testdata/store_fixture_plugin.zig`](src/engine/testdata/store_fixture_plugin.zig) is a complete example: a fake registry whose index maps package names to zip URLs.
+
 ## Sync
 
-`sindri sync [patterns] [--check] [remote cache flags]` brings `BUILD.kdl` deps in line with the sources: resolver plugins read the code, return the targets that should exist and what each one depends on, and Sindri edits the `BUILD.kdl` files. Patterns are the ones `build` takes (`-<pattern>` and `--exclude` subtract); with none, `sync` covers `//...`. A pattern selects which targets are written; resolvers always read their whole scope, so a dep on a target outside the patterns still resolves. `sync` never runs as part of `build`, `run` or `query`. Rationale and rejected alternatives: [decision 0034](../../docs/decisions/0034-sindri-sync-resolvers.md).
+`sindri sync [patterns] [--check] [remote cache flags]` brings `BUILD.kdl` deps in line with the sources: the [plugins](#plugins) with a `sync` capability read the code, return the targets that should exist and what each one depends on, and Sindri edits the `BUILD.kdl` files. Patterns are the ones `build` takes (`-<pattern>` and `--exclude` subtract); with none, `sync` covers `//...`. A pattern selects which targets are written; resolvers always read their whole scope, so a dep on a target outside the patterns still resolves. `sync` never runs as part of `build`, `run` or `query`. Rationale and rejected alternatives: [decision 0034](../../docs/decisions/0034-sindri-sync-resolvers.md).
 
 ```sh
-./sindri sync                 # rewrite every BUILD.kdl that a resolver covers
+./sindri sync                 # rewrite every BUILD.kdl that a sync plugin covers
 ./sindri sync //libs/ts/...   # only targets under libs/ts
 ./sindri sync --check         # CI: print what would change, write nothing, exit 1 on drift
 ```
 
 Each changed file is printed with one line per change (`//libs/b:b: + dep //libs/a:a`, `- dep ...`, `+ <rule> target`).
 
-### The sync block
+### The sync capability
 
-Nothing runs unless `WORKSPACE.kdl` declares it:
+Nothing runs unless `WORKSPACE.kdl` declares a plugin with a `sync` child; without one, `sync` fails with ``WORKSPACE.kdl declares no plugin with a `sync` capability``. Below, a resolver is the sync side of such a plugin.
 
 ```kdl
-sync {
-    resolver "typescript" wasm="//libs/zig/sync-typescript:wasm" {
+plugin "typescript" wasm="//libs/zig/sync-typescript:wasm" {
+    sync {
         include "apps/**" "libs/ts/**" "infra/**" "stacks/**"
         exclude "apps/legacy/**"
     }
@@ -796,12 +856,13 @@ sync {
 ```
 
 - `wasm` is a workspace-relative `.wasm` file, or the label of a target whose only `.wasm` output is the module. `sync` first builds every label, together in one scheduler run (so the modules build concurrently), through the normal cached pipeline. It takes the remote cache configuration of `build` (`--remote-cache` and its flags, `SINDRI_REMOTE_CACHE*`), so a module another machine built is a remote cache hit, and an unreachable cache only means a local build. `SINDRI_PROFILE`, `SINDRI_PROFILE_JSON` and `--trace` cover that build ([decision 0110](../../docs/decisions/0110-sync-resolvers-through-the-remote-cache.md)). The module's compiled code is cached under `<store>/cache/modules/` like a rule's.
-- A repository without the resolver's sources pins a released module instead: `url="https://example.com/sync-typescript.wasm" sha256="<64 lowercase hex>"` in place of `wasm`. The URL serves the `.wasm` file itself. `sync` downloads it (three attempts), checks its sha256 and keeps it in the store's CAS, so later runs, in every worktree sharing the store, read it from there without the network. A download that does not match its pin fails `sync` with the expected and actual sha256 and is neither used nor kept; a failed download names the resolver and the URL. A resolver takes either `wasm` or `url` with `sha256`.
-- `include` and `exclude` are workspace-relative globs. They limit both the files the resolver may read and the package directories whose `BUILD.kdl` it may edit; `exclude` wins. `**` covers the root package.
+- A repository without the resolver's sources pins a released module instead: `url="https://example.com/sync-typescript.wasm" sha256="<64 lowercase hex>"` in place of `wasm`. The URL serves the `.wasm` file itself. `sync` downloads it (three attempts), checks its sha256 and keeps it in the store's CAS, so later runs, in every worktree sharing the store, read it from there without the network. A download that does not match its pin fails `sync` with the expected and actual sha256 and is neither used nor kept; a failed download names the plugin and the URL. A plugin takes either `wasm` or `url` with `sha256`.
+- Before asking for files, `sync` checks the module's capabilities ([Plugins](#plugins)): a module that does not offer `sync` at protocol 1 fails `sync`.
+- `include` and `exclude`, in the plugin's `sync` child, are workspace-relative globs. They limit both the files the resolver may read and the package directories whose `BUILD.kdl` it may edit; `exclude` wins. `**` covers the root package.
 - Files the workspace's `.gitignore` files ignore never reach a resolver, so git-ignored build output (`dist/*.d.ts` after a local build) cannot make `sync --check` drift. Sindri reads the `.gitignore` at the root and in every directory it enters, with gitignore(5)'s rules (negation, directory-only and anchored patterns, `**`, a deeper file overriding its parents), and does not enter an ignored directory. `.gitignore` files above the workspace root, `.git/info/exclude` and `core.excludesFile` are not read, and `git` is not run, so every clone gets the same answer; a tracked file a `.gitignore` matches is skipped too. Hidden directories, `node_modules` and `sindri-out` are never entered ([decision 0079](../../docs/decisions/0079-sindri-sync-skips-git-ignored-files.md)).
 - The repository declares two: `typescript` ([`libs/zig/sync-typescript`](../../libs/zig/sync-typescript/README.md)), which derives deps from imports, and `rust` ([`libs/zig/sync-rust`](../../libs/zig/sync-rust/README.md)), which derives the Rust targets' `srcs` and `deps` from `Cargo.toml`.
-- Resolvers run in declaration order. Two resolvers that return the same target, or two targets that `provide` the same key, are an error.
-- `sync` blocks do not count as a `WORKSPACE.kdl` change for `--affected`.
+- Resolvers run in the order of their `plugin` nodes. Two resolvers that return the same target, or two targets that `provide` the same key, are an error.
+- A plugin's `sync` children do not count as a `WORKSPACE.kdl` change for `--affected`, and neither does a plugin node that has nothing else. A plugin with `store` children counts, `url=` and `sha256=` included, because its stores feed actions.
 
 ### What sync edits
 
@@ -836,11 +897,11 @@ ts_library "lib" {
 
 Any other annotation on a target, a dep, a `srcs` entry or a `glob` pattern (a misspelt `(kep)`) fails `sync` and `sync --check`.
 
-### Writing a resolver
+### Writing a sync plugin
 
 A resolver is a Wasm module with no access to the disk, network, clock or environment. Sindri reads the files, and the resolver only computes. **Resolver protocol v1:**
 
-- **Exports:** `memory`; `sindri_alloc(len: i32) -> i32`, which returns a pointer to `len` writable bytes; and `sindri_resolve(ptr: i32, len: i32) -> i64`, which reads a UTF-8 JSON request at `[ptr, ptr + len)` and returns `(out_ptr << 32) | out_len` of a UTF-8 JSON response.
+- **Exports:** `memory`; `sindri_alloc(len: i32) -> i32`, which returns a pointer to `len` writable bytes; and `sindri_resolve(ptr: i32, len: i32) -> i64`, which reads a UTF-8 JSON request at `[ptr, ptr + len)` and returns `(out_ptr << 32) | out_len` of a UTF-8 JSON response. A module that also offers another capability exports `sindri_plugin` with the same ABI and lists `"sync": 1` among its capabilities ([Plugins](#plugins)); a sync-only module may leave it out.
 - **Imports:** only `sindri.rule_error(ptr: i32, len: i32)`, optional, called with a message just before trapping. Every other import traps when called.
 - **Errors:** any response may be `{"error": "<message>"}`. `sync` then fails with `resolver "<name>" failed: <message>`, and a trap after `rule_error` is reported the same way.
 
@@ -866,7 +927,7 @@ Sindri calls `sindri_resolve` twice, each time on a fresh instance:
 - A dep `{"import": key}` resolves to whichever target, from any resolver, lists `key` in `provides`. An import that nothing provides is skipped, as a third-party package is. `{"dir", "name"}` names a target directly. Sindri maps both to labels and drops a target's dep on itself.
 - A response with another `protocol`, a missing field or a `dir` outside the scope fails `sync` with `resolver "<name>" broke protocol 1: ...`.
 
-Any language that compiles to such a module works. The test resolver [`src/engine/testdata/sync_fixture_resolver.zig`](src/engine/testdata/sync_fixture_resolver.zig) is Zig built for `wasm32-freestanding` (`entry = .disabled`, `rdynamic = true` in `build.zig`), and it is the smallest complete example. The protocol is versioned separately from the rule protocol: an incompatible change bumps `protocol`, and Sindri rejects a response from another version.
+Any language that compiles to such a module works. The test resolver [`src/engine/testdata/sync_fixture_resolver.zig`](src/engine/testdata/sync_fixture_resolver.zig) is Zig built for `wasm32-freestanding` (`entry = .disabled`, `rdynamic = true` in `build.zig`), has no `sindri_plugin`, and is the smallest complete example. The protocol is the `sync` capability's version, separate from the rule protocol: an incompatible change bumps `protocol` and the number a plugin gives for `sync`, and Sindri rejects a plugin or a response from another version.
 
 ## Pin
 
@@ -874,14 +935,15 @@ Any language that compiles to such a module works. The test resolver [`src/engin
 
 ```sh
 sindri pin rules <source> [--from=<URL template>]
-sindri pin resolver <name> <source> [--from=<URL template>]
+sindri pin plugin <name> <source> [--from=<URL template>]
 ```
 
-- `pin rules` rewrites `rules { http_archive url=... sha256=... }`; `pin resolver <name>` rewrites `resolver "<name>"` in the `sync` block, which must already be pinned by `url=` and `sha256=`. A workspace on `rules_dir`, or a resolver built from `wasm=`, fails before anything is downloaded.
+- `pin rules` rewrites `rules { http_archive url=... sha256=... }`; `pin plugin <name>` rewrites the top-level `plugin "<name>"` node, which must already be pinned by `url=` and `sha256=`. A workspace on `rules_dir`, or a plugin built from `wasm=`, fails before anything is downloaded. `pin resolver`, its name before [plugins](#plugins), is gone.
 - `<source>` is a URL, either of the file itself or of a checksum file. A checksum file holds one `sha256sum` line, `<sha256>  <file name>`, and the file it names sits beside it (same URL up to the last `/`). A file's URL is checked against its sidecar, `<URL>.sha256`, which must name that file.
 - With `--from`, `<source>` is a version or a digest (letters, digits, `.`, `-`, `_`, `+`) that replaces every `{}` in the template. Sindri knows no host and no release layout; the workspace keeps its templates (in a task runner, for example) and passes them in.
-- Sindri downloads the checksum file and then the file, with the fetcher every pin uses, and checks the file against the published sha256. A missing checksum file (an unknown version), a mismatch or a resolver that is not a Wasm module fails and leaves `WORKSPACE.kdl` untouched.
+- Sindri downloads the checksum file and then the file, with the fetcher every pin uses, and checks the file against the published sha256. A missing checksum file (an unknown version), a mismatch, or a plugin that is not a Wasm module, does not compile or breaks the `sindri_plugin` protocol fails and leaves `WORKSPACE.kdl` untouched.
 - For rules it extracts the archive into the store, exactly as a build would (so the next build is offline), reads `platform/Rule.roc` and prints the [rule protocol](#rule-protocol) the new rules speak. When this Sindri does not speak it, or the rules declare none, it warns on stderr and says which side to update; it still writes the pin.
+- For a plugin it loads the module, asks it for its capabilities and prints each with its protocol version (`  capabilities: sync protocol 1, store protocol 1`). For each capability whose version this Sindri does not speak, and when it offers none this Sindri knows, it warns on stderr (``warning: the new plugin "terraform" offers `sync` protocol 2; this Sindri speaks sync protocol 1: update Sindri before using it``); it still writes the pin.
 - It rewrites only the two property values, `url=` and `sha256=`, in place: comments, spacing, line endings, property order and every other node stay byte for byte. Pinning what is already pinned writes nothing.
 - `pin rules` leaves a [`rules_overlay`](#rule-overlay) alone. It warns for each `override` the new rules no longer have: `rules_overlay overrides 'x', but the new rules have no rule 'x'; loading fails until the override line is removed from WORKSPACE.kdl`.
 - `--cwd` and `--ci` work as for `cache`.

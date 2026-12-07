@@ -4,8 +4,8 @@ The `terraform` resolver for [`sindri sync`](../../../apps/sindri/README.md#sync
 
 ```kdl
 // WORKSPACE.kdl
-sync {
-    resolver "terraform" wasm="//libs/zig/sync-terraform:wasm" {
+plugin "terraform" wasm="//libs/zig/sync-terraform:wasm" {
+    sync {
         include "infra/**"
     }
 }
@@ -19,14 +19,14 @@ A workspace without these sources pins the module a release carries instead of b
 
 ```kdl
 // WORKSPACE.kdl
-sync {
-    resolver "terraform" url="https://github.com/mimiskelda/yggdrasil/releases/download/sync-terraform-v<version>/sync-terraform.wasm" sha256="<sha256>" {
+plugin "terraform" url="https://github.com/mimiskelda/yggdrasil/releases/download/sync-terraform-v<version>/sync-terraform.wasm" sha256="<sha256>" {
+    sync {
         include "infra/**"
     }
 }
 ```
 
-To move it to another release, run `sindri pin resolver terraform <version> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sync-terraform-v{}/sync-terraform.wasm'` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)).
+To move it to another release, run `sindri pin plugin terraform <version> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sync-terraform-v{}/sync-terraform.wasm'` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)).
 
 ## What it reads
 

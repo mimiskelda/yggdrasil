@@ -4,8 +4,8 @@ The `typescript` resolver for [`sindri sync`](../../../apps/sindri/README.md#syn
 
 ```kdl
 // WORKSPACE.kdl
-sync {
-    resolver "typescript" wasm="//libs/zig/sync-typescript:wasm" {
+plugin "typescript" wasm="//libs/zig/sync-typescript:wasm" {
+    sync {
         include "apps/**" "gen/**" "infra/**" "libs/ts/**" "scripts/**" "stacks/**"
     }
 }
@@ -19,8 +19,8 @@ A workspace without these sources pins the module a release carries instead of b
 
 ```kdl
 // WORKSPACE.kdl
-sync {
-    resolver "typescript" url="https://github.com/mimiskelda/yggdrasil/releases/download/sync-typescript-v<version>/sync-typescript.wasm" sha256="<sha256>" {
+plugin "typescript" url="https://github.com/mimiskelda/yggdrasil/releases/download/sync-typescript-v<version>/sync-typescript.wasm" sha256="<sha256>" {
+    sync {
         include "apps/**"
     }
 }
@@ -28,7 +28,7 @@ sync {
 
 Sindri fetches it into its CAS on first use, checks the sha256 and then works offline ([`sync`](../../../apps/sindri/README.md#sync)).
 
-To move it to another release, run `sindri pin resolver typescript <version> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sync-typescript-v{}/sync-typescript.wasm'`: it checks the module against its `.sha256` and rewrites only `url=` and `sha256=` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)).
+To move it to another release, run `sindri pin plugin typescript <version> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sync-typescript-v{}/sync-typescript.wasm'`: it checks the module against its `.sha256` and rewrites only `url=` and `sha256=` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)).
 
 ## What it reads
 

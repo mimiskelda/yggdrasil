@@ -294,7 +294,21 @@ fn workspaceFingerprints(allocator: Allocator, doc: kdl.Document) Allocator.Erro
     var list: std.ArrayList(u64) = .empty;
     errdefer list.deinit(allocator);
     for (doc.nodes) |node| {
-        if (std.mem.eql(u8, node.name, "tags") or std.mem.eql(u8, node.name, "sync")) continue;
+        if (std.mem.eql(u8, node.name, "tags")) continue;
+        if (std.mem.eql(u8, node.name, "plugin")) {
+            const kept = try allocator.alloc(kdl.Node, node.children.len);
+            defer allocator.free(kept);
+            var n: usize = 0;
+            for (node.children) |child| if (!std.mem.eql(u8, child.name, "sync")) {
+                kept[n] = child;
+                n += 1;
+            };
+            if (n == 0) continue;
+            var without_sync = node;
+            without_sync.children = kept[0..n];
+            try list.append(allocator, try fingerprintNode(allocator, without_sync, .none));
+            continue;
+        }
         try list.append(allocator, try fingerprintNode(allocator, node, .none));
     }
     return list.toOwnedSlice(allocator);
@@ -1097,11 +1111,35 @@ test "workspaceChangedIgnoringTags ignores the tag vocabulary only" {
         \\toolchain "zig" version="0.18.0"
     ;
     try testing.expect(!try workspaceChangedIgnoringTags(a, old, retagged));
-    const synced = old ++ "\nsync {\n    resolver \"ts\" wasm=\"r.wasm\" { include \"**\" }\n}\n";
+    const synced = old ++ "\nplugin \"ts\" wasm=\"r.wasm\" {\n    sync { include \"**\"; }\n}\n";
     try testing.expect(!try workspaceChangedIgnoringTags(a, old, synced));
+    const resynced = old ++ "\nplugin \"ts\" url=\"https://e.invalid/r2.wasm\" sha256=\"2222222222222222222222222222222222222222222222222222222222222222\" {\n    sync { include \"apps/**\"; }\n}\n";
+    try testing.expect(!try workspaceChangedIgnoringTags(a, synced, resynced));
     try testing.expect(try workspaceChangedIgnoringTags(a, old, bumped));
     try testing.expect(try workspaceChangedIgnoringTags(a, null, old));
     try testing.expect(try workspaceChangedIgnoringTags(a, old, "workspace {"));
+}
+
+test "workspaceChangedIgnoringTags counts a plugin with a store, whose url and sha256 change action keys" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plugin =
+        \\plugin "tf" url="https://e.invalid/tf-{s}.wasm" sha256="{s}" {{
+        \\    sync {{ include "{s}"; }}
+        \\    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+        \\}}
+        \\
+    ;
+    const one = "1111111111111111111111111111111111111111111111111111111111111111";
+    const old = try std.fmt.allocPrint(a, plugin, .{ "1", one, "infra/**" });
+    const rescoped = try std.fmt.allocPrint(a, plugin, .{ "1", one, "apps/**" });
+    const repinned = try std.fmt.allocPrint(a, plugin, .{ "2", "2222222222222222222222222222222222222222222222222222222222222222", "infra/**" });
+    try testing.expect(!try workspaceChangedIgnoringTags(a, old, rescoped));
+    try testing.expect(try workspaceChangedIgnoringTags(a, old, repinned));
+    try testing.expect(try workspaceChangedIgnoringTags(a, null, old));
+    const storeless = "plugin \"tf\" url=\"https://e.invalid/tf-1.wasm\" sha256=\"" ++ one ++ "\" {\n    sync { include \"infra/**\"; }\n}\n";
+    try testing.expect(try workspaceChangedIgnoringTags(a, old, storeless));
 }
 
 const sample_targets = [_]IndexTarget{

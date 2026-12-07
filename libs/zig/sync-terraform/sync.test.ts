@@ -18,7 +18,7 @@ function pinnedToolchain(source: string, name: string): string {
 const opentofu = pinnedToolchain(readFileSync(join(root, 'WORKSPACE.kdl'), 'utf8'), 'opentofu');
 
 const files: Record<string, string> = {
-  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${opentofu}\nsync {\n    resolver "terraform" wasm="sync-terraform.wasm" {\n        include "**"\n    }\n}\n`,
+  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${opentofu}\nplugin "terraform" wasm="sync-terraform.wasm" {\n    sync {\n        include "**"\n    }\n}\n`,
   'live/main.tf': [
     '# module "commented" { source = "../modules/unused" }',
     'module "network" {',

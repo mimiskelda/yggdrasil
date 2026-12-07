@@ -11,6 +11,7 @@ const externals = @import("externals.zig");
 const bun_store = @import("bun_store.zig");
 const bun_lock = @import("bun_lock.zig");
 const cargo_store = @import("cargo_store.zig");
+const plugin_store = @import("plugin_store.zig");
 const source_cache = @import("../cas/source_cache.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
@@ -100,6 +101,28 @@ pub fn cargoCratesDigest(spec: workspace_mod.CargoCratesSpec, lockfile_sha256: [
 
 const cargo_key_domain = "sindri-cargo-crates-v1\x00";
 
+pub fn pluginStoreDigest(module_sha256: [32]u8, store_name: []const u8, lockfile_sha256: [32]u8, os: []const u8, arch: []const u8) [32]u8 {
+    var h = Sha256.init(.{});
+    h.update(plugin_store_key_domain);
+    const parts = [_][]const u8{ &module_sha256, store_name, &lockfile_sha256, os, arch };
+    for (parts) |p| hashStr(&h, p);
+    return h.finalResult();
+}
+
+const plugin_store_key_domain = "sindri-plugin-store-v1\x00";
+
+pub fn pluginModuleSha256(module: workspace_mod.PluginModule, file_sha256: ?[32]u8) ?[32]u8 {
+    return switch (module) {
+        .http => |pin| blk: {
+            var out: [32]u8 = undefined;
+            _ = std.fmt.hexToBytes(&out, pin.sha256) catch break :blk null;
+            break :blk out;
+        },
+        .path => file_sha256,
+        .label => null,
+    };
+}
+
 pub const rule_scripts = workspace_mod.rule_scripts_mount;
 const rule_scripts_index = std.math.maxInt(usize);
 const rule_scripts_key_domain = "sindri-rule-scripts-v1\x00";
@@ -188,6 +211,14 @@ pub const RuleScripts = struct {
 pub const Lockfiles = struct {
     bun: []const ?[32]u8 = &.{},
     cargo: []const ?[32]u8 = &.{},
+    plugin_stores: []const ?[32]u8 = &.{},
+    plugin_modules: []const ?[32]u8 = &.{},
+};
+
+pub const PluginStoreResolved = struct {
+    spec: workspace_mod.PluginStoreSpec,
+    lockfile_sha256: [32]u8,
+    module_sha256: [32]u8,
 };
 
 pub const CargoResolved = struct {
@@ -209,6 +240,7 @@ pub const Resolved = struct {
     dir_rel: []const u8,
     bun: ?BunResolved = null,
     cargo: ?CargoResolved = null,
+    plugin_store: ?PluginStoreResolved = null,
 
     pub fn digestHex(self: *const Resolved) [64]u8 {
         return std.fmt.bytesToHex(self.digest, .lower);
@@ -404,6 +436,20 @@ pub const Set = struct {
                 .cargo = .{ .spec = c, .lockfile_sha256 = lock },
             });
         }
+        if (platform) |pl| for (ws_config.plugin_stores, 0..) |ps, i| {
+            const lock = (if (i < lockfiles.plugin_stores.len) lockfiles.plugin_stores[i] else null) orelse continue;
+            const module_file = if (i < lockfiles.plugin_modules.len) lockfiles.plugin_modules[i] else null;
+            const module = pluginModuleSha256(ps.module, module_file) orelse continue;
+            const digest = pluginStoreDigest(module, ps.name, lock, pl.os, pl.arch);
+            const hex = std.fmt.bytesToHex(digest, .lower);
+            try list.append(a, .{
+                .spec = .{ .name = ps.name, .version = "", .paths = &.{}, .platforms = &.{} },
+                .platform = .{ .os = pl.os, .arch = pl.arch, .archives = &.{} },
+                .digest = digest,
+                .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
+                .plugin_store = .{ .spec = ps, .lockfile_sha256 = lock, .module_sha256 = module },
+            });
+        };
         const resolved = try list.toOwnedSlice(a);
         const roots = try a.alloc(?[]const u8, resolved.len);
         @memset(roots, null);
@@ -471,6 +517,18 @@ pub const Set = struct {
             }
             if (self.ws_config.findCargoCrates(name)) |c| {
                 diagnostic.report(diag, "rule for {s} requested cargo_crates '{s}', but its lockfile {s} cannot be read", .{ requested_by, name, c.lockfile });
+                return error.ToolchainUnavailableForPlatform;
+            }
+            if (self.ws_config.findPluginStore(name)) |ps| {
+                switch (ps.module) {
+                    .label => |label| diagnostic.report(diag, "rule for {s} requested store '{s}', but its plugin \"{s}\" is the label {s}; a store needs its plugin pinned by url=/sha256= or a workspace file path", .{ requested_by, name, ps.plugin, label }),
+                    else => if (self.platform == null)
+                        diagnostic.report(diag, "rule for {s} requested store '{s}', but the remote executor offers no execution platform; declare one in a WORKSPACE.kdl execution block or pass --remote-platform=<os>-<arch>", .{ requested_by, name })
+                    else if (ps.module == .path)
+                        diagnostic.report(diag, "rule for {s} requested store '{s}', but its lockfile {s} or its plugin module {s} cannot be read", .{ requested_by, name, ps.lockfile, ps.module.path })
+                    else
+                        diagnostic.report(diag, "rule for {s} requested store '{s}', but its lockfile {s} cannot be read", .{ requested_by, name, ps.lockfile }),
+                }
                 return error.ToolchainUnavailableForPlatform;
             }
             diagnostic.report(diag, "rule for {s} requested unknown toolchain '{s}' (not declared in WORKSPACE.kdl)", .{ requested_by, name });
@@ -555,6 +613,20 @@ pub const Set = struct {
                 .registry = b.spec.registry,
                 .os = b.os,
                 .cpu = b.cpu,
+                .dest_rel = r.dir_rel,
+                .marker = &hex,
+            }, diag);
+        } else if (r.plugin_store) |p| {
+            const hex = r.digestHex();
+            try plugin_store.install(io, self.gpa, self.ws_root, cas, .{
+                .name = p.spec.name,
+                .plugin = p.spec.plugin,
+                .module = p.spec.module,
+                .module_sha256 = p.module_sha256,
+                .lockfile = p.spec.lockfile,
+                .lockfile_sha256 = p.lockfile_sha256,
+                .os = r.platform.os,
+                .arch = r.platform.arch,
                 .dest_rel = r.dir_rel,
                 .marker = &hex,
             }, diag);
@@ -829,6 +901,65 @@ test "cargo_crates resolve per lockfile only, on every platform, with no PATH di
     defer unreadable.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, unreadable.check(&.{"crates"}, "//a:b", &diag));
     try testing.expect(std.mem.indexOf(u8, diag.get().?, "cargo_crates 'crates', but its lockfile Cargo.lock cannot be read") != null);
+}
+
+test "plugin stores key on the plugin module's sha256, the lockfile and the platform, and need a pinned module" {
+    const gpa = testing.allocator;
+    const pinned = "1111111111111111111111111111111111111111111111111111111111111111";
+    const src = "plugin \"reg\" url=\"https://example.invalid/reg.wasm\" sha256=\"" ++ pinned ++ "\" {\n    store \"pkgs\" lockfile=\"reg.lock\"\n}\n" ++
+        "plugin \"local\" wasm=\"tools/local.wasm\" {\n    store \"local_pkgs\" lockfile=\"local.lock\"\n}\n" ++
+        "plugin \"built\" wasm=\"//tools:plugin\" {\n    store \"built_pkgs\" lockfile=\"built.lock\"\n}\n";
+    var ws = try workspace_mod.parse(gpa, src);
+    defer ws.deinit();
+    const lock_a: [32]u8 = @splat(1);
+    const lock_b: [32]u8 = @splat(2);
+    const module_a: [32]u8 = @splat(3);
+    const module_b: [32]u8 = @splat(4);
+    const mac: Platform = .{ .os = "macos", .arch = "aarch64" };
+    const Keys = struct { pkgs: [32]u8, local: [32]u8 };
+    const keys = struct {
+        fn of(w: *const workspace_mod.WorkspaceConfig, platform: ?Platform, locks: []const ?[32]u8, modules: []const ?[32]u8) !Keys {
+            var set = try Set.initWithLockfiles(testing.allocator, w, platform, .{ .plugin_stores = locks, .plugin_modules = modules });
+            defer set.deinit();
+            try testing.expect(set.indexOf("built_pkgs") == null);
+            const pkgs = set.resolved[set.indexOf("pkgs").?];
+            try testing.expectEqual(@as(usize, 0), pkgs.spec.paths.len);
+            try testing.expectEqualStrings("reg.lock", pkgs.plugin_store.?.spec.lockfile);
+            return .{ .pkgs = pkgs.digest, .local = set.resolved[set.indexOf("local_pkgs").?].digest };
+        }
+    }.of;
+
+    const base = try keys(&ws, mac, &.{ lock_a, lock_a, lock_a }, &.{ null, module_a, null });
+    var pinned_bytes: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&pinned_bytes, pinned);
+    try testing.expectEqualSlices(u8, &pluginStoreDigest(pinned_bytes, "pkgs", lock_a, "macos", "aarch64"), &base.pkgs);
+    try testing.expectEqualSlices(u8, &pluginStoreDigest(module_a, "local_pkgs", lock_a, "macos", "aarch64"), &base.local);
+    const variants = [_]Keys{
+        base,
+        try keys(&ws, mac, &.{ lock_b, lock_b, lock_a }, &.{ null, module_a, null }),
+        try keys(&ws, mac, &.{ lock_a, lock_a, lock_a }, &.{ null, module_b, null }),
+        try keys(&ws, .{ .os = "linux", .arch = "aarch64" }, &.{ lock_a, lock_a, lock_a }, &.{ null, module_a, null }),
+        try keys(&ws, .{ .os = "macos", .arch = "x86_64" }, &.{ lock_a, lock_a, lock_a }, &.{ null, module_a, null }),
+    };
+    for (variants, 0..) |x, i| for (variants[0..i]) |y| try testing.expect(!std.mem.eql(u8, &x.local, &y.local));
+    try testing.expectEqualSlices(u8, &base.pkgs, &variants[2].pkgs);
+    try testing.expect(!std.mem.eql(u8, &base.pkgs, &variants[1].pkgs));
+    try testing.expect(!std.mem.eql(u8, &pluginStoreDigest(module_a, "a", lock_a, "linux", "x86_64"), &pluginStoreDigest(module_a, "b", lock_a, "linux", "x86_64")));
+
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    var set = try Set.initWithLockfiles(gpa, &ws, mac, .{ .plugin_stores = &.{ null, lock_a, lock_a }, .plugin_modules = &.{ null, null, null } });
+    defer set.deinit();
+    try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"built_pkgs"}, "//a:b", &diag));
+    try testing.expectEqualStrings("rule for //a:b requested store 'built_pkgs', but its plugin \"built\" is the label //tools:plugin; a store needs its plugin pinned by url=/sha256= or a workspace file path", diag.get().?);
+    try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"pkgs"}, "//a:b", &diag));
+    try testing.expectEqualStrings("rule for //a:b requested store 'pkgs', but its lockfile reg.lock cannot be read", diag.get().?);
+    try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"local_pkgs"}, "//a:b", &diag));
+    try testing.expectEqualStrings("rule for //a:b requested store 'local_pkgs', but its lockfile local.lock or its plugin module tools/local.wasm cannot be read", diag.get().?);
+    var remote = try Set.initWithLockfiles(gpa, &ws, null, .{ .plugin_stores = &.{ lock_a, lock_a, lock_a }, .plugin_modules = &.{ null, module_a, null } });
+    defer remote.deinit();
+    try testing.expectError(error.ToolchainUnavailableForPlatform, remote.check(&.{"pkgs"}, "//a:b", &diag));
+    try testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform") != null);
 }
 
 test "Platform.parse splits <os>-<arch>" {

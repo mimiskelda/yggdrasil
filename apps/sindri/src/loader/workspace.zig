@@ -95,7 +95,7 @@ pub const ExternalSpec = union(enum) {
     }
 };
 
-pub const SyncResolverModule = union(enum) {
+pub const PluginModule = union(enum) {
     path: []const u8,
     label: []const u8,
     http: RulesArchive,
@@ -103,9 +103,16 @@ pub const SyncResolverModule = union(enum) {
 
 pub const SyncResolverSpec = struct {
     name: []const u8,
-    module: SyncResolverModule,
+    module: PluginModule,
     include: []const []const u8,
     exclude: []const []const u8 = &.{},
+};
+
+pub const PluginStoreSpec = struct {
+    name: []const u8,
+    plugin: []const u8,
+    module: PluginModule,
+    lockfile: []const u8,
 };
 
 pub const WorkspaceConfig = struct {
@@ -125,6 +132,7 @@ pub const WorkspaceConfig = struct {
     timeouts: timeout_mod.Timeouts = .{},
     flaky_attempts: attempts_mod.Attempts = .{},
     sync_resolvers: []const SyncResolverSpec = &.{},
+    plugin_stores: []const PluginStoreSpec = &.{},
     execution_platforms: []const ExecutionPlatform = &.{},
 
     pub fn deinit(self: *WorkspaceConfig) void {
@@ -149,6 +157,13 @@ pub const WorkspaceConfig = struct {
     pub fn findCargoCrates(self: *const WorkspaceConfig, store_name: []const u8) ?CargoCratesSpec {
         for (self.cargo_crates) |c| {
             if (std.mem.eql(u8, c.name, store_name)) return c;
+        }
+        return null;
+    }
+
+    pub fn findPluginStore(self: *const WorkspaceConfig, store_name: []const u8) ?PluginStoreSpec {
+        for (self.plugin_stores) |s| {
+            if (std.mem.eql(u8, s.name, store_name)) return s;
         }
         return null;
     }
@@ -216,7 +231,9 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
     var global_inputs: ?[]const []const u8 = null;
     var timeouts: ?timeout_mod.Timeouts = null;
     var flaky_attempts: ?attempts_mod.Attempts = null;
-    var sync_resolvers: ?[]const SyncResolverSpec = null;
+    var sync_resolvers: std.ArrayList(SyncResolverSpec) = .empty;
+    var plugin_stores: std.ArrayList(PluginStoreSpec) = .empty;
+    var plugin_names: std.ArrayList([]const u8) = .empty;
     var execution_platforms: ?[]const ExecutionPlatform = null;
 
     for (doc.nodes) |node| {
@@ -245,8 +262,9 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             if (vocab != null) return error.InvalidWorkspace;
             vocab = try parseTagsBlock(a, node);
         } else if (std.mem.eql(u8, node.name, "sync")) {
-            if (sync_resolvers != null) return error.InvalidWorkspace;
-            sync_resolvers = try parseSyncBlock(a, node, diag);
+            return legacySyncBlock(a, node, diag);
+        } else if (std.mem.eql(u8, node.name, "plugin")) {
+            try parsePlugin(a, node, &plugin_names, &sync_resolvers, &plugin_stores, diag);
         } else if (std.mem.eql(u8, node.name, "affected")) {
             if (global_inputs != null) return error.InvalidWorkspace;
             global_inputs = try parseAffectedBlock(a, node);
@@ -334,8 +352,14 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         for (cargo_crates.items) |c| {
             if ((try names.getOrPut(allocator, c.name)).found_existing) return error.InvalidWorkspace;
         }
+        for (plugin_stores.items) |ps| {
+            if ((try names.getOrPut(allocator, ps.name)).found_existing) {
+                diagnostic.report(diag, "WORKSPACE.kdl: store \"{s}\" (plugin \"{s}\") takes a name a toolchain or another store already has", .{ ps.name, ps.plugin });
+                return error.InvalidWorkspace;
+            }
+        }
         if (names.contains(rule_scripts_mount)) {
-            diagnostic.report(diag, "WORKSPACE.kdl: '{s}' is reserved for the rules root's scripts/ mount; no toolchain, bun_packages or cargo_crates may take that name", .{rule_scripts_mount});
+            diagnostic.report(diag, "WORKSPACE.kdl: '{s}' is reserved for the rules root's scripts/ mount; no toolchain, bun_packages, cargo_crates or plugin store may take that name", .{rule_scripts_mount});
             return error.InvalidWorkspace;
         }
     }
@@ -356,7 +380,8 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         .global_inputs = global_inputs orelse &.{},
         .timeouts = timeouts orelse .{},
         .flaky_attempts = flaky_attempts orelse .{},
-        .sync_resolvers = sync_resolvers orelse &.{},
+        .sync_resolvers = try sync_resolvers.toOwnedSlice(a),
+        .plugin_stores = try plugin_stores.toOwnedSlice(a),
         .execution_platforms = execution_platforms orelse &.{},
     };
 }
@@ -586,41 +611,117 @@ fn parseAffectedBlock(a: Allocator, node: kdl.Node) WorkspaceError![]const []con
     return inputs.toOwnedSlice(a);
 }
 
-fn parseSyncBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError![]const SyncResolverSpec {
-    if (node.args.len != 0 or node.properties.len != 0) return error.InvalidWorkspace;
-    var out: std.ArrayList(SyncResolverSpec) = .empty;
-    for (node.children) |child| {
-        if (!std.mem.eql(u8, child.name, "resolver") or child.args.len != 1) return error.InvalidWorkspace;
-        const name = child.args[0].asString() orelse return error.InvalidWorkspace;
-        if (name.len == 0) return error.InvalidWorkspace;
-        const module = try parseResolverModule(a, name, child, diag);
-        for (out.items) |r| if (std.mem.eql(u8, r.name, name)) return error.InvalidWorkspace;
-        var include: std.ArrayList([]const u8) = .empty;
-        var exclude: std.ArrayList([]const u8) = .empty;
-        for (child.children) |list| {
-            const dest = if (std.mem.eql(u8, list.name, "include"))
-                &include
-            else if (std.mem.eql(u8, list.name, "exclude"))
-                &exclude
-            else
-                return error.InvalidWorkspace;
-            for (try stringArgs(a, list)) |pattern| {
-                if (pattern.len == 0 or pattern[0] == '/') return error.InvalidWorkspace;
-                try dest.append(a, pattern);
-            }
+fn legacySyncBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError {
+    var example: std.Io.Writer.Allocating = .init(a);
+    const w = &example.writer;
+    const first: ?kdl.Node = for (node.children) |child| {
+        if (std.mem.eql(u8, child.name, "resolver") and child.args.len == 1 and child.args[0].asString() != null) break child;
+    } else null;
+    if (first) |r| {
+        w.print("plugin \"{f}\"", .{std.zig.fmtString(r.args[0].asString().?)}) catch return error.OutOfMemory;
+        for (r.properties) |prop| {
+            const v = prop.value.asString() orelse continue;
+            w.print(" {s}=\"{f}\"", .{ prop.key, std.zig.fmtString(v) }) catch return error.OutOfMemory;
         }
-        if (include.items.len == 0) return error.InvalidWorkspace;
-        try out.append(a, .{
-            .name = try a.dupe(u8, name),
-            .module = module,
-            .include = include.items,
-            .exclude = exclude.items,
-        });
+        w.writeAll(" {\n    sync {\n") catch return error.OutOfMemory;
+        for (r.children) |list| {
+            w.print("        {s}", .{list.name}) catch return error.OutOfMemory;
+            for (list.args) |arg| {
+                const v = arg.asString() orelse continue;
+                w.print(" \"{f}\"", .{std.zig.fmtString(v)}) catch return error.OutOfMemory;
+            }
+            w.writeAll("\n") catch return error.OutOfMemory;
+        }
+        w.writeAll("    }\n}") catch return error.OutOfMemory;
+    } else {
+        w.writeAll("plugin \"<name>\" wasm=\"<path or //label>\" {\n    sync {\n        include \"**\"\n    }\n}") catch return error.OutOfMemory;
     }
-    return out.toOwnedSlice(a);
+    diagnostic.report(diag, "WORKSPACE.kdl: the `sync {{ resolver ... }}` block was replaced by `plugin` nodes; write each resolver as\n{s}", .{example.written()});
+    return error.InvalidWorkspace;
 }
 
-fn parseResolverModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!SyncResolverModule {
+fn parsePlugin(
+    a: Allocator,
+    node: kdl.Node,
+    names: *std.ArrayList([]const u8),
+    resolvers: *std.ArrayList(SyncResolverSpec),
+    stores: *std.ArrayList(PluginStoreSpec),
+    diag: ?*diagnostic.Diagnostic,
+) WorkspaceError!void {
+    if (node.args.len != 1) return error.InvalidWorkspace;
+    const raw_name = node.args[0].asString() orelse return error.InvalidWorkspace;
+    if (raw_name.len == 0) return error.InvalidWorkspace;
+    for (names.items) |n| {
+        if (std.mem.eql(u8, n, raw_name)) {
+            diagnostic.report(diag, "WORKSPACE.kdl declares plugin \"{s}\" twice", .{raw_name});
+            return error.InvalidWorkspace;
+        }
+    }
+    const name = try a.dupe(u8, raw_name);
+    try names.append(a, name);
+    const module = try parsePluginModule(a, name, node, diag);
+    var has_sync = false;
+    for (node.children) |child| {
+        if (std.mem.eql(u8, child.name, "sync")) {
+            if (has_sync or child.args.len != 0 or child.properties.len != 0) return error.InvalidWorkspace;
+            has_sync = true;
+            var include: std.ArrayList([]const u8) = .empty;
+            var exclude: std.ArrayList([]const u8) = .empty;
+            for (child.children) |list| {
+                const dest = if (std.mem.eql(u8, list.name, "include"))
+                    &include
+                else if (std.mem.eql(u8, list.name, "exclude"))
+                    &exclude
+                else
+                    return error.InvalidWorkspace;
+                for (try stringArgs(a, list)) |pattern| {
+                    if (pattern.len == 0 or pattern[0] == '/') return error.InvalidWorkspace;
+                    try dest.append(a, pattern);
+                }
+            }
+            if (include.items.len == 0) {
+                diagnostic.report(diag, "plugin \"{s}\": `sync` needs at least one `include` pattern", .{name});
+                return error.InvalidWorkspace;
+            }
+            try resolvers.append(a, .{ .name = name, .module = module, .include = include.items, .exclude = exclude.items });
+        } else if (std.mem.eql(u8, child.name, "store")) {
+            try stores.append(a, try parsePluginStore(a, name, module, child, diag));
+        } else {
+            diagnostic.report(diag, "plugin \"{s}\": '{s}' is not `sync` or `store`", .{ name, child.name });
+            return error.InvalidWorkspace;
+        }
+    }
+}
+
+fn parsePluginStore(a: Allocator, plugin: []const u8, module: PluginModule, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!PluginStoreSpec {
+    if (node.args.len != 1 or node.children.len != 0) return error.InvalidWorkspace;
+    const name = node.args[0].asString() orelse return error.InvalidWorkspace;
+    if (!isToolchainName(name)) {
+        diagnostic.report(diag, "plugin \"{s}\": store name \"{f}\" must start with a lowercase letter and use only [a-z0-9_]", .{ plugin, std.zig.fmtString(name) });
+        return error.InvalidWorkspace;
+    }
+    var lockfile: ?[]const u8 = null;
+    for (node.properties) |prop| {
+        const v = prop.value.asString() orelse return error.InvalidWorkspace;
+        if (!std.mem.eql(u8, prop.key, "lockfile") or lockfile != null or std.mem.eql(u8, v, ".")) {
+            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" takes exactly one property, `lockfile=\"<path>\"`", .{ plugin, name });
+            return error.InvalidWorkspace;
+        }
+        try requireSafePath(diag, "store", name, "lockfile", v);
+        lockfile = v;
+    }
+    return .{
+        .name = try a.dupe(u8, name),
+        .plugin = plugin,
+        .module = module,
+        .lockfile = try a.dupe(u8, lockfile orelse {
+            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" takes exactly one property, `lockfile=\"<path>\"`", .{ plugin, name });
+            return error.InvalidWorkspace;
+        }),
+    };
+}
+
+fn parsePluginModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!PluginModule {
     const usage = "takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`";
     var wasm: ?[]const u8 = null;
     var url: ?[]const u8 = null;
@@ -633,7 +734,7 @@ fn parseResolverModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*d
         else if (std.mem.eql(u8, prop.key, "sha256"))
             &sha256
         else {
-            diagnostic.report(diag, "sync resolver \"{s}\" {s}; '{s}' is not one of its properties", .{ name, usage, prop.key });
+            diagnostic.report(diag, "plugin \"{s}\" {s}; '{s}' is not one of its properties", .{ name, usage, prop.key });
             return error.InvalidWorkspace;
         };
         if (slot.* != null) return error.InvalidWorkspace;
@@ -641,7 +742,7 @@ fn parseResolverModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*d
     }
     if (wasm) |w| {
         if (url != null or sha256 != null) {
-            diagnostic.report(diag, "sync resolver \"{s}\" {s}, not both", .{ name, usage });
+            diagnostic.report(diag, "plugin \"{s}\" {s}, not both", .{ name, usage });
             return error.InvalidWorkspace;
         }
         if (w.len == 0 or (w[0] == '/' and !std.mem.startsWith(u8, w, "//"))) return error.InvalidWorkspace;
@@ -651,7 +752,7 @@ fn parseResolverModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*d
     const u = url orelse "";
     const sha = sha256 orelse "";
     if (u.len == 0 or !isLowerHexSha256(sha)) {
-        diagnostic.report(diag, "sync resolver \"{s}\" {s}", .{ name, usage });
+        diagnostic.report(diag, "plugin \"{s}\" {s}", .{ name, usage });
         return error.InvalidWorkspace;
     }
     return .{ .http = .{ .url = try a.dupe(u8, u), .sha256 = try a.dupe(u8, sha) } };
@@ -1542,65 +1643,110 @@ test "parse WORKSPACE.kdl tags vocabulary and affected global_inputs" {
     try std.testing.expect(empty.tags.declared);
 }
 
-test "parse WORKSPACE.kdl sync resolvers" {
+test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
     var ws = try parse(std.testing.allocator,
-        \\sync {
-        \\    resolver "typescript" wasm="//libs/zig/sync-ts:wasm" {
+        \\plugin "typescript" wasm="//libs/zig/plugin-ts:wasm" {
+        \\    sync {
         \\        include "apps/**" "libs/ts/**"
         \\        exclude "apps/legacy/**"
         \\    }
-        \\    resolver "fixture" wasm="tools/fixture.wasm" {
+        \\}
+        \\plugin "fixture" wasm="tools/fixture.wasm" {
+        \\    sync {
         \\        include "**"
         \\    }
-        \\    resolver "pinned" url="https://example.com/sync-ts.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
-        \\        include "tools/**"
-        \\    }
         \\}
+        \\plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+        \\    sync {
+        \\        include "infra/**"
+        \\    }
+        \\    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+        \\    store "tf_dev" lockfile="infra/dev/.terraform.lock.hcl"
+        \\}
+        \\plugin "unused" wasm="unused.wasm"
     );
     defer ws.deinit();
     try std.testing.expectEqual(3, ws.sync_resolvers.len);
     const ts = ws.sync_resolvers[0];
     try std.testing.expectEqualStrings("typescript", ts.name);
-    try std.testing.expectEqualStrings("//libs/zig/sync-ts:wasm", ts.module.label);
+    try std.testing.expectEqualStrings("//libs/zig/plugin-ts:wasm", ts.module.label);
     try std.testing.expectEqualStrings("libs/ts/**", ts.include[1]);
     try std.testing.expectEqualStrings("apps/legacy/**", ts.exclude[0]);
     try std.testing.expectEqualStrings("tools/fixture.wasm", ws.sync_resolvers[1].module.path);
     const pinned = ws.sync_resolvers[2].module.http;
-    try std.testing.expectEqualStrings("https://example.com/sync-ts.wasm", pinned.url);
+    try std.testing.expectEqualStrings("https://example.com/plugin-terraform.wasm", pinned.url);
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", pinned.sha256);
-    try std.testing.expectEqualStrings("tools/**", ws.sync_resolvers[2].include[0]);
+    try std.testing.expectEqualStrings("infra/**", ws.sync_resolvers[2].include[0]);
+
+    try std.testing.expectEqual(2, ws.plugin_stores.len);
+    const live = ws.findPluginStore("tf_live").?;
+    try std.testing.expectEqualStrings("terraform", live.plugin);
+    try std.testing.expectEqualStrings("infra/live/.terraform.lock.hcl", live.lockfile);
+    try std.testing.expectEqualStrings("https://example.com/plugin-terraform.wasm", live.module.http.url);
+    try std.testing.expect(ws.findPluginStore("terraform") == null);
 
     const invalid = [_][]const u8{
-        "sync {\n    resolver \"a\" wasm=\"a.wasm\"\n}",
-        "sync {\n    resolver \"a\" { include \"**\" }\n}",
-        "sync {\n    resolver \"a\" wasm=\"/abs.wasm\" { include \"**\" }\n}",
-        "sync {\n    resolver \"a\" wasm=\"a.wasm\" { include \"/abs/**\" }\n}",
-        "sync {\n    resolver \"a\" wasm=\"a.wasm\" { only \"**\" }\n}",
-        "sync {\n    resolver \"a\" wasm=\"a.wasm\" { include \"**\" }\n    resolver \"a\" wasm=\"b.wasm\" { include \"**\" }\n}",
-        "sync {\n    other \"x\"\n}",
-        "sync {\n}\nsync {\n}",
+        "plugin \"a\" wasm=\"a.wasm\" {\n    sync\n}",
+        "plugin \"a\" { sync { include \"**\" } }",
+        "plugin \"a\" wasm=\"/abs.wasm\" { sync { include \"**\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"/abs/**\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { only \"**\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\" }; sync { include \"**\" } }",
+        "plugin \"a\" wasm=\"a.wasm\"\nplugin \"a\" wasm=\"b.wasm\"",
+        "plugin \"a\" wasm=\"a.wasm\" { other \"x\" }",
+        "plugin \"a\" \"b\" wasm=\"a.wasm\"",
+        "plugin \"a\" wasm=\"a.wasm\" { store \"S\" lockfile=\"x.lock\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { store \"s\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { store \"s\" lockfile=\"../x.lock\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { store \"s\" lockfile=\"x.lock\" registry=\"y\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { store \"s\" lockfile=\"x.lock\"; store \"s\" lockfile=\"y.lock\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { store \"s\" lockfile=\"x.lock\" }\ncargo_crates \"s\" lockfile=\"Cargo.lock\"",
+        "plugin \"a\" wasm=\"a.wasm\" { store \"rule_scripts\" lockfile=\"x.lock\" }",
     };
     for (invalid) |src| {
         try std.testing.expectError(error.InvalidWorkspace, parse(std.testing.allocator, src));
     }
 }
 
-test "parse WORKSPACE.kdl refuses a sync resolver without exactly one well-formed module source" {
+test "parse WORKSPACE.kdl refuses the old sync block and shows the plugin node that replaces it" {
+    var diag = diagnostic.Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    try std.testing.expectError(error.InvalidWorkspace, parseReporting(std.testing.allocator,
+        \\sync {
+        \\    resolver "rust" url="https://x/sync-rust.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+        \\        include "**"
+        \\        exclude "apps/old/**"
+        \\    }
+        \\}
+    , &diag));
+    try std.testing.expectEqualStrings(
+        \\WORKSPACE.kdl: the `sync { resolver ... }` block was replaced by `plugin` nodes; write each resolver as
+        \\plugin "rust" url="https://x/sync-rust.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+        \\    sync {
+        \\        include "**"
+        \\        exclude "apps/old/**"
+        \\    }
+        \\}
+    , diag.get().?);
+}
+
+test "parse WORKSPACE.kdl refuses a plugin without exactly one well-formed module source" {
     const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const usage = "plugin \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`";
     const cases = [_]struct { props: []const u8, msg: ?[]const u8 }{
-        .{ .props = "url=\"https://x/r.wasm\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
-        .{ .props = "sha256=\"" ++ sha ++ "\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
-        .{ .props = "url=\"\" sha256=\"" ++ sha ++ "\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
-        .{ .props = "url=\"https://x/r.wasm\" sha256=\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
-        .{ .props = "url=\"https://x/r.wasm\" sha256=\"0123\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`" },
-        .{ .props = "wasm=\"r.wasm\" url=\"https://x/r.wasm\" sha256=\"" ++ sha ++ "\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`, not both" },
-        .{ .props = "wasm=\"r.wasm\" sha256=\"" ++ sha ++ "\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`, not both" },
-        .{ .props = "url=\"https://x/r.wasm\" sha256=\"" ++ sha ++ "\" checksum=\"x\"", .msg = "sync resolver \"r\" takes either `wasm=\"<path or //label>\"` or `url=\"<url>\" sha256=\"<64 lowercase hex>\"`; 'checksum' is not one of its properties" },
+        .{ .props = "url=\"https://x/r.wasm\"", .msg = usage },
+        .{ .props = "sha256=\"" ++ sha ++ "\"", .msg = usage },
+        .{ .props = "url=\"\" sha256=\"" ++ sha ++ "\"", .msg = usage },
+        .{ .props = "url=\"https://x/r.wasm\" sha256=\"0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\"", .msg = usage },
+        .{ .props = "url=\"https://x/r.wasm\" sha256=\"0123\"", .msg = usage },
+        .{ .props = "wasm=\"r.wasm\" url=\"https://x/r.wasm\" sha256=\"" ++ sha ++ "\"", .msg = usage ++ ", not both" },
+        .{ .props = "wasm=\"r.wasm\" sha256=\"" ++ sha ++ "\"", .msg = usage ++ ", not both" },
+        .{ .props = "url=\"https://x/r.wasm\" sha256=\"" ++ sha ++ "\" checksum=\"x\"", .msg = usage ++ "; 'checksum' is not one of its properties" },
         .{ .props = "url=\"https://x/r.wasm\" url=\"https://y/r.wasm\" sha256=\"" ++ sha ++ "\"", .msg = null },
         .{ .props = "url=1 sha256=\"" ++ sha ++ "\"", .msg = null },
     };
     for (cases) |c| {
-        const src = try std.fmt.allocPrint(std.testing.allocator, "sync {{\n    resolver \"r\" {s} {{ include \"**\" }}\n}}", .{c.props});
+        const src = try std.fmt.allocPrint(std.testing.allocator, "plugin \"r\" {s} {{\n    sync {{ include \"**\" }}\n}}", .{c.props});
         defer std.testing.allocator.free(src);
         var diag = diagnostic.Diagnostic.init(std.testing.allocator);
         defer diag.deinit();

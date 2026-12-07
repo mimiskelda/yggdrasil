@@ -8,7 +8,7 @@ const diagnostic = @import("diagnostic.zig");
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Label = label_mod.Label;
 
-pub const protocol_version = 1;
+pub const protocol_version = @import("plugin.zig").sync_protocol_version;
 pub const keep_annotation = "keep";
 
 pub const SyncError = error{
