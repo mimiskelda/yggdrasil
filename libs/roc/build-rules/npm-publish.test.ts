@@ -12,7 +12,7 @@ function fixture(t: TestContext, manifest: Record<string, unknown> = { name: '@a
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-publisher-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const policy = path.join(root, 'policy.ts');
-  fs.writeFileSync(policy, `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport const packageNames = [];\n`);
+  fs.writeFileSync(policy, `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport const packageNames = ['@acme/logging'];\n`);
   const bin = path.join(root, 'bin');
   const source = path.join(root, 'source');
   fs.mkdirSync(bin);
@@ -86,7 +86,7 @@ function fixture(t: TestContext, manifest: Record<string, unknown> = { name: '@a
 function invoke(
   cwd: string,
   env: NodeJS.ProcessEnv,
-  args: readonly string[] = ['--policy', path.join(cwd, '..', 'policy.ts'), '--check-name', '@acme/logging'],
+  args: readonly string[] = ['--policy', path.join(cwd, '..', 'policy.ts')],
 ): Promise<{ code: number | null; stderr: string; stdout: string }> {
   return new Promise((resolve, reject) => {
     const proc = spawn(process.execPath, [driver, '--name', '@acme/result', '--version', '0.2.0-rc.1', '--tag', 'rc', ...args], { cwd, env });
@@ -110,7 +110,7 @@ function lines(file: string | undefined): string[] {
 const nonce = 'release-1234abcd';
 
 function guarded(cwd: string, flag: string, value = nonce): string[] {
-  return ['--policy', path.join(cwd, '..', 'policy.ts'), '--check-name', '@acme/logging', flag, value];
+  return ['--policy', path.join(cwd, '..', 'policy.ts'), flag, value];
 }
 
 function guardFile(root: string): string {
@@ -222,8 +222,8 @@ test('the policy names every package to check, as a list or a function', async (
     `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport async function packageNames() { return ['@acme/logging']; }\n`,
   );
   env.PUBLIC_PACKAGE = 'logging';
-  for (const [index, policy] of [listed, computed].entries()) {
-    const checked = await invoke(cwd[index] as string, env, args(policy));
+  const results = await Promise.all([listed, computed].map((policy, index) => invoke(cwd[index] as string, env, args(policy))));
+  for (const checked of results) {
     assert.notEqual(checked.code, 0);
     assert.match(checked.stderr, /package @acme\/logging is public, not private/);
   }
@@ -237,6 +237,7 @@ test('a policy without packageNames is refused with the migration', async (t) =>
   const result = await invoke(cwd[0], env, ['--policy', policy, '--dry-run']);
   assert.notEqual(result.code, 0);
   assert.match(result.stderr, /exports no packageNames: .*no longer reads release-please-config\.json/);
+  assert.deepEqual(lines(env.GH_LOG), []);
   assert.equal(fs.existsSync(env.UPLOAD_LOG), false);
 });
 
@@ -247,12 +248,16 @@ test('policy package names that are not a string list or leave the scope are ref
     ["() => { throw new Error('no manifest'); }", /packageNames failed: no manifest/],
     ["['@other/logging']", /invalid package name for scope @acme\/: @other\/logging/],
   ];
-  for (const [index, [value, expected]] of cases.entries()) {
-    const policy = path.join(root, `bad-${index}.ts`);
-    fs.writeFileSync(policy, `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport const packageNames = ${value};\n`);
-    const result = await invoke(cwd[0], env, ['--policy', policy, '--dry-run']);
+  const results = await Promise.all(
+    cases.map(([value], index) => {
+      const policy = path.join(root, `bad-${index}.ts`);
+      fs.writeFileSync(policy, `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport const packageNames = ${value};\n`);
+      return invoke(cwd[0], env, ['--policy', policy, '--dry-run']);
+    }),
+  );
+  for (const [index, result] of results.entries()) {
     assert.notEqual(result.code, 0);
-    assert.match(result.stderr, expected);
+    assert.match(result.stderr, cases[index]?.[1] as RegExp);
   }
   assert.equal(fs.existsSync(env.UPLOAD_LOG), false);
 });

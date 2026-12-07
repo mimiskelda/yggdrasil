@@ -59,8 +59,10 @@ The archive is built by `//libs/roc/build-rules:archive` (`rules-archive.ts pack
 - **`npm_publish` takes the names to privacy-check from the policy** ([decision 0224](../../../docs/decisions/0224-npm-publish-names-from-the-policy.md)). It no longer reads `release-please-config.json` or passes `--release-config`. Export `packageNames` from the npm policy module, for example to keep the old set:
 
   ```ts
+  import { fileURLToPath } from 'node:url';
+
   export async function packageNames(): Promise<string[]> {
-    const root = new URL('..', import.meta.url).pathname;
+    const root = fileURLToPath(new URL('..', import.meta.url));
     const config = await Bun.file(`${root}release-please-config.json`).json();
     const names = [];
     for (const [dir, entry] of Object.entries(config.packages)) {
@@ -74,7 +76,7 @@ The archive is built by `//libs/roc/build-rules:archive` (`rules-archive.ts pack
   }
   ```
 
-  Resolve paths from the module's own location: the publish runs in a temporary directory.
+  This assumes the policy sits one directory below the workspace root (such as `scripts/npm-package-policy.ts`); adjust `'..'` to its location. Resolve paths from the module's own location: the publish runs in a temporary directory.
 
 ## Helper scripts (`rule_scripts`)
 
