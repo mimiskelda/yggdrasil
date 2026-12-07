@@ -12,7 +12,7 @@ function fixture(t: TestContext, manifest: Record<string, unknown> = { name: '@a
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-publisher-test-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const policy = path.join(root, 'policy.ts');
-  fs.writeFileSync(policy, `export const scope = '@acme/';\nexport const registry = '${registry}';\n`);
+  fs.writeFileSync(policy, `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport const packageNames = ['@acme/logging'];\n`);
   const bin = path.join(root, 'bin');
   const source = path.join(root, 'source');
   fs.mkdirSync(bin);
@@ -86,7 +86,7 @@ function fixture(t: TestContext, manifest: Record<string, unknown> = { name: '@a
 function invoke(
   cwd: string,
   env: NodeJS.ProcessEnv,
-  args: readonly string[] = ['--policy', path.join(cwd, '..', 'policy.ts'), '--check-name', '@acme/logging'],
+  args: readonly string[] = ['--policy', path.join(cwd, '..', 'policy.ts')],
 ): Promise<{ code: number | null; stderr: string; stdout: string }> {
   return new Promise((resolve, reject) => {
     const proc = spawn(process.execPath, [driver, '--name', '@acme/result', '--version', '0.2.0-rc.1', '--tag', 'rc', ...args], { cwd, env });
@@ -110,7 +110,7 @@ function lines(file: string | undefined): string[] {
 const nonce = 'release-1234abcd';
 
 function guarded(cwd: string, flag: string, value = nonce): string[] {
-  return ['--policy', path.join(cwd, '..', 'policy.ts'), '--check-name', '@acme/logging', flag, value];
+  return ['--policy', path.join(cwd, '..', 'policy.ts'), flag, value];
 }
 
 function guardFile(root: string): string {
@@ -211,31 +211,55 @@ test('a package outside the policy scope is refused', async (t) => {
   assert.equal(fs.existsSync(env.UPLOAD_LOG), false);
 });
 
-test('--release-config checks every node package of the config in the policy scope', async (t) => {
-  const { root, policy, cwd, env } = fixture(t);
-  const config = path.join(root, 'repo', 'release-please-config.json');
-  const packages: Record<string, [string, string | null]> = {
-    'libs/logging': ['node', '@acme/logging'],
-    'libs/foreign': ['node', '@other/foreign'],
-    'libs/crate': ['rust', '@acme/crate'],
-    'libs/absent': ['node', null],
-  };
-  for (const [dir, [, name]] of Object.entries(packages)) {
-    fs.mkdirSync(path.join(root, 'repo', dir), { recursive: true });
-    if (name) fs.writeFileSync(path.join(root, 'repo', dir, 'package.json'), JSON.stringify({ name }));
-  }
-  fs.writeFileSync(config, JSON.stringify({ packages: Object.fromEntries(Object.entries(packages).map(([dir, [type]]) => [dir, { 'release-type': type }])) }));
-  const args = ['--policy', policy, '--release-config', config, '--dry-run'];
-
+test('the policy names every package to check, as a list or a function', async (t) => {
+  const { root, cwd, env } = fixture(t);
+  const args = (policy: string) => ['--policy', policy, '--dry-run'];
+  const listed = path.join(root, 'listed.ts');
+  fs.writeFileSync(listed, `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport const packageNames = ['@acme/logging'];\n`);
+  const computed = path.join(root, 'computed.ts');
+  fs.writeFileSync(
+    computed,
+    `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport async function packageNames() { return ['@acme/logging']; }\n`,
+  );
   env.PUBLIC_PACKAGE = 'logging';
-  const checked = await invoke(cwd[0], env, args);
-  assert.notEqual(checked.code, 0);
-  assert.match(checked.stderr, /package @acme\/logging is public, not private/);
+  const results = await Promise.all([listed, computed].map((policy, index) => invoke(cwd[index] as string, env, args(policy))));
+  for (const checked of results) {
+    assert.notEqual(checked.code, 0);
+    assert.match(checked.stderr, /package @acme\/logging is public, not private/);
+  }
+  assert.equal(fs.existsSync(env.UPLOAD_LOG), false);
+});
 
-  env.PUBLIC_PACKAGE = 'crate';
-  const skipped = await invoke(cwd[1], env, args);
-  assert.equal(skipped.code, 0, skipped.stderr);
-  assert.match(fs.readFileSync(env.UPLOAD_LOG, 'utf8'), /--dry-run/);
+test('a policy without packageNames is refused with the migration', async (t) => {
+  const { root, cwd, env } = fixture(t);
+  const policy = path.join(root, 'old.ts');
+  fs.writeFileSync(policy, `export const scope = '@acme/';\nexport const registry = '${registry}';\n`);
+  const result = await invoke(cwd[0], env, ['--policy', policy, '--dry-run']);
+  assert.notEqual(result.code, 0);
+  assert.match(result.stderr, /exports no packageNames: .*no longer reads release-please-config\.json/);
+  assert.deepEqual(lines(env.GH_LOG), []);
+  assert.equal(fs.existsSync(env.UPLOAD_LOG), false);
+});
+
+test('policy package names that are not a string list or leave the scope are refused', async (t) => {
+  const { root, cwd, env } = fixture(t);
+  const cases: [string, RegExp][] = [
+    ["'@acme/logging'", /packageNames must be a string array or a function returning one, got "@acme\/logging"/],
+    ["() => { throw new Error('no manifest'); }", /packageNames failed: no manifest/],
+    ["['@other/logging']", /invalid package name for scope @acme\/: @other\/logging/],
+  ];
+  const results = await Promise.all(
+    cases.map(([value], index) => {
+      const policy = path.join(root, `bad-${index}.ts`);
+      fs.writeFileSync(policy, `export const scope = '@acme/';\nexport const registry = '${registry}';\nexport const packageNames = ${value};\n`);
+      return invoke(cwd[0], env, ['--policy', policy, '--dry-run']);
+    }),
+  );
+  for (const [index, result] of results.entries()) {
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, cases[index]?.[1] as RegExp);
+  }
+  assert.equal(fs.existsSync(env.UPLOAD_LOG), false);
 });
 
 test('a hand run checks the repository and every package before upload and every package after', async (t) => {

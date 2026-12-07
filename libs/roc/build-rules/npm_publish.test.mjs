@@ -23,13 +23,13 @@ const FAKE_BUN = `#!/bin/sh
 printf '%s\\n' "$*" >>"$FAKE_BUN_LOG"
 `;
 
-function publish(t, env, args = [], { releaseConfig = false } = {}) {
+function publish(t, env, args = []) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'npm-publish-test-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, 'bin'));
   fs.writeFileSync(path.join(root, 'bin', 'bun'), FAKE_BUN, { mode: 0o755 });
   fs.writeFileSync(path.join(root, 'pkg.tgz'), 'archive');
-  if (releaseConfig) fs.writeFileSync(path.join(root, 'release-please-config.json'), '{}');
+  fs.writeFileSync(path.join(root, 'release-please-config.json'), '{}');
   const log = path.join(root, 'bun.log');
   const res = spawnSync('/bin/sh', ['-c', npmPublishScript(), '--', 'pkg.tgz', '@mimiskelda/result', 'policy/npm.ts', ...args], {
     cwd: root,
@@ -55,8 +55,4 @@ test('SINDRI_DRY_RUN=1 adds --dry-run to the publish script', (t) => {
 test('without SINDRI_DRY_RUN the publish script gets only the given arguments', (t) => {
   assert.equal(publish(t, {}, ['--tag', 'next']), `${publisher} --tag next`);
   assert.equal(publish(t, { SINDRI_DRY_RUN: '0' }), publisher);
-});
-
-test("the workspace's release-please config reaches the publish script when it exists", (t) => {
-  assert.equal(publish(t, {}, ['--tag', 'next'], { releaseConfig: true }), `${publisher} --release-config <root>/release-please-config.json --tag next`);
 });

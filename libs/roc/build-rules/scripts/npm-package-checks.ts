@@ -125,17 +125,37 @@ export function policyProblems(exports: Record<string, unknown>): string[] {
   return problems;
 }
 
-export async function loadPolicy(modulePath: string): Promise<Policy> {
+async function importPolicy(modulePath: string): Promise<Record<string, unknown>> {
   const absolute = isAbsolute(modulePath) ? modulePath : resolve(process.cwd(), modulePath);
-  let exports: Record<string, unknown>;
   try {
-    exports = (await import(pathToFileURL(absolute).href)) as Record<string, unknown>;
+    return (await import(pathToFileURL(absolute).href)) as Record<string, unknown>;
   } catch (error) {
     throw new Error(`cannot load the npm package policy ${modulePath}: ${errorMessage(error)}`, { cause: error });
   }
+}
+
+export async function loadPolicy(modulePath: string): Promise<Policy> {
+  const exports = await importPolicy(modulePath);
   const problems = policyProblems(exports);
   if (problems.length) throw new Error(`invalid npm package policy ${modulePath}:\n  ${problems.join('\n  ')}`);
   return { scope: exports.scope as string, registry: exports.registry as string };
+}
+
+export async function loadPackageNames(modulePath: string): Promise<string[]> {
+  const { packageNames } = await importPolicy(modulePath);
+  if (packageNames === undefined)
+    throw new Error(
+      `npm package policy ${modulePath} exports no packageNames: export the package names to check for privacy (a string array, or a function returning one); npm_publish no longer reads release-please-config.json`,
+    );
+  let names: unknown;
+  try {
+    names = typeof packageNames === 'function' ? await (packageNames as () => unknown)() : packageNames;
+  } catch (error) {
+    throw new Error(`npm package policy ${modulePath}: packageNames failed: ${errorMessage(error)}`, { cause: error });
+  }
+  if (!Array.isArray(names) || !names.every((name) => typeof name === 'string'))
+    throw new Error(`npm package policy ${modulePath}: packageNames must be a string array or a function returning one, got ${JSON.stringify(names)}`);
+  return names;
 }
 
 const usage = 'usage: npm-package-checks.ts --policy <module> <tarball> <package name>';
