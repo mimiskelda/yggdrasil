@@ -37,12 +37,37 @@ Terraform :: [].{
 		Run(Cmd.new("printf").arg("%s is formatted\\n").arg(dir)),
 	]
 
+	Providers : [Builtin, Store(Str)]
+
+	providers : Input -> Try(Providers, Str)
+	providers = |input|
+		match Attr.strict_string(input, "providers") {
+			Err(Absent) => Ok(Builtin)
+			Ok(name) if !name.is_empty() => Ok(Store(name))
+			_ => Err("attribute 'providers' must name a plugin store declared in WORKSPACE.kdl")
+		}
+
+	validate_toolchains : Tool, Providers -> List(Str)
+	validate_toolchains = |t, p|
+		match p {
+			Builtin => [t.toolchain]
+			Store(name) => [t.toolchain, name]
+		}
+
 	validate_steps : Tool, Str -> List(Step)
-	validate_steps = |t, dir| {
-		init = Terraform.in_module(t, dir, "init").flag("-backend=false").flag("-input=false").flag("-no-color").args([OptEq("-plugin-dir", Env(empty_plugin_dir))])
+	validate_steps = |t, dir| Terraform.validate_steps_from(t, dir, Builtin)
+
+	validate_steps_from : Tool, Str, Providers -> List(Step)
+	validate_steps_from = |t, dir, p| {
+		init = Terraform.in_module(t, dir, "init").flag("-backend=false").flag("-input=false").flag("-no-color")
+		(scratch, init_cmd, hint) =
+			match p {
+				Builtin => (["HOME", "TF_DATA_DIR", empty_plugin_dir], init.args([OptEq("-plugin-dir", Env(empty_plugin_dir))]), offline_hint(dir))
+				Store(name) => (["HOME", "TF_DATA_DIR"], init.flag("-lockfile=readonly").args([OptEq("-plugin-dir", Toolchain(name))]), store_hint(dir, name))
+			}
 		[
-			Scratch(["HOME", "TF_DATA_DIR", empty_plugin_dir]),
-			Script(["if ! ${init.shell_line()}; then printf '%s\\n' \"\$sindri_offline\" >&2; exit 1; fi"], [("sindri_offline", Lit(offline_hint(dir)))]),
+			Scratch(scratch),
+			Script(["if ! ${init_cmd.shell_line()}; then printf '%s\\n' \"\$sindri_offline\" >&2; exit 1; fi"], [("sindri_offline", Lit(hint))]),
 			Run(Terraform.in_module(t, dir, "validate").flag("-no-color")),
 			Run(Cmd.new("printf").arg("%s is valid\\n").arg(dir)),
 		]
@@ -61,8 +86,11 @@ Terraform :: [].{
 	]
 
 	cached_check : Input, Tool, List(Step), List(Rule.EnvVar) -> Output
-	cached_check = |input, t, steps, env| {
-		action = env.fold(Action.new(0).steps(steps).toolchains([t.toolchain]), |a, e| a.env(e.key, e.value)).build()
+	cached_check = |input, t, steps, env| Terraform.cached_check_with(input, [t.toolchain], steps, env)
+
+	cached_check_with : Input, List(Str), List(Step), List(Rule.EnvVar) -> Output
+	cached_check_with = |input, toolchains, steps, env| {
+		action = env.fold(Action.new(0).steps(steps).toolchains(toolchains), |a, e| a.env(e.key, e.value)).build()
 		Target.as_check({
 			depsets: [Target.inputs_depset(input), { direct: [], generated: [], transitive: [] }],
 			actions: [action],
@@ -110,6 +138,9 @@ empty_plugin_dir = "SINDRI_TF_NO_PLUGINS"
 
 offline_hint : Str -> Str
 offline_hint = |dir| "${dir}: init failed offline. terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and local modules, and does not download providers or remote modules."
+
+store_hint : Str, Str -> Str
+store_hint = |dir, name| "${dir}: init failed offline. terraform_validate takes the module's providers from the store \"${name}\" (the lock file pinned in WORKSPACE.kdl); a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed."
 
 plan_on_dry_run : Cmd, Cmd -> Step
 plan_on_dry_run = |plan, change|

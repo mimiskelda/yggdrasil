@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { type TestContext, test } from 'node:test';
+import zlib from 'node:zlib';
 
 const rulesDir = import.meta.dirname;
 const repo = path.resolve(rulesDir, '../../..');
@@ -26,26 +30,48 @@ function copyFixture(from: string, to: string): void {
   }
 }
 
-function workspace(t: TestContext): string {
+function workspace(t: TestContext, extra: string[] = []): string {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-rules-terraform-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   copyFixture(fixture, root);
   const pins = fs.readFileSync(path.join(repo, 'WORKSPACE.kdl'), 'utf8');
   fs.writeFileSync(
     path.join(root, 'WORKSPACE.kdl'),
-    ['workspace "terraform"', `rules_dir ${JSON.stringify(rulesDir)}`, pinnedToolchain(pins, 'opentofu'), ''].join('\n'),
+    ['workspace "terraform"', `rules_dir ${JSON.stringify(rulesDir)}`, pinnedToolchain(pins, 'opentofu'), ...extra, ''].join('\n'),
   );
   return root;
 }
 
-function sindri(root: string, args: string[]): { status: number | null; output: string } {
+function sindriEnv(): Record<string, string | undefined> {
   const launcherTools = new Set(['SINDRI_ROC', 'SINDRI_ZIG', 'SINDRI_BUN']);
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !key.startsWith('TF_') && (!key.startsWith('SINDRI_') || launcherTools.has(key))),
-  );
+  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TF_') && (!key.startsWith('SINDRI_') || launcherTools.has(key))));
+}
+
+function plain(output: string): string {
+  return output.replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+function sindri(root: string, args: string[]): { status: number | null; output: string } {
   const [command, ...rest] = args;
-  const result = spawnSync(path.join(repo, 'sindri'), [command!, '--cwd', root, ...rest], { cwd: repo, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
-  return { status: result.status, output: `${result.stdout}${result.stderr}`.replace(/\x1b\[[0-9;]*m/g, '') };
+  const result = spawnSync(path.join(repo, 'sindri'), [command!, '--cwd', root, ...rest], {
+    cwd: repo,
+    env: sindriEnv(),
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  return { status: result.status, output: plain(`${result.stdout}${result.stderr}`) };
+}
+
+function sindriAsync(root: string, args: string[]): Promise<{ status: number | null; output: string }> {
+  const [command, ...rest] = args;
+  const child = spawn(path.join(repo, 'sindri'), [command!, '--cwd', root, ...rest], { cwd: repo, env: sindriEnv() });
+  let output = '';
+  child.stdout.on('data', (chunk) => (output += chunk));
+  child.stderr.on('data', (chunk) => (output += chunk));
+  return new Promise((resolve, reject) => {
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, output: plain(output) }));
+  });
 }
 
 function state(root: string): { resources: unknown[]; outputs: Record<string, { value: unknown }> } | undefined {
@@ -118,3 +144,219 @@ test('plan, a dry-run apply, apply and destroy run the root module in the worksp
   assert.match(destroy.output, /Destroy complete! Resources: 1 destroyed/);
   assert.equal(state(root)?.resources.length, 0);
 });
+
+const providerPlatform = `${process.platform}_${({ x64: 'amd64', arm64: 'arm64' } as Record<string, string>)[process.arch] ?? process.arch}`;
+
+let builtPlugin: string | undefined;
+
+function pluginWasm(): string {
+  if (builtPlugin) return builtPlugin;
+  const build = spawnSync(path.join(repo, 'sindri'), ['build', '//libs/zig/plugin-terraform:wasm'], {
+    cwd: repo,
+    env: sindriEnv(),
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(build.status, 0, plain(`${build.stdout}${build.stderr}`));
+  builtPlugin = path.join(repo, 'sindri-out', 'libs', 'zig', 'plugin-terraform', 'plugin-terraform.wasm');
+  return builtPlugin;
+}
+
+function storeWorkspace(t: TestContext, store: string, lockfile: string): string {
+  const root = workspace(t, ['plugin "terraform" wasm="plugin-terraform.wasm" {', `    store "${store}" lockfile="${lockfile}"`, '}']);
+  fs.copyFileSync(pluginWasm(), path.join(root, 'plugin-terraform.wasm'));
+  return root;
+}
+
+function writeModule(root: string, dir: string, store: string, files: Record<string, string>): void {
+  fs.mkdirSync(path.join(root, dir), { recursive: true });
+  for (const [name, contents] of Object.entries(files)) fs.writeFileSync(path.join(root, dir, name), contents);
+  fs.writeFileSync(
+    path.join(root, dir, 'BUILD.kdl'),
+    `terraform_module "${dir}" {\n    srcs ".terraform.lock.hcl" {\n        glob "*.tf"\n    }\n}\n\nterraform_validate "validate" {\n    deps ":${dir}"\n    providers "${store}"\n}\n`,
+  );
+}
+
+function sha256(data: Buffer | string): Buffer {
+  return createHash('sha256').update(data).digest();
+}
+
+function storedZip(name: string, contents: Buffer): Buffer {
+  const nameBytes = Buffer.from(name);
+  const crc = zlib.crc32(contents);
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(10, 4);
+  local.writeUInt32LE(crc, 14);
+  local.writeUInt32LE(contents.length, 18);
+  local.writeUInt32LE(contents.length, 22);
+  local.writeUInt16LE(nameBytes.length, 26);
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE((3 << 8) | 20, 4);
+  central.writeUInt16LE(10, 6);
+  central.writeUInt32LE(crc, 16);
+  central.writeUInt32LE(contents.length, 20);
+  central.writeUInt32LE(contents.length, 24);
+  central.writeUInt16LE(nameBytes.length, 28);
+  central.writeUInt32LE((0o100755 << 16) >>> 0, 38);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length + nameBytes.length, 12);
+  end.writeUInt32LE(local.length + nameBytes.length + contents.length, 16);
+  return Buffer.concat([local, nameBytes, contents, central, nameBytes, end]);
+}
+
+const instantiationFailure = /failed to instantiate provider|Unrecognized remote plugin message/;
+
+type FakeRegistry = { source: string; requests: string[]; zh: string; h1: string };
+
+async function fakeRegistry(t: TestContext): Promise<FakeRegistry> {
+  const binary = 'terraform-provider-fake_v1.0.0';
+  const script = Buffer.from(`#!/bin/sh\necho "this is not a provider: ${randomUUID()}"\nexit 1\n`);
+  const zip = storedZip(binary, script);
+  const requests: string[] = [];
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? '';
+    requests.push(url);
+    const download = url.match(/^\/v1\/providers\/acme\/fake\/1\.0\.0\/download\/([a-z0-9]+)\/([a-z0-9]+)$/);
+    if (url === '/.well-known/terraform.json') {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ 'providers.v1': '/v1/providers/' }));
+    } else if (download) {
+      const [, platformOs, platformArch] = download;
+      const filename = `terraform-provider-fake_1.0.0_${platformOs}_${platformArch}.zip`;
+      const { port } = server.address() as AddressInfo;
+      res.setHeader('content-type', 'application/json');
+      res.end(
+        JSON.stringify({
+          download_url: `http://127.0.0.1:${port}/files/${filename}`,
+          shasum: sha256(zip).toString('hex'),
+          os: platformOs,
+          arch: platformArch,
+          filename,
+        }),
+      );
+    } else if (url.startsWith('/files/terraform-provider-fake_1.0.0_')) {
+      res.setHeader('content-type', 'application/zip');
+      res.end(zip);
+    } else {
+      res.statusCode = 404;
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return {
+    source: `${host}/acme/fake`,
+    requests,
+    zh: `zh:${sha256(zip).toString('hex')}`,
+    h1: `h1:${sha256(`${sha256(script).toString('hex')}  ${binary}\n`).toString('base64')}`,
+  };
+}
+
+function lockFor(source: string, hashes: string[]): string {
+  return [
+    `provider "${source}" {`,
+    '  version     = "1.0.0"',
+    '  constraints = "1.0.0"',
+    '  hashes = [',
+    ...hashes.map((h) => `    "${h}",`),
+    '  ]',
+    '}',
+    '',
+  ].join('\n');
+}
+
+function requiring(providers: Record<string, string>): string {
+  const entries = Object.entries(providers).map(([name, source]) => `    ${name} = {\n      source  = "${source}"\n      version = "1.0.0"\n    }\n`);
+  return `terraform {\n  required_providers {\n${entries.join('')}  }\n}\n\nresource "fake_thing" "x" {}\n`;
+}
+
+test('validate installs a fake provider offline from the plugin store and gets as far as starting it', { timeout: 15 * 60_000 }, async (t) => {
+  const registry = await fakeRegistry(t);
+  const root = storeWorkspace(t, 'tf_fake', 'fake/.terraform.lock.hcl');
+  writeModule(root, 'fake', 'tf_fake', {
+    'main.tf': requiring({ fake: registry.source }),
+    '.terraform.lock.hcl': lockFor(registry.source, [registry.h1, registry.zh]),
+  });
+
+  const validate = await sindriAsync(root, ['build', '//fake:validate']);
+  assert.notEqual(validate.status, 0, validate.output);
+  assert.doesNotMatch(validate.output, /^\s*fake: init failed offline/m);
+  assert.match(validate.output, /OpenTofu has been successfully initialized!/);
+  assert.doesNotMatch(validate.output, /not found in any of the search locations/);
+  assert.match(validate.output, instantiationFailure);
+  assert.deepEqual(registry.requests, [
+    '/.well-known/terraform.json',
+    `/v1/providers/acme/fake/1.0.0/download/${providerPlatform.replace('_', '/')}`,
+    `/files/terraform-provider-fake_1.0.0_${providerPlatform}.zip`,
+  ]);
+
+  const again = await sindriAsync(root, ['build', '//fake:validate']);
+  assert.notEqual(again.status, 0, again.output);
+  assert.match(again.output, instantiationFailure);
+  assert.equal(registry.requests.length, 3, registry.requests.join('\n'));
+});
+
+test('validate fails with the read-only lock message when the lock lacks a provider the module requires', { timeout: 15 * 60_000 }, async (t) => {
+  const registry = await fakeRegistry(t);
+  const root = storeWorkspace(t, 'tf_fake', 'store.lock.hcl');
+  fs.writeFileSync(path.join(root, 'store.lock.hcl'), lockFor(registry.source, [registry.h1, registry.zh]));
+  writeModule(root, 'fake', 'tf_fake', { 'main.tf': requiring({ fake: registry.source }), '.terraform.lock.hcl': '' });
+
+  const validate = await sindriAsync(root, ['build', '//fake:validate']);
+  assert.notEqual(validate.status, 0, validate.output);
+  assert.match(validate.output, /Provider dependency changes detected/);
+  assert.match(validate.output, /lock\s+file is read-only/);
+  assert.match(validate.output, /^\s*fake: init failed offline\. terraform_validate takes the module's providers from the store "tf_fake"/m);
+});
+
+test('the plugin store refuses a provider whose served zip the lock does not pin', { timeout: 15 * 60_000 }, async (t) => {
+  const registry = await fakeRegistry(t);
+  const root = storeWorkspace(t, 'tf_fake', 'fake/.terraform.lock.hcl');
+  writeModule(root, 'fake', 'tf_fake', {
+    'main.tf': requiring({ fake: registry.source }),
+    '.terraform.lock.hcl': lockFor(registry.source, [registry.h1, `zh:${sha256('another zip').toString('hex')}`]),
+  });
+
+  const validate = await sindriAsync(root, ['build', '//fake:validate']);
+  assert.notEqual(validate.status, 0, validate.output);
+  assert.ok(validate.output.includes(`has no zh: hash for ${providerPlatform}; run \`tofu providers lock -platform=${providerPlatform}\``), validate.output);
+  assert.ok(!registry.requests.some((r) => r.startsWith('/files/')), registry.requests.join('\n'));
+});
+
+test(
+  'validate passes with hashicorp/null from registry.opentofu.org through the plugin store',
+  {
+    timeout: 15 * 60_000,
+    skip: process.env.SINDRI_TERRAFORM_NETWORK_TEST === '1' ? false : 'needs the public OpenTofu registry; set SINDRI_TERRAFORM_NETWORK_TEST=1 to run it',
+  },
+  async (t) => {
+    const root = storeWorkspace(t, 'tf_null', 'null/.terraform.lock.hcl');
+    writeModule(root, 'null', 'tf_null', {
+      'main.tf':
+        'terraform {\n  required_providers {\n    null = {\n      source  = "hashicorp/null"\n      version = "3.2.4"\n    }\n  }\n}\n\nresource "null_resource" "x" {}\n',
+    });
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-rules-terraform-lock-'));
+    t.after(() => fs.rmSync(scratch, { recursive: true, force: true }));
+    const lock = spawnSync('tofu', [`-chdir=${path.join(root, 'null')}`, 'providers', 'lock', `-platform=${providerPlatform}`], {
+      env: { ...sindriEnv(), HOME: scratch, TF_DATA_DIR: path.join(scratch, 'data') },
+      encoding: 'utf8',
+    });
+    assert.equal(lock.status, 0, `${lock.stdout}${lock.stderr}`);
+
+    const validate = await sindriAsync(root, ['build', '//null:validate']);
+    assert.equal(validate.status, 0, validate.output);
+    assert.match(validate.output, /null is valid/);
+    const again = await sindriAsync(root, ['build', '//null:validate']);
+    assert.equal(again.status, 0, again.output);
+    assert.match(again.output, /0 executed, 1 cached/);
+  },
+);

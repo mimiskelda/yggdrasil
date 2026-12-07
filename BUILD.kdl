@@ -128,7 +128,7 @@ bun_test "test-rules-consumer" {
 
 bun_test "test-terraform-rules" {
     hermetic #false
-    deps ":bun-workspace"
+    deps ":bun-workspace" (keep)"//libs/zig/plugin-terraform:wasm"
     srcs "sindri" "WORKSPACE.kdl" {
         glob "libs/roc/build-rules/**"
     }
