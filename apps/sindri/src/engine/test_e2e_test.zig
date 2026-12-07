@@ -100,7 +100,7 @@ test "test runs only the tests, reports each outcome and serves unchanged passes
     , out.written());
 
     out.clearRetainingCapacity();
-    try test_report.writeFailureLogs(&out.writer, sum.results, sum.dependency_failures);
+    try test_report.writeFailureLogs(io, &out.writer, sum.results, sum.dependency_failures);
     try std.testing.expectEqualStrings(
         \\error: test //t:hang timed out and was killed with no output
         \\error: test //t:smoke failed (exit code 3); its output:
@@ -236,4 +236,55 @@ test "test retries a failed test up to its flaky_attempts and reports a later pa
     defer once.deinit();
     try std.testing.expectEqual(@as(usize, 0), once.results[0].failed_attempts.len);
     try std.testing.expectEqual(test_report.Status.passed, once.results[1].status);
+}
+
+test "a failed test's output past the spool limit goes to a log on disk and reaches the failure log whole" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try writeWorkspace(io, tmp.dir);
+    try tmp.dir.createDirPath(io, "big");
+    try tmp.dir.writeFile(io, .{ .sub_path = "big/src.txt", .data = "big" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "big/BUILD.kdl", .data = comptime run("test_run", "loud", "", "yes out-line | head -n 30000; echo err-first >&2; yes err-line | head -n 20000 >&2; printf no-newline >&2; exit 7") ++
+        run("test_run", "quiet", "", "echo small; exit 8") });
+
+    var cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    var compiler: wat_fixture.TemplateCompiler = .{};
+    var warn: Io.Writer.Allocating = .init(gpa);
+    defer warn.deinit();
+    var host_env = std.process.Environ.Map.init(gpa);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin");
+
+    var sum = try pipeline.runTests(io, gpa, .{
+        .workspace_root = root,
+        .target_labels = &.{ "//big:loud", "//big:quiet" },
+        .config = &cfg,
+        .host_env = &host_env,
+        .rule_compiler = compiler.compiler(),
+        .warn_writer = &warn.writer,
+    });
+    defer sum.deinit();
+
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    try want.appendSlice(gpa, "error: test //big:loud failed (exit code 7); its output:\n");
+    for (0..30000) |_| try want.appendSlice(gpa, "out-line\n");
+    try want.appendSlice(gpa, "err-first\n");
+    for (0..20000) |_| try want.appendSlice(gpa, "err-line\n");
+    try want.appendSlice(gpa, "no-newline\nerror: test //big:quiet failed (exit code 8); its output:\nsmall\n");
+
+    const loud = sum.results[0].output;
+    try std.testing.expect(loud == .saved);
+    try std.testing.expect(std.mem.endsWith(u8, loud.saved.path, ".sindri/logs/big_loud_run.log"));
+    try std.testing.expectEqualStrings("small\n", sum.results[1].output.bytes);
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try test_report.writeFailureLogs(io, &out.writer, sum.results, sum.dependency_failures);
+    try std.testing.expectEqualStrings(want.items, out.written());
 }

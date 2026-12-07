@@ -7,6 +7,7 @@ const local_cas = @import("../cas/local_cas.zig");
 const executor_mod = @import("../engine/executor.zig");
 const process_group = @import("../engine/process_group.zig");
 const pipeline = @import("../engine/pipeline.zig");
+const diagnostic = @import("../engine/diagnostic.zig");
 const wat_fixture = @import("../roc_host/wat_fixture.zig");
 const proto = @import("proto.zig");
 const grpc = @import("grpc.zig");
@@ -613,7 +614,10 @@ test "Phase 5 integration: a failed remote action reports its command, exit code
         },
     }));
 
-    const report = diag.get().?;
+    var printed: Io.Writer.Allocating = .init(gpa);
+    defer printed.deinit();
+    try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
+    const report = printed.written();
     try std.testing.expect(std.mem.startsWith(u8, report, "action //apps/bad:broken#0 failed (exit code 4)\n"));
     try std.testing.expect(std.mem.indexOf(u8, report, "  stderr:\n    syntax error at line 7\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, report, "  stdout:\n    compiling\n") != null);
@@ -679,7 +683,10 @@ test "Phase 5 integration: the worker enforces the action's timeout and the repo
         },
     }));
 
-    const report = diag.get().?;
+    var printed: Io.Writer.Allocating = .init(gpa);
+    defer printed.deinit();
+    try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
+    const report = printed.written();
     try std.testing.expect(std.mem.startsWith(u8, report, "action //apps/slow:hang#0 failed (timed out after 1s on the remote worker)\n"));
     try std.testing.expect(std.mem.indexOf(u8, report, "  stdout:\n    started\n") != null);
     try std.testing.expectEqual(@as(usize, 0), server.action_cache.count());

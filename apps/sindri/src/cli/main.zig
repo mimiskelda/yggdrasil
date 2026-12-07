@@ -725,8 +725,10 @@ pub fn resolveRocBin(env: *const std.process.Environ.Map) []const u8 {
     return "roc";
 }
 
-fn printError(writer: *Io.Writer, err: anyerror, diag: *const sindri.Diagnostic) !void {
-    try writer.print("error: {s}\n", .{diag.get() orelse @errorName(err)});
+fn printError(io: Io, writer: *Io.Writer, err: anyerror, diag: *const sindri.Diagnostic) !void {
+    try writer.writeAll("error: ");
+    try sindri.diagnostic.writeMessage(io, writer, diag.get() orelse @errorName(err));
+    try writer.writeByte('\n');
     try writer.flush();
 }
 
@@ -1283,7 +1285,7 @@ fn runPin(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
         .source = args.source,
         .template = args.template,
     }, out, err_out, &diag) catch |err| {
-        try printError(err_out, err, &diag);
+        try printError(io, err_out, err, &diag);
         return 1;
     };
     return 0;
@@ -1383,14 +1385,14 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
     const exit_code: u8 = switch (parsed.command) {
         .query => blk: {
             runQuery(io, gpa, parsed, env, &diag, stdout_writer, stderr_writer, profile, trace_ptr, progress) catch |err| {
-                try printError(stderr_writer, err, &diag);
+                try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
             break :blk 0;
         },
         .build => blk: {
             var summary = runBuild(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
-                try printError(stderr_writer, err, &diag);
+                try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
             if (summary) |*s| s.deinit();
@@ -1398,27 +1400,33 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
         },
         .run, .check => blk: {
             const maybe_summary = runRun(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, false, profile, trace_ptr, progress) catch |err| {
-                try printError(stderr_writer, err, &diag);
+                try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
             var summary = maybe_summary orelse break :blk 0;
             defer summary.deinit();
             if (summary.exit_code == 0) break :blk 0;
             if (parsed.keep_going) if (diag.get()) |msg| {
-                try stderr_writer.print("error: {s}\n", .{msg});
+                try stderr_writer.writeAll("error: ");
+                try sindri.diagnostic.writeMessage(io, stderr_writer, msg);
+                try stderr_writer.writeByte('\n');
                 try stderr_writer.flush();
             };
             break :blk if (summary.exit_code > 0 and summary.exit_code <= 255) @intCast(summary.exit_code) else 1;
         },
         .@"test" => blk: {
             const maybe_summary = runTest(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
-                try printError(stderr_writer, err, &diag);
+                try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
             var summary = maybe_summary orelse break :blk 0;
             defer summary.deinit();
-            if (diag.get()) |msg| try stderr_writer.print("error: {s}\n", .{msg});
-            try sindri.test_report.writeFailureLogs(stderr_writer, summary.results, summary.dependency_failures);
+            if (diag.get()) |msg| {
+                try stderr_writer.writeAll("error: ");
+                try sindri.diagnostic.writeMessage(io, stderr_writer, msg);
+                try stderr_writer.writeByte('\n');
+            }
+            try sindri.test_report.writeFailureLogs(io, stderr_writer, summary.results, summary.dependency_failures);
             try stderr_writer.flush();
             try sindri.test_report.writeSummary(stdout_writer, summary.results);
             try stdout_writer.flush();
@@ -1426,7 +1434,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
         },
         .sync => blk: {
             const summary = runSync(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
-                try printError(stderr_writer, err, &diag);
+                try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
             break :blk if (parsed.check and summary.files > 0) 1 else 0;
