@@ -1580,7 +1580,7 @@ test "SandboxExecutor spools a failing action's large output and reports all of 
     try std.testing.expect(std.mem.indexOf(u8, msg, "bytes truncated") != null);
     try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, msg[0..std.mem.indexOf(u8, msg, "  stdout:").?], "\n"), "    err"));
 
-    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/p_noisy_0.log", gpa, .unlimited);
+    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/p+noisy=0.log", gpa, .unlimited);
     defer gpa.free(log);
     const err_at = std.mem.indexOf(u8, log, "  stderr:\n").? + "  stderr:\n".len;
     const out_at = std.mem.indexOf(u8, log, "  stdout:\n").? + "  stdout:\n".len;

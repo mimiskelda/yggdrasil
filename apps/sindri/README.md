@@ -587,7 +587,7 @@ Cost: every pattern is resolved like a plain selector. The dependency graph of t
   ```
 
 - The exit code is 1 when any test did not pass, else 0.
-- A run step's output is captured as an action's is (see [Action output](#action-output)): up to 64 KiB of each stream in memory, the rest in an unlinked spool file in `.sindri/run/`. When a failed run step printed more than that, Sindri saves its whole output to `.sindri/logs/<test>_run.log` and the failure log above streams it from there, so a test may print any amount with bounded memory ([decision 2026-12-07-sindri-bound-run-step-and-ci-report-memory](../../docs/decisions/2026-12-07-sindri-bound-run-step-and-ci-report-memory.md)).
+- A run step's output is captured as an action's is (see [Action output](#action-output)): up to 64 KiB of each stream in memory, the rest in an unlinked spool file in `.sindri/run/`. When a failed run step printed more than that, Sindri saves its whole output to `.sindri/logs/<test>=run.log` and the failure log above streams it from there, so a test may print any amount with bounded memory ([decision 2026-12-07-sindri-bound-run-step-and-ci-report-memory](../../docs/decisions/2026-12-07-sindri-bound-run-step-and-ci-report-memory.md)).
 - A test with an action that must run on the target platform, when the build executes on another one, fails the run at analysis; with `--skip-incompatible` it is reported as `INCOMPATIBLE (needs the target platform)`, counted as `N incompatible` in the totals, and does not change the exit code (see [Incompatible actions](#incompatible-actions)). So `sindri test --os <other> --arch <other>` no longer runs such tests on the host, as it did before: it fails at analysis, or skips them with `--skip-incompatible`.
 
 #### Flaky tests
@@ -608,7 +608,7 @@ bun_test "test" {
 
 - Like `timeout`, `flaky_attempts` belongs to Sindri: it never reaches a rule and is not part of any action key, local or remote, so changing it re-runs nothing. It applies only to the tests `sindri test` selects; `build` and `run`, and a test's dependencies, always run once.
 - A test's action that fails or times out runs again, up to the count, and so does its run step. A retry skips every cache: the local action cache, the remote cache, and, under `--remote-executor`, the worker's own lookup (`skip_cache_lookup`), so it is never served the failed result. Only a passing attempt is cached.
-- A test that passes after a failed attempt is `FLAKY (<n> failed attempts)` in the summary and counts as a pass (exit 0). Sindri warns about it on stderr and lists each failed attempt's log, kept under `.sindri/logs/` (`<action>.attempt-<n>.log`, `<test>_run.attempt-<n>.log` for a run step). A test that fails every attempt is reported as before, its report naming its last attempt's log.
+- A test that passes after a failed attempt is `FLAKY (<n> failed attempts)` in the summary and counts as a pass (exit 0). Sindri warns about it on stderr and lists each failed attempt's log, kept under `.sindri/logs/` (`<action>.attempt-<n>.log`, `<test>=run.attempt-<n>.log` for a run step). A test that fails every attempt is reported as before, its report naming its last attempt's log.
 
 ### CI
 
@@ -959,10 +959,10 @@ error: action //pkg:bad#0 failed (exit code 3)
     … 1520 bytes truncated; full output in the log below
     main.c:7:1: error: expected ';' after expression
   stdout: (empty)
-  full output: /path/to/workspace/.sindri/logs/pkg_bad_0.log
+  full output: /path/to/workspace/.sindri/logs/pkg+bad=0.log
 ```
 
-Each stream shows its last 40 lines, capped at 8 KiB, read from the end of the stream without loading the rest. The complete report, with nothing truncated, is streamed to `.sindri/logs/<label>.log` in the workspace and overwritten when that action fails again. With `--ci`, where the runner usually discards `.sindri/`, the printed report includes both streams in full: it is streamed from that log file when Sindri prints the error, so it is never held in memory ([decision 2026-12-07-sindri-bound-run-step-and-ci-report-memory](../../docs/decisions/2026-12-07-sindri-bound-run-step-and-ci-report-memory.md)). Remote actions report the same way: Sindri uses the stdout/stderr bytes inlined in the REAPI `ActionResult`, or reads them from the CAS by digest. The report comes from `src/engine/failure_report.zig`: executors fill the `ExecuteRequest.failure` out-parameter, and the scheduler renders the first failure into the `Diagnostic`.
+Each stream shows its last 40 lines, capped at 8 KiB, read from the end of the stream without loading the rest. The complete report, with nothing truncated, is streamed to `.sindri/logs/<label>.log` in the workspace and overwritten when that action fails again. The file name encodes the label so that no two labels share one: a leading `//` is dropped and a leading `@` kept, `/`, `:` and `#` become `_`, `+` and `=`, lowercase letters, digits and `-` stay, and any other byte (uppercase letters, `_` and `.` included) becomes `%` and its two hex digits, so `//a:b_c#0` logs to `a+b%5Fc=0.log` ([decision 2026-12-07-sindri-injective-log-file-names](../../docs/decisions/2026-12-07-sindri-injective-log-file-names.md)). With `--ci`, where the runner usually discards `.sindri/`, the printed report includes both streams in full: it is streamed from that log file when Sindri prints the error, so it is never held in memory ([decision 2026-12-07-sindri-bound-run-step-and-ci-report-memory](../../docs/decisions/2026-12-07-sindri-bound-run-step-and-ci-report-memory.md)). Remote actions report the same way: Sindri uses the stdout/stderr bytes inlined in the REAPI `ActionResult`, or reads them from the CAS by digest. The report comes from `src/engine/failure_report.zig`: executors fill the `ExecuteRequest.failure` out-parameter, and the scheduler renders the first failure into the `Diagnostic`.
 
 ## Timeouts
 

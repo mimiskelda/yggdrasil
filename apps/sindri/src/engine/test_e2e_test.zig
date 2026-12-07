@@ -209,18 +209,18 @@ test "test retries a failed test up to its flaky_attempts and reports a later pa
     for (sum.results[0].failed_attempts, 1..) |t, n| {
         try std.testing.expectEqualStrings("//f:broken#0", t.id);
         try std.testing.expectEqual(@as(u32, @intCast(n)), t.number);
-        const want = try std.fmt.allocPrint(gpa, ".sindri/logs/f_broken_0.attempt-{d}.log", .{n});
+        const want = try std.fmt.allocPrint(gpa, ".sindri/logs/f+broken=0.attempt-{d}.log", .{n});
         defer gpa.free(want);
         try std.testing.expect(std.mem.endsWith(u8, t.log_path.?, want));
     }
-    try std.testing.expect(contains(diag.get().?, ".sindri/logs/f_broken_0.attempt-3.log"));
-    try tmp.dir.access(io, ".sindri/logs/f_broken_0.attempt-1.log", .{});
-    try tmp.dir.access(io, ".sindri/logs/f_broken_0.attempt-2.log", .{});
+    try std.testing.expect(contains(diag.get().?, ".sindri/logs/f+broken=0.attempt-3.log"));
+    try tmp.dir.access(io, ".sindri/logs/f+broken=0.attempt-1.log", .{});
+    try tmp.dir.access(io, ".sindri/logs/f+broken=0.attempt-2.log", .{});
     try std.testing.expectEqual(@as(usize, 0), sum.results[2].failed_attempts.len);
 
     const flaky_try = sum.results[1].failed_attempts[0];
     try std.testing.expectEqualStrings("//f:flaky", flaky_try.id);
-    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/f_flaky_run.attempt-1.log", gpa, .limited(1 << 16));
+    const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/f+flaky=run.attempt-1.log", gpa, .limited(1 << 16));
     defer gpa.free(log);
     try std.testing.expectEqualStrings("test //f:flaky attempt 1 failed (exit code 1); its output:\ntry-1\n", log);
 
@@ -280,7 +280,7 @@ test "a failed test's output past the spool limit goes to a log on disk and reac
 
     const loud = sum.results[0].output;
     try std.testing.expect(loud == .saved);
-    try std.testing.expect(std.mem.endsWith(u8, loud.saved.path, ".sindri/logs/big_loud_run.log"));
+    try std.testing.expect(std.mem.endsWith(u8, loud.saved.path, ".sindri/logs/big+loud=run.log"));
     try std.testing.expectEqualStrings("small\n", sum.results[1].output.bytes);
 
     var out: Io.Writer.Allocating = .init(gpa);
