@@ -65,11 +65,12 @@ function runCpuStep(t, cpuinfo) {
   fs.writeFileSync(output, '');
   const result = spawnSync('bash', ['-c', step('cpu').run.replaceAll('/proc/cpuinfo', info)], {
     cwd: dir,
-    env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_RUN_ID: '7', GITHUB_RUN_ATTEMPT: '1' },
+    env: { PATH: process.env.PATH, GITHUB_OUTPUT: output },
     encoding: 'utf8',
   });
   assert.equal(result.status, 0, result.stderr);
-  return { id: fs.readFileSync(output, 'utf8').match(/^id=(.*)$/m)[1], stdout: result.stdout };
+  const out = fs.readFileSync(output, 'utf8');
+  return { known: out.match(/^known=(.*)$/m)[1], id: out.match(/^id=(.*)$/m)?.[1], stdout: result.stdout };
 }
 
 const arm64Cpuinfo = (part) =>
@@ -88,8 +89,9 @@ test('arm64 runners, whose cpuinfo has no model name, get a Zig cache id per CPU
   assert.equal(runCpuStep(t, arm64Cpuinfo('0xd49')).id, n2.id);
 });
 
-test('a cpuinfo without any CPU model shares no Zig cache with another run', (t) => {
+test('a cpuinfo without any CPU model restores and saves no Zig cache', (t) => {
   const unknown = runCpuStep(t, 'processor\t: 0\n');
-  assert.notEqual(unknown.id, runCpuStep(t, arm64Cpuinfo('0xd49')).id);
+  assert.equal(unknown.known, 'false');
+  assert.equal(unknown.id, undefined);
   assert.match(unknown.stdout, /no CPU model/);
 });

@@ -23,7 +23,6 @@ jobs:
       - uses: ./.github/actions/setup-sindri
         id: setup
         with:
-          compile-deps: always
           remote-cache-token: ${{ secrets.remote-cache-token }}
           remote-instance-name: yggdrasil
       - uses: ./.github/actions/sindri-compile-cache
