@@ -19,7 +19,7 @@ description: >-
   On Linux it installs bubblewrap, lets it create user namespaces under
   Ubuntu's AppArmor restriction, and sets SINDRI_REQUIRE_SANDBOX=1, so a
   Sindri command that would run actions outside the bwrap sandbox fails
-  instead of falling back (decision 0235).
+  instead of falling back (decision 0237).
 inputs:
   wasmtime-version:
     description: >-
