@@ -5,7 +5,7 @@ const pipeline = @import("pipeline.zig");
 const executor = @import("executor.zig");
 const wat_fixture = @import("../roc_host/wat_fixture.zig");
 
-test "SINDRI_REQUIRE_SANDBOX: a build that would run actions outside the sandbox fails with the reason instead of falling back" {
+test "Sandbox required (SINDRI_REQUIRE_SANDBOX): a build that would run actions outside the sandbox fails with the reason instead of falling back" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });

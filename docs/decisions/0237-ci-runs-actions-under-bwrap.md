@@ -26,7 +26,11 @@ GitHub's `ubuntu-24.04` and `ubuntu-24.04-arm` runners ship no `bwrap`, and Ubun
 ## Consequences
 
 - Linux CI covers the bwrap sandbox: `--unshare-net`, the read-only host binds and the toolchain mounts at `/sindri/toolchains`. The macOS toolchain job is unchanged (macOS has no sandbox).
-- Cost, measured on `ubuntu-24.04`: COSTS.
+- Cost, measured on `ubuntu-24.04` (the setup step logs its own figures on every run):
+  - Setup: about 1.5 s to download, check and unpack `bwrap`, and 15 to 20 ms to load the profile. The first attempt, `apt-get update` and `apt-get install`, took 28 s.
+  - Each sandboxed action: 2 to 4 ms more than an unsandboxed one (a no-op under `bwrap --unshare-net` with Sindri's binds); Sindri's start-up probe is one such no-op per command.
+  - Benchmark, against the last unsandboxed run (pull request 31's, on a runner within 1 ms on `cold-query`): `warm-noop-build`, which runs no action but probes, went from 195 to 203 ms; `rebuild-one-source`, which reruns the changed package's action and its dependents' (`cat | cksum` genrules), from 337 to 467 ms. Both sides of the gate pay it, so the comparison stays fair; a regression in the sandbox path itself now shows in the gate.
+  - The checks job and the release builds: the setup seconds plus a few milliseconds per action actually run; most actions are remote cache hits, and the release jobs run few, long actions (compiling Sindri, the Rust and Zig release builds).
 - Results in CI's remote cache from before this change came from unsandboxed runs; they are replayed until their keys change. The container run above shows that none of the current actions depends on the fallback.
 - The arm64 runner is first exercised by the next release's native build; the pinned arm64 package and the profile are the same as on x64, and the container run was arm64.
 - Bumping the bubblewrap package means updating its version and both sha256 sums in `setup-sindri`.

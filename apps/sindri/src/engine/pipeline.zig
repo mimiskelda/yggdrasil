@@ -1681,7 +1681,7 @@ fn executeHermeticPhase(
     else blk: {
         maybe_sb = try executor_mod.SandboxExecutor.init(io, gpa, opts.workspace_root, cas, ac);
         maybe_sb.?.warn_writer = opts.warn_writer;
-        if (opts.remote.require_sandbox) if (maybe_sb.?.unsandboxedReason()) |reason| {
+        if (opts.remote.require_sandbox and nodes.len > 0) if (maybe_sb.?.unsandboxedReason()) |reason| {
             if (opts.diagnostic) |d| d.set("SINDRI_REQUIRE_SANDBOX is set, but actions cannot run in the sandbox: {s}", .{reason});
             return error.SandboxUnavailable;
         };
