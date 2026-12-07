@@ -4,15 +4,6 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const sindri = @import("sindri");
 
-pub const CliError = error{
-    MissingCommand,
-    UnknownCommand,
-    MissingTarget,
-    MissingFlagValue,
-    InvalidFlagValue,
-    UnknownFlag,
-};
-
 pub const Command = enum {
     query,
     build,
@@ -276,7 +267,7 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
 
     if (cmd == .sync) {
         const selection_or_executor = tag_filters.items.len > 0 or kinds.items.len > 0 or providers.items.len > 0 or affected != null or
-            allow_empty or output != .label or remote_executor != null or remote_platform != null or
+            allow_empty or remote_executor != null or remote_platform != null or
             ci_mode or no_action_output;
         if (selection_or_executor) return error.UnknownFlag;
     }

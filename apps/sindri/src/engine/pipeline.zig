@@ -2,7 +2,6 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const label_mod = @import("../loader/label.zig");
-const glob_match = @import("../loader/glob_match.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const select_mod = @import("../loader/select.zig");
 const build_file = @import("../loader/build_file.zig");
@@ -164,20 +163,6 @@ pub const ScheduleStats = scheduler_mod.ScheduleStats;
 pub const BuildConfig = select_mod.BuildConfig;
 pub const Target = build_file.Target;
 pub const Diagnostic = diagnostic.Diagnostic;
-
-pub const PipelineError = error{
-    UnknownRule,
-    MissingRulesDir,
-    ConflictingRemoteModes,
-    NotRunnableTarget,
-    SourceFileNotFound,
-    MissingBuiltOutput,
-    EmptyEntrypoint,
-    NoTargets,
-    BuildFailed,
-    IncompatibleActions,
-    SandboxUnavailable,
-};
 
 pub const BuildOptions = struct {
     workspace_root: []const u8,
@@ -769,9 +754,6 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
                 break failed;
             }
             try tries.append(a, .{
-                .id = failed.label,
-                .number = number,
-                .timed_out = res.timed_out,
                 .log_path = try writeRunAttemptLog(io, a, opts.workspace_root, failed, number),
             });
         };
@@ -809,9 +791,6 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
 fn dupeAttempts(arena: Allocator, attempts: []const test_report.Attempt) Allocator.Error![]const test_report.Attempt {
     const copy = try arena.alloc(test_report.Attempt, attempts.len);
     for (attempts, copy) |t, *dst| dst.* = .{
-        .id = try arena.dupe(u8, t.id),
-        .number = t.number,
-        .timed_out = t.timed_out,
         .log_path = if (t.log_path) |p| try arena.dupe(u8, p) else null,
     };
     return copy;
@@ -1635,17 +1614,14 @@ fn executeHermeticPhase(
         prof.rule_compile += t_done - t_prefetch;
     }
     for (built_roots) |label| try eval_ctx.evalTarget(label);
-    var nodes: []const scheduler_mod.ScheduledAction = scheduled_nodes.items;
+    const nodes: []const scheduler_mod.ScheduledAction = scheduled_nodes.items;
     var test_attempts: std.StringHashMapUnmanaged(u32) = .empty;
     if (opts.tests_only) {
-        const keep = try test_report.cone(a, built_roots, &target_deps);
-        const pruned = try test_report.prune(a, nodes, &keep);
         for (built_roots) |label| {
             const t = target_map.get(label).?;
             try test_attempts.put(a, label, opts.flaky_attempts orelse ws_config.flaky_attempts.resolve(t.rule, t.flaky_attempts));
         }
-        for (pruned) |*node| node.attempts = test_attempts.get(scheduler_mod.actionTarget(node.id)) orelse 1;
-        nodes = pruned;
+        for (scheduled_nodes.items) |*node| node.attempts = test_attempts.get(scheduler_mod.actionTarget(node.id)) orelse 1;
     }
     engine.persist() catch {};
     sources.save(io, ws_dir) catch {};
