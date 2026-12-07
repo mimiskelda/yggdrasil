@@ -258,3 +258,92 @@ test "jsonModules" {
     try testing.expectError(error.InvalidJson, hcl.jsonModules(a, "{"));
     try testing.expectError(error.InvalidJson, hcl.jsonModules(a, "[]"));
 }
+
+fn expectProviders(src: []const u8, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    testing.expectEqualDeep(expected, (try hcl.scan(a, src)).providers) catch |err| {
+        std.debug.print("source:\n{s}\n", .{src});
+        return err;
+    };
+}
+
+test "scan: the providers a module needs, besides the built-in one" {
+    try expectProviders(
+        \\terraform {
+        \\  backend "s3" {}
+        \\  required_providers {
+        \\    terraform = { source = "terraform.io/builtin/terraform" }
+        \\    aws = {
+        \\      source  = "hashicorp/aws"
+        \\      version = "~> 5.0"
+        \\    }
+        \\    legacy = "~> 1.0"
+        \\  }
+        \\}
+        \\provider "google" {
+        \\  region = "x"
+        \\}
+        \\resource "terraform_data" "d" {}
+        \\resource "random_id" "r" {}
+        \\data "http" "h" {}
+        \\ephemeral "vault_token" "t" {}
+        \\check "health" {
+        \\  data "dns_a_record_set" "a" {}
+        \\  assert { condition = true }
+        \\}
+        \\locals {
+        \\  required_providers = { not = "a provider" }
+        \\  x = "resource \"nope_thing\" \"x\" {}"
+        \\}
+        \\# provider "commented" {}
+        \\module "m" {
+        \\  source = "./m"
+        \\  providers = { aws = aws.west }
+        \\}
+        \\resource null_resource bare {}
+    , &.{ "aws", "legacy", "google", "random", "http", "vault", "dns", "null" });
+    try expectProviders("resource \"terraform_data\" \"x\" {}\ndata \"terraform_remote_state\" \"s\" {}\n", &.{});
+    try expectProviders(
+        \\terraform {
+        \\  required_providers {
+        \\    terraform = { source = "hashicorp/random" }
+        \\  }
+        \\}
+        \\terraform {
+        \\  required_providers {
+        \\    terraform = { version = ">= 1" }
+        \\  }
+        \\}
+        \\terraform {
+        \\  required_providers {
+        \\    terraform = "~> 1.0"
+        \\    terraform = {
+        \\      source = "terraform.io/builtin/terraform"
+        \\    }
+        \\  }
+        \\}
+    , &.{ "terraform", "terraform" });
+    try expectProviders("variable \"v\" {}\noutput \"o\" { value = 1 }\nlocals { a = 1 }\n", &.{});
+}
+
+test "jsonScan: providers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const src =
+        \\{
+        \\  "terraform": [{ "required_providers": { "aws": { "source": "hashicorp/aws" }, "terraform": { "source": "terraform.io/builtin/terraform" } } }],
+        \\  "provider": { "google": {} },
+        \\  "resource": { "terraform_data": { "x": {} }, "random_id": { "r": {} } },
+        \\  "data": [{ "http": { "h": {} } }],
+        \\  "ephemeral": { "vault_token": { "t": {} } },
+        \\  "check": { "c": { "data": { "dns_a_record_set": { "a": {} } } } },
+        \\  "locals": { "provider": "no" }
+        \\}
+    ;
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "random", "http", "vault", "google", "aws", "dns" }), (try hcl.jsonScan(a, src)).providers);
+    try testing.expectEqual(@as(usize, 0), (try hcl.jsonScan(a, "{\"resource\": {\"terraform_data\": {}}}")).providers.len);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"terraform"}), (try hcl.jsonScan(a, "{\"terraform\": {\"required_providers\": {\"terraform\": {\"source\": \"hashicorp/random\"}}}}")).providers);
+}

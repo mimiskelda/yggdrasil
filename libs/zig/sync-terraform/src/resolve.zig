@@ -25,18 +25,40 @@ pub const Package = struct {
     rule: []const u8 = rule,
     name: []const u8,
     srcs: []const []const u8 = &.{},
-    globs: []const []const u8,
-    files: []const []const u8,
+    globs: []const []const u8 = &.{},
+    files: ?[]const []const u8 = null,
     provides: []const []const u8 = &.{},
     deps: []const Dep,
 };
 
 pub const Error = error{InvalidInput} || Allocator.Error;
 
+pub const When = enum { every, offline, root };
+
+pub const Companion = struct { rule: []const u8, name: []const u8, when: When };
+
+pub const companions = [_]Companion{
+    .{ .rule = "terraform_fmt_check", .name = "fmt-check", .when = .every },
+    .{ .rule = "terraform_fmt", .name = "fmt", .when = .every },
+    .{ .rule = "terraform_validate", .name = "validate", .when = .offline },
+    .{ .rule = "terraform_plan", .name = "plan", .when = .root },
+    .{ .rule = "terraform_apply", .name = "apply", .when = .root },
+};
+
+const set_up_rules = [_][]const u8{ "terraform_fmt_check", "terraform_fmt", "terraform_validate", "terraform_plan", "terraform_apply", "terraform_destroy" };
+
+const Target = struct { rule: []const u8, name: []const u8 };
+
+const Offline = enum { unknown, visiting, yes, no };
+
 const Module = struct {
     dir: []const u8,
     name: []const u8 = "",
     sources: std.ArrayList(File) = .empty,
+    targets: []const Target = &.{},
+    calls: []const []const u8 = &.{},
+    self_offline: bool = true,
+    offline: Offline = .unknown,
 };
 
 pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]const Package {
@@ -56,9 +78,16 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
         }
     }
 
-    for (by_dir.values()) |m| m.name = try targetName(a, m.dir, builds.get(m.dir), message);
+    for (by_dir.values()) |m| {
+        m.targets = try targetsOf(a, builds.get(m.dir), message);
+        m.name = existing(m.targets, rule, if (m.dir.len == 0) root_name else basename(m.dir)) orelse
+            if (m.dir.len == 0) root_name else basename(m.dir);
+    }
 
+    var called: std.StringHashMapUnmanaged(void) = .empty;
     var out: std.ArrayList(Package) = .empty;
+    var globs_of: std.ArrayList([]const []const u8) = .empty;
+    var files_of: std.ArrayList([]const []const u8) = .empty;
     for (by_dir.values()) |m| {
         var names: std.ArrayList([]const u8) = .empty;
         var globs: std.ArrayList([]const u8) = .empty;
@@ -68,27 +97,56 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
             try names.append(a, name);
             try globs.append(a, try std.mem.concat(a, u8, &.{ "*", extensionOf(name).? }));
             const found = if (std.mem.endsWith(u8, name, ".json"))
-                hcl.jsonModules(a, f.contents) catch |err| switch (err) {
+                hcl.jsonScan(a, f.contents) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.InvalidJson => return fail(a, message, "{s}: not valid JSON", .{f.path}),
                 }
             else
-                try hcl.modules(a, f.contents);
-            for (found) |call| {
-                const dir = try localModule(a, m.dir, call.source orelse continue) orelse continue;
-                if (std.mem.eql(u8, dir, m.dir) or !by_dir.contains(dir)) continue;
+                try hcl.scan(a, f.contents);
+            if (found.providers.len > 0) m.self_offline = false;
+            for (found.modules) |call| {
+                const dir = (if (call.source) |s| try localModule(a, m.dir, s) else null) orelse {
+                    m.self_offline = false;
+                    continue;
+                };
+                if (std.mem.eql(u8, dir, m.dir) or !by_dir.contains(dir)) {
+                    m.self_offline = false;
+                    continue;
+                }
                 try deps.append(a, dir);
+                try called.put(a, dir, {});
             }
         }
+        m.calls = try sortedUnique(a, deps.items);
+        try globs_of.append(a, try sortedUnique(a, globs.items));
+        try files_of.append(a, try sortedUnique(a, names.items));
+    }
+
+    for (by_dir.values(), globs_of.items, files_of.items) |m, globs, names| {
         var targets: std.ArrayList(Dep) = .empty;
-        for (try sortedUnique(a, deps.items)) |dir| try targets.append(a, .{ .target = .{ .dir = dir, .name = by_dir.get(dir).?.name } });
-        try out.append(a, .{
-            .dir = m.dir,
-            .name = m.name,
-            .globs = try sortedUnique(a, globs.items),
-            .files = try sortedUnique(a, names.items),
-            .deps = targets.items,
-        });
+        for (m.calls) |dir| try targets.append(a, .{ .target = .{ .dir = dir, .name = by_dir.get(dir).?.name } });
+        try out.append(a, .{ .dir = m.dir, .name = m.name, .globs = globs, .files = names, .deps = targets.items });
+
+        var taken: std.StringHashMapUnmanaged(void) = .empty;
+        for (m.targets) |t| try taken.put(a, t.name, {});
+        try taken.put(a, m.name, {});
+        const set_up = for (m.targets) |t| {
+            if (contains(&set_up_rules, t.rule)) break true;
+        } else false;
+        const module_dep = try a.dupe(Dep, &.{.{ .target = .{ .dir = m.dir, .name = m.name } }});
+        for (companions) |c| {
+            const name = existing(m.targets, c.rule, c.name) orelse name: {
+                const wanted = switch (c.when) {
+                    .every => true,
+                    .offline => offline(&by_dir, m),
+                    .root => !set_up and !called.contains(m.dir),
+                };
+                if (!wanted or taken.contains(c.name)) continue;
+                try taken.put(a, c.name, {});
+                break :name c.name;
+            };
+            try out.append(a, .{ .dir = m.dir, .rule = c.rule, .name = name, .deps = module_dep });
+        }
     }
     std.mem.sort(Package, out.items, {}, struct {
         fn lt(_: void, x: Package, y: Package) bool {
@@ -96,6 +154,24 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
         }
     }.lt);
     return out.items;
+}
+
+fn offline(by_dir: *const std.StringArrayHashMapUnmanaged(*Module), m: *Module) bool {
+    switch (m.offline) {
+        .yes => return true,
+        .no, .visiting => return false,
+        .unknown => {},
+    }
+    m.offline = .visiting;
+    var ok = m.self_offline;
+    if (ok) for (m.calls) |dir| {
+        if (!offline(by_dir, by_dir.get(dir).?)) {
+            ok = false;
+            break;
+        }
+    };
+    m.offline = if (ok) .yes else .no;
+    return ok;
 }
 
 pub fn localModule(a: Allocator, dir: []const u8, source: []const u8) Allocator.Error!?[]const u8 {
@@ -113,18 +189,31 @@ pub fn localModule(a: Allocator, dir: []const u8, source: []const u8) Allocator.
     return try std.mem.join(a, "/", parts.items);
 }
 
-fn targetName(a: Allocator, dir: []const u8, build: ?File, message: *[]const u8) Error![]const u8 {
-    const default = if (dir.len == 0) root_name else basename(dir);
-    const f = build orelse return default;
+fn targetsOf(a: Allocator, build: ?File, message: *[]const u8) Error![]const Target {
+    const f = build orelse return &.{};
     const doc = kdl.parse(a, f.contents) catch return fail(a, message, "{s}: not valid KDL", .{f.path});
-    var first: ?[]const u8 = null;
+    var out: std.ArrayList(Target) = .empty;
     for (doc.nodes) |node| {
-        if (!std.mem.eql(u8, node.name, rule) or node.args.len == 0) continue;
+        if (node.args.len != 1) continue;
         const name = node.args[0].asString() orelse continue;
-        if (std.mem.eql(u8, name, default)) return name;
-        if (first == null) first = name;
+        try out.append(a, .{ .rule = node.name, .name = name });
     }
-    return first orelse default;
+    return out.items;
+}
+
+fn existing(targets: []const Target, kind: []const u8, default: []const u8) ?[]const u8 {
+    var first: ?[]const u8 = null;
+    for (targets) |t| {
+        if (!std.mem.eql(u8, t.rule, kind)) continue;
+        if (std.mem.eql(u8, t.name, default)) return t.name;
+        if (first == null) first = t.name;
+    }
+    return first;
+}
+
+fn contains(list: []const []const u8, item: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, item)) return true;
+    return false;
 }
 
 fn extensionOf(path: []const u8) ?[]const u8 {

@@ -23,11 +23,12 @@ fn run(a: std.mem.Allocator, unsorted: []const File) ![]const resolve.Package {
 fn summary(a: std.mem.Allocator, packages: []const resolve.Package) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (packages) |p| {
+        if (!std.mem.eql(u8, p.rule, resolve.rule)) continue;
         var line: std.ArrayList(u8) = .empty;
         try line.print(a, "{s} {s}:{s} globs=", .{ p.rule, p.dir, p.name });
         for (p.globs, 0..) |g, i| try line.print(a, "{s}{s}", .{ if (i > 0) "," else "", g });
         try line.appendSlice(a, " files=");
-        for (p.files, 0..) |f, i| try line.print(a, "{s}{s}", .{ if (i > 0) "," else "", f });
+        for (p.files.?, 0..) |f, i| try line.print(a, "{s}{s}", .{ if (i > 0) "," else "", f });
         try line.appendSlice(a, " deps=");
         for (p.deps, 0..) |d, i| try line.print(a, "{s}{s}:{s}", .{ if (i > 0) "," else "", d.target.dir, d.target.name });
         try out.append(a, line.items);
@@ -40,6 +41,21 @@ fn expectSummary(files: []const File, expected: []const []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualDeep(expected, try summary(a, try run(a, files)));
+}
+
+fn expectTargets(files: []const File, expected: []const []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: std.ArrayList([]const u8) = .empty;
+    for (try run(a, files)) |p| {
+        if (std.mem.eql(u8, p.rule, resolve.rule)) continue;
+        try testing.expect(p.files == null and p.srcs.len == 0 and p.globs.len == 0 and p.deps.len == 1);
+        const d = p.deps[0].target;
+        try testing.expectEqualStrings(p.dir, d.dir);
+        try out.append(a, try std.fmt.allocPrint(a, "{s}:{s} {s} -> :{s}", .{ p.dir, p.name, p.rule, d.name }));
+    }
+    try testing.expectEqualDeep(expected, out.items);
 }
 
 fn expectFailure(files: []const File, expected: []const u8) !void {
@@ -129,6 +145,130 @@ test "errors name the file" {
     try expectFailure(&.{ .{ .path = "a/BUILD.kdl", .contents = "x {" }, .{ .path = "a/main.tf", .contents = "" } }, "a/BUILD.kdl: not valid KDL");
 }
 
+test "every module gets fmt-check, fmt and validate, and a module no other module calls gets plan and apply" {
+    try expectTargets(&.{
+        .{ .path = "infra/live/main.tf", .contents = "module \"net\" {\n  source = \"../modules/network\"\n}\n" },
+        .{ .path = "infra/modules/network/main.tf", .contents = "resource \"terraform_data\" \"n\" {}\ndata \"terraform_remote_state\" \"s\" {}\n" },
+    }, &.{
+        "infra/live:fmt-check terraform_fmt_check -> :live",
+        "infra/live:fmt terraform_fmt -> :live",
+        "infra/live:validate terraform_validate -> :live",
+        "infra/live:plan terraform_plan -> :live",
+        "infra/live:apply terraform_apply -> :live",
+        "infra/modules/network:fmt-check terraform_fmt_check -> :network",
+        "infra/modules/network:fmt terraform_fmt -> :network",
+        "infra/modules/network:validate terraform_validate -> :network",
+    });
+}
+
+test "validate only for modules that, with the local modules they call, need nothing downloaded" {
+    try expectTargets(&.{
+        .{ .path = "aws/main.tf", .contents = "resource \"aws_s3_bucket\" \"b\" {}\n" },
+        .{ .path = "uses-aws/main.tf", .contents = "module \"a\" { source = \"../aws\" }\n" },
+        .{ .path = "registry/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+        .{ .path = "outside/main.tf", .contents = "module \"x\" { source = \"../../x\" }\n" },
+        .{ .path = "json/main.tf.json", .contents = "{\"provider\": {\"google\": {}}}" },
+        .{ .path = "loop-a/main.tf", .contents = "module \"b\" { source = \"../loop-b\" }\n" },
+        .{ .path = "loop-b/main.tf", .contents = "module \"a\" { source = \"../loop-a\" }\n" },
+        .{ .path = "builtin/main.tf", .contents = "terraform {\n  required_providers {\n    terraform = { source = \"terraform.io/builtin/terraform\" }\n  }\n}\n" },
+    }, &.{
+        "aws:fmt-check terraform_fmt_check -> :aws",
+        "aws:fmt terraform_fmt -> :aws",
+        "builtin:fmt-check terraform_fmt_check -> :builtin",
+        "builtin:fmt terraform_fmt -> :builtin",
+        "builtin:validate terraform_validate -> :builtin",
+        "builtin:plan terraform_plan -> :builtin",
+        "builtin:apply terraform_apply -> :builtin",
+        "json:fmt-check terraform_fmt_check -> :json",
+        "json:fmt terraform_fmt -> :json",
+        "json:plan terraform_plan -> :json",
+        "json:apply terraform_apply -> :json",
+        "loop-a:fmt-check terraform_fmt_check -> :loop-a",
+        "loop-a:fmt terraform_fmt -> :loop-a",
+        "loop-b:fmt-check terraform_fmt_check -> :loop-b",
+        "loop-b:fmt terraform_fmt -> :loop-b",
+        "outside:fmt-check terraform_fmt_check -> :outside",
+        "outside:fmt terraform_fmt -> :outside",
+        "outside:plan terraform_plan -> :outside",
+        "outside:apply terraform_apply -> :outside",
+        "registry:fmt-check terraform_fmt_check -> :registry",
+        "registry:fmt terraform_fmt -> :registry",
+        "registry:plan terraform_plan -> :registry",
+        "registry:apply terraform_apply -> :registry",
+        "uses-aws:fmt-check terraform_fmt_check -> :uses-aws",
+        "uses-aws:fmt terraform_fmt -> :uses-aws",
+        "uses-aws:plan terraform_plan -> :uses-aws",
+        "uses-aws:apply terraform_apply -> :uses-aws",
+    });
+}
+
+test "an example that calls its module is a root, and the module is not" {
+    try expectTargets(&.{
+        .{ .path = "vpc/main.tf", .contents = "" },
+        .{ .path = "vpc/examples/basic/main.tf", .contents = "module \"vpc\" { source = \"../..\" }\n" },
+    }, &.{
+        "vpc:fmt-check terraform_fmt_check -> :vpc",
+        "vpc:fmt terraform_fmt -> :vpc",
+        "vpc:validate terraform_validate -> :vpc",
+        "vpc/examples/basic:fmt-check terraform_fmt_check -> :basic",
+        "vpc/examples/basic:fmt terraform_fmt -> :basic",
+        "vpc/examples/basic:validate terraform_validate -> :basic",
+        "vpc/examples/basic:plan terraform_plan -> :basic",
+        "vpc/examples/basic:apply terraform_apply -> :basic",
+    });
+}
+
+test "a called module keeps a hand-written plan, and gets no apply" {
+    try expectTargets(&.{
+        .{ .path = "live/main.tf", .contents = "module \"shared\" { source = \"../shared\" }\n" },
+        .{ .path = "shared/BUILD.kdl", .contents = "terraform_module \"shared\" {}\nterraform_plan \"plan\" {}\n" },
+        .{ .path = "shared/main.tf", .contents = "" },
+    }, &.{
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "shared:fmt-check terraform_fmt_check -> :shared",
+        "shared:fmt terraform_fmt -> :shared",
+        "shared:validate terraform_validate -> :shared",
+        "shared:plan terraform_plan -> :shared",
+    });
+}
+
+test "plan and apply come only with a module's first generated targets, so a deleted one stays deleted" {
+    try expectTargets(&.{
+        .{ .path = "kept/BUILD.kdl", .contents = "terraform_module \"kept\" {}\nterraform_fmt_check \"fmt-check\" { deps \":kept\" }\nterraform_plan \"plan\" { deps \":kept\" }\n" },
+        .{ .path = "kept/main.tf", .contents = "" },
+        .{ .path = "destroy-only/BUILD.kdl", .contents = "terraform_destroy \"destroy\" { deps \":destroy-only\" }\n" },
+        .{ .path = "destroy-only/main.tf", .contents = "" },
+    }, &.{
+        "destroy-only:fmt-check terraform_fmt_check -> :destroy-only",
+        "destroy-only:fmt terraform_fmt -> :destroy-only",
+        "destroy-only:validate terraform_validate -> :destroy-only",
+        "kept:fmt-check terraform_fmt_check -> :kept",
+        "kept:fmt terraform_fmt -> :kept",
+        "kept:validate terraform_validate -> :kept",
+        "kept:plan terraform_plan -> :kept",
+    });
+}
+
+test "a hand-written target of a kind keeps its name, and a name another target holds is not created" {
+    try expectTargets(&.{
+        .{ .path = "a/BUILD.kdl", .contents = "terraform_module \"stack\" {}\ngenrule \"fmt\" {}\nterraform_plan \"preview\" {}\nterraform_validate \"other\" {}\nterraform_validate \"validate\" {}\n" },
+        .{ .path = "a/main.tf", .contents = "resource \"aws_vpc\" \"v\" {}\n" },
+        .{ .path = "plan/main.tf", .contents = "" },
+    }, &.{
+        "a:fmt-check terraform_fmt_check -> :stack",
+        "a:validate terraform_validate -> :stack",
+        "a:preview terraform_plan -> :stack",
+        "plan:fmt-check terraform_fmt_check -> :plan",
+        "plan:fmt terraform_fmt -> :plan",
+        "plan:validate terraform_validate -> :plan",
+        "plan:apply terraform_apply -> :plan",
+    });
+}
+
 test "localModule" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -149,7 +289,7 @@ test "respond: the files and resolve requests" {
         \\{"protocol":1,"files":["**/BUILD.kdl","**/*.tf","**/*.tofu","**/*.tf.json","**/*.tofu.json"]}
     , try root.respond(a, "{\"protocol\":1,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
-        \\{"protocol":1,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]}]}]}
+        \\{"protocol":1,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}
     , try root.respond(a,
         \\{"protocol":1,"request":"resolve","files":[{"path":"a/main.tf","contents":"module \"b\" {\n source = \"../b\"\n}\n"},{"path":"b/main.tf","contents":""}]}
     ));

@@ -58,9 +58,9 @@ fn writePackages(jws: *std.json.Stringify, packages: []const resolve.Package) st
             try jws.write(p.srcs);
             try jws.objectField("globs");
             try jws.write(p.globs);
-            {
+            if (p.files) |files| {
                 try jws.objectField("files");
-                try jws.write(p.files);
+                try jws.write(files);
             }
             try jws.objectField("provides");
             try jws.write(p.provides);
