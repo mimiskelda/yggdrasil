@@ -841,9 +841,14 @@ fn keepRunOutput(io: Io, arena: Allocator, ws_root: []const u8, label: []const u
         error.OutOfMemory => return error.OutOfMemory,
         else => {},
     }
-    const out = stdout.readAlloc(arena, io) catch "";
-    const err_text = stderr.readAlloc(arena, io) catch "";
-    return .{ .bytes = try std.mem.concat(arena, u8, &.{ out, err_text }) };
+    var parts: [2][]const u8 = undefined;
+    for ([_]Stream{ stdout, stderr }, &parts) |s, *part| {
+        part.* = s.readAlloc(arena, io) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try std.fmt.allocPrint(arena, "(output cannot be read: {s})\n", .{@errorName(err)}),
+        };
+    }
+    return .{ .bytes = try std.mem.concat(arena, u8, &parts) };
 }
 
 fn writeRunLog(
