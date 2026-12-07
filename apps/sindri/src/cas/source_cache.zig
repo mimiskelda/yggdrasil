@@ -62,17 +62,18 @@ pub fn entryUsable(entry: Entry, current: StatKey, now_ns: i96) bool {
 pub const EntryMap = std.StringHashMapUnmanaged(Entry);
 
 pub fn serialize(gpa: Allocator, entries: *const EntryMap) Allocator.Error![]u8 {
-    var paths: std.ArrayList([]const u8) = .empty;
-    defer paths.deinit(gpa);
-    try paths.ensureTotalCapacity(gpa, entries.count());
-    var it = entries.keyIterator();
-    while (it.next()) |k| {
-        if (k.*.len == 0 or std.mem.indexOfScalar(u8, k.*, '\n') != null) continue;
-        paths.appendAssumeCapacity(k.*);
+    var rows: std.ArrayList(EntryMap.Entry) = .empty;
+    defer rows.deinit(gpa);
+    try rows.ensureTotalCapacity(gpa, entries.count());
+    var it = entries.iterator();
+    while (it.next()) |row| {
+        const path = row.key_ptr.*;
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, '\n') != null) continue;
+        rows.appendAssumeCapacity(row);
     }
-    std.mem.sort([]const u8, paths.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
+    std.mem.sort(EntryMap.Entry, rows.items, {}, struct {
+        fn lessThan(_: void, a: EntryMap.Entry, b: EntryMap.Entry) bool {
+            return std.mem.lessThan(u8, a.key_ptr.*, b.key_ptr.*);
         }
     }.lessThan);
 
@@ -80,15 +81,16 @@ pub fn serialize(gpa: Allocator, entries: *const EntryMap) Allocator.Error![]u8 
     defer out.deinit();
     const w = &out.writer;
     w.writeAll(header) catch return error.OutOfMemory;
-    for (paths.items) |path| {
-        const e = entries.get(path).?;
+    for (rows.items) |row| {
+        const path = row.key_ptr.*;
+        const e = row.value_ptr.*;
         w.print("{s} {d} {d} {d} {d} {d} {s}\n", .{
             &e.digest.toHex(), e.stat.size, e.stat.mtime_ns, e.stat.ctime_ns, e.stat.inode, e.recorded_ns, path,
         }) catch return error.OutOfMemory;
     }
     var checksum: [32]u8 = undefined;
     Sha256.hash(out.written(), &checksum, .{});
-    w.print("end {d} {s}\n", .{ paths.items.len, &Digest.hashToHex(checksum) }) catch return error.OutOfMemory;
+    w.print("end {d} {s}\n", .{ rows.items.len, &Digest.hashToHex(checksum) }) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -203,7 +205,9 @@ pub const SourceCache = struct {
     }
 
     pub fn ingest(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, rel_path: []const u8) !Source {
-        if (self.ingested.get(rel_path)) |s| return s;
+        const memo = try self.ingested.getOrPut(self.gpa, rel_path);
+        if (memo.found_existing) return memo.value_ptr.*;
+        errdefer self.ingested.removeByPtr(memo.key_ptr);
 
         const st = ws_dir.statFile(io, rel_path, .{}) catch |err| {
             if (err == error.FileNotFound and self.entries.remove(rel_path)) self.dirty = true;
@@ -211,29 +215,39 @@ pub const SourceCache = struct {
         };
         const key = StatKey.fromStat(st);
 
-        const cached = self.entries.get(rel_path);
-        const digest = if (cached != null and entryUsable(cached.?, key, self.now_ns) and cas.contains(io, cached.?.digest))
-            cached.?.digest
+        const slot = self.entries.getEntry(rel_path);
+        const usable = if (slot) |e| entryUsable(e.value_ptr.*, key, self.now_ns) else false;
+        const digest = if (usable and cas.contains(io, slot.?.value_ptr.digest))
+            slot.?.value_ptr.digest
         else blk: {
             self.files_hashed += 1;
             break :blk try cas.putFile(io, ws_dir, rel_path);
         };
 
-        const a = self.arena.allocator();
-        const path_owned = if (self.entries.getKey(rel_path)) |k| k else try a.dupe(u8, rel_path);
         const fresh: Entry = .{ .stat = key, .digest = digest, .recorded_ns = self.now_ns };
-        if (isTrustworthy(key, self.now_ns) and digest.size_bytes == key.size) {
-            const unchanged = if (cached) |c| entryUsable(c, key, self.now_ns) and c.digest.eql(digest) else false;
-            if (!unchanged) {
-                try self.entries.put(self.gpa, path_owned, fresh);
+        const storable = isTrustworthy(key, self.now_ns) and digest.size_bytes == key.size;
+        const path_owned = if (slot) |e| owned: {
+            const k = e.key_ptr.*;
+            if (!storable) {
+                self.entries.removeByPtr(e.key_ptr);
+                self.dirty = true;
+            } else if (!(usable and e.value_ptr.digest.eql(digest))) {
+                e.value_ptr.* = fresh;
                 self.dirty = true;
             }
-        } else if (self.entries.remove(rel_path)) {
-            self.dirty = true;
-        }
+            break :owned k;
+        } else owned: {
+            const k = try self.arena.allocator().dupe(u8, rel_path);
+            if (storable) {
+                try self.entries.put(self.gpa, k, fresh);
+                self.dirty = true;
+            }
+            break :owned k;
+        };
 
         const source: Source = .{ .digest = digest, .permissions = st.permissions };
-        try self.ingested.put(self.gpa, path_owned, source);
+        memo.key_ptr.* = path_owned;
+        memo.value_ptr.* = source;
         return source;
     }
 
@@ -540,6 +554,20 @@ test "ingest memoizes per run and does not store entries for recently modified f
     try testing.expect(second.digest.eql(first.digest));
 
     try testing.expectError(error.FileNotFound, cache.ingest(io, &fx.cas, fx.tmp.dir, "nope.txt"));
+}
+
+test "ingest does not memoize a failed stat, so a file created later in the run is ingested" {
+    const io = testing.io;
+    var fx = try IngestFixture.init("present");
+    defer fx.deinit();
+    var cache = try fx.laterCache();
+    defer cache.deinit();
+
+    try testing.expectError(error.FileNotFound, cache.ingest(io, &fx.cas, fx.tmp.dir, "late.txt"));
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "late.txt", .data = "late" });
+    const got = try cache.ingest(io, &fx.cas, fx.tmp.dir, "late.txt");
+    try testing.expect(got.digest.eql(Digest.fromBytes("late")));
+    try testing.expectEqual(@as(u32, 1), cache.ingested.count());
 }
 
 test "save writes atomically, load restores entries, and a corrupt cache file is ignored" {
