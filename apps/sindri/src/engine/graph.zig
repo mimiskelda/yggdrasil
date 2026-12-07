@@ -430,7 +430,7 @@ fn reportVisibilityViolation(
     if (count == 0) {
         d.set("target {s} may not depend on {s}: no allow_deps rule in the WORKSPACE.kdl visibility block matches package \"{s}\"", .{ from_label, dep_label, from_pkg });
     } else {
-        d.set("target {s} may not depend on {s}: the WORKSPACE.kdl visibility block lets package \"{s}\" depend only on packages matching {s}", .{ from_label, dep_label, from_pkg, allowed.written() });
+        d.set("target {s} may not depend on {s}: the WORKSPACE.kdl visibility block lets package \"{s}\" depend only on its own targets and packages matching {s}", .{ from_label, dep_label, from_pkg, allowed.written() });
     }
 }
 
@@ -726,7 +726,7 @@ test "visibility violation names the target, the dep and the patterns its packag
         loadTargetGraphRootsWith(io, gpa, fixture.root, &.{"//libs/zig/bad:bad"}, &cfg, .{ .diagnostic = &diag }),
     );
     try std.testing.expectEqualStrings(
-        "target //libs/zig/bad:bad may not depend on //apps/api:server: the WORKSPACE.kdl visibility block lets package \"libs/zig/bad\" depend only on packages matching \"libs/**\"",
+        "target //libs/zig/bad:bad may not depend on //apps/api:server: the WORKSPACE.kdl visibility block lets package \"libs/zig/bad\" depend only on its own targets and packages matching \"libs/**\"",
         diag.get().?,
     );
 }
