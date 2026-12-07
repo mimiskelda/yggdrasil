@@ -118,6 +118,7 @@ const Parser = struct {
                 continue;
             };
             if (!t.quoted and t.text.len > 1 and t.text[0] == '-') {
+                if (t.text[1] == '-') return self.fail(t.pos, "exclusion '{s}' has nothing to subtract from; write '//... {s}' for everything but it", .{ t.text[1..], t.text[1..] });
                 self.i += 1;
                 const rhs = try self.new(.{ .pattern = t.text[1..] });
                 lhs = try self.new(.{ .set_op = .{ .op = .except, .lhs = lhs, .rhs = rhs } });
@@ -524,6 +525,7 @@ test "parse: errors name the position and the problem" {
     try expectParseError("deps(//a:b, two)", 12, "depth 'two' is not a non-negative integer");
     try expectParseError("//a:b +", 7, "unexpected end of query");
     try expectParseError("+ //a:b", 0, "expected a pattern or function, found operator '+'");
+    try expectParseError("//x/... --//a:b", 8, "exclusion '-//a:b' has nothing to subtract from; write '//... -//a:b' for everything but it");
     try expectParseError("-//a:b + //c:d", 0, "exclusion '-//a:b' has nothing to subtract from; write '//... -//a:b' for everything but it");
     try expectParseError("tags('x, //a:b)", 5, "unterminated quoted string");
     try expectParseError("//a:b)", 5, "unexpected ')'");

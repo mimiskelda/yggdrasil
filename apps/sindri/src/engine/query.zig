@@ -310,6 +310,7 @@ const Fixture = struct {
             .{ "rules/test.roc", "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" },
             .{ "rules/bin.roc", "declared_providers = [\"DefaultInfo\", \"ExecutableInfo\"]\n" },
             .{ "rules/pub.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n" },
+            .{ "rules/srv.roc", "declared_providers = [\"DefaultInfo\", \"ServeInfo\"]\n" },
             .{ "libs/base/BUILD.kdl", "lib \"base\" {\n    srcs \"base.c\"\n}\npub \"release\" {\n    deps \":base\"\n}\n" },
             .{ "libs/base/base.c", "" },
             .{
@@ -423,15 +424,17 @@ test "plain set operations need no graph; owner resolves paths against the cwd" 
 test "owner reaches publish targets and resolves . and .. segments" {
     var fx = try Fixture.create();
     defer fx.deinit();
-    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "libs/base/BUILD.kdl", .data = "lib \"base\" {\n    srcs \"base.c\"\n}\npub \"release\" {\n    srcs \"base.c\"\n    deps \":base\"\n}\n" });
-    try fx.expect(.{ .expression = "owner(//libs/base/base.c)" }, &.{ "//libs/base:base", "//libs/base:release" });
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "libs/base/BUILD.kdl", .data = "lib \"base\" {\n    srcs \"base.c\"\n}\npub \"release\" {\n    srcs \"base.c\"\n    deps \":base\"\n}\nsrv \"dev\" {\n    srcs \"base.c\"\n}\n" });
+    try fx.expect(.{ .expression = "//libs/base/..." }, &.{"//libs/base:base"});
+    try fx.expect(.{ .expression = "owner(//libs/base/base.c)" }, &.{ "//libs/base:base", "//libs/base:dev", "//libs/base:release" });
     var r = try fx.run("libs/core", .{ .expression = "owner(./sub/util.c, ../base/./base.c, //apps/x/../x/main.c, ../../../outside.c)" }, null);
     defer r.deinit();
-    try std.testing.expectEqual(@as(usize, 4), r.labels.len);
+    try std.testing.expectEqual(@as(usize, 5), r.labels.len);
     try std.testing.expectEqualStrings("//apps/x:x", r.labels[0]);
     try std.testing.expectEqualStrings("//libs/base:base", r.labels[1]);
-    try std.testing.expectEqualStrings("//libs/base:release", r.labels[2]);
-    try std.testing.expectEqualStrings("//libs/core:core", r.labels[3]);
+    try std.testing.expectEqualStrings("//libs/base:dev", r.labels[2]);
+    try std.testing.expectEqualStrings("//libs/base:release", r.labels[3]);
+    try std.testing.expectEqualStrings("//libs/core:core", r.labels[4]);
 }
 
 test "an exclusion with nothing before it is an error, not everything but it" {
