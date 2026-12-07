@@ -1,6 +1,6 @@
 # plugin-terraform
 
-The `terraform` resolver for [`sindri sync`](../../../apps/sindri/README.md#sync). It is a Wasm module (resolver protocol v1) that finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan and apply targets next to it. It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md) and [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md); the rules are in [`libs/roc/build-rules`](../../roc/build-rules/README.md#terraform--opentofu).
+The Terraform / OpenTofu [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 1), which finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan and apply targets next to it; and `store` (store protocol 1), which turns a `.terraform.lock.hcl` into an offline provider mirror ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md) and [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md); the rules are in [`libs/roc/build-rules`](../../roc/build-rules/README.md#terraform--opentofu).
 
 ```kdl
 // WORKSPACE.kdl
@@ -127,3 +127,19 @@ An invalid `.tf.json` or `BUILD.kdl` fails `sync` with the file's path; malforme
 - `src/resolve.zig`: modules, targets and deps.
 - `src/root.zig`: the JSON protocol.
 - `src/wasm.zig`: the exports Sindri calls.
+
+## Store
+
+A `store` child of the plugin node turns a lock file into an OpenTofu filesystem mirror, for `terraform_validate`'s `providers` attribute ([decision `2026-12-07-terraform-providers-from-a-plugin-store`](../../../docs/decisions/2026-12-07-terraform-providers-from-a-plugin-store.md)):
+
+```kdl
+plugin "terraform" url="https://github.com/mimiskelda/yggdrasil/releases/download/plugin-terraform-v<version>/plugin-terraform.wasm" sha256="<sha256>" {
+    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+}
+```
+
+- **What it reads.** Each `provider "<host>/<namespace>/<type>"` block of the lock: `version` and its `zh:` and `h1:` hashes. Comments and other attributes are skipped; a malformed lock fails the store with its path and line.
+- **Rounds.** Round 0 fetches each provider host's service discovery document (`https://<host>/.well-known/terraform.json`); round 1 fetches `<providers.v1><namespace>/<type>/<version>/download/<os>/<arch>` for the execution platform (Zig's `macos`/`aarch64` become `darwin`/`arm64`, `x86_64` becomes `amd64`); the reply then lists each provider's zip by `download_url` and `shasum`, unpacked into `<host>/<namespace>/<type>/<version>/<os>_<arch>/`. No host is built in: each comes from the lock. A loopback host (`127.0.0.1[:port]`, `localhost`) is discovered over http, for tests.
+- **Verification.** A `shasum` that is not one of the provider's `zh:` hashes fails: `provider <address> <version>: <lock> has no zh: hash for <os>_<arch>; run `tofu providers lock -platform=<os>_<arch>` (add every platform you build on) and commit the lock`. After Sindri unpacks the zips, the check round computes each provider's `h1:` (Go's dirhash) and fails the same way when the lock lacks it, because OpenTofu needs it to load the provider. Sindri itself refuses any archive whose sha256 the lock does not contain.
+- **Errors.** A registry without the platform (404), a non-200 status, a discovery document without `providers.v1` or a malformed download response fails naming the provider or host and the URL.
+

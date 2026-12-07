@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-07
-- Supersedes: [0234](0234-terraform-rules.md) (its proposal for providers, and `terraform_validate`'s "built-in providers only")
+- Supersedes: [0234](0234-terraform-rules.md) (its proposal for providers, and `terraform_validate`'s "built-in providers only"), [2026-12-07-terraform-resolver-creates-check-and-plan-targets](2026-12-07-terraform-resolver-creates-check-and-plan-targets.md) (`validate` only for modules that need nothing downloaded, and lock files not read)
 
 ## Context
 
