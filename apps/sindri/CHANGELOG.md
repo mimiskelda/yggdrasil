@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.11.1](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.11.0...sindri-v2.11.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **sindri:** check Wasmtime result kinds and guard zero-length C slices ([#26](https://github.com/mimiskelda/yggdrasil/issues/26)) ([75433be](https://github.com/mimiskelda/yggdrasil/commit/75433bedadc5fbb92f62071d7faf3606f6e5730b))
+* **sindri:** close lockfile, select, BUILD file, gitignore, glob and CLI parser edge cases ([#28](https://github.com/mimiskelda/yggdrasil/issues/28)) ([f160c2f](https://github.com/mimiskelda/yggdrasil/commit/f160c2f1f468acfa91a3b8fe63674350687e5350))
+* **sindri:** keep warnings out of a replayed action-output stream ([#25](https://github.com/mimiskelda/yggdrasil/issues/25)) ([c6a70aa](https://github.com/mimiskelda/yggdrasil/commit/c6a70aa6bb44aeefb2c5fd8fb4ec7e28be7fc5e8))
+* **sindri:** log silent timed-out tests and return main's exit code ([#23](https://github.com/mimiskelda/yggdrasil/issues/23)) ([40cc3cc](https://github.com/mimiskelda/yggdrasil/commit/40cc3ccf877785283b67b26d563ddea316e12510))
+* **sindri:** owner() names every owning target and a query exclusion needs a left-hand side ([#30](https://github.com/mimiskelda/yggdrasil/issues/30)) ([36c597f](https://github.com/mimiskelda/yggdrasil/commit/36c597f2959634fb37550767eb7b9f4066e1dcae))
+* **sindri:** stop sync panicking when it adds a glob to a srcs block it empties ([#21](https://github.com/mimiskelda/yggdrasil/issues/21)) ([34ab21e](https://github.com/mimiskelda/yggdrasil/commit/34ab21ee258186d7a79c25b61be2094526944fe5))
+* **sindri:** stop test HTTP servers writing to std's shared Reader.ending ([#33](https://github.com/mimiskelda/yggdrasil/issues/33)) ([141aa8b](https://github.com/mimiskelda/yggdrasil/commit/141aa8bb90bb9ceb82497cc6d1fb19baabfebe46))
+
 ## [2.11.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.10.0...sindri-v2.11.0) (2026-12-07)
 
 
