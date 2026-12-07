@@ -115,7 +115,6 @@ const SharedLoader = struct {
     workspace_root: []const u8,
     config: *const BuildConfig,
     vocab: *const tags_mod.Vocabulary,
-    mutex: Io.Mutex = .init,
     slots: std.StringHashMapUnmanaged(*PackageSlot) = .empty,
 
     fn deinit(self: *SharedLoader) void {
@@ -137,9 +136,6 @@ const SharedLoader = struct {
         var spawned_any = false;
         for (pkg_paths) |pkg_path| {
             const slot_to_load: ?struct { key: []const u8, slot: *PackageSlot } = blk: {
-                self.mutex.lockUncancelable(self.io);
-                defer self.mutex.unlock(self.io);
-
                 if (self.slots.contains(pkg_path)) break :blk null;
 
                 const owned_key = try self.gpa.dupe(u8, pkg_path);

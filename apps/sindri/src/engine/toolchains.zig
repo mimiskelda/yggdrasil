@@ -354,7 +354,7 @@ pub const Set = struct {
     ws_root: []const u8 = "",
     cas: ?*local_cas.LocalCas = null,
     rule_scripts: ?*RuleScripts = null,
-    mutex: Io.Mutex = .init,
+    locks: []Io.Mutex,
 
     pub fn init(gpa: Allocator, ws_config: *const workspace_mod.WorkspaceConfig, platform_in: ?Platform) !Set {
         return initWithLockfiles(gpa, ws_config, platform_in, .{});
@@ -409,6 +409,8 @@ pub const Set = struct {
         @memset(roots, null);
         const trees = try a.alloc(?Digest, resolved.len);
         @memset(trees, null);
+        const locks = try a.alloc(Io.Mutex, resolved.len);
+        @memset(locks, .init);
         return .{
             .gpa = gpa,
             .arena = arena,
@@ -417,6 +419,7 @@ pub const Set = struct {
             .resolved = resolved,
             .roots = roots,
             .trees = trees,
+            .locks = locks,
         };
     }
 
@@ -541,8 +544,8 @@ pub const Set = struct {
     }
 
     fn ensureOne(self: *Set, io: Io, i: usize, diag: ?*Diagnostic) ![]const u8 {
-        try self.mutex.lock(io);
-        defer self.mutex.unlock(io);
+        try self.locks[i].lock(io);
+        defer self.locks[i].unlock(io);
         if (self.roots[i]) |root| return root;
         const cas = self.cas orelse return error.ToolchainStoreNotAttached;
         const r = &self.resolved[i];
@@ -596,8 +599,8 @@ pub const Set = struct {
     pub fn treeDigest(self: *Set, io: Io, i: usize, diag: ?*Diagnostic) !Digest {
         if (i == rule_scripts_index) return self.ruleScriptsTree();
         _ = try self.ensureOne(io, i, diag);
-        try self.mutex.lock(io);
-        defer self.mutex.unlock(io);
+        try self.locks[i].lock(io);
+        defer self.locks[i].unlock(io);
         if (self.trees[i]) |t| return t;
         const cas = self.cas.?;
         const r = &self.resolved[i];
@@ -1032,6 +1035,61 @@ test "Set.ensure from several processes sharing a store installs one complete tr
         try testing.expect(!std.mem.startsWith(u8, e.name, ".tmp-"));
     }
     try testing.expectEqual(@as(usize, 2), entries);
+}
+
+test "Set.ensure installs a toolchain while another toolchain's install holds its lock" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const archive_mod = @import("archive.zig");
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer externals.deleteTreeForce(io, tmp.dir, ".sindri/" ++ store_dir);
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var cas = try local_cas.LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const tgz_a = try archive_mod.buildArchive(gpa, .tar_gz, &.{.{ .name = "package/a", .data = "a" }});
+    defer gpa.free(tgz_a);
+    const tgz_b = try archive_mod.buildArchive(gpa, .tar_gz, &.{.{ .name = "package/b", .data = "b" }});
+    defer gpa.free(tgz_b);
+    const hex_a = (try cas.putBytes(io, tgz_a)).toHex();
+    const hex_b = (try cas.putBytes(io, tgz_b)).toHex();
+    const src = try std.fmt.allocPrint(gpa,
+        \\toolchain "a" version="1" strip_components=1 {{
+        \\    platform os="linux" arch="x86_64" url="http://127.0.0.1:1/a.tgz" sha256="{s}"
+        \\}}
+        \\toolchain "b" version="1" strip_components=1 {{
+        \\    platform os="linux" arch="x86_64" url="http://127.0.0.1:1/b.tgz" sha256="{s}"
+        \\}}
+    , .{ &hex_a, &hex_b });
+    defer gpa.free(src);
+    var ws = try workspace_mod.parse(gpa, src);
+    defer ws.deinit();
+
+    var set = try Set.init(gpa, &ws, .{ .os = "linux", .arch = "x86_64" });
+    defer set.deinit();
+    set.attach(root, &cas);
+    const a = set.indexOf("a").?;
+    const b = set.indexOf("b").?;
+
+    try set.locks[a].lock(io);
+    const mounts_b = set.ensure(io, gpa, &.{"b"}, null) catch |err| {
+        set.locks[a].unlock(io);
+        return err;
+    };
+    defer gpa.free(mounts_b);
+    const tree_b = set.treeDigest(io, b, null);
+    set.locks[a].unlock(io);
+    _ = try tree_b;
+    try testing.expectEqual(@as(?[]const u8, null), set.roots[a]);
+    var dir_b = try Io.Dir.openDirAbsolute(io, mounts_b[0].root_abs, .{});
+    defer dir_b.close(io);
+    try dir_b.access(io, "b", .{});
+
+    const mounts_a = try set.ensure(io, gpa, &.{"a"}, null);
+    defer gpa.free(mounts_a);
+    try testing.expect(set.roots[a] != null);
 }
 
 test "Set.ensure merges a toolchain platform's archives into one read-only tree and refuses collisions" {
