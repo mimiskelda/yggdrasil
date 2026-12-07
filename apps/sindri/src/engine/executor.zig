@@ -100,6 +100,7 @@ pub const SandboxExecutor = struct {
     warned_fallback: std.atomic.Value(bool) = .init(false),
     executed_count: std.atomic.Value(usize) = .init(0),
     bwrap_path: ?[]u8 = null,
+    fallback_warning: []u8 = &.{},
 
     pub fn init(
         io: Io,
@@ -121,10 +122,10 @@ pub const SandboxExecutor = struct {
         const sandbox_parent_abs = try Io.Dir.path.join(allocator, &.{ monorepo_root, ".sindri", "sandbox" });
         errdefer allocator.free(sandbox_parent_abs);
 
-        const bwrap_path: ?[]u8 = if (builtin.os.tag == .linux)
-            detectBwrap(io, allocator)
+        const choice: BwrapChoice = if (builtin.os.tag == .linux)
+            try chooseBwrap(io, allocator, &bwrap_candidates, sandbox_parent_abs)
         else
-            null;
+            .{ .path = null, .fallback_warning = try allocator.dupe(u8, "warning: bubblewrap sandbox unavailable on macOS; executing action in isolated temp-dir sandbox\n") };
 
         return .{
             .allocator = allocator,
@@ -133,13 +134,15 @@ pub const SandboxExecutor = struct {
             .sandbox_parent_abs = sandbox_parent_abs,
             .cas = cas,
             .action_cache = ac,
-            .bwrap_path = bwrap_path,
+            .bwrap_path = choice.path,
+            .fallback_warning = choice.fallback_warning,
         };
     }
 
     pub fn deinit(self: *SandboxExecutor, io: Io) void {
         self.sandbox_parent_dir.close(io);
         if (self.bwrap_path) |p| self.allocator.free(p);
+        self.allocator.free(self.fallback_warning);
         self.allocator.free(self.sandbox_parent_abs);
         self.allocator.free(self.monorepo_root);
         self.* = undefined;
@@ -262,12 +265,12 @@ pub const SandboxExecutor = struct {
                 }
                 try appendBwrapArgs(&spawn_argv, allocator, bwrap, sandbox_abs, mount_args.items, requiresNetwork(req.action), progress_fd, argv);
             } else {
-                self.warnFallbackOnce("warning: `bwrap` not found on Linux; falling back to isolated temp-dir execution without network namespace\n");
+                self.warnFallbackOnce();
                 try spawn_argv.appendSlice(allocator, env_prefix);
                 try spawn_argv.appendSlice(allocator, argv);
             }
         } else {
-            self.warnFallbackOnce("warning: bubblewrap sandbox unavailable on macOS; executing action in isolated temp-dir sandbox\n");
+            self.warnFallbackOnce();
             try spawn_argv.appendSlice(allocator, env_prefix);
             try spawn_argv.appendSlice(allocator, argv);
         }
@@ -349,7 +352,8 @@ pub const SandboxExecutor = struct {
         return result;
     }
 
-    fn warnFallbackOnce(self: *SandboxExecutor, msg: []const u8) void {
+    fn warnFallbackOnce(self: *SandboxExecutor) void {
+        const msg = self.fallback_warning;
         if (self.warned_fallback.swap(true, .acq_rel)) return;
         if (self.warn_writer) |w| {
             w.writeAll(msg) catch {};
@@ -515,18 +519,57 @@ const posix = std.posix;
 const can_pipe = builtin.os.tag != .windows and builtin.os.tag != .wasi;
 const closeFd = progress.closeFd;
 
-fn detectBwrap(io: Io, allocator: Allocator) ?[]u8 {
-    const candidates = [_][]const u8{
-        "/usr/bin/bwrap",
-        "/bin/bwrap",
-        "/usr/local/bin/bwrap",
+const bwrap_candidates = [_][]const u8{
+    "/usr/bin/bwrap",
+    "/bin/bwrap",
+    "/usr/local/bin/bwrap",
+};
+
+const BwrapChoice = struct {
+    path: ?[]u8,
+    fallback_warning: []u8,
+};
+
+const fallback_consequence = "falling back to isolated temp-dir execution without network namespace";
+
+fn chooseBwrap(io: Io, allocator: Allocator, candidates: []const []const u8, probe_dir: []const u8) Allocator.Error!BwrapChoice {
+    const found = for (candidates) |cand| {
+        if (Io.Dir.accessAbsolute(io, cand, .{})) |_| break cand else |_| {}
+    } else {
+        const looked = try std.mem.join(allocator, ", ", candidates);
+        defer allocator.free(looked);
+        return .{ .path = null, .fallback_warning = try std.fmt.allocPrint(allocator, "warning: `bwrap` not found on Linux (looked for {s}); " ++ fallback_consequence ++ "\n", .{looked}) };
     };
-    for (candidates) |cand| {
-        if (Io.Dir.accessAbsolute(io, cand, .{})) |_| {
-            return allocator.dupe(u8, cand) catch null;
-        } else |_| {}
-    }
-    return null;
+    const failure = try probeBwrap(io, allocator, found, probe_dir) orelse
+        return .{ .path = try allocator.dupe(u8, found), .fallback_warning = try allocator.dupe(u8, "") };
+    defer allocator.free(failure);
+    return .{ .path = null, .fallback_warning = try std.fmt.allocPrint(allocator, "warning: `{s}` cannot create a sandbox ({s}); " ++ fallback_consequence ++ "\n", .{ found, failure }) };
+}
+
+fn probeBwrap(io: Io, allocator: Allocator, bwrap_path: []const u8, probe_dir: []const u8) Allocator.Error!?[]u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try appendBwrapArgs(&argv, allocator, bwrap_path, probe_dir, &.{}, false, null, &.{ "/bin/sh", "-c", ":" });
+    const res = std.process.run(allocator, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(4096),
+        .stderr_limit = .limited(4096),
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return try std.fmt.allocPrint(allocator, "running it failed: {s}", .{@errorName(err)}),
+    };
+    defer allocator.free(res.stdout);
+    defer allocator.free(res.stderr);
+    if (res.term.success()) return null;
+    const stderr = std.mem.trim(u8, res.stderr, " \t\r\n");
+    const status = switch (res.term) {
+        .exited => |code| try std.fmt.allocPrint(allocator, "exit code {d}", .{code}),
+        .signal => |sig| try std.fmt.allocPrint(allocator, "signal {d}", .{@backingInt(sig)}),
+        else => try allocator.dupe(u8, "abnormal termination"),
+    };
+    defer allocator.free(status);
+    if (stderr.len == 0) return try allocator.dupe(u8, status);
+    return try std.fmt.allocPrint(allocator, "{s}: {s}", .{ status, stderr });
 }
 
 const MountContext = struct {
@@ -664,6 +707,149 @@ test "appendBwrapArgs unshares the network unless the action requires it" {
     try std.testing.expect(has(networked.items, &.{ "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf" }));
     try std.testing.expect(has(networked.items, &.{ "--setenv", "ZIG_PROGRESS", "9", "--chdir", "/sb", "--", "true" }));
     try std.testing.expect(!has(isolated.items, &.{"--setenv"}));
+}
+
+test "chooseBwrap falls back with the reason when bwrap is missing or cannot create a sandbox" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "restricted", .data = "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n", .flags = .{ .permissions = .executable_file } });
+    try tmp.dir.writeFile(io, .{ .sub_path = "working", .data = "#!/bin/sh\nexit 0\n", .flags = .{ .permissions = .executable_file } });
+    const missing = try Io.Dir.path.join(gpa, &.{ dir, "missing" });
+    defer gpa.free(missing);
+    const restricted = try Io.Dir.path.join(gpa, &.{ dir, "restricted" });
+    defer gpa.free(restricted);
+    const working = try Io.Dir.path.join(gpa, &.{ dir, "working" });
+    defer gpa.free(working);
+
+    const none = try chooseBwrap(io, gpa, &.{missing}, dir);
+    defer gpa.free(none.fallback_warning);
+    try std.testing.expect(none.path == null);
+    const none_want = try std.fmt.allocPrint(gpa, "warning: `bwrap` not found on Linux (looked for {s}); falling back to isolated temp-dir execution without network namespace\n", .{missing});
+    defer gpa.free(none_want);
+    try std.testing.expectEqualStrings(none_want, none.fallback_warning);
+
+    const unusable = try chooseBwrap(io, gpa, &.{ missing, restricted, working }, dir);
+    defer gpa.free(unusable.fallback_warning);
+    try std.testing.expect(unusable.path == null);
+    const unusable_want = try std.fmt.allocPrint(gpa, "warning: `{s}` cannot create a sandbox (exit code 1: bwrap: setting up uid map: Permission denied); falling back to isolated temp-dir execution without network namespace\n", .{restricted});
+    defer gpa.free(unusable_want);
+    try std.testing.expectEqualStrings(unusable_want, unusable.fallback_warning);
+
+    const usable = try chooseBwrap(io, gpa, &.{ missing, working }, dir);
+    defer gpa.free(usable.fallback_warning);
+    defer if (usable.path) |p| gpa.free(p);
+    try std.testing.expectEqualStrings(working, usable.path.?);
+    try std.testing.expectEqualStrings("", usable.fallback_warning);
+}
+
+test "SandboxExecutor warns once, with the reason, when it runs actions without bwrap" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+    if (sb.bwrap_path) |p| {
+        gpa.free(p);
+        sb.bwrap_path = null;
+        gpa.free(sb.fallback_warning);
+        sb.fallback_warning = try gpa.dupe(u8, "warning: `/usr/bin/bwrap` cannot create a sandbox (exit code 1: denied); falling back\n");
+    }
+
+    var tree = try merkle.buildTree(gpa, &.{});
+    defer tree.deinit();
+    const input_root = try tree.storeInto(io, &cas);
+    for ([_][]const u8{ "exit 0", "true" }) |script| {
+        const action: Action = .{
+            .argv = &.{ "/bin/sh", "-c", script },
+            .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+            .input_depset = 0,
+            .outputs = &.{},
+            .platform_properties = &.{},
+        };
+        var res = try sb.executor().execute(io, gpa, .{
+            .action = action,
+            .action_digest = try action_cache.computeActionDigest(gpa, action, input_root),
+            .input_root_digest = input_root,
+        });
+        res.deinit();
+    }
+    try std.testing.expect(sb.fallback_warning.len > 0);
+    try std.testing.expectEqualStrings(sb.fallback_warning, warn_buf.written());
+}
+
+test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a sandbox: no network, no host files" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "host" });
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    if (sb.bwrap_path == null) {
+        std.log.warn("skipping the bwrap sandbox test, the Linux sandbox is not exercised: {s}", .{std.mem.trimEnd(u8, sb.fallback_warning, "\n")});
+        return error.SkipZigTest;
+    }
+
+    var tree = try merkle.buildTree(gpa, &.{});
+    defer tree.deinit();
+    const input_root = try tree.storeInto(io, &cas);
+    const secret = try Io.Dir.path.join(gpa, &.{ root, "secret.txt" });
+    defer gpa.free(secret);
+    var ns_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const outer_net = ns_buf[0..try Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &ns_buf)];
+    const action: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "sed -n '3,$s/:.*//p' /proc/net/dev | tr -d ' '; [ \"$(readlink /proc/self/ns/net)\" = \"$OUTER_NET\" ] && echo same-netns || echo new-netns; cat \"$SECRET\" 2>/dev/null || echo hidden" },
+        .env = &.{ .{ .key = "PATH", .value = "/usr/bin:/bin" }, .{ .key = "SECRET", .value = secret }, .{ .key = "OUTER_NET", .value = outer_net } },
+        .input_depset = 0,
+        .outputs = &.{},
+        .platform_properties = &.{},
+    };
+    var failure: ActionFailure = .{};
+    defer failure.deinit();
+    var res = sb.executor().execute(io, gpa, .{
+        .action = action,
+        .action_digest = try action_cache.computeActionDigest(gpa, action, input_root),
+        .input_root_digest = input_root,
+        .failure = &failure,
+    }) catch |err| {
+        std.debug.print("bwrap action failed ({s}): stdout={s} stderr={s}\n", .{ @errorName(err), failure.stdout.bytes, failure.stderr.bytes });
+        return err;
+    };
+    defer res.deinit();
+    const out = try cas.getBytes(io, gpa, res.stdout_digest);
+    defer gpa.free(out);
+    try std.testing.expectEqualStrings("lo\nnew-netns\nhidden\n", out);
+    try std.testing.expectEqualStrings("", warn_buf.written());
 }
 
 test "SandboxExecutor materializes read-only inputs, isolates env, ingests outputs, and cleans sandbox" {
