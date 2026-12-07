@@ -112,16 +112,11 @@ test('a failing cache action writes no archive', (t) => {
   assert.ok(!fs.existsSync(path.join(exec, 'apps/app/zig-cache.tar.xz')));
 });
 
-test('the action resolves toolchain paths relative to the exec root, as a remote worker gives them', (t) => {
-  const { root, exec, run } = setup(t);
-  fs.mkdirSync(path.join(exec, '_toolchains'), { recursive: true });
-  fs.symlinkSync(path.join(root, 'bin'), path.join(exec, '_toolchains', 'zig'));
-  fs.mkdirSync(path.join(exec, '_toolchains', 'wasmtime'));
-  const result = run(TEST_ACTION, [], {
-    env: { PATH: '_toolchains/zig:/usr/bin:/bin', SINDRI_TOOLCHAIN_WASMTIME: '_toolchains/wasmtime' },
-  });
+test('the action passes the toolchain root to zig as the engine sets it, without rewriting it', (t) => {
+  const { run } = setup(t);
+  const result = run(TEST_ACTION, [], { env: { SINDRI_TOOLCHAIN_WASMTIME: '_toolchains/wasmtime' } });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, new RegExp(`^arg=-Dwasmtime-prefix=${exec}/_toolchains/wasmtime$`, 'm'));
+  assert.match(result.stdout, /^arg=-Dwasmtime-prefix=_toolchains\/wasmtime$/m);
 });
 
 test('the run step does nothing without arguments and re-runs the tests in the workspace with them, without install prefixes', (t) => {

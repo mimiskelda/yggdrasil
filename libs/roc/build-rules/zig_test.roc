@@ -13,7 +13,7 @@ rule = |input| Zig.target(input, { step: "test", archive: "", install: NoInstall
 
 expect {
 	zig = Cmd.new("zig").arg("build").in_dir("libs/zig/kdl")
-	steps = [Scratch(["HOME", "ZIG_GLOBAL_CACHE_DIR"]), AbsolutePath, Run(zig.flag("--fetch")), Run(zig.args([Lit("test"), Lit("--summary"), Lit("all")]))]
+	steps = [Scratch(["HOME", "ZIG_GLOBAL_CACHE_DIR"]), Run(zig.flag("--fetch")), Run(zig.args([Lit("test"), Lit("--summary"), Lit("all")]))]
 	match rule({ ..Rule.blank_input, pkg: "libs/zig/kdl", name: "test" }) {
 		Ok({ actions: [action], .. }) => action.argv == Action.render(steps, Sandbox)
 		_ => Bool.False

@@ -25,7 +25,7 @@ expect
 		with_attrs([("check", Bool(Bool.True))]),
 	].map(|input| Bun.commands_of(rule(input)))
 		== [
-			Ok((Err(NoAction), ["/bin/sh", "-c", "set -eu\ncd \"\$SINDRI_WORKSPACE_ROOT\"\ncase \"\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\" in /*) ;; *) SINDRI_TOOLCHAIN_RULE_SCRIPTS=\"\$PWD/\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\" ;; esac\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' \"\$@\"", "--"])),
+			Ok((Err(NoAction), ["/bin/sh", "-c", "set -eu\ncd \"\$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' \"\$@\"", "--"])),
 			Ok((Err(NoAction), ["/bin/sh", "-c", "set -eu\ncd \"\$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' \"\$@\"", "--"])),
 			Err("missing required string attribute 'scope'"),
 			Err("attribute 'check' is gone: use the `buf_generate_check` rule for the check"),

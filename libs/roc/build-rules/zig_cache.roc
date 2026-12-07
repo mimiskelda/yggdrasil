@@ -16,7 +16,6 @@ expect {
 	zig = Cmd.new("zig").arg("build").in_dir("libs/zig/curl")
 	steps = [
 		Scratch(["HOME", "ZIG_GLOBAL_CACHE_DIR"]),
-		AbsolutePath,
 		Run(zig.flag("--fetch")),
 		Run(zig.args([Lit("test"), Lit("--summary"), Lit("all")])),
 		Script(["rm -rf \"\$ZIG_GLOBAL_CACHE_DIR/tmp\""], []),

@@ -62,7 +62,7 @@ Zig :: [].{
 	fetch = |pkg| Cmd.new("zig").arg("build").flag("--fetch").in_dir(pkg)
 
 	prelude : List(Str) -> List(Step)
-	prelude = |seeds| [Scratch(["HOME", "ZIG_GLOBAL_CACHE_DIR"]), AbsolutePath].concat(seeds.map(|archive| Untar(In(archive), "\$ZIG_GLOBAL_CACHE_DIR")))
+	prelude = |seeds| [Scratch(["HOME", "ZIG_GLOBAL_CACHE_DIR"])].concat(seeds.map(|archive| Untar(In(archive), "\$ZIG_GLOBAL_CACHE_DIR")))
 
 	archive_steps : Str -> List(Step)
 	archive_steps = |archive| [Script(["rm -rf \"\$ZIG_GLOBAL_CACHE_DIR/tmp\""], []), Tar("\$ZIG_GLOBAL_CACHE_DIR", Out(archive))]
@@ -171,16 +171,8 @@ app_input = Rule.with_attrs(
 test_action_lines : List(Str)
 test_action_lines = [
 	"set -eu",
-	"case \"\$SINDRI_TOOLCHAIN_WASMTIME\" in /*) ;; *) SINDRI_TOOLCHAIN_WASMTIME=\"\$PWD/\$SINDRI_TOOLCHAIN_WASMTIME\" ;; esac",
 	"export TMPDIR=/tmp HOME=\"\$PWD/.sindri-home\" ZIG_GLOBAL_CACHE_DIR=\"\$PWD/.sindri-zig-cache\"",
 	"mkdir -p \"\$HOME\" \"\$ZIG_GLOBAL_CACHE_DIR\"",
-	"set -f",
-	"sindri_path=",
-	"IFS=:",
-	"for sindri_d in \$PATH; do case \"\$sindri_d\" in /*) ;; *) sindri_d=\"\$PWD/\$sindri_d\" ;; esac; sindri_path=\"\${sindri_path:+\$sindri_path:}\$sindri_d\"; done",
-	"unset IFS",
-	"set +f",
-	"export PATH=\"\$sindri_path\"",
 	"mkdir -p \"\$ZIG_GLOBAL_CACHE_DIR\"",
 	"tar -xf 'libs/zig/curl/zig-cache.tar.xz' -C \"\$ZIG_GLOBAL_CACHE_DIR\"",
 	"(cd 'apps/app' && 'zig' 'build' '--fetch')",
@@ -190,16 +182,8 @@ test_action_lines = [
 cache_action_lines : List(Str)
 cache_action_lines = [
 	"set -eu",
-	"case \"\$SINDRI_TOOLCHAIN_WASMTIME\" in /*) ;; *) SINDRI_TOOLCHAIN_WASMTIME=\"\$PWD/\$SINDRI_TOOLCHAIN_WASMTIME\" ;; esac",
 	"export TMPDIR=/tmp HOME=\"\$PWD/.sindri-home\" ZIG_GLOBAL_CACHE_DIR=\"\$PWD/.sindri-zig-cache\"",
 	"mkdir -p \"\$HOME\" \"\$ZIG_GLOBAL_CACHE_DIR\"",
-	"set -f",
-	"sindri_path=",
-	"IFS=:",
-	"for sindri_d in \$PATH; do case \"\$sindri_d\" in /*) ;; *) sindri_d=\"\$PWD/\$sindri_d\" ;; esac; sindri_path=\"\${sindri_path:+\$sindri_path:}\$sindri_d\"; done",
-	"unset IFS",
-	"set +f",
-	"export PATH=\"\$sindri_path\"",
 	"mkdir -p \"\$ZIG_GLOBAL_CACHE_DIR\"",
 	"tar -xf 'libs/zig/curl/zig-cache.tar.xz' -C \"\$ZIG_GLOBAL_CACHE_DIR\"",
 	"(cd 'apps/app' && 'zig' 'build' '--fetch')",
@@ -213,7 +197,6 @@ test_run_lines : List(Str)
 test_run_lines = [
 	"set -eu",
 	"cd \"\$SINDRI_WORKSPACE_ROOT\"",
-	"case \"\$SINDRI_TOOLCHAIN_WASMTIME\" in /*) ;; *) SINDRI_TOOLCHAIN_WASMTIME=\"\$PWD/\$SINDRI_TOOLCHAIN_WASMTIME\" ;; esac",
 	"[ \"\$#\" -gt 0 ] || exit 0",
 	"cd 'apps/app' && exec 'zig' 'build' 'test' '--summary' 'all' '-Drust-ffi=../../dist/libffi.a' '-Dwasmtime-prefix='\"\$SINDRI_TOOLCHAIN_WASMTIME\" \"\$@\"",
 ]
@@ -222,7 +205,7 @@ expect
 	match test_target(kdl_input) {
 		Ok({ depsets, actions: [action], run_spec: Some(spec), providers, .. }) =>
 			(depsets == [{ direct: [], generated: [], transitive: [6] }, { direct: [], generated: [], transitive: [] }])
-				and (action.argv == script_argv(["set -eu", "export TMPDIR=/tmp HOME=\"\$PWD/.sindri-home\" ZIG_GLOBAL_CACHE_DIR=\"\$PWD/.sindri-zig-cache\"", "mkdir -p \"\$HOME\" \"\$ZIG_GLOBAL_CACHE_DIR\"", "set -f", "sindri_path=", "IFS=:", "for sindri_d in \$PATH; do case \"\$sindri_d\" in /*) ;; *) sindri_d=\"\$PWD/\$sindri_d\" ;; esac; sindri_path=\"\${sindri_path:+\$sindri_path:}\$sindri_d\"; done", "unset IFS", "set +f", "export PATH=\"\$sindri_path\"", "(cd 'libs/zig/kdl' && 'zig' 'build' '--fetch')", "cd 'libs/zig/kdl' && exec 'zig' 'build' 'test' '--summary' 'all'"]))
+				and (action.argv == script_argv(["set -eu", "export TMPDIR=/tmp HOME=\"\$PWD/.sindri-home\" ZIG_GLOBAL_CACHE_DIR=\"\$PWD/.sindri-zig-cache\"", "mkdir -p \"\$HOME\" \"\$ZIG_GLOBAL_CACHE_DIR\"", "(cd 'libs/zig/kdl' && 'zig' 'build' '--fetch')", "cd 'libs/zig/kdl' && exec 'zig' 'build' 'test' '--summary' 'all'"]))
 				and (action.outputs == [])
 				and (action.env == [{ key: "PATH", value: "/usr/bin:/bin" }])
 				and (action.platform_properties == [])
