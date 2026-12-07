@@ -1,4 +1,4 @@
-# 0237. CI runs Sindri's actions under bwrap, and a fallback fails the job
+# CI runs Sindri's actions under bwrap, and a fallback fails the job
 
 - Status: Accepted
 - Date: 2026-12-07
