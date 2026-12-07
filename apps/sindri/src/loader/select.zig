@@ -38,11 +38,12 @@ pub const BuildConfig = struct {
 pub fn resolve(select_node: kdl.Node, config: *const BuildConfig) SelectError!kdl.Node {
     var matched_branch: ?kdl.Node = null;
     var default_branch: ?kdl.Node = null;
+    var ambiguous = false;
 
     for (select_node.children) |branch| {
         if (std.mem.eql(u8, branch.name, "default")) {
             if (branch.properties.len != 0) return error.InvalidSelectBranch;
-            if (default_branch != null) return error.AmbiguousSelectMatch;
+            if (default_branch != null) ambiguous = true;
             default_branch = branch;
             continue;
         }
@@ -52,12 +53,12 @@ pub fn resolve(select_node: kdl.Node, config: *const BuildConfig) SelectError!kd
         }
 
         if (try branchMatches(branch, config)) {
-            if (matched_branch != null) {
-                return error.AmbiguousSelectMatch;
-            }
+            if (matched_branch != null) ambiguous = true;
             matched_branch = branch;
         }
     }
+
+    if (ambiguous) return error.AmbiguousSelectMatch;
 
     if (matched_branch) |b| return b;
     if (default_branch) |d| return d;
@@ -163,6 +164,8 @@ test "select validates every branch's conditions whichever branch matches" {
         "select {\n    os=\"macos\" archh=\"aarch64\" \"src/a.zig\"\n    default \"src/b.zig\"\n}",
         "select {\n    os=\"macos\" arch=1 \"src/a.zig\"\n    default \"src/b.zig\"\n}",
         "select {\n    os=\"linux\" \"src/a.zig\"\n    os=\"macos\" feature=#true \"src/b.zig\"\n}",
+        "select {\n    os=\"linux\" \"src/a.zig\"\n    os=\"linux\" \"src/b.zig\"\n    os=\"macos\" archh=\"aarch64\" \"src/c.zig\"\n}",
+        "select {\n    default \"src/a.zig\"\n    default \"src/b.zig\"\n    os=\"macos\" archh=\"aarch64\" \"src/c.zig\"\n}",
     };
     for (srcs) |src| {
         var doc = try kdl.parse(std.testing.allocator, src);
