@@ -351,3 +351,42 @@ test "pin fails before any download when the workspace pins nothing to bump" {
     defer missing.deinit();
     try testing.expectError(error.NotPinned, missing.result);
 }
+
+test "pin rules keeps the overlay and warns about each override the new rules no longer have" {
+    const gpa = testing.allocator;
+    const archive = try rulesArchive(gpa, wat_fixture.rule_protocol_source, "v3\n");
+    defer gpa.free(archive);
+    const sha = sha256Hex(archive);
+    const asset = "sindri-rules-" ++ hex64('d') ++ ".tar.gz";
+    const pointer = try std.fmt.allocPrint(gpa, "{s}  {s}\n", .{ &sha, asset });
+    defer gpa.free(pointer);
+    const routes = [_]Route{
+        .{ .path = "/build-rules-v3.0.0/sindri-rules.sha256", .body = pointer },
+        .{ .path = "/build-rules-v3.0.0/" ++ asset, .body = archive },
+    };
+    var server: Server = undefined;
+    try server.start(&routes);
+    defer server.stop();
+    const template = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/build-rules-v{{}}/sindri-rules.sha256", .{server.port});
+    defer gpa.free(template);
+
+    const src = "rules {\n    http_archive url=\"" ++ old_rules_url ++ "\" sha256=\"" ++ old_rules_sha ++ "\"\n}\n" ++
+        "rules_overlay \"overlay\" {\n    override \"genrule\"\n    override \"stack_run\"\n}\n";
+    var fx = try Fixture.init(gpa, src);
+    defer fx.deinit(gpa);
+    var run: Run = undefined;
+    runPin(gpa, &fx, .rules, "3.0.0", template, &run);
+    defer run.deinit();
+    const outcome = run.result catch |err| {
+        std.debug.print("{s}: {s}\n", .{ @errorName(err), run.diag.get() orelse "" });
+        return err;
+    };
+    try testing.expect(outcome.changed);
+    const after = try fx.workspace(gpa);
+    defer gpa.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "rules_overlay \"overlay\" {\n    override \"genrule\"\n    override \"stack_run\"\n}\n") != null);
+    try testing.expectEqualStrings(
+        "warning: rules_overlay overrides 'stack_run', but the new rules have no rule 'stack_run'; loading fails until the override line is removed from WORKSPACE.kdl\n",
+        run.warn.written(),
+    );
+}

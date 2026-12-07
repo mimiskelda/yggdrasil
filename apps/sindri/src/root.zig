@@ -157,6 +157,7 @@ test {
     _ = selection;
     _ = rules_source;
     _ = @import("engine/rules_archive_e2e_test.zig");
+    _ = @import("engine/rules_overlay_e2e_test.zig");
     _ = @import("engine/all_rules_e2e_test.zig");
     _ = query_graph;
     _ = query_expr;

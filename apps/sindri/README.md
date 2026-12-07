@@ -2,7 +2,7 @@
 
 Hermetic, Bazel-inspired build system written in Zig with declarative KDL build files (`WORKSPACE.kdl` and `BUILD.kdl`).
 
-Sindri contains no build rules. Every rule is a pure Roc program: a target with rule `<rule>` is evaluated by compiling `<rules_dir>/<rule>.roc` to Wasm (`roc build --target=wasm32`) and running it in Wasmtime. `WORKSPACE.kdl` names exactly one rules source, `rules_dir` or a pinned `rules` archive (below). There is no default and no fallback, so a rule without a `.roc` file is a hard error that names the rule and the directory searched:
+Sindri contains no build rules. Every rule is a pure Roc program: a target with rule `<rule>` is evaluated by compiling `<rules_dir>/<rule>.roc` to Wasm (`roc build --target=wasm32`) and running it in Wasmtime. `WORKSPACE.kdl` names exactly one base rules source, `rules_dir` or a pinned `rules` archive (below), and optionally a [workspace-local overlay](#rule-overlay). There is no default and no fallback, so a rule without a `.roc` file is a hard error that names the rule and the directory searched:
 
 ```kdl
 workspace "example"
@@ -32,6 +32,25 @@ rules {
 - The override, `--rules-dir <dir>` or else `SINDRI_RULES_DIR`, points Sindri at a local rules checkout instead of either source in `WORKSPACE.kdl`. A relative path resolves against the workspace root, and Sindri prints one line naming the override. Actions and run steps never see the variable.
 
 This repository's rules and their Roc platform live in [`libs/roc/build-rules`](../../libs/roc/build-rules/README.md).
+
+## Rule overlay
+
+A workspace can add rules of its own, or replace single base rules, from a directory in the workspace ([decision 0235](../../docs/decisions/0235-sindri-workspace-local-rule-overlay.md)):
+
+```kdl
+rules { http_archive url="..." sha256="..." }
+rules_overlay "tools/sindri-rules" {
+    override "terraform_plan"
+}
+```
+
+- It needs a base source (`rules_dir`, `rules`, or the `--rules-dir`/`SINDRI_RULES_DIR` override, which replaces only the base). At most one `rules_overlay`; its path is a directory inside the workspace, relative to the root (not absolute, not `.`, no `..` escape). Its only children are `override "<rule>"` lines, each a distinct rule name (lowercase letters, digits, `_`, starting with a letter).
+- Each top-level `<name>.roc` with a lowercase first letter is a rule; a top-level `.roc` with an uppercase first letter is a helper module the overlay's rules can import. Dot files and other files are ordinary workspace files. A `platform` entry is an error.
+- Every rule comes from the base unless listed. An overlay rule the base lacks is added. One with a base rule's name replaces it only with an `override` line; without one, loading fails naming the rule. So does an `override` with no overlay file, or one naming a rule the base does not have.
+- Overlay rules are written like base rules (`platform "platform/main.roc"`, `pf.*` modules; see the [build rules](../../libs/roc/build-rules/README.md#overlay-rules)). Sindri compiles them from `<store>/rules/overlay-<hex>/`, a content-keyed copy of the overlay's `.roc` files with a `platform` link to the base's platform, so they speak the base's protocol. When a base bump breaks one, the error names the overlay rule, the target and the base, followed by roc's output pointing at the overlay file.
+- Keys: base rules keep their compile keys. An overlay rule's context is the base context digest plus the overlay's helper modules, so editing one overlay rule recompiles only it, and editing a helper module recompiles every overlay rule. A workspace without an overlay computes nothing extra.
+- Overlay rules use the base's `rule_scripts` mount; files of their own reach actions as ordinary inputs through label attributes.
+- `sindri query --rules` shows where each rule comes from ([Listing rules](#listing-rules)).
 
 ## The store
 
@@ -77,7 +96,7 @@ A file whose mtime or ctime is not at least 2 s older than the start of the run 
 
 - **Rules context digest:** SHA-256 over every compile input under `rules_dir`, then the `roc version` output. A compile input is a regular file or symlink whose path relative to `rules_dir` ends in `.roc` (the rules and the platform modules) or starts with `platform/targets/` (the platform's `inputs_dir`, holding the prebuilt host object `platform/targets/wasm32/host.wasm`). Entries whose name starts with `.` are skipped at every level. Inputs are hashed in byte order of their relative path, each as `"file\0"`, the path and the contents (each prefixed by its length as a little-endian u64), followed by `"roc-version\0"` and the length-prefixed `roc version` output. A rule's compile key is `sha256(rule source || context digest)`. So editing any `.roc` file or the host object, or upgrading `roc`, recompiles every rule, while tests, `README.md`, `CHANGELOG.md`, `BUILD.kdl`, `host.zig` (it reaches the rules through `host.wasm`) and the helper scripts rules run recompile none. Those scripts are action inputs: a rule's action sees them only through the depsets it names (for example `//libs/roc/build-rules:buf-generate`). The rules import only platform modules and no `.roc` file embeds another file, so hashing every `.roc` file is a superset of what each rule reads; editing one rule recompiles all of them.
 - **Compiled rules in the remote cache:** with `--remote-cache`, a rule missing from `<store>/cache/rules/` is looked up in the remote cache before `roc build` runs, under the SHA-256 of a blob holding a key version and the rule's compile key, as an action result whose one output, `rule.wasm`, is the Wasm. The Wasm is downloaded into `LocalCas`, checked against its digest and validated as a Wasm module, then indexed locally. An entry that fails either check is a miss. A rule compiled with `roc build` is uploaded the same way when uploads are on, so a read-only client gets rules and stores none. The key has no host os or arch, because Wasm is portable. Native code is never shared: modules are compiled by Cranelift locally (below). Lookups and uploads follow the [remote cache](#remote-cache)'s failure, pause and upload rules ([decision 0141](../../docs/decisions/0141-sindri-compiled-rules-in-the-remote-cache.md)). Before analysis, Sindri looks up every locally missing rule of the run in the remote cache, up to 16 at once, and does not ask again for a rule that missed ([decision 0142](../../docs/decisions/0142-sindri-prefetch-compiled-rules.md)).
-- **Compiling every rule:** `sindri build --all-rules` compiles every rule in the rules root (each top-level `<name>.roc`; `platform/` modules and dot-files are not rules) along with the selected targets' rules, prefetching from and uploading to the remote cache like any other compile, and fails when one does not compile. It needs no selector: alone it builds nothing. A rules publisher runs it with an uploading remote cache so consumers of the pinned archive ([decision 0148](../../docs/decisions/0148-sindri-rules-from-a-pinned-archive.md)) fetch compiled rules instead of running `roc build`.
+- **Compiling every rule:** `sindri build --all-rules` compiles every rule in the rules root (each top-level `<name>.roc`; `platform/` modules and dot-files are not rules), and every overlay rule (an overridden rule compiles from the overlay), along with the selected targets' rules, prefetching from and uploading to the remote cache like any other compile, and fails when one does not compile. It needs no selector: alone it builds nothing. A rules publisher runs it with an uploading remote cache so consumers of the pinned archive ([decision 0148](../../docs/decisions/0148-sindri-rules-from-a-pinned-archive.md)) fetch compiled rules instead of running `roc build`.
 - **Compiled modules:** each rule's `.wasm` is compiled by Cranelift once per process and shared by every target of that rule. The native code is serialized into the CAS and indexed under `<store>/cache/modules/` by the Wasm digest, the Wasmtime version and the target, so later processes skip compiling too. The CAS verifies the bytes' digest before Wasmtime deserializes them, and Wasmtime rejects an artifact from another version or engine configuration. Any failure falls back to compiling. Compilation keeps Wasmtime's default parallel mode: analysis is serial, so a single-threaded compile only made each first evaluation slower (about 20 ms more per rule).
 - **Evaluation memo:** keyed on the rule's Wasm digest and its canonical input JSON. Sindri's process-local artifact and depset ids are renumbered by first appearance before the rule sees them, and mapped back afterwards. The key then depends only on what the rule can observe (labels, paths, attrs, provider values), so it hits across root targets, single-target builds and added or removed targets. Source contents are not part of the key, because rules never see them; actions hash their inputs separately. The per-key index under `<store>/cache/eval/` is batched into one `eval/pack` file that a run loads once and rewrites atomically only if it used entries the pack lacked. A missing or corrupt pack only costs speed.
 - **Rule sources:** each `<rule>.roc` is read and looked up once per process. The rules context digest already pins `rules_dir` for the run.
@@ -216,6 +235,7 @@ Toolchains are installed lazily, the first time an action that needs one execute
 - `<store>/cas/blobs/<sha256>`: each downloaded archive, stored after its sha256 is verified.
 - `<store>/toolchains/<digest>/`: the archive (or the platform's archives, merged in order) extracted natively (no `tar` needed) with `strip_components` applied, every file and directory read-only. It is extracted into a temporary directory, marked with `.extracted`, and renamed into place, so it is either complete or absent. The install holds `<store>/toolchains/.lock-<digest>`, so concurrent Sindri processes sharing the store extract it once.
 - `<store>/rules/<sha256>/`: an extracted rules archive (see the top of this file), installed the same way. `sindri cache gc` evicts it like a toolchain.
+- `<store>/rules/overlay-<hex>/`: a composed [rule overlay](#rule-overlay) tree, created once per content (marker `.composed`) and evicted the same way.
 - `<store>/toolchains/<digest>.tree`: the cached root digest of its Merkle tree, ingested into `LocalCas` for REAPI.
 
 ### What actions see
@@ -316,6 +336,7 @@ zig build run -- build //apps/c:out --remote-executor=http://127.0.0.1:50051 --r
 zig build run -- build //apps/c:out --remote-cache=https://cache.example.com --remote-cache-transport=grpc-web
 zig build run -- run //stacks/demo:deploy -- preview
 zig build run -- test //libs/... --affected
+zig build run -- query --rules
 ```
 
 `sindri --help` lists every flag.
@@ -459,6 +480,7 @@ A change to a **global input** marks every target in the universe:
 
 - `mise.toml`
 - under `rules_dir`, what can change a rule's evaluation or a rule action's tools: `.roc` files, `platform/host.zig`, `platform/targets/**` and `scripts/**` (the `rule_scripts` toolchain); any other file there is an ordinary package source ([decision 0225](../../docs/decisions/0225-sindri-affected-rules-dir-global-inputs.md)). When `rules_dir` lies outside the workspace, or the `--rules-dir` / `SINDRI_RULES_DIR` override is set, git cannot see the rules' changes, so every target is affected. A rules archive's changes show as a change of its pin in `WORKSPACE.kdl`.
+- under a `rules_overlay` directory, any `.roc` file other than a top-level rule (a helper module, or anything nested). A changed top-level `<overlay>/<name>.roc` is not global: it affects the targets whose rule is `<name>` and their dependents. Other files there are ordinary package sources; an `override` line is part of `WORKSPACE.kdl`.
 - `WORKSPACE.kdl`, compared structurally (edits to its `tags` block alone are ignored; any `toolchain` pin change counts)
 - the patterns in `WORKSPACE.kdl`'s `affected { global_inputs "..." }`. This repository lists the `./sindri` launcher, `apps/sindri/**`, `libs/zig/kdl/**` and `libs/zig/curl/**` there, which is what Sindri is built from.
 
@@ -525,7 +547,7 @@ By default the first failed action stops the build, and the first non-zero exit 
 | `rdeps(universe, x[, depth])` | the targets in the transitive closure of `universe` that depend on `x`, `x` included |
 | `somepath(a, b)` | one shortest dependency path from a target of `a` to one of `b`; at the top level it prints in path order, from `a` |
 | `allpaths(a, b)` | every target on some dependency path from `a` to `b` |
-| `owner(file, ...)` | the targets of the file's package (its nearest `BUILD.kdl`) that list it in `srcs`, publish and serve targets included; paths are relative to `--cwd`, or to the workspace root with a leading `//`, and may use `.` and `..` ([decision 0232](../../docs/decisions/0232-sindri-query-owner-and-leading-exclusion.md)) |
+| `owner(file, ...)` | the targets of the file's package (its nearest `BUILD.kdl`) that list it in `srcs`, publish and serve targets included; paths are relative to `--cwd`, or to the workspace root with a leading `//`, and may use `.` and `..` ([decision 0233](../../docs/decisions/0232-sindri-query-owner-and-leading-exclusion.md)) |
 | `kind(glob, x)` | the targets of `x` whose rule matches the glob |
 | `provides(Provider, x)` | the targets of `x` whose rule declares the provider (see [Providers](#providers)) |
 | `tags(filter, x)` | the targets of `x` that match a `--tags` filter (quote it when it has commas) |
@@ -536,6 +558,15 @@ By default the first failed action stops the build, and the first non-zero exit 
 Words are runs of characters other than whitespace, `(`, `)` and `,`, or `'`/`"`-quoted strings. `--provides`, `--kind`, `--tags`, `--exclude` and `--affected` apply to the expression's result (`provides(...)`, `kind(...)`, `tags(...)`, `- pattern`, `^ affected(...)`), and `--allow-empty` accepts an empty one. `--output=json` prints `{"targets":[...],"stats":{"selections","packages_loaded","rule_declarations_read"}}`; `--output=dot` prints the result and the edges between its targets (for `somepath`, the path).
 
 Cost: every pattern is resolved like a plain selector. The dependency graph of the patterns' targets is loaded (parsed, never rule-evaluated) only when the expression uses a function other than `affected` or the output is DOT; plain selectors never load it for `label` or `json`. Queries see the graph as declared: the `visibility` block is not enforced (a build still enforces it), so `rdeps(//..., x)` also lists a dependent that a build would reject.
+
+### Listing rules
+
+`sindri query --rules` lists every rule the workspace can use, base and [overlay](#rule-overlay), sorted by name, one per line as `<rule>\t<source>\t<file>`. The source is `base`, `overlay (added)` or `overlay (overrides base)`; the file is relative to the workspace, or the base root's path for an archive. `--output=json` prints `[{"rule","source","file"}]` with source `base`, `overlay` or `override`. It takes no target patterns.
+
+```sh
+./sindri query --rules
+./sindri query --rules --output=json
+```
 
 ### Running tests
 
@@ -851,6 +882,7 @@ sindri pin resolver <name> <source> [--from=<URL template>]
 - Sindri downloads the checksum file and then the file, with the fetcher every pin uses, and checks the file against the published sha256. A missing checksum file (an unknown version), a mismatch or a resolver that is not a Wasm module fails and leaves `WORKSPACE.kdl` untouched.
 - For rules it extracts the archive into the store, exactly as a build would (so the next build is offline), reads `platform/Rule.roc` and prints the [rule protocol](#rule-protocol) the new rules speak. When this Sindri does not speak it, or the rules declare none, it warns on stderr and says which side to update; it still writes the pin.
 - It rewrites only the two property values, `url=` and `sha256=`, in place: comments, spacing, line endings, property order and every other node stay byte for byte. Pinning what is already pinned writes nothing.
+- `pin rules` leaves a [`rules_overlay`](#rule-overlay) alone. It warns for each `override` the new rules no longer have: `rules_overlay overrides 'x', but the new rules have no rule 'x'; loading fails until the override line is removed from WORKSPACE.kdl`.
 - `--cwd` and `--ci` work as for `cache`.
 
 ## Action output

@@ -63,6 +63,7 @@ pub const CliArgs = struct {
     trace_path: ?[]const u8 = null,
     check: bool = false,
     all_rules: bool = false,
+    list_rules: bool = false,
     run_args: []const []const u8,
 
     pub fn deinit(self: *CliArgs, allocator: Allocator) void {
@@ -118,6 +119,7 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
     var allow_empty: bool = false;
     var check = false;
     var all_rules = false;
+    var list_rules = false;
     var output: OutputFormat = .label;
     var affected: ?sindri.selection.AffectedRequest = null;
     var patterns: std.ArrayList([]const u8) = .empty;
@@ -181,6 +183,9 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
         } else if (std.mem.eql(u8, arg, "--all-rules")) {
             if (cmd != .build) return error.UnknownFlag;
             all_rules = true;
+        } else if (std.mem.eql(u8, arg, "--rules")) {
+            if (cmd != .query) return error.UnknownFlag;
+            list_rules = true;
         } else if (std.mem.eql(u8, arg, "--allow-empty")) {
             allow_empty = true;
         } else if (matchFlagValue(arg, "--output", argv, &i)) |v| {
@@ -281,7 +286,8 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
     for (patterns.items) |p| {
         if (!std.mem.startsWith(u8, p, "-")) has_include = true;
     }
-    if (!has_include and !has_filter and cmd != .sync and !all_rules) return error.MissingTarget;
+    if (list_rules and (patterns.items.len > 0 or has_filter or output == .graph or output == .dot)) return error.RulesListingTakesNoSelector;
+    if (!has_include and !has_filter and cmd != .sync and !all_rules and !list_rules) return error.MissingTarget;
     if (remote_executor != null and remote_cache != null) return error.ConflictingRemoteFlags;
 
     const owned_patterns = try patterns.toOwnedSlice(allocator);
@@ -330,6 +336,7 @@ pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
         .trace_path = trace_path,
         .check = check,
         .all_rules = all_rules,
+        .list_rules = list_rules,
         .run_args = try run_args.toOwnedSlice(allocator),
     };
 }
@@ -479,6 +486,10 @@ pub fn runQuery(
     progress: ?*sindri.progress.Tree,
 ) !void {
     defer if (progress) |p| p.stop();
+    if (args.list_rules) {
+        if (progress) |p| p.stop();
+        return runRulesListing(io, gpa, args, env, diag, stdout_writer, stderr_writer);
+    }
     if (progress) |p| p.setPhase(.load, 0);
     if (sindri.query.isExpression(args.patterns)) {
         if (progress) |p| p.stop();
@@ -537,6 +548,45 @@ pub fn runQuery(
         .packages_loaded = sel.stats.packages_loaded,
         .rule_declarations_read = sel.stats.rule_declarations_read,
     }, sindri.profile.QueryPhases{ .select = select_ns });
+}
+
+fn runRulesListing(
+    io: Io,
+    gpa: Allocator,
+    args: CliArgs,
+    env: *const std.process.Environ.Map,
+    diag: *sindri.Diagnostic,
+    stdout_writer: *Io.Writer,
+    stderr_writer: *Io.Writer,
+) !void {
+    var ctx = try Context.initWith(io, gpa, args, env, diag, null, .{ .notice = stderr_writer, .select = false });
+    defer ctx.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ ctx.workspace_root, sindri.fs.workspace_filename }), a, .limited(4 * 1024 * 1024));
+    var ws_config = try sindri.workspace.parseReporting(gpa, ws_source, diag);
+    defer ws_config.deinit();
+    const root = try ctx.rules.root(io, &ws_config, diag) orelse {
+        diag.set("WORKSPACE.kdl names no rules source (rules_dir or a rules block)", .{});
+        return error.MissingRulesDir;
+    };
+    const rules = sindri.rules_source.listRules(io, a, ctx.workspace_root, root) catch |err| {
+        if (diag.get() == null) diag.set("cannot list the rules at {s} ({s}): {s}", .{ root.dir, root.origin, @errorName(err) });
+        return err;
+    };
+    switch (args.output) {
+        .json => {
+            try stdout_writer.writeByte('[');
+            for (rules, 0..) |r, i| {
+                if (i > 0) try stdout_writer.writeByte(',');
+                try stdout_writer.print("{{\"rule\":{f},\"source\":\"{s}\",\"file\":{f}}}", .{ std.json.fmt(r.name, .{}), @tagName(r.source), std.json.fmt(r.file, .{}) });
+            }
+            try stdout_writer.writeAll("]\n");
+        },
+        else => for (rules) |r| try stdout_writer.print("{s}\t{s}\t{s}\n", .{ r.name, r.source.describe(), r.file }),
+    }
+    try stdout_writer.flush();
 }
 
 fn runQueryExpression(
@@ -1403,6 +1453,7 @@ fn printUsage(writer: *Io.Writer) !void {
     try writer.writeAll(
         \\Usage:
         \\  sindri query [selectors... | expression] [--output=label|json|graph|dot] [config flags]
+        \\  sindri query --rules [--output=label|json]
         \\  sindri build [selectors...] [-j <N>] [-k] [--skip-incompatible] [--all-rules] [remote flags] [config flags]
         \\  sindri run   [selectors...] [-j <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
         \\  sindri check [selectors...] [-j <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
@@ -1464,6 +1515,10 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  <name>.roc) besides the selected targets' rules, fetching them from the remote cache
         \\  first and uploading the ones it compiles; a rule that fails to compile fails the build.
         \\  No selector is needed: `sindri build --all-rules` compiles the rules and builds nothing.
+        \\
+        \\Rules (query): --rules lists every rule with its source, one per line: the rule, then
+        \\  `base`, `overlay (added)` or `overlay (overrides base)` (WORKSPACE.kdl `rules_overlay`),
+        \\  then its file. It takes no selector.
         \\
         \\Check: `run` of the selected targets whose rule declares CheckInfo (format, lint, type
         \\  and drift checks), e.g. sindri check --affected; a selection without a check fails
@@ -1770,6 +1825,19 @@ test "parseArgs takes repeated --provides as a filter that stands in for a patte
     }
     try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "query", "--provides=" }));
     try std.testing.expectError(error.MissingFlagValue, parseArgs(gpa, &.{ "sindri", "query", "--provides" }));
+}
+
+test "parseArgs takes --rules for query only, without a selector" {
+    const gpa = std.testing.allocator;
+    var bare = try parseArgs(gpa, &.{ "sindri", "query", "--rules" });
+    defer bare.deinit(gpa);
+    try std.testing.expect(bare.list_rules);
+    var json = try parseArgs(gpa, &.{ "sindri", "query", "--rules", "--output=json" });
+    defer json.deinit(gpa);
+    try std.testing.expectEqual(OutputFormat.json, json.output);
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "build", "--rules" }));
+    try std.testing.expectError(error.RulesListingTakesNoSelector, parseArgs(gpa, &.{ "sindri", "query", "--rules", "//a:b" }));
+    try std.testing.expectError(error.RulesListingTakesNoSelector, parseArgs(gpa, &.{ "sindri", "query", "--rules", "--output=dot" }));
 }
 
 test "parseArgs takes --all-rules for build only, with or without a selector" {

@@ -119,6 +119,7 @@ pub const WorkspaceConfig = struct {
     cargo_crates: []const CargoCratesSpec = &.{},
     rules_dir: ?[]const u8 = null,
     rules_archive: ?RulesArchive = null,
+    rules_overlay: ?RulesOverlay = null,
     tags: tags_mod.Vocabulary = .{},
     global_inputs: []const []const u8 = &.{},
     timeouts: timeout_mod.Timeouts = .{},
@@ -177,6 +178,16 @@ pub const RulesArchive = struct {
     sha256: []const u8,
 };
 
+pub const RulesOverlay = struct {
+    dir: []const u8,
+    overrides: []const []const u8 = &.{},
+
+    pub fn replaces(self: RulesOverlay, rule: []const u8) bool {
+        for (self.overrides) |o| if (std.mem.eql(u8, o, rule)) return true;
+        return false;
+    }
+};
+
 pub fn parse(allocator: Allocator, source: []const u8) WorkspaceError!WorkspaceConfig {
     return parseReporting(allocator, source, null);
 }
@@ -200,6 +211,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
     var has_visibility_block = false;
     var rules_dir: ?[]const u8 = null;
     var rules_archive: ?RulesArchive = null;
+    var rules_overlay: ?RulesOverlay = null;
     var vocab: ?tags_mod.Vocabulary = null;
     var global_inputs: ?[]const []const u8 = null;
     var timeouts: ?timeout_mod.Timeouts = null;
@@ -223,6 +235,12 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         } else if (std.mem.eql(u8, node.name, "rules")) {
             if (rules_archive != null) return error.InvalidWorkspace;
             rules_archive = try parseRulesBlock(a, node, diag);
+        } else if (std.mem.eql(u8, node.name, "rules_overlay")) {
+            if (rules_overlay != null) {
+                diagnostic.report(diag, "WORKSPACE.kdl names more than one `rules_overlay`; a workspace has at most one overlay directory", .{});
+                return error.InvalidWorkspace;
+            }
+            rules_overlay = try parseRulesOverlay(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "tags")) {
             if (vocab != null) return error.InvalidWorkspace;
             vocab = try parseTagsBlock(a, node);
@@ -306,6 +324,10 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         diagnostic.report(diag, "WORKSPACE.kdl names two rules sources: keep either `rules_dir` or the `rules` block", .{});
         return error.InvalidWorkspace;
     }
+    if (rules_overlay != null and rules_dir == null and rules_archive == null) {
+        diagnostic.report(diag, "WORKSPACE.kdl names a `rules_overlay` but no base rules: add `rules_dir \"<path>\"` or a `rules {{ http_archive ... }}` block; overlay rules compile against the base rules' platform", .{});
+        return error.InvalidWorkspace;
+    }
     {
         var names = std.StringHashMapUnmanaged(void).empty;
         defer names.deinit(allocator);
@@ -333,6 +355,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         .cargo_crates = try cargo_crates.toOwnedSlice(a),
         .rules_dir = rules_dir,
         .rules_archive = rules_archive,
+        .rules_overlay = rules_overlay,
         .tags = vocab orelse .{},
         .global_inputs = global_inputs orelse &.{},
         .timeouts = timeouts orelse .{},
@@ -671,6 +694,48 @@ fn parseRulesBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) 
         return error.InvalidWorkspace;
     }
     return .{ .url = try a.dupe(u8, u), .sha256 = try a.dupe(u8, sha) };
+}
+
+fn parseRulesOverlay(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!RulesOverlay {
+    const usage = "`rules_overlay \"<directory in the workspace>\"` takes an optional block of `override \"<rule>\"` lines";
+    if (node.args.len != 1 or node.properties.len != 0) {
+        diagnostic.report(diag, "{s}", .{usage});
+        return error.InvalidWorkspace;
+    }
+    const raw = node.args[0].asString() orelse {
+        diagnostic.report(diag, "{s}", .{usage});
+        return error.InvalidWorkspace;
+    };
+    const dir = if (raw.len == 0) "" else try std.fs.path.resolvePosix(a, &.{raw});
+    if (dir.len == 0 or std.mem.eql(u8, dir, ".") or dir[0] == '/' or std.mem.eql(u8, dir, "..") or std.mem.startsWith(u8, dir, "../") or std.mem.findAny(u8, dir, ":\\\x00") != null) {
+        diagnostic.report(diag, "WORKSPACE.kdl: rules_overlay \"{f}\" must be a directory inside the workspace, relative to its root", .{std.zig.fmtString(raw)});
+        return error.InvalidWorkspace;
+    }
+    var overrides: std.ArrayList([]const u8) = .empty;
+    for (node.children) |child| {
+        if (!std.mem.eql(u8, child.name, "override") or child.args.len != 1 or child.properties.len != 0 or child.children.len != 0) {
+            diagnostic.report(diag, "{s}; '{s}' is not one", .{ usage, child.name });
+            return error.InvalidWorkspace;
+        }
+        const rule = child.args[0].asString() orelse {
+            diagnostic.report(diag, "{s}", .{usage});
+            return error.InvalidWorkspace;
+        };
+        if (!isRuleName(rule)) {
+            diagnostic.report(diag, "WORKSPACE.kdl: rules_overlay override \"{f}\" is not a rule name (lowercase letters, digits and '_', starting with a letter)", .{std.zig.fmtString(rule)});
+            return error.InvalidWorkspace;
+        }
+        for (overrides.items) |o| if (std.mem.eql(u8, o, rule)) {
+            diagnostic.report(diag, "WORKSPACE.kdl: rules_overlay overrides rule '{s}' twice", .{rule});
+            return error.InvalidWorkspace;
+        };
+        try overrides.append(a, try a.dupe(u8, rule));
+    }
+    return .{ .dir = dir, .overrides = try overrides.toOwnedSlice(a) };
+}
+
+pub fn isRuleName(name: []const u8) bool {
+    return isToolchainName(name);
 }
 
 fn parseBunPackages(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!BunPackagesSpec {
@@ -1570,5 +1635,47 @@ test "parse WORKSPACE.kdl rejects malformed tags and affected blocks" {
     };
     for (invalid) |src| {
         try std.testing.expectError(error.InvalidWorkspace, parse(std.testing.allocator, src));
+    }
+}
+
+test "parse WORKSPACE.kdl rules_overlay over either base" {
+    const gpa = std.testing.allocator;
+    const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    var ws = try parse(gpa, "rules_dir \"rules\"\nrules_overlay \"./tools//rules/\" {\n    override \"terraform_plan\"\n    override \"zig_test\"\n}\n");
+    defer ws.deinit();
+    const overlay = ws.rules_overlay.?;
+    try std.testing.expectEqualStrings("tools/rules", overlay.dir);
+    try std.testing.expectEqual(@as(usize, 2), overlay.overrides.len);
+    try std.testing.expect(overlay.replaces("terraform_plan") and overlay.replaces("zig_test") and !overlay.replaces("genrule"));
+
+    var archive = try parse(gpa, "rules { http_archive url=\"u\" sha256=\"" ++ sha ++ "\"; }\nrules_overlay \"overlay\"\n");
+    defer archive.deinit();
+    try std.testing.expectEqualStrings("overlay", archive.rules_overlay.?.dir);
+    try std.testing.expectEqual(@as(usize, 0), archive.rules_overlay.?.overrides.len);
+
+    const invalid = [_]struct { src: []const u8, message: []const u8 }{
+        .{ .src = "rules_overlay \"overlay\"", .message = "no base rules" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"a\"\nrules_overlay \"b\"", .message = "more than one `rules_overlay`" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"../outside\"", .message = "must be a directory inside the workspace" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"/abs\"", .message = "must be a directory inside the workspace" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \".\"", .message = "must be a directory inside the workspace" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"\"", .message = "must be a directory inside the workspace" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"a/../..\"", .message = "must be a directory inside the workspace" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay", .message = "takes an optional block" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"o\" path=\"x\"", .message = "takes an optional block" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"o\" { replace \"x\"; }", .message = "'replace' is not one" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"o\" { override \"a\" \"b\"; }", .message = "'override' is not one" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"o\" { override \"Bad-name\"; }", .message = "is not a rule name" },
+        .{ .src = "rules_dir \"r\"\nrules_overlay \"o\" { override \"x\"; override \"x\"; }", .message = "overrides rule 'x' twice" },
+    };
+    for (invalid) |c| {
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expectError(error.InvalidWorkspace, parseReporting(gpa, c.src, &diag));
+        const got = diag.get() orelse "";
+        if (std.mem.indexOf(u8, got, c.message) == null) {
+            std.debug.print("source: {s}\nmessage: {s}\n", .{ c.src, got });
+            return error.TestUnexpectedResult;
+        }
     }
 }
