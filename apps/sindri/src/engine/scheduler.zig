@@ -1410,6 +1410,7 @@ test "a warning written while a large action output is replayed lands after the 
     const Gate = struct {
         io: Io,
         shared: *Io.Writer,
+        started: std.atomic.Value(bool) = .init(false),
         warned: std.atomic.Value(bool) = .init(false),
         thread: ?std.Thread = null,
         interface: Io.Writer,
@@ -1419,6 +1420,7 @@ test "a warning written while a large action output is replayed lands after the 
             const n = try self.shared.writeSplat(data, splat);
             if (self.thread == null) {
                 self.thread = std.Thread.spawn(.{}, warn, .{self}) catch return error.WriteFailed;
+                while (!self.started.load(.acquire)) std.Thread.yield() catch {};
                 for (0..100) |_| {
                     if (self.warned.load(.acquire)) break;
                     self.io.sleep(.fromMilliseconds(1), .awake) catch break;
@@ -1428,14 +1430,17 @@ test "a warning written while a large action output is replayed lands after the 
         }
 
         fn warn(self: *@This()) void {
+            self.started.store(true, .release);
             self.shared.writeAll("warning: fallback\n") catch {};
             self.warned.store(true, .release);
         }
     };
     var gate: Gate = .{ .io = io, .shared = &shared.interface, .interface = .{ .vtable = &.{ .drain = Gate.drain }, .buffer = &.{} } };
+    defer if (gate.thread) |t| t.join();
 
     try writeActionOutputStreams(io, &gate.interface, "//p:big#0", false, stream, .empty);
-    if (gate.thread) |t| t.join();
+    gate.thread.?.join();
+    gate.thread = null;
 
     const text = try tmp.dir.readFileAlloc(io, "out", gpa, .unlimited);
     defer gpa.free(text);
