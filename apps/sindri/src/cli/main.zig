@@ -504,7 +504,7 @@ pub fn runQuery(
                 try stdout_writer.writeAll("{\"root\":null,\"roots\":[],\"targets\":[]}\n");
             } else {
                 const t_load = if (trace != null) sindri.trace.now(io) else 0;
-                var resolved = sindri.graph.loadTargetGraphRoots(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg) catch |err| {
+                var resolved = sindri.graph.loadTargetGraphRootsWith(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg, .{ .diagnostic = diag }) catch |err| {
                     if (trace) |t| t.span("load_graph", .phase, t_load, sindri.trace.now(io), .{});
                     return err;
                 };
