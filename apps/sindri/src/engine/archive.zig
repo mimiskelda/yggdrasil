@@ -160,6 +160,7 @@ pub fn extractWith(
     options: ExtractOptions,
 ) !void {
     var sink: Sink = .{ .io = io, .root = dest, .report = report, .strip = options.strip_components, .npm = options.npm, .exclude = options.exclude };
+    defer sink.deinit();
     try file_reader.seekTo(0);
     const in = &file_reader.interface;
     switch (format) {
@@ -239,6 +240,13 @@ const Sink = struct {
     strip: u32 = 0,
     npm: bool = false,
     exclude: []const []const u8 = &.{},
+    parent: ?Parent = null,
+
+    const Parent = struct {
+        dir: Io.Dir,
+        path: [Io.Dir.max_path_bytes]u8 = undefined,
+        len: usize,
+    };
 
     fn place(s: *const Sink, rel: []const u8) ?[]const u8 {
         const out = if (s.strip == 0) rel else stripComponents(rel, s.strip) orelse return null;
@@ -252,9 +260,14 @@ const Sink = struct {
         if (s.report) |r| r.set(entry_name);
     }
 
-    fn openDirNoFollow(s: *Sink, rel: []const u8) !Io.Dir {
-        var cur = s.root;
-        errdefer if (cur.handle != s.root.handle) cur.close(s.io);
+    fn deinit(s: *Sink) void {
+        if (s.parent) |p| p.dir.close(s.io);
+        s.parent = null;
+    }
+
+    fn walkNoFollow(s: *Sink, from: Io.Dir, rel: []const u8) !Io.Dir {
+        var cur = from;
+        errdefer if (cur.handle != from.handle) cur.close(s.io);
         var it = std.mem.splitScalar(u8, rel, '/');
         while (it.next()) |comp| {
             if (comp.len == 0) continue;
@@ -266,24 +279,41 @@ const Sink = struct {
                 error.SymLinkLoop, error.NotDir => return error.ArchiveEntryThroughSymlink,
                 else => return err,
             };
-            if (cur.handle != s.root.handle) cur.close(s.io);
+            if (cur.handle != from.handle) cur.close(s.io);
             cur = next;
         }
         return cur;
     }
 
-    fn closeDir(s: *Sink, dir: Io.Dir) void {
-        if (dir.handle != s.root.handle) dir.close(s.io);
+    fn openDirNoFollow(s: *Sink, rel: []const u8) !Io.Dir {
+        if (rel.len == 0) return s.root;
+        if (s.parent) |p| {
+            const cached = p.path[0..p.len];
+            if (std.mem.eql(u8, rel, cached)) return p.dir;
+            if (rel.len > cached.len and rel[cached.len] == '/' and std.mem.startsWith(u8, rel, cached)) {
+                const dir = try s.walkNoFollow(p.dir, rel[cached.len + 1 ..]);
+                return s.remember(rel, dir);
+            }
+        }
+        return s.remember(rel, try s.walkNoFollow(s.root, rel));
+    }
+
+    fn remember(s: *Sink, rel: []const u8, dir: Io.Dir) Io.Dir {
+        if (dir.handle == s.root.handle) return dir;
+        if (s.parent) |old| if (old.dir.handle != dir.handle) old.dir.close(s.io);
+        var p: Parent = .{ .dir = dir, .len = rel.len };
+        @memcpy(p.path[0..rel.len], rel);
+        s.parent = p;
+        return dir;
     }
 
     fn makeDir(s: *Sink, rel: []const u8) !void {
-        s.closeDir(try s.openDirNoFollow(rel));
+        _ = try s.openDirNoFollow(rel);
     }
 
     fn writeFile(s: *Sink, rel: []const u8, mode: u32, ctx: anytype, comptime pump: fn (@TypeOf(ctx), *Io.Writer) anyerror!void) !void {
         if (rel.len == 0) return error.ArchiveEntryPathUnsafe;
         const parent = try s.openDirNoFollow(std.fs.path.dirnamePosix(rel) orelse "");
-        defer s.closeDir(parent);
         var file = parent.createFile(s.io, std.fs.path.basenamePosix(rel), .{ .exclusive = !s.npm, .permissions = permissionsFor(mode) }) catch |err| return switch (err) {
             error.PathAlreadyExists => error.ArchiveEntryExists,
             else => err,
@@ -303,7 +333,6 @@ const Sink = struct {
         if (rel.len == 0) return error.ArchiveEntryPathUnsafe;
         try checkSymlinkTarget(rel, target);
         const parent = try s.openDirNoFollow(std.fs.path.dirnamePosix(rel) orelse "");
-        defer s.closeDir(parent);
         parent.symLink(s.io, target, std.fs.path.basenamePosix(rel), .{}) catch |err| return switch (err) {
             error.PathAlreadyExists => error.ArchiveEntryExists,
             else => err,
@@ -836,4 +865,50 @@ test "extract rejects path traversal, absolute paths, escaping symlinks and writ
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "real/x", .{}));
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out/real/x", .{}));
     };
+}
+
+test "extract places entries whose parents come in any order and refuses a symlink below the last parent" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const entries = [_]TestEntry{
+        .{ .name = "a/b/one", .data = "1" },
+        .{ .name = "a/b/c/d/two", .data = "2" },
+        .{ .name = "a/b/three", .data = "3" },
+        .{ .name = "ab/four", .data = "4" },
+        .{ .name = "a/five", .data = "5" },
+        .{ .name = "six", .data = "6" },
+        .{ .name = "a/b/c/d/seven", .data = "7" },
+        .{ .name = "a/b/c/d", .kind = .dir },
+    };
+    for ([_]Format{ .zip, .tar }) |f| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const bytes = try buildArchive(gpa, f, &entries);
+        defer gpa.free(bytes);
+        try extractBytes(&tmp, bytes, f, null);
+        for (entries) |e| {
+            if (e.kind != .file) continue;
+            var path_buf: [64]u8 = undefined;
+            const got = try tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "out/{s}", .{e.name}), gpa, .limited(8));
+            defer gpa.free(got);
+            try testing.expectEqualStrings(e.data, got);
+        }
+    }
+
+    const escapes = [_]TestEntry{
+        .{ .name = "real/x", .data = "x" },
+        .{ .name = "a/b/y", .data = "y" },
+        .{ .name = "a/b/up", .data = "../../real", .kind = .symlink },
+        .{ .name = "a/b/up/z", .data = "z" },
+    };
+    for ([_]Format{ .zip, .tar }) |f| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const bytes = try buildArchive(gpa, f, &escapes);
+        defer gpa.free(bytes);
+        var report: EntryReport = .{};
+        try testing.expectError(error.ArchiveEntryThroughSymlink, extractBytes(&tmp, bytes, f, &report));
+        try testing.expectEqualStrings("a/b/up/z", report.name().?);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out/real/z", .{}));
+    }
 }

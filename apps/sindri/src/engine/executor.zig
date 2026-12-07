@@ -435,10 +435,7 @@ fn writeMaterialized(
         if (Io.Dir.hardLink(cas.blobs_dir, &hex, dest_dir, rel_path, io, .{})) |_| {
             linked = true;
             if (Io.File.Permissions.has_executable_bit) {
-                if (dest_dir.openFile(io, rel_path, .{})) |f| {
-                    defer f.close(io);
-                    f.setPermissions(io, Io.File.Permissions.fromMode(0o444)) catch {};
-                } else |_| {}
+                dest_dir.setFilePermissions(io, rel_path, Io.File.Permissions.fromMode(0o444), .{}) catch {};
             }
         } else |_| {
             linked = false;
@@ -1596,4 +1593,36 @@ test "materializeFile replaces an existing file atomically: a concurrent reader 
     var names: usize = 0;
     while (try it.next(io)) |e| : (names += 1) try std.testing.expectEqualStrings("a.bin", e.name);
     try std.testing.expectEqual(1, names);
+}
+
+test "materializeFile hardlinks a read-only input and leaves it and its blob 0444, and copies an executable one" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const data = try cas.putBytes(io, "input");
+    const tool = try cas.putBytes(io, "#!/bin/sh\n");
+
+    try tmp.dir.createDirPath(io, "sandbox");
+    var out = try tmp.dir.openDir(io, "sandbox", .{ .iterate = true });
+    defer out.close(io);
+    const fresh: MaterializeOptions = .{ .read_only = true, .prefer_hardlink = true, .fresh_dest = true };
+    try materializeFile(io, gpa, &cas, out, "pkg/in.txt", data, false, fresh);
+    try materializeFile(io, gpa, &cas, out, "pkg/tool", tool, true, fresh);
+
+    const in_st = try out.statFile(io, "pkg/in.txt", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), in_st.permissions.toMode() & 0o777);
+    const hex = data.toHex();
+    const blob_st = try cas.blobs_dir.statFile(io, &hex, .{});
+    try std.testing.expectEqual(blob_st.inode, in_st.inode);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), blob_st.permissions.toMode() & 0o777);
+    const tool_st = try out.statFile(io, "pkg/tool", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o555), tool_st.permissions.toMode() & 0o777);
+    const tool_hex = tool.toHex();
+    try std.testing.expect((try cas.blobs_dir.statFile(io, &tool_hex, .{})).inode != tool_st.inode);
 }
