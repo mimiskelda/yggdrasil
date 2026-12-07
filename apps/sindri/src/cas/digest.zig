@@ -1,5 +1,4 @@
 const std = @import("std");
-const Io = std.Io;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const DigestError = error{
@@ -45,11 +44,6 @@ pub const Digest = struct {
 
     pub fn hashEql(a: [32]u8, b: [32]u8) bool {
         return std.mem.eql(u8, &a, &b);
-    }
-
-    pub fn format(self: Digest, writer: *Io.Writer) Io.Writer.Error!void {
-        const hex = self.toHex();
-        try writer.print("{s}/{d}", .{ hex[0..], self.size_bytes });
     }
 };
 

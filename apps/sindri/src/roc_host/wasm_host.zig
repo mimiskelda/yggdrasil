@@ -31,11 +31,6 @@ pub const WasmHostError = error{
     WasmInputTooLarge,
 };
 
-pub const RuleError = error{
-    RuleFailed,
-    InvalidRuleOutput,
-};
-
 pub const DepProviders = struct {
     label: []const u8,
     providers: []const ir.Provider,

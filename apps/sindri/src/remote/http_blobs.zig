@@ -101,7 +101,6 @@ pub const BlobStore = struct {
     pub const VTable = struct {
         put: *const fn (ptr: *anyopaque, io: Io, digest: CasDigest, src: Io.File) anyerror!void,
         get: *const fn (ptr: *anyopaque, io: Io, digest: CasDigest, dest: *Download) anyerror!void,
-        contains: *const fn (ptr: *anyopaque, io: Io, digest: CasDigest) anyerror!bool,
     };
 
     pub fn put(self: BlobStore, io: Io, digest: CasDigest, src: Io.File) anyerror!void {
@@ -110,10 +109,6 @@ pub const BlobStore = struct {
 
     pub fn get(self: BlobStore, io: Io, digest: CasDigest, dest: *Download) anyerror!void {
         return self.vtable.get(self.ptr, io, digest, dest);
-    }
-
-    pub fn contains(self: BlobStore, io: Io, digest: CasDigest) anyerror!bool {
-        return self.vtable.contains(self.ptr, io, digest);
     }
 };
 
@@ -159,7 +154,7 @@ pub const HttpBlobClient = struct {
     }
 
     pub fn store(self: *HttpBlobClient) BlobStore {
-        return .{ .ptr = self, .vtable = &.{ .put = putVtable, .get = getVtable, .contains = containsVtable } };
+        return .{ .ptr = self, .vtable = &.{ .put = putVtable, .get = getVtable } };
     }
 
     fn putVtable(ptr: *anyopaque, io: Io, digest: CasDigest, src: Io.File) anyerror!void {
@@ -171,12 +166,6 @@ pub const HttpBlobClient = struct {
         _ = io;
         const self: *HttpBlobClient = @ptrCast(@alignCast(ptr));
         return self.get(digest, dest);
-    }
-
-    fn containsVtable(ptr: *anyopaque, io: Io, digest: CasDigest) anyerror!bool {
-        _ = io;
-        const self: *HttpBlobClient = @ptrCast(@alignCast(ptr));
-        return self.contains(digest);
     }
 
     pub fn put(self: *const HttpBlobClient, io: Io, digest: CasDigest, src: Io.File) BlobError!void {

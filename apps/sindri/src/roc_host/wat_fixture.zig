@@ -3,8 +3,6 @@ const Allocator = std.mem.Allocator;
 const wasm_host = @import("wasm_host.zig");
 const rule_protocol = @import("../loader/rule_protocol.zig");
 
-const template_offset = 4096;
-
 fn appendWatBytes(out: *std.ArrayList(u8), allocator: Allocator, bytes: []const u8) !void {
     for (bytes) |b| {
         var buf: [3]u8 = undefined;

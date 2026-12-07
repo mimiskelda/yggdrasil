@@ -33,28 +33,6 @@ pub const ActionResult = struct {
         self.* = undefined;
     }
 
-    pub fn clone(self: *const ActionResult, allocator: Allocator) Allocator.Error!ActionResult {
-        var arena = std.heap.ArenaAllocator.init(allocator);
-        errdefer arena.deinit();
-        const a = arena.allocator();
-
-        const files = try a.alloc(OutputFile, self.output_files.len);
-        for (self.output_files, 0..) |f, i| {
-            files[i] = .{
-                .path = try a.dupe(u8, f.path),
-                .digest = f.digest,
-                .is_executable = f.is_executable,
-            };
-        }
-        return .{
-            .arena = arena,
-            .output_files = files,
-            .exit_code = self.exit_code,
-            .stdout_digest = self.stdout_digest,
-            .stderr_digest = self.stderr_digest,
-        };
-    }
-
     pub fn create(
         allocator: Allocator,
         output_files: []const OutputFile,

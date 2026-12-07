@@ -489,15 +489,6 @@ pub const RemoteExecutor = struct {
         return missing.len;
     }
 
-    pub fn uploadViaByteStream(
-        self: *RemoteExecutor,
-        allocator: Allocator,
-        digest: CasDigest,
-        data: []const u8,
-    ) !void {
-        return self.client.uploadViaByteStream(allocator, digest, data);
-    }
-
     const ExecuteOutcome = struct {
         result: ActionResult,
         cached_result: bool,

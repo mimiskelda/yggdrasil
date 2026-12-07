@@ -76,7 +76,6 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
             .imports = &.{
                 .{ .name = "sindri", .module = sindri_mod },
-                .{ .name = "kdl", .module = kdl_mod },
             },
         }),
     });

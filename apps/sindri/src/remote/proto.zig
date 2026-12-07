@@ -10,7 +10,6 @@ pub const ProtoError = error{
     InvalidWireType,
     InvalidFieldNumber,
     LengthExceedsInput,
-    InvalidBoolean,
     InvalidDigest,
 } || Allocator.Error;
 

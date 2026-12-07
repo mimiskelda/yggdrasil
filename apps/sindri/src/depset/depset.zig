@@ -69,11 +69,6 @@ pub const DepsetStore = struct {
         return id;
     }
 
-    pub fn get(self: *const DepsetStore, id: DepsetId) error{InvalidDepsetId}!DepsetNode {
-        if (id >= self.nodes.items.len) return error.InvalidDepsetId;
-        return self.nodes.items[@intCast(id)];
-    }
-
     pub fn flatten(
         self: *const DepsetStore,
         allocator: Allocator,
