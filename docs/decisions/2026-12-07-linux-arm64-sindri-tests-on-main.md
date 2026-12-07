@@ -29,7 +29,7 @@ Decided by the owner, 2026-12-07: an arm64 Linux job runs on `main` only, never 
 
 - An arm64 regression in Sindri can reach `main`; the issue on `main` is the backstop, and a fix is a new pull request.
 - The first run on `main` fills the launcher, Zig and remote caches and takes longest.
-- The job was proved before merging by a temporary `push` trigger on its own branch (with the branch Draupnir token), removed before the merge.
+- The job was proved before merging by a temporary `push` trigger on its own branch (with the branch Draupnir token, which cannot upload), removed before the merge. Two green runs: the pinned arm64 `bubblewrap` installed in about 1.1 s with no `apt-get` fallback, the AppArmor profile loaded, and `//apps/sindri:test` passed 667 of 670 tests (3 skipped, none of them the bwrap test). With no binary ready, the launcher compiled Sindri and the run took 8 minutes; with the arm64 prebuilt binary, and without the host Wasmtime C API, 6 minutes, nearly all of it the uncached test action, which a `main` run with unchanged inputs takes from the remote cache.
 
 ## Links
 
