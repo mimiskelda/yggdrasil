@@ -60,6 +60,13 @@ runs:
         set -euo pipefail
         if [ -r /proc/cpuinfo ]; then
           model=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1)
+          if [ -z "$model" ]; then
+            model=$(grep -E '^CPU (implementer|architecture|variant|part|revision)' /proc/cpuinfo | tr -s ' \t' ' ' | sort -u | paste -sd ';' - || true)
+          fi
+          if [ -z "$model" ]; then
+            echo "::warning::/proc/cpuinfo names no CPU model; this run shares no Zig cache with another run"
+            model="unknown CPU, run $GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
         else
           model=$(sysctl -n machdep.cpu.brand_string)
         fi

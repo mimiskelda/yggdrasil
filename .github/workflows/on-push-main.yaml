@@ -4,7 +4,8 @@ on:
     branches: [main]
 
 # Every check on main's head, beside the release pipeline (decision 0221),
-# and the macOS toolchain job (decision 0231).
+# the macOS toolchain job (decision 0231) and the Linux arm64 Sindri tests
+# (decision 2026-12-07-linux-arm64-sindri-tests-on-main).
 # No workflow-level concurrency: a run on main is never cancelled.
 permissions:
   actions: write
@@ -59,6 +60,45 @@ jobs:
             gh issue create --title "$TITLE" --body "$body
 
           Run the same tests locally on darwin arm64 with \`./sindri run //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox\`, fix main, and close this issue (decision 0231)."
+          fi
+
+  linux-arm64-sindri:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/reusable-linux-arm64-sindri.yaml
+    secrets:
+      remote-cache-token: ${{ secrets.DRAUPNIR_TOKEN_CI_MAIN }}
+
+  linux-arm64-sindri-report:
+    needs: linux-arm64-sindri
+    if: ${{ always() && (needs.linux-arm64-sindri.result == 'failure' || needs.linux-arm64-sindri.result == 'cancelled') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: linux-arm64-sindri-report
+      cancel-in-progress: false
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update the issue for the failing Linux arm64 job
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.linux-arm64-sindri.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          TITLE: Sindri tests fail on Linux arm64 on main
+        run: |
+          set -euo pipefail
+          body="The Linux arm64 job (\`reusable-linux-arm64-sindri.yaml\`, \`ubuntu-24.04-arm\`) ended with \`$RESULT\` on $GITHUB_SHA: $RUN_URL"
+          number=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number,title --jq "map(select(.title == env.TITLE)) | .[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+            echo "Commented on issue #$number."
+          else
+            gh issue create --title "$TITLE" --body "$body
+
+          It runs \`./sindri test //apps/sindri:test\` under bwrap with \`SINDRI_REQUIRE_SANDBOX=1\`. Reproduce it on Linux arm64 (an \`ubuntu:24.04\` arm64 container with \`bwrap\`), fix main, and close this issue (decision 2026-12-07-linux-arm64-sindri-tests-on-main)."
           fi
 
   release:
