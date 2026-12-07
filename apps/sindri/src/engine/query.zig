@@ -125,17 +125,19 @@ pub fn run(
     var owner_files: std.StringHashMapUnmanaged([]const u8) = .empty;
     if (needs.owner_files.items.len > 0) {
         const cwd_pkg = (try pattern_mod.cwdPackage(a, workspace_root, cwd_abs)) orelse "";
+        const owner_providers = try std.mem.concat(a, []const u8, &.{ needs.provider_names.items, &.{ "PublishInfo", "ServeInfo" } });
         for (needs.owner_files.items) |raw| {
             if (owner_files.contains(raw)) continue;
-            const path = if (std.mem.startsWith(u8, raw, "//"))
-                raw[2..]
-            else if (cwd_pkg.len == 0) raw else try std.fmt.allocPrint(a, "{s}/{s}", .{ cwd_pkg, raw });
+            const path = try workspacePath(a, cwd_pkg, raw) orelse {
+                try owner_files.put(a, raw, "");
+                continue;
+            };
             try owner_files.put(a, raw, path);
             const pkg = try selection.ownerPackage(io, a, workspace_root, path) orelse continue;
             const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, .{
                 .patterns = &.{try std.fmt.allocPrint(a, "//{s}:all", .{pkg})},
                 .allow_empty = true,
-                .wildcard_providers = needs.provider_names.items,
+                .wildcard_providers = owner_providers,
             }, diag);
             stats.selections += 1;
             try roots.appendSlice(a, ls);
@@ -215,6 +217,26 @@ pub fn run(
     };
 }
 
+fn workspacePath(a: Allocator, cwd_pkg: []const u8, raw: []const u8) Allocator.Error!?[]const u8 {
+    var segs: std.ArrayList([]const u8) = .empty;
+    const rooted = std.mem.startsWith(u8, raw, "//");
+    if (!rooted) {
+        var it = std.mem.tokenizeScalar(u8, cwd_pkg, '/');
+        while (it.next()) |seg| try segs.append(a, seg);
+    }
+    var it = std.mem.tokenizeScalar(u8, if (rooted) raw[2..] else raw, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (segs.pop() == null) return null;
+            continue;
+        }
+        try segs.append(a, seg);
+    }
+    if (segs.items.len == 0) return null;
+    return try std.mem.join(a, "/", segs.items);
+}
+
 fn applyFlags(a: Allocator, expr: *const qe.Expr, req: Request) Allocator.Error!*const qe.Expr {
     var e = expr;
     if (req.kinds.len > 0) e = try newExpr(a, .{ .kind = .{ .rules = req.kinds, .x = e } });
@@ -288,6 +310,7 @@ const Fixture = struct {
             .{ "rules/test.roc", "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" },
             .{ "rules/bin.roc", "declared_providers = [\"DefaultInfo\", \"ExecutableInfo\"]\n" },
             .{ "rules/pub.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n" },
+            .{ "rules/srv.roc", "declared_providers = [\"DefaultInfo\", \"ServeInfo\"]\n" },
             .{ "libs/base/BUILD.kdl", "lib \"base\" {\n    srcs \"base.c\"\n}\npub \"release\" {\n    deps \":base\"\n}\n" },
             .{ "libs/base/base.c", "" },
             .{
@@ -396,6 +419,37 @@ test "plain set operations need no graph; owner resolves paths against the cwd" 
         try std.testing.expectEqualStrings("//libs/base:base", r.labels[0]);
         try std.testing.expectEqualStrings("//libs/core:core", r.labels[1]);
     }
+}
+
+test "owner reaches publish targets and resolves . and .. segments" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "libs/base/BUILD.kdl", .data = "lib \"base\" {\n    srcs \"base.c\"\n}\npub \"release\" {\n    srcs \"base.c\"\n    deps \":base\"\n}\nsrv \"dev\" {\n    srcs \"base.c\"\n}\n" });
+    try fx.expect(.{ .expression = "//libs/base/..." }, &.{"//libs/base:base"});
+    try fx.expect(.{ .expression = "owner(//libs/base/base.c)" }, &.{ "//libs/base:base", "//libs/base:dev", "//libs/base:release" });
+    var r = try fx.run("libs/core", .{ .expression = "owner(./sub/util.c, ../base/./base.c, //apps/x/../x/main.c, ../../../outside.c)" }, null);
+    defer r.deinit();
+    try std.testing.expectEqual(@as(usize, 5), r.labels.len);
+    try std.testing.expectEqualStrings("//apps/x:x", r.labels[0]);
+    try std.testing.expectEqualStrings("//libs/base:base", r.labels[1]);
+    try std.testing.expectEqualStrings("//libs/base:dev", r.labels[2]);
+    try std.testing.expectEqualStrings("//libs/base:release", r.labels[3]);
+    try std.testing.expectEqualStrings("//libs/core:core", r.labels[4]);
+}
+
+test "an exclusion with nothing before it is an error, not everything but it" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    var diag = diagnostic.Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    try std.testing.expectError(error.InvalidQuery, fx.run("", .{ .expression = "deps(-//apps/y:y)" }, &diag));
+    try std.testing.expectEqualStrings(
+        \\invalid query at column 6: exclusion '-//apps/y:y' has nothing to subtract from; write '//... -//apps/y:y' for everything but it
+        \\  deps(-//apps/y:y)
+        \\       ^
+    , diag.get().?);
+    try std.testing.expectError(error.InvalidQuery, fx.run("", .{ .expression = "//libs/base:base + -//apps/y:y" }, null));
+    try fx.expect(.{ .expression = "//apps/... -//apps/y:y" }, &.{"//apps/x:x"});
 }
 
 test "errors: syntax, undeclared tags, empty results" {

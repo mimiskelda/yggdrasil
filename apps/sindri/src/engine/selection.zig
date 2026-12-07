@@ -410,7 +410,7 @@ fn narrowToAffected(
                 const pkg = buildFilePackage(cf.path);
                 if (!loaded_pkgs.contains(pkg)) continue;
                 const old = try gitShowOptional(io, a, workspace_root, merge_base, cf.path);
-                const new = readBuildFile(io, a, workspace_root, pkg) catch "";
+                const new = try readBuildFile(io, a, workspace_root, pkg);
                 try build_changes.append(a, .{ .package = pkg, .diff = try affected_mod.diffBuildFile(a, old, new) });
                 continue;
             }
@@ -1369,6 +1369,23 @@ test "--affected: a deleted file a cross-package srcs glob matched selects that 
     try fx.write("stacks/projects/ledger/aws/dev/old/extra.tf", "# extra\n");
     try fx.tmp.dir.deleteFile(std.testing.io, "stacks/projects/ledger/aws/dev/extra.tf");
     try fx.expectLabels(req, &.{"//:stacks-check"});
+}
+
+test "--affected: a deleted file whose directory became a file finds its package" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("modules/net/BUILD.kdl", "module \"mod\" {\n    srcs \"main.tf\" \"sub/extra.tf\"\n}\n");
+    try fx.tmp.dir.createDirPath(std.testing.io, "modules/net/sub");
+    try fx.write("modules/net/sub/extra.tf", "# extra\n");
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    try fx.tmp.dir.deleteTree(std.testing.io, "modules/net/sub");
+    try fx.write("modules/net/sub", "# now a file\n");
+    try fx.expectLabels(.{ .patterns = &.{ "//modules/...", "//stacks/..." }, .affected = .{ .base_ref = "HEAD" } }, &.{
+        "//modules/net:mod",
+        "//stacks/projects/billing/aws/prod:plan",
+        "//stacks/projects/ledger/aws/prod:plan",
+    });
 }
 
 test "a retired behavioural tag fails with the provider that replaced it" {

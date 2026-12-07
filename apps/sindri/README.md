@@ -523,13 +523,13 @@ By default the first failed action stops the build, and the first non-zero exit 
 | `rdeps(universe, x[, depth])` | the targets in the transitive closure of `universe` that depend on `x`, `x` included |
 | `somepath(a, b)` | one shortest dependency path from a target of `a` to one of `b`; at the top level it prints in path order, from `a` |
 | `allpaths(a, b)` | every target on some dependency path from `a` to `b` |
-| `owner(file, ...)` | the targets of the file's package (its nearest `BUILD.kdl`) that list it in `srcs`; paths are relative to `--cwd`, or to the workspace root with a leading `//` |
+| `owner(file, ...)` | the targets of the file's package (its nearest `BUILD.kdl`) that list it in `srcs`, publish and serve targets included; paths are relative to `--cwd`, or to the workspace root with a leading `//`, and may use `.` and `..` ([decision 0232](../../docs/decisions/0232-sindri-query-owner-and-leading-exclusion.md)) |
 | `kind(glob, x)` | the targets of `x` whose rule matches the glob |
 | `provides(Provider, x)` | the targets of `x` whose rule declares the provider (see [Providers](#providers)) |
 | `tags(filter, x)` | the targets of `x` that match a `--tags` filter (quote it when it has commas) |
 | `attr(name, glob, x)` | the targets of `x` whose attribute `name` (or `srcs`, `deps`, `rule`) matches the glob; a list matches when one element does |
 | `affected([ref])` | the targets of `//...` that `--affected[=ref]` selects |
-| `a + b`, `a union b` / `a ^ b`, `a intersect b` / `a - b`, `a except b`, `a -pattern` | set operations; left-associative, all of the same precedence, so parenthesize to group |
+| `a + b`, `a union b` / `a ^ b`, `a intersect b` / `a - b`, `a except b`, `a -pattern` | set operations; left-associative, all of the same precedence, so parenthesize to group; `-pattern` needs a set on its left (`//... -pattern`), so a term that starts with one is an error |
 
 Words are runs of characters other than whitespace, `(`, `)` and `,`, or `'`/`"`-quoted strings. `--provides`, `--kind`, `--tags`, `--exclude` and `--affected` apply to the expression's result (`provides(...)`, `kind(...)`, `tags(...)`, `- pattern`, `^ affected(...)`), and `--allow-empty` accepts an empty one. `--output=json` prints `{"targets":[...],"stats":{"selections","packages_loaded","rule_declarations_read"}}`; `--output=dot` prints the result and the edges between its targets (for `somepath`, the path).
 
