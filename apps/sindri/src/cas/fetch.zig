@@ -183,12 +183,50 @@ pub const Fetcher = struct {
         return actual;
     }
 
+    pub const Response = struct {
+        status: u16,
+        body: []u8,
+    };
+
+    pub fn fetchResponse(self: *Fetcher, url: []const u8, max_bytes: u64) !Response {
+        var attempt: usize = 1;
+        while (true) : (attempt += 1) {
+            var body: Io.Writer.Allocating = .init(self.allocator);
+            defer body.deinit();
+            if (self.transfer(url, &body.writer, .{ .any_status = true, .max_bytes = max_bytes })) |status| {
+                return .{ .status = std.math.cast(u16, status) orelse 0, .body = try body.toOwnedSlice() };
+            } else |err| switch (err) {
+                error.FetchStalled, error.FetchFailed => {
+                    self.last_failure.attempts = attempt;
+                    if (attempt == download_attempts) return err;
+                    try self.io.sleep(.{ .nanoseconds = self.retry_delay.nanoseconds * @as(i96, @intCast(attempt)) }, .awake);
+                },
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            }
+        }
+    }
+
     fn download(self: *Fetcher, url: []const u8, file: Io.File) !void {
-        self.stats.http_requests += 1;
-        self.last_failure = .{ .limits = self.limits };
         defer file.close(self.io);
         var write_buf: [64 * 1024]u8 = undefined;
         var file_writer = file.writer(self.io, &write_buf);
+        const status = self.transfer(url, &file_writer.interface, .{}) catch |err| {
+            if (err == error.WriteFailed) return file_writer.err orelse err;
+            return err;
+        };
+        try file_writer.interface.flush();
+        if (status < 200 or status >= 300) return error.HttpFailed;
+    }
+
+    const TransferOptions = struct {
+        any_status: bool = false,
+        max_bytes: ?u64 = null,
+    };
+
+    fn transfer(self: *Fetcher, url: []const u8, writer: *Io.Writer, opts: TransferOptions) !c_long {
+        self.stats.http_requests += 1;
+        self.last_failure = .{ .limits = self.limits };
 
         try grpc.ensureCurlGlobalInit();
         const url_z = try self.allocator.dupeSentinel(u8, url, 0);
@@ -196,7 +234,7 @@ pub const Fetcher = struct {
         const easy = curl_pool.shared.acquire() orelse return error.CurlInitFailed;
         defer curl_pool.shared.release(easy);
 
-        var sink: Sink = .{ .easy = easy, .writer = &file_writer.interface };
+        var sink: Sink = .{ .easy = easy, .writer = writer, .any_status = opts.any_status, .max_bytes = opts.max_bytes };
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_URL, url_z.ptr);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_USERAGENT, "sindri-fetch/0.1");
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_FOLLOWLOCATION, @as(c_long, 1));
@@ -211,7 +249,7 @@ pub const Fetcher = struct {
         if (grpc.systemCaBundle()) |path| _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
 
         const rc = curl.curl_easy_perform(easy);
-        if (sink.err) |err| return file_writer.err orelse err;
+        if (sink.err) |err| return err;
         self.last_failure.bytes = sink.bytes;
         switch (rc) {
             curl.CURLE_OK => {},
@@ -225,11 +263,10 @@ pub const Fetcher = struct {
                 return error.FetchFailed;
             },
         }
-        try file_writer.interface.flush();
 
         var status: c_long = 0;
         _ = curl.curl_easy_getinfo(easy, curl.CURLINFO_RESPONSE_CODE, &status);
-        if (status < 200 or status >= 300) return error.HttpFailed;
+        return status;
     }
 
     fn connected(easy: *curl.CURL) bool {
@@ -250,6 +287,8 @@ pub const Fetcher = struct {
     const Sink = struct {
         easy: *curl.CURL,
         writer: *Io.Writer,
+        any_status: bool = false,
+        max_bytes: ?u64 = null,
         bytes: u64 = 0,
         err: ?anyerror = null,
 
@@ -258,7 +297,11 @@ pub const Fetcher = struct {
             const total = size * nmemb;
             var status: c_long = 0;
             _ = curl.curl_easy_getinfo(sink.easy, curl.CURLINFO_RESPONSE_CODE, &status);
-            if (status < 200 or status >= 300) return total;
+            if (!sink.any_status and (status < 200 or status >= 300)) return total;
+            if (sink.max_bytes) |max| if (sink.bytes + total > max) {
+                sink.err = error.ResponseTooLarge;
+                return 0;
+            };
             sink.writer.writeAll(ptr[0..total]) catch |err| {
                 sink.err = err;
                 return 0;

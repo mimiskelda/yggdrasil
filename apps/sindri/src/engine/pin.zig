@@ -10,6 +10,9 @@ const fetch_mod = @import("../cas/fetch.zig");
 const externals = @import("externals.zig");
 const rules_source = @import("rules_source.zig");
 const diagnostic = @import("diagnostic.zig");
+const plugin_mod = @import("plugin.zig");
+const wasm_host = @import("../roc_host/wasm_host.zig");
+const rule_cache = @import("../roc_host/rule_cache.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
 
@@ -18,12 +21,12 @@ pub const checksum_suffix = ".sha256";
 
 pub const Target = union(enum) {
     rules,
-    resolver: []const u8,
+    plugin: []const u8,
 
     pub fn format(self: Target, w: *Io.Writer) Io.Writer.Error!void {
         switch (self) {
             .rules => try w.writeAll("rules"),
-            .resolver => |name| try w.print("resolver \"{s}\"", .{name}),
+            .plugin => |name| try w.print("plugin \"{s}\"", .{name}),
         }
     }
 };
@@ -133,7 +136,7 @@ pub fn rewrite(a: Allocator, src: []const u8, target: Target, url: []const u8, s
     const node = findPinNode(doc.nodes, target) orelse {
         switch (target) {
             .rules => diagnostic.report(diag, "{s} pins no rules archive: add `rules {{ http_archive url=\"...\" sha256=\"...\" }}` in place of rules_dir first", .{fs_mod.workspace_filename}),
-            .resolver => |name| diagnostic.report(diag, "{s} pins no resolver \"{s}\" by url= and sha256=: declare it as `resolver \"{s}\" url=\"...\" sha256=\"...\"` first", .{ fs_mod.workspace_filename, name, name }),
+            .plugin => |name| diagnostic.report(diag, "{s} pins no plugin \"{s}\" by url= and sha256=: declare it as `plugin \"{s}\" url=\"...\" sha256=\"...\"` first", .{ fs_mod.workspace_filename, name, name }),
         }
         return error.NotPinned;
     };
@@ -175,13 +178,12 @@ fn findPinNode(nodes: []const kdl.Node, target: Target) ?kdl.Node {
             const archive = lastNode(rules.children, "http_archive") orelse return null;
             return if (hasPin(archive)) archive else null;
         },
-        .resolver => |name| {
-            const sync = lastNode(nodes, "sync") orelse return null;
-            var it = std.mem.reverseIterator(sync.children);
-            while (it.next()) |child| {
-                if (!std.mem.eql(u8, child.name, "resolver") or child.args.len == 0) continue;
-                const n = child.args[0].asString() orelse continue;
-                if (std.mem.eql(u8, n, name)) return if (hasPin(child)) child else null;
+        .plugin => |name| {
+            var it = std.mem.reverseIterator(nodes);
+            while (it.next()) |node| {
+                if (!std.mem.eql(u8, node.name, "plugin") or node.args.len == 0) continue;
+                const n = node.args[0].asString() orelse continue;
+                if (std.mem.eql(u8, n, name)) return if (hasPin(node)) node else null;
             }
             return null;
         },
@@ -287,6 +289,7 @@ pub const Outcome = struct {
     sha256: []const u8,
     changed: bool,
     protocol: ?Protocol,
+    capabilities: ?plugin_mod.Capabilities = null,
 };
 
 pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Writer, diag: ?*Diagnostic) !Outcome {
@@ -349,6 +352,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     }
 
     var protocol: ?Protocol = null;
+    var capabilities: ?plugin_mod.Capabilities = null;
     var lost_overrides: []const []const u8 = &.{};
     switch (opts.target) {
         .rules => {
@@ -375,12 +379,13 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
                 lost_overrides = try rules_source.missingOverrides(io, a, tree, overrides);
             }
         },
-        .resolver => {
+        .plugin => |name| {
             const bytes = try cas.getBytesByHash(io, a, fetched.hash);
             if (!std.mem.startsWith(u8, bytes, "\x00asm")) {
                 diagnostic.report(diag, "{f}: {s} is not a Wasm module; {s} is unchanged", .{ opts.target, archive_url, fs_mod.workspace_filename });
                 return error.NotAWasmModule;
             }
+            capabilities = try pluginCapabilities(io, a, &cas, fetched, name, diag);
         },
     }
 
@@ -389,6 +394,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     if (changed) try replaceWorkspace(io, a, root, src, edited.text, diag);
 
     try out.print("{f}: {s}\n  sha256 {s}\n", .{ opts.target, archive_url, checksum.sha256 });
+    if (capabilities) |caps| try printCapabilities(out, caps);
     if (protocol) |pr| switch (pr) {
         .speaks => |v| try out.print("  rule protocol {d}; this Sindri speaks {f}\n", .{ v, opts.speaks }),
         .missing => try out.print("  rule protocol: none declared in {s}\n", .{rule_protocol.source_path}),
@@ -406,8 +412,56 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
         },
         .missing, .invalid => try warn.print("warning: the new rules declare no valid rule protocol in {s}; this Sindri will refuse to load them\n", .{rule_protocol.source_path}),
     };
+    if (capabilities) |caps| try warnCapabilities(warn, opts.target, caps);
     for (lost_overrides) |name| try warn.print("warning: rules_overlay overrides '{s}', but the new rules have no rule '{s}'; loading fails until the override line is removed from {s}\n", .{ name, name, fs_mod.workspace_filename });
-    return .{ .url = archive_url, .sha256 = checksum.sha256, .changed = changed, .protocol = protocol };
+    return .{ .url = archive_url, .sha256 = checksum.sha256, .changed = changed, .protocol = protocol, .capabilities = capabilities };
+}
+
+fn pluginCapabilities(io: Io, a: Allocator, cas: *local_cas.LocalCas, digest: fetch_mod.Digest, name: []const u8, diag: ?*Diagnostic) !plugin_mod.Capabilities {
+    var host = try wasm_host.WasmHost.init(a);
+    defer host.deinit();
+    var engine = try rule_cache.RuleEngine.init(io, a, cas, &host);
+    defer engine.deinit();
+    const module = engine.loadModule(digest, diag) catch |err| {
+        if (diag) |d| d.set("plugin \"{s}\": {s}; {s} is unchanged", .{ name, d.get() orelse @errorName(err), fs_mod.workspace_filename });
+        return err;
+    };
+    return plugin_mod.query(a, &host, module, name, diag);
+}
+
+fn printCapabilities(out: *Io.Writer, caps: plugin_mod.Capabilities) !void {
+    try out.writeAll("  capabilities:");
+    var first = true;
+    for (std.enums.values(plugin_mod.Capability)) |cap| {
+        if (caps.get(cap)) |v| {
+            try out.print("{s} {s} protocol {d}", .{ if (first) "" else ",", @tagName(cap), v });
+            first = false;
+        }
+    }
+    if (first) try out.writeAll(" none");
+    try out.writeByte('\n');
+}
+
+fn sindriSpeaks(cap: plugin_mod.Capability) u32 {
+    return switch (cap) {
+        .sync => plugin_mod.sync_protocol_version,
+        .store => plugin_mod.store_protocol_version,
+    };
+}
+
+fn warnCapabilities(warn: *Io.Writer, target: Target, caps: plugin_mod.Capabilities) !void {
+    var any = false;
+    for (std.enums.values(plugin_mod.Capability)) |cap| {
+        if (caps.get(cap)) |v| {
+            any = true;
+            const want = sindriSpeaks(cap);
+            if (v != want) {
+                const side = if (v > want) "update Sindri before using it" else "pin a newer plugin";
+                try warn.print("warning: the new {f} offers `{s}` protocol {d}; this Sindri speaks {s} protocol {d}: {s}\n", .{ target, @tagName(cap), v, @tagName(cap), want, side });
+            }
+        }
+    }
+    if (!any) try warn.print("warning: the new {f} offers no capability this Sindri knows (sync, store)\n", .{target});
 }
 
 test "sourceUrl substitutes a version into every placeholder and rejects what is not a version" {

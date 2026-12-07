@@ -150,6 +150,8 @@ test {
     _ = @import("engine/cargo_lock.zig");
     _ = @import("engine/cargo_store.zig");
     _ = @import("engine/package_store.zig");
+    _ = @import("engine/plugin.zig");
+    _ = @import("engine/plugin_store.zig");
     _ = affected;
     _ = sync;
     _ = sync_runner;

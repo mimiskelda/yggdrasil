@@ -83,8 +83,8 @@ fn rulesArchive(gpa: Allocator, rule_roc: []const u8, readme: []const u8) ![]u8 
 
 const old_rules_url = "https://rules.example/old/sindri-rules-old.tar.gz";
 const old_rules_sha = "1111111111111111111111111111111111111111111111111111111111111111";
-const old_resolver_url = "https://rules.example/old/sync-typescript.wasm";
-const old_resolver_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+const old_plugin_url = "https://rules.example/old/sync-typescript.wasm";
+const old_plugin_sha = "2222222222222222222222222222222222222222222222222222222222222222";
 
 const workspace_src = "workspace \"pin-fixture\"\r\n" ++
     "// The rules: keep this comment, the CRLF above and the odd spacing below.\n" ++
@@ -92,13 +92,13 @@ const workspace_src = "workspace \"pin-fixture\"\r\n" ++
     "\thttp_archive   sha256=\"" ++ old_rules_sha ++ "\"  url=\"" ++ old_rules_url ++ "\" // trailing\n" ++
     "}\n" ++
     "\n" ++
-    "sync {\n" ++
-    "    resolver \"typescript\" url=\"" ++ old_resolver_url ++ "\" sha256=\"" ++ old_resolver_sha ++ "\" {\n" ++
+    "plugin \"typescript\" url=\"" ++ old_plugin_url ++ "\" sha256=\"" ++ old_plugin_sha ++ "\" {\n" ++
+    "    sync {\n" ++
     "        include \"apps/**\"\n" ++
     "    }\n" ++
-    "    resolver \"rust\" url=\"" ++ old_rules_url ++ "\" sha256=\"" ++ old_rules_sha ++ "\" {\n" ++
-    "        include \"**\"\n" ++
-    "    }\n" ++
+    "}\n" ++
+    "plugin \"rust\" url=\"" ++ old_rules_url ++ "\" sha256=\"" ++ old_rules_sha ++ "\" {\n" ++
+    "    sync { include \"**\"; }\n" ++
     "}\n" ++
     "/- tags {\n    tag \"x\" url=\"" ++ old_rules_url ++ "\"\n}\n";
 
@@ -309,9 +309,14 @@ test "pin refuses an archive that does not match its published checksum" {
     try testing.expectEqualStrings(workspace_src, after);
 }
 
-test "pin resolver rewrites only that resolver's url and sha256" {
+test "pin plugin rewrites only that plugin's url and sha256 and reads a module without sindri_plugin as sync protocol 1" {
     const gpa = testing.allocator;
-    const module = "\x00asm\x01\x00\x00\x00";
+    const module = try @import("../roc_host/wasm_host.zig").wat2wasm(gpa,
+        \\(module (memory (export "memory") 1)
+        \\  (func (export "sindri_alloc") (param i32) (result i32) (i32.const 1024))
+        \\  (func (export "sindri_resolve") (param i32 i32) (result i64) (i64.const 0)))
+    );
+    defer gpa.free(module);
     const sha = sha256Hex(module);
     const sidecar = try std.fmt.allocPrint(gpa, "{s}  sync-typescript.wasm\n", .{&sha});
     defer gpa.free(sidecar);
@@ -328,13 +333,16 @@ test "pin resolver rewrites only that resolver's url and sha256" {
     var fx = try Fixture.init(gpa, workspace_src);
     defer fx.deinit(gpa);
     var run: Run = undefined;
-    runPin(gpa, &fx, .{ .resolver = "typescript" }, "1.5.0", template, &run);
+    runPin(gpa, &fx, .{ .plugin = "typescript" }, "1.5.0", template, &run);
     defer run.deinit();
     const outcome = try run.result;
     try testing.expectEqual(null, outcome.protocol);
+    try testing.expect(std.mem.indexOf(u8, run.out.written(), "plugin \"typescript\": http://") != null);
+    try testing.expect(std.mem.indexOf(u8, run.out.written(), "\n  capabilities: sync protocol 1\n") != null);
+    try testing.expectEqualStrings("", run.warn.written());
     const after = try fx.workspace(gpa);
     defer gpa.free(after);
-    try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_resolver_url, outcome.url }, .{ old_resolver_sha, &sha } });
+    try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_plugin_url, outcome.url }, .{ old_plugin_sha, &sha } });
 }
 
 test "pin fails before any download when the workspace pins nothing to bump" {
@@ -347,9 +355,74 @@ test "pin fails before any download when the workspace pins nothing to bump" {
     defer run.deinit();
     try testing.expectError(error.NotPinned, run.result);
     var missing: Run = undefined;
-    runPin(gpa, &fx, .{ .resolver = "go" }, "http://127.0.0.1:1/sync-go.wasm", null, &missing);
+    runPin(gpa, &fx, .{ .plugin = "go" }, "http://127.0.0.1:1/sync-go.wasm", null, &missing);
     defer missing.deinit();
     try testing.expectError(error.NotPinned, missing.result);
+}
+
+test "pin plugin fails before any download when the plugin is built from the workspace" {
+    const gpa = testing.allocator;
+    const src = "plugin \"ts\" wasm=\"//libs/zig/sync-typescript:wasm\" {\n    sync { include \"**\"; }\n}\n";
+    var fx = try Fixture.init(gpa, src);
+    defer fx.deinit(gpa);
+    var run: Run = undefined;
+    runPin(gpa, &fx, .{ .plugin = "ts" }, "http://127.0.0.1:1/sync-typescript.wasm", null, &run);
+    defer run.deinit();
+    try testing.expectError(error.NotPinned, run.result);
+    try testing.expectEqualStrings("WORKSPACE.kdl pins no plugin \"ts\" by url= and sha256=: declare it as `plugin \"ts\" url=\"...\" sha256=\"...\"` first", run.diag.get().?);
+}
+
+test "pin plugin prints each capability's protocol, warns about each one this Sindri does not speak, and still writes the pin" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { reply: []const u8, printed: []const u8, warned: []const u8 }{
+        .{
+            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":1}}",
+            .printed = "  capabilities: sync protocol 1, store protocol 1\n",
+            .warned = "",
+        },
+        .{
+            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":1}}",
+            .printed = "  capabilities: sync protocol 2, store protocol 1\n",
+            .warned = "warning: the new plugin \"typescript\" offers `sync` protocol 2; this Sindri speaks sync protocol 1: update Sindri before using it\n",
+        },
+        .{
+            .reply = "{\"protocol\":1,\"capabilities\":{\"later\":1}}",
+            .printed = "  capabilities: none\n",
+            .warned = "warning: the new plugin \"typescript\" offers no capability this Sindri knows (sync, store)\n",
+        },
+    };
+    for (cases) |case| {
+        const module = try wat_fixture.pluginReplyWasm(gpa, case.reply);
+        defer gpa.free(module);
+        const sha = sha256Hex(module);
+        const sidecar = try std.fmt.allocPrint(gpa, "{s}  plugin.wasm\n", .{&sha});
+        defer gpa.free(sidecar);
+        const routes = [_]Route{
+            .{ .path = "/v2/plugin.wasm.sha256", .body = sidecar },
+            .{ .path = "/v2/plugin.wasm", .body = module },
+        };
+        var server: Server = undefined;
+        try server.start(&routes);
+        defer server.stop();
+        const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v2/plugin.wasm", .{server.port});
+        defer gpa.free(url);
+
+        var fx = try Fixture.init(gpa, workspace_src);
+        defer fx.deinit(gpa);
+        var run: Run = undefined;
+        runPin(gpa, &fx, .{ .plugin = "typescript" }, url, null, &run);
+        defer run.deinit();
+        const outcome = run.result catch |err| {
+            std.debug.print("{s}: {s}\n", .{ @errorName(err), run.diag.get() orelse "" });
+            return err;
+        };
+        try testing.expect(outcome.changed);
+        try testing.expect(std.mem.indexOf(u8, run.out.written(), case.printed) != null);
+        try testing.expectEqualStrings(case.warned, run.warn.written());
+        const after = try fx.workspace(gpa);
+        defer gpa.free(after);
+        try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_plugin_url, url }, .{ old_plugin_sha, &sha } });
+    }
 }
 
 test "pin rules keeps the overlay and warns about each override the new rules no longer have" {

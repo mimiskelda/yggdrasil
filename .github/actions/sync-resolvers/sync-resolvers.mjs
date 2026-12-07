@@ -131,7 +131,7 @@ export function publishResolvers({
 }
 
 export function pinLine(name, { url, sha256 }) {
-  return `resolver "${name}" url="${url}" sha256="${sha256}"`;
+  return `plugin "${name}" url="${url}" sha256="${sha256}"`;
 }
 
 function parseArgs(argv, known) {

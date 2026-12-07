@@ -4,8 +4,8 @@ The `rust` resolver for [`sindri sync`](../../../apps/sindri/README.md#sync). It
 
 ```kdl
 // WORKSPACE.kdl
-sync {
-    resolver "rust" wasm="//libs/zig/sync-rust:wasm" {
+plugin "rust" wasm="//libs/zig/sync-rust:wasm" {
+    sync {
         include "**"
         exclude "apps/sindri/testdata/**"
     }
@@ -20,8 +20,8 @@ A workspace without these sources pins the module a release carries instead of b
 
 ```kdl
 // WORKSPACE.kdl
-sync {
-    resolver "rust" url="https://github.com/mimiskelda/yggdrasil/releases/download/sync-rust-v<version>/sync-rust.wasm" sha256="<sha256>" {
+plugin "rust" url="https://github.com/mimiskelda/yggdrasil/releases/download/sync-rust-v<version>/sync-rust.wasm" sha256="<sha256>" {
+    sync {
         include "**"
     }
 }
@@ -29,7 +29,7 @@ sync {
 
 Sindri fetches it into its CAS on first use, checks the sha256 and then works offline ([`sync`](../../../apps/sindri/README.md#sync)).
 
-To move it to another release, run `sindri pin resolver rust <version> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sync-rust-v{}/sync-rust.wasm'`: it checks the module against its `.sha256` and rewrites only `url=` and `sha256=` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)).
+To move it to another release, run `sindri pin plugin rust <version> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sync-rust-v{}/sync-rust.wasm'`: it checks the module against its `.sha256` and rewrites only `url=` and `sha256=` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)).
 
 ## What it reads
 

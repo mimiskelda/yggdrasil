@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const sync_runner = @import("sync_runner.zig");
 const fixture = @import("sync_fixture_resolver");
+const wat_fixture = @import("../roc_host/wat_fixture.zig");
 
 const Workspace = struct {
     tmp: testing.TmpDir,
@@ -15,8 +16,8 @@ const Workspace = struct {
         try tmp.dir.writeFile(io, .{ .sub_path = "resolvers/fixture.wasm", .data = fixture.wasm });
         try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data =
             \\workspace "t"
-            \\sync {
-            \\    resolver "fixture" wasm="resolvers/fixture.wasm" {
+            \\plugin "fixture" wasm="resolvers/fixture.wasm" {
+            \\    sync {
             \\        include "libs/**"
             \\        exclude "libs/vendor/**"
             \\    }
@@ -173,7 +174,7 @@ test "sync patterns limit which targets are written" {
     try ws.expectFile("libs/b/BUILD.kdl", b_synced);
 }
 
-test "a resolver's error or trap fails sync with its message and writes nothing" {
+test "a plugin's sync error or trap fails sync with its message and writes nothing" {
     const cases = [_]struct { contents: []const u8, err: anyerror, msg: []const u8 }{
         .{ .contents = "error cannot parse d.fixture\n", .err = error.ResolverFailed, .msg = "resolver \"fixture\" failed: cannot parse d.fixture" },
         .{ .contents = "crash out of cheese\n", .err = error.ResolverTrapped, .msg = "resolver \"fixture\" failed: out of cheese" },
@@ -217,7 +218,7 @@ test "a later package's error leaves the earlier packages' BUILD.kdl untouched" 
     try testing.expectEqualStrings("", out.written());
 }
 
-test "sync fails without a sync block, and builds every resolver named by a label in one call" {
+test "sync fails without a plugin with a sync capability, and builds every plugin named by a label in one call" {
     var ws = try Workspace.init(&.{.{ "libs/a/a.fixture", "provides key-a\n" }});
     defer ws.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -227,23 +228,22 @@ test "sync fails without a sync block, and builds every resolver named by a labe
 
     try write(ws.tmp.dir, "WORKSPACE.kdl", "workspace \"t\"\n");
     try testing.expectError(error.NoResolvers, ws.sync(.{}, &out.writer, &diag));
+    try testing.expectEqualStrings("WORKSPACE.kdl declares no plugin with a `sync` capability (`plugin \"<name>\" wasm=\"...\" { sync { include \"...\" } }`)", diag.get().?);
 
     try write(ws.tmp.dir, "WORKSPACE.kdl",
-        \\sync {
-        \\    resolver "fixture" wasm="//tools:resolver" {
-        \\        include "libs/**"
-        \\    }
-        \\    resolver "by-path" wasm="resolvers/fixture.wasm" {
-        \\        include "apps/**"
-        \\    }
-        \\    resolver "second" wasm="//tools:second" {
-        \\        include "tools/**"
-        \\    }
+        \\plugin "fixture" wasm="//tools:resolver" {
+        \\    sync { include "libs/**"; }
+        \\}
+        \\plugin "by-path" wasm="resolvers/fixture.wasm" {
+        \\    sync { include "apps/**"; }
+        \\}
+        \\plugin "second" wasm="//tools:second" {
+        \\    sync { include "tools/**"; }
         \\}
         \\
     );
     try testing.expectError(error.ResolverModuleMissing, ws.sync(.{}, &out.writer, &diag));
-    try testing.expectEqualStrings("resolver \"fixture\": cannot build //tools:resolver here", diag.get().?);
+    try testing.expectEqualStrings("plugin \"fixture\": cannot build //tools:resolver here", diag.get().?);
 
     const Builder = struct {
         calls: usize = 0,
@@ -266,6 +266,32 @@ test "sync fails without a sync block, and builds every resolver named by a labe
     try testing.expectEqualStrings("//tools:resolver;//tools:second;", builder.labels.items);
     try testing.expectEqual(1, summary.files);
     try ws.expectFile("libs/a/BUILD.kdl", a_synced);
+}
+
+test "a module without sindri_plugin is a sync plugin at protocol 1; one whose sindri_plugin offers no sync or another sync protocol fails sync" {
+    const files = standardFiles();
+    var ws = try Workspace.init(&files);
+    defer ws.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+    try testing.expectEqual(2, (try ws.sync(.{ .check = true }, &out.writer, &diag)).files);
+
+    const cases = [_]struct { reply: []const u8, msg: []const u8 }{
+        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"store\":1}}", .msg = "plugin \"fixture\" has no `sync` capability, which this Sindri needs at protocol 1" },
+        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":1}}", .msg = "plugin \"fixture\" offers `sync` protocol 2, but this Sindri speaks sync protocol 1; update Sindri" },
+    };
+    for (cases) |case| {
+        const module = try wat_fixture.pluginReplyWasm(testing.allocator, case.reply);
+        defer testing.allocator.free(module);
+        try write(ws.tmp.dir, "resolvers/fixture.wasm", module);
+        out.clearRetainingCapacity();
+        try testing.expectError(error.PluginCapabilityMissing, ws.sync(.{}, &out.writer, &diag));
+        try testing.expectEqualStrings(case.msg, diag.get().?);
+        try testing.expectEqualStrings("", out.written());
+        try ws.expectFile("libs/b/BUILD.kdl", b_build);
+    }
 }
 
 const Server = struct {
@@ -324,11 +350,11 @@ fn sha256Hex(bytes: []const u8) [64]u8 {
     return std.fmt.bytesToHex(out, .lower);
 }
 
-fn pinResolver(ws: *Workspace, url: []const u8, sha256: []const u8) !void {
+fn pinPlugin(ws: *Workspace, url: []const u8, sha256: []const u8) !void {
     const src = try std.fmt.allocPrint(testing.allocator,
         \\workspace "t"
-        \\sync {{
-        \\    resolver "fixture" url="{s}" sha256="{s}" {{
+        \\plugin "fixture" url="{s}" sha256="{s}" {{
+        \\    sync {{
         \\        include "libs/**"
         \\        exclude "libs/vendor/**"
         \\    }}
@@ -339,7 +365,7 @@ fn pinResolver(ws: *Workspace, url: []const u8, sha256: []const u8) !void {
     try write(ws.tmp.dir, "WORKSPACE.kdl", src);
 }
 
-test "a resolver pinned by url and sha256 is fetched, verified and synced like the same module by path" {
+test "a plugin pinned by url and sha256 is fetched, verified and synced like the same module by path" {
     const files = standardFiles();
     var ws = try Workspace.init(&files);
     defer ws.deinit();
@@ -347,7 +373,7 @@ test "a resolver pinned by url and sha256 is fetched, verified and synced like t
     try server.start(fixture.wasm);
     defer server.stop();
     var url_buf: [128]u8 = undefined;
-    try pinResolver(&ws, try server.url(&url_buf), &sha256Hex(fixture.wasm));
+    try pinPlugin(&ws, try server.url(&url_buf), &sha256Hex(fixture.wasm));
     try ws.tmp.dir.deleteTree(testing.io, "resolvers");
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -363,7 +389,7 @@ test "a resolver pinned by url and sha256 is fetched, verified and synced like t
     try testing.expectEqual(1, server.requests.load(.monotonic));
 }
 
-test "a pinned resolver is synced offline from the store once fetched" {
+test "a pinned plugin is synced offline from the store once fetched" {
     const files = standardFiles();
     var ws = try Workspace.init(&files);
     defer ws.deinit();
@@ -371,7 +397,7 @@ test "a pinned resolver is synced offline from the store once fetched" {
     try server.start(fixture.wasm);
     defer server.stop();
     var url_buf: [128]u8 = undefined;
-    try pinResolver(&ws, try server.url(&url_buf), &sha256Hex(fixture.wasm));
+    try pinPlugin(&ws, try server.url(&url_buf), &sha256Hex(fixture.wasm));
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var diag = sync_runner.Diagnostic.init(testing.allocator);
@@ -388,7 +414,7 @@ test "a pinned resolver is synced offline from the store once fetched" {
     try ws.expectFile("libs/a/BUILD.kdl", a_synced);
 }
 
-test "a pinned resolver whose download does not match its sha256 is refused, not cached, and writes nothing" {
+test "a pinned plugin whose download does not match its sha256 is refused, not cached, and writes nothing" {
     const files = standardFiles();
     var ws = try Workspace.init(&files);
     defer ws.deinit();
@@ -398,14 +424,14 @@ test "a pinned resolver whose download does not match its sha256 is refused, not
     var url_buf: [128]u8 = undefined;
     const url = try server.url(&url_buf);
     const pinned = sha256Hex("other bytes");
-    try pinResolver(&ws, url, &pinned);
+    try pinPlugin(&ws, url, &pinned);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var diag = sync_runner.Diagnostic.init(testing.allocator);
     defer diag.deinit();
 
     try testing.expectError(error.HashMismatch, ws.sync(.{}, &out.writer, &diag));
-    const want = try std.fmt.allocPrint(testing.allocator, "resolver \"fixture\": {s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ url, &pinned, &sha256Hex(fixture.wasm) });
+    const want = try std.fmt.allocPrint(testing.allocator, "plugin \"fixture\": {s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ url, &pinned, &sha256Hex(fixture.wasm) });
     defer testing.allocator.free(want);
     try testing.expectEqualStrings(want, diag.get().?);
     try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
@@ -423,19 +449,19 @@ test "a pinned resolver whose download does not match its sha256 is refused, not
     try testing.expect(try it.next(testing.io) == null);
 }
 
-test "a pinned resolver that cannot be fetched fails sync naming the resolver and the url" {
+test "a pinned plugin that cannot be fetched fails sync naming the plugin and the url" {
     const files = standardFiles();
     var ws = try Workspace.init(&files);
     defer ws.deinit();
     const url = "http://127.0.0.1:1/sync-fixture.wasm";
-    try pinResolver(&ws, url, &sha256Hex(fixture.wasm));
+    try pinPlugin(&ws, url, &sha256Hex(fixture.wasm));
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var diag = sync_runner.Diagnostic.init(testing.allocator);
     defer diag.deinit();
 
     try testing.expectError(error.FetchFailed, ws.sync(.{}, &out.writer, &diag));
-    try testing.expect(std.mem.startsWith(u8, diag.get().?, "resolver \"fixture\": failed to fetch " ++ url ++ ": FetchFailed"));
+    try testing.expect(std.mem.startsWith(u8, diag.get().?, "plugin \"fixture\": failed to fetch " ++ url ++ ": FetchFailed"));
     try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
     try ws.expectFile("libs/b/BUILD.kdl", b_build);
 }

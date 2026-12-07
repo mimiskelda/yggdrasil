@@ -7,7 +7,7 @@ const root = process.env.SINDRI_WORKSPACE_ROOT ?? join(import.meta.dir, '../../.
 const wasm = join(root, 'sindri-out/libs/zig/sync-rust/sync-rust.wasm');
 
 const files: Record<string, string> = {
-  'WORKSPACE.kdl': 'workspace "t"\nsync {\n    resolver "rust" wasm="sync-rust.wasm" {\n        include "**"\n    }\n}\n',
+  'WORKSPACE.kdl': 'workspace "t"\nplugin "rust" wasm="sync-rust.wasm" {\n    sync {\n        include "**"\n    }\n}\n',
   'Cargo.toml': '[workspace]\nresolver = "3"\nmembers = ["crates/*"]\n',
   'BUILD.kdl': 'ts_library "cargo-workspace" {\n    srcs "Cargo.toml"\n}\nrust_deps "cargo-deps-test" {\n    mode "test"\n}\n',
   'crates/greeting/Cargo.toml': '[package]\nname = "greeting"\nversion = "0.0.0"\nedition = "2024"\n',

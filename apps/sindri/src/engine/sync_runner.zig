@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const sync = @import("sync.zig");
+const plugin = @import("plugin.zig");
 const diagnostic = @import("diagnostic.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const pattern_mod = @import("../loader/pattern.zig");
@@ -63,7 +64,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     };
     defer ws.deinit();
     if (ws.sync_resolvers.len == 0) {
-        diagnostic.report(diag, "WORKSPACE.kdl declares no `sync {{ resolver ... }}`", .{});
+        diagnostic.report(diag, "WORKSPACE.kdl declares no plugin with a `sync` capability (`plugin \"<name>\" wasm=\"...\" {{ sync {{ include \"...\" }} }}`)", .{});
         return error.NoResolvers;
     }
 
@@ -96,6 +97,8 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
             try loadResolver(io, a, root, &cas, &engine, r.name, path, diag)
         else
             try fetchResolver(io, a, &cas, &engine, r.name, r.module.http, diag);
+        const caps = try plugin.query(a, &host, module, r.name, diag);
+        try plugin.require(caps, r.name, .sync, sync.protocol_version, diag);
         const files_json = try callResolver(a, &host, module, r.name, try sync.filesRequestJson(a), diag);
         const globs = try sync.parseFilesResponse(a, r.name, files_json, diag);
 
@@ -219,7 +222,7 @@ fn modulePaths(a: Allocator, specs: []const workspace_mod.SyncResolverSpec, buil
             .http => null,
             .label => |label| blk: {
                 if (builder == null) {
-                    diagnostic.report(diag, "resolver \"{s}\": cannot build {s} here", .{ spec.name, label });
+                    diagnostic.report(diag, "plugin \"{s}\": cannot build {s} here", .{ spec.name, label });
                     return error.ResolverModuleMissing;
                 }
                 try labels.append(a, label);
@@ -254,24 +257,24 @@ fn fetchResolver(
     const fetched = fetcher.fetchHttpArchive(.{ .name = name, .url = pin.url, .sha256 = pin.sha256 }) catch |err| {
         if (err == error.HashMismatch) {
             if (fetcher.mismatch_actual) |actual| {
-                diagnostic.report(diag, "resolver \"{s}\": {s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ name, pin.url, pin.sha256, &std.fmt.bytesToHex(actual, .lower) });
+                diagnostic.report(diag, "plugin \"{s}\": {s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ name, pin.url, pin.sha256, &std.fmt.bytesToHex(actual, .lower) });
                 return err;
             }
         }
-        diagnostic.report(diag, "resolver \"{s}\": failed to fetch {s}: {s}{f}", .{ name, pin.url, @errorName(err), fetcher.last_failure });
+        diagnostic.report(diag, "plugin \"{s}\": failed to fetch {s}: {s}{f}", .{ name, pin.url, @errorName(err), fetcher.last_failure });
         return err;
     };
     _ = cas.getBytesByHash(io, a, fetched.digest.hash) catch |err| {
         if (err != error.CorruptBlob) {
-            diagnostic.report(diag, "resolver \"{s}\": cannot read the cached module of {s}: {s}", .{ name, pin.url, @errorName(err) });
+            diagnostic.report(diag, "plugin \"{s}\": cannot read the cached module of {s}: {s}", .{ name, pin.url, @errorName(err) });
             return err;
         }
         cas.blobs_dir.deleteFile(io, &std.fmt.bytesToHex(fetched.digest.hash, .lower)) catch {};
-        diagnostic.report(diag, "resolver \"{s}\": the cached module of {s} does not match its pinned sha256; removed it from the CAS, rerun to download it again", .{ name, pin.url });
+        diagnostic.report(diag, "plugin \"{s}\": the cached module of {s} does not match its pinned sha256; removed it from the CAS, rerun to download it again", .{ name, pin.url });
         return error.ResolverModuleCorrupt;
     };
     return engine.loadModule(fetched.digest, diag) catch |err| {
-        if (diag) |d| d.set("resolver \"{s}\": {s}", .{ name, d.get() orelse @errorName(err) });
+        if (diag) |d| d.set("plugin \"{s}\": {s}", .{ name, d.get() orelse @errorName(err) });
         return err;
     };
 }
@@ -287,12 +290,12 @@ fn loadResolver(
     diag: ?*Diagnostic,
 ) !*wasm_host.Module {
     const bytes = root.readFileAlloc(io, path, a, .unlimited) catch |err| {
-        diagnostic.report(diag, "resolver \"{s}\": cannot read {s} ({s})", .{ name, path, @errorName(err) });
+        diagnostic.report(diag, "plugin \"{s}\": cannot read {s} ({s})", .{ name, path, @errorName(err) });
         return error.ResolverModuleMissing;
     };
     const digest = try cas.putBytes(io, bytes);
     return engine.loadModule(digest, diag) catch |err| {
-        if (diag) |d| d.set("resolver \"{s}\": {s}", .{ name, d.get() orelse @errorName(err) });
+        if (diag) |d| d.set("plugin \"{s}\": {s}", .{ name, d.get() orelse @errorName(err) });
         return err;
     };
 }

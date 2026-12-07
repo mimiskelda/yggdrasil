@@ -1243,10 +1243,10 @@ pub fn parsePinArgs(argv: []const []const u8) !PinArgs {
     var i: usize = 1;
     const target: sindri.pin.Target = if (std.mem.eql(u8, argv[0], "rules"))
         .rules
-    else if (std.mem.eql(u8, argv[0], "resolver")) blk: {
+    else if (std.mem.eql(u8, argv[0], "plugin")) blk: {
         if (argv.len < 2 or std.mem.startsWith(u8, argv[1], "-")) return error.MissingArgument;
         i = 2;
-        break :blk .{ .resolver = argv[1] };
+        break :blk .{ .plugin = argv[1] };
     } else return error.UnknownCommand;
     var source: ?[]const u8 = null;
     var out: PinArgs = .{ .target = target, .source = undefined };
@@ -1269,7 +1269,7 @@ pub fn parsePinArgs(argv: []const []const u8) !PinArgs {
     return out;
 }
 
-const pin_usage = "usage: sindri pin rules <source> [--from=<URL template>] | sindri pin resolver <name> <source> [--from=<URL template>]\n";
+const pin_usage = "usage: sindri pin rules <source> [--from=<URL template>] | sindri pin plugin <name> <source> [--from=<URL template>]\n";
 
 fn runPin(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map, out: *Io.Writer, err_out: *Io.Writer) !u8 {
     const args = parsePinArgs(argv) catch |err| {
@@ -1474,7 +1474,7 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  sindri test  [selectors...] [-j <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
         \\  sindri sync  [patterns...] [--check] [remote cache flags] [config flags]
         \\  sindri cache info | gc --max-size=<N>[K|M|G]
-        \\  sindri pin   rules <source> | resolver <name> <source> [--from=<URL template>]
+        \\  sindri pin   rules <source> | plugin <name> <source> [--from=<URL template>]
         \\
         \\Selectors (patterns choose the universe; filters narrow it):
         \\  //pkg:target            one target (`//pkg` is short for `//pkg:<basename>`)
@@ -1559,10 +1559,11 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  targets included, with a notice; they are reported as incompatible (INCOMPATIBLE in
         \\  the test summary) and do not change the exit code.
         \\
-        \\Sync: runs the resolvers WORKSPACE.kdl declares in `sync { resolver ... }` and brings
-        \\  the deps of the targets they derive (default: //...) in line with the sources,
-        \\  creating missing targets; `(keep)` deps and `package { sync #false }` are left alone.
-        \\  --check writes nothing, prints what would change and exits 1 on drift. Resolvers
+        \\Sync: runs the plugins WORKSPACE.kdl declares with a `sync` capability
+        \\  (`plugin "<name>" wasm=... { sync { include ... } }`) and brings the deps of the
+        \\  targets they derive (default: //...) in line with the sources, creating missing
+        \\  targets; `(keep)` deps and `package { sync #false }` are left alone.
+        \\  --check writes nothing, prints what would change and exits 1 on drift. Plugins
         \\  named by a label are built first, together, through the remote cache if one is set;
         \\  ones pinned by url= and sha256= are downloaded once, verified, into the store.
         \\
@@ -1572,13 +1573,13 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  it in <workspace>/.sindri. `cache info` prints its size; `cache gc` waits for running
         \\  builds, then deletes least recently used entries until it fits in --max-size.
         \\
-        \\Pin: points WORKSPACE.kdl's `rules { http_archive ... }`, or a `resolver "<name>"`
+        \\Pin: points WORKSPACE.kdl's `rules { http_archive ... }`, or a `plugin "<name>"`
         \\  pinned by url=, at another published file and rewrites only its url= and sha256=.
         \\  <source> is the file's URL (checked against <URL>.sha256) or the URL of a checksum
         \\  file (`<sha256>  <file name>`, the file beside it). With --from, <source> is a version
         \\  or digest put in place of every {} in the template. It downloads and verifies the
-        \\  file, prints the new rules' protocol version and warns when this Sindri does not
-        \\  speak it.
+        \\  file, prints the new rules' protocol version or the new plugin's capabilities and
+        \\  their protocol versions, and warns when this Sindri does not speak one.
         \\
         \\Config flags:  --os <os>  --arch <arch>  --feature <name>  --cwd <dir>
         \\Rules:         --rules-dir <dir> (or SINDRI_RULES_DIR) builds with a local rules checkout
@@ -1652,17 +1653,18 @@ test "the --affected lockfile attribution appears in the JSON output and the std
     try std.testing.expectEqualStrings("it is not valid JSON", inputs[2].object.get("fallback").?.string);
 }
 
-test "parsePinArgs takes rules or resolver <name>, one source, --from, --cwd and --ci" {
+test "parsePinArgs takes rules or plugin <name>, one source, --from, --cwd and --ci" {
     const rules = try parsePinArgs(&.{ "rules", "2.10.0", "--from=https://h.example/v{}/r.sha256", "--ci" });
     try std.testing.expect(rules.target == .rules);
     try std.testing.expectEqualStrings("2.10.0", rules.source);
     try std.testing.expectEqualStrings("https://h.example/v{}/r.sha256", rules.template.?);
     try std.testing.expect(rules.ci_mode);
-    const resolver = try parsePinArgs(&.{ "resolver", "typescript", "--cwd", "/ws", "https://h.example/m.wasm" });
-    try std.testing.expectEqualStrings("typescript", resolver.target.resolver);
-    try std.testing.expectEqualStrings("/ws", resolver.cwd.?);
+    const plugin = try parsePinArgs(&.{ "plugin", "typescript", "--cwd", "/ws", "https://h.example/m.wasm" });
+    try std.testing.expectEqualStrings("typescript", plugin.target.plugin);
+    try std.testing.expectEqualStrings("/ws", plugin.cwd.?);
     try std.testing.expectError(error.MissingArgument, parsePinArgs(&.{"rules"}));
-    try std.testing.expectError(error.MissingArgument, parsePinArgs(&.{ "resolver", "--from=x" }));
+    try std.testing.expectError(error.MissingArgument, parsePinArgs(&.{ "plugin", "--from=x" }));
+    try std.testing.expectError(error.UnknownCommand, parsePinArgs(&.{ "resolver", "typescript", "https://h.example/m.wasm" }));
     try std.testing.expectError(error.UnexpectedArgument, parsePinArgs(&.{ "rules", "a", "b" }));
     try std.testing.expectError(error.UnknownFlag, parsePinArgs(&.{ "rules", "a", "--check" }));
     try std.testing.expectError(error.UnknownCommand, parsePinArgs(&.{"toolchain"}));

@@ -1143,7 +1143,7 @@ const ToolchainSets = struct {
     ) !ToolchainSets {
         const own = try gpa.create(workspace_mod.WorkspaceConfig);
         errdefer gpa.destroy(own);
-        own.* = try workspace_mod.parse(gpa, ws_source);
+        own.* = try workspace_mod.parseReporting(gpa, ws_source, diag);
         errdefer own.deinit();
         const executor: execution_platform.Executor = if (is_remote)
             .{ .remote = .{ .declared = own.execution_platforms, .flag = remote_platform } }
@@ -1156,7 +1156,15 @@ const ToolchainSets = struct {
         const cargo_locks = try gpa.alloc(?[32]u8, own.cargo_crates.len);
         defer gpa.free(cargo_locks);
         for (own.cargo_crates, cargo_locks) |c, *l| l.* = lockfileSha256(io, gpa, ws_root, c.lockfile);
-        const lockfiles: toolchains_mod.Lockfiles = .{ .bun = bun_locks, .cargo = cargo_locks };
+        const store_locks = try gpa.alloc(?[32]u8, own.plugin_stores.len);
+        defer gpa.free(store_locks);
+        const store_modules = try gpa.alloc(?[32]u8, own.plugin_stores.len);
+        defer gpa.free(store_modules);
+        for (own.plugin_stores, store_locks, store_modules) |ps, *l, *m| {
+            l.* = lockfileSha256(io, gpa, ws_root, ps.lockfile);
+            m.* = if (ps.module == .path) lockfileSha256(io, gpa, ws_root, ps.module.path) else null;
+        }
+        const lockfiles: toolchains_mod.Lockfiles = .{ .bun = bun_locks, .cargo = cargo_locks, .plugin_stores = store_locks, .plugin_modules = store_modules };
         const rs = try gpa.create(toolchains_mod.RuleScripts);
         errdefer gpa.destroy(rs);
         rs.* = .{};
