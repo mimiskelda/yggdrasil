@@ -98,14 +98,13 @@ fn installPackage(s: *const Shared, job: *Job) !void {
     const index_rel = try std.fmt.bufPrint(&index_buf, index_dir ++ "/{s}", .{&integrity_hex});
 
     job.step = "fetch";
-    var blob = lookupIndex(s, index_rel) orelse try fetchVerified(s, pkg, index_rel, &job.failure);
-
-    job.step = "verify";
-    var file = try package_store.openVerified(s.io, s.cas, blob, Sha512, pkg.integrity) orelse retry: {
-        s.store_root.deleteFile(s.io, index_rel) catch {};
-        blob = try fetchVerified(s, pkg, index_rel, &job.failure);
-        break :retry try package_store.openVerified(s.io, s.cas, blob, Sha512, pkg.integrity) orelse return error.HashMismatch;
-    };
+    var file = if (lookupIndex(s, index_rel)) |blob| cached: {
+        job.step = "verify";
+        break :cached try package_store.openVerified(s.io, s.cas, blob, Sha512, pkg.integrity) orelse retry: {
+            s.store_root.deleteFile(s.io, index_rel) catch {};
+            break :retry try fetchVerified(s, pkg, index_rel, &job.failure);
+        };
+    } else try fetchVerified(s, pkg, index_rel, &job.failure);
     defer file.close(s.io);
 
     job.step = "unpack";
@@ -128,11 +127,11 @@ fn lookupIndex(s: *const Shared, index_rel: []const u8) ?Digest {
     return .{ .hash = hash, .size_bytes = size };
 }
 
-fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8, failure: *fetch_mod.Failure) !Digest {
+fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8, failure: *fetch_mod.Failure) !Io.File {
     var fetcher = fetch_mod.Fetcher.init(s.io, s.gpa, s.cas);
     var attempt: usize = 1;
-    const d = while (true) : (attempt += 1) {
-        if (fetcher.fetchSha512(pkg.url, pkg.integrity)) |d| break d else |err| switch (err) {
+    const pinned = while (true) : (attempt += 1) {
+        if (fetcher.fetchSha512(pkg.url, pkg.integrity)) |p| break p else |err| switch (err) {
             error.HashMismatch, error.OutOfMemory => return err,
             else => if (attempt == package_store.fetch_attempts) {
                 failure.* = fetcher.last_failure;
@@ -141,6 +140,8 @@ fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8,
             },
         }
     };
+    errdefer pinned.file.close(s.io);
+    const d = pinned.digest;
     var line_buf: [96]u8 = undefined;
     const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ &d.toHex(), d.size_bytes });
     var tmp_buf: [64]u8 = undefined;
@@ -151,7 +152,7 @@ fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8,
         s.store_root.deleteFile(s.io, tmp_rel) catch {};
         return err;
     };
-    return d;
+    return pinned.file;
 }
 
 const testing = std.testing;
