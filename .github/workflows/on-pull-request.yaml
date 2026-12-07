@@ -77,7 +77,6 @@ jobs:
     uses: ./.github/workflows/reusable-ci.yaml
     with:
       affected: ${{ github.event_name == 'push' || inputs.affected }}
-      upload-sindri: ${{ github.event_name == 'push' || inputs.affected }}
       save-cache: ${{ github.ref == 'refs/heads/main' }}
     # A pull request branch writes with the ci-pr token; main and the release
     # PR are main's code, with ci-main (decision 0084).
@@ -85,7 +84,7 @@ jobs:
       remote-cache-token: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-please--branches--main') && secrets.DRAUPNIR_TOKEN_CI_MAIN || secrets.DRAUPNIR_TOKEN_CI_PR }}
 
   sindri-bench:
-    needs: [plan, checks]
+    needs: [plan]
     if: needs.plan.outputs.sindri == 'true'
     permissions:
       contents: read
