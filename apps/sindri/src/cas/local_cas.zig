@@ -7,12 +7,6 @@ const store_dir_mod = @import("store_dir.zig");
 
 pub const Digest = digest_mod.Digest;
 
-pub const CasError = error{
-    BlobNotFound,
-    CorruptBlob,
-    FileChangedDuringIngest,
-};
-
 var global_tmp_counter: std.atomic.Value(u64) = .init(0);
 
 pub const LocalCas = struct {
@@ -81,10 +75,6 @@ pub const LocalCas = struct {
         const hex = digest.toHex();
         const st = self.blobs_dir.statFile(io, &hex, .{}) catch return false;
         return st.kind == .file and st.size == digest.size_bytes;
-    }
-
-    pub fn containsHash(self: *const LocalCas, io: Io, hash: [32]u8) bool {
-        return self.statHash(io, hash) != null;
     }
 
     pub fn statHash(self: *const LocalCas, io: Io, hash: [32]u8) ?Digest {

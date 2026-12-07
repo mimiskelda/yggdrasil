@@ -22,7 +22,6 @@ pub const Diagnostic = diagnostic.Diagnostic;
 pub const RuleCacheError = error{
     RocCompileFailed,
     RocNotFound,
-    CorruptCacheEntry,
 };
 
 pub const CacheStats = struct {
