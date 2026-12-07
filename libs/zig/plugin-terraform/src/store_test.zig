@@ -186,3 +186,17 @@ test "sindri_plugin announces the sync and store capabilities" {
     try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":1}}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"plugin\"}"));
     try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"unknown request\"}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"resolve\"}"));
 }
+
+test "a provider host on the loopback interface is discovered over plain http" {
+    const lock =
+        \\provider "127.0.0.1:8443/acme/fake" {
+        \\  version = "1.0.0"
+        \\  hashes = ["zh:1111111111111111111111111111111111111111111111111111111111111111"]
+        \\}
+        \\provider "localhost/acme/other" {
+        \\  version = "1.0.0"
+        \\  hashes = ["zh:2222222222222222222222222222222222222222222222222222222222222222"]
+        \\}
+    ;
+    try expectReply(.{ .lock = lock }, "{\"protocol\":1,\"fetch\":[\"http://127.0.0.1:8443/.well-known/terraform.json\",\"http://localhost/.well-known/terraform.json\"]}");
+}

@@ -166,7 +166,12 @@ fn hosts(cx: Context) Allocator.Error![]const []const u8 {
 }
 
 fn discoveryUrl(a: Allocator, host: []const u8) Allocator.Error![]const u8 {
-    return std.fmt.allocPrint(a, "https://{s}/.well-known/terraform.json", .{host});
+    return std.fmt.allocPrint(a, "{s}://{s}/.well-known/terraform.json", .{ if (isLoopback(host)) "http" else "https", host });
+}
+
+pub fn isLoopback(host: []const u8) bool {
+    const name = if (std.mem.findScalar(u8, host, ':')) |i| host[0..i] else host;
+    return std.mem.eql(u8, name, "127.0.0.1") or std.ascii.eqlIgnoreCase(name, "localhost");
 }
 
 fn discoveryUrls(cx: Context) Error![]const []const u8 {
