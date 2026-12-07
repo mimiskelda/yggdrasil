@@ -677,12 +677,12 @@ test "the tree's snapshot follows the scheduler's events" {
     var tree: Tree = .{ .command = "build" };
     const l = tree.listener();
     l.emit(.{ .begin = .{ .total = 5 } });
-    l.emit(.{ .started = .{ .index = 0, .slot = 0, .label = "//a:a#0" } });
-    l.emit(.{ .started = .{ .index = 1, .slot = 1, .label = "//b:b#0" } });
-    l.emit(.{ .finished = .{ .index = 0, .slot = 0, .outcome = .cached } });
-    l.emit(.{ .retrying = .{ .index = 1, .slot = 1, .attempt = 2, .attempts = 3 } });
-    l.emit(.{ .started = .{ .index = 2, .slot = 0, .label = "//c:c#0" } });
-    l.emit(.{ .finished = .{ .index = 3, .slot = null, .outcome = .skipped } });
+    l.emit(.{ .started = .{ .slot = 0, .label = "//a:a#0" } });
+    l.emit(.{ .started = .{ .slot = 1, .label = "//b:b#0" } });
+    l.emit(.{ .finished = .{ .slot = 0, .outcome = .cached } });
+    l.emit(.{ .retrying = .{ .slot = 1, .attempt = 2, .attempts = 3 } });
+    l.emit(.{ .started = .{ .slot = 0, .label = "//c:c#0" } });
+    l.emit(.{ .finished = .{ .slot = null, .outcome = .skipped } });
 
     const snap = tree.snapshot();
     try testing.expectEqual(Counts{ .total = 5, .completed = 2, .cached = 1 }, snap.counts);
@@ -692,9 +692,9 @@ test "the tree's snapshot follows the scheduler's events" {
     try testing.expect(snap.slots[2] == null);
     const first_run = snap.slots[0].?.run;
 
-    l.emit(.{ .finished = .{ .index = 1, .slot = 1, .outcome = .succeeded, .attempt = 2 } });
-    l.emit(.{ .finished = .{ .index = 2, .slot = 0, .outcome = .failed } });
-    l.emit(.{ .started = .{ .index = 4, .slot = 0, .label = "//d:d#0" } });
+    l.emit(.{ .finished = .{ .slot = 1, .outcome = .succeeded, .attempt = 2 } });
+    l.emit(.{ .finished = .{ .slot = 0, .outcome = .failed } });
+    l.emit(.{ .started = .{ .slot = 0, .label = "//d:d#0" } });
     const later = tree.snapshot();
     try testing.expectEqual(Counts{ .total = 5, .completed = 4, .cached = 1, .failed = 1, .flaky = 1 }, later.counts);
     try testing.expect(later.slots[1] == null);
@@ -708,8 +708,8 @@ test "a slot beyond the drawn lines is counted but not shown" {
     var tree: Tree = .{ .command = "build" };
     const l = tree.listener();
     l.emit(.{ .begin = .{ .total = 1 } });
-    l.emit(.{ .started = .{ .index = 0, .slot = max_slots, .label = "//a:a#0" } });
-    l.emit(.{ .finished = .{ .index = 0, .slot = max_slots, .outcome = .succeeded } });
+    l.emit(.{ .started = .{ .slot = max_slots, .label = "//a:a#0" } });
+    l.emit(.{ .finished = .{ .slot = max_slots, .outcome = .succeeded } });
     const snap = tree.snapshot();
     try testing.expectEqual(@as(usize, 1), snap.counts.completed);
     for (snap.slots) |s| try testing.expect(s == null);
@@ -740,12 +740,12 @@ test "remote actions are grouped by stage and only executing ones get a line" {
     var tree: Tree = .{ .command = "build" };
     const l = tree.listener();
     l.emit(.{ .begin = .{ .total = 6 } });
-    for (0..5) |i| l.emit(.{ .started = .{ .index = i, .slot = i, .label = "//a:a#0" } });
-    l.emit(.{ .stage = .{ .index = 0, .slot = 0, .stage = .cache_check } });
-    l.emit(.{ .stage = .{ .index = 1, .slot = 1, .stage = .queued } });
-    l.emit(.{ .stage = .{ .index = 2, .slot = 2, .stage = .queued } });
-    l.emit(.{ .stage = .{ .index = 3, .slot = 3, .stage = .queued } });
-    l.emit(.{ .stage = .{ .index = 3, .slot = 3, .stage = .executing, .worker = "worker-7" } });
+    for (0..5) |i| l.emit(.{ .started = .{ .slot = i, .label = "//a:a#0" } });
+    l.emit(.{ .stage = .{ .slot = 0, .stage = .cache_check } });
+    l.emit(.{ .stage = .{ .slot = 1, .stage = .queued } });
+    l.emit(.{ .stage = .{ .slot = 2, .stage = .queued } });
+    l.emit(.{ .stage = .{ .slot = 3, .stage = .queued } });
+    l.emit(.{ .stage = .{ .slot = 3, .stage = .executing, .worker = "worker-7" } });
 
     var snap = tree.snapshot();
     try testing.expectEqual(@as(usize, 2), snap.counts.queued);
@@ -757,18 +757,18 @@ test "remote actions are grouped by stage and only executing ones get a line" {
     try testing.expectEqualStrings("worker-7", snap.slots[3].?.worker());
     try testing.expectEqual(Placement.direct, placement(&snap.slots[4].?));
 
-    l.emit(.{ .retrying = .{ .index = 3, .slot = 3, .attempt = 2, .attempts = 2 } });
-    l.emit(.{ .finished = .{ .index = 1, .slot = 1, .outcome = .succeeded } });
-    l.emit(.{ .stage = .{ .index = 2, .slot = 2, .stage = .queued } });
+    l.emit(.{ .retrying = .{ .slot = 3, .attempt = 2, .attempts = 2 } });
+    l.emit(.{ .finished = .{ .slot = 1, .outcome = .succeeded } });
+    l.emit(.{ .stage = .{ .slot = 2, .stage = .queued } });
     snap = tree.snapshot();
     try testing.expectEqual(@as(usize, 1), snap.counts.queued);
     try testing.expectEqual(@as(usize, 0), snap.counts.executing);
     try testing.expectEqual(Placement.direct, placement(&snap.slots[3].?));
     try testing.expectEqualStrings("", snap.slots[3].?.worker());
 
-    l.emit(.{ .started = .{ .index = 5, .slot = max_slots, .label = "//b:b#0" } });
-    l.emit(.{ .stage = .{ .index = 5, .slot = max_slots, .stage = .executing } });
-    l.emit(.{ .stage = .{ .index = 5, .slot = max_counted_slots, .stage = .executing } });
+    l.emit(.{ .started = .{ .slot = max_slots, .label = "//b:b#0" } });
+    l.emit(.{ .stage = .{ .slot = max_slots, .stage = .executing } });
+    l.emit(.{ .stage = .{ .slot = max_counted_slots, .stage = .executing } });
     try testing.expectEqual(@as(usize, 1), tree.snapshot().counts.executing);
 }
 
@@ -802,15 +802,15 @@ test "LockedWriter writes through to its file" {
 test "a child pipe goes to the ticker or back to the worker, never to both" {
     var tree: Tree = .{ .command = "build" };
     const l = tree.listener();
-    l.emit(.{ .started = .{ .index = 0, .slot = 0, .label = "//a:a#0" } });
+    l.emit(.{ .started = .{ .slot = 0, .label = "//a:a#0" } });
     const first = tree.childPipe(0).?;
     first.offer(7);
     try testing.expectEqual(@as(?ChildPipe.Fd, null), ChildPipe.take(&tree.slots[0].pipe, first.run +% 1));
     try testing.expectEqual(@as(?ChildPipe.Fd, 7), ChildPipe.take(&tree.slots[0].pipe, first.run));
     try testing.expect(!first.reclaim(7));
 
-    l.emit(.{ .finished = .{ .index = 0, .slot = 0, .outcome = .succeeded } });
-    l.emit(.{ .started = .{ .index = 1, .slot = 0, .label = "//b:b#0" } });
+    l.emit(.{ .finished = .{ .slot = 0, .outcome = .succeeded } });
+    l.emit(.{ .started = .{ .slot = 0, .label = "//b:b#0" } });
     const second = tree.childPipe(0).?;
     try testing.expect(second.run != first.run);
     second.offer(8);

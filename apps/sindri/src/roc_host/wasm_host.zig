@@ -840,7 +840,7 @@ test "materializeGuestOutput creates declared depsets, registers generated outpu
     try std.testing.expectEqual(@as(usize, 1), files_flat.len);
     const gen = artifacts.get(files_flat[0]).?;
     try std.testing.expectEqualStrings("apps/b/out.txt", gen.exec_path);
-    try std.testing.expectEqual(scheduler.ArtifactKind.generated, gen.kind);
+    try std.testing.expect(gen.digest == null);
 
     var again = try materializeGuestOutput(gpa, json, &depsets, &artifacts, null, null);
     defer again.deinit();

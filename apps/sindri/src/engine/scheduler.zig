@@ -30,23 +30,8 @@ pub const Action = ir.Action;
 pub const Executor = executor_mod.Executor;
 pub const ExecuteRequest = executor_mod.ExecuteRequest;
 
-pub const SchedulerError = error{
-    ActionCycle,
-    InvalidDependencyIndex,
-    MissingArtifact,
-    UnresolvedArtifactDigest,
-    MissingOutputInResult,
-};
-
-pub const ArtifactKind = enum {
-    source,
-    generated,
-};
-
 pub const ArtifactEntry = struct {
-    id: ArtifactId,
     exec_path: []const u8,
-    kind: ArtifactKind,
     digest: ?Digest = null,
     is_executable: bool = false,
 };
@@ -87,9 +72,7 @@ pub const ArtifactRegistry = struct {
         const owned = try self.arena.allocator().dupe(u8, exec_path);
         const id: ArtifactId = @intCast(self.entries.items.len);
         try self.entries.append(self.gpa, .{
-            .id = id,
             .exec_path = owned,
-            .kind = .source,
             .digest = digest,
             .is_executable = is_executable,
         });
@@ -102,9 +85,7 @@ pub const ArtifactRegistry = struct {
         const owned = try self.arena.allocator().dupe(u8, exec_path);
         const id: ArtifactId = @intCast(self.entries.items.len);
         try self.entries.append(self.gpa, .{
-            .id = id,
             .exec_path = owned,
-            .kind = .generated,
             .digest = null,
             .is_executable = false,
         });
@@ -392,7 +373,7 @@ pub const Scheduler = struct {
         for (self.options.incompatible) |idx| {
             if (outcomes[idx] == .incompatible) continue;
             outcomes[idx] = .incompatible;
-            events.emit(self.options.events, .{ .finished = .{ .index = idx, .slot = null, .outcome = .incompatible } });
+            events.emit(self.options.events, .{ .finished = .{ .slot = null, .outcome = .incompatible } });
             state.stats.incompatible += 1;
             state.completed += 1;
             markDependents(&state, idx, .incompatible);
@@ -429,7 +410,7 @@ pub const Scheduler = struct {
             const next_idx = state.ready.orderedRemove(0);
             state.in_flight += 1;
             const next_slot = state.free_slots.pop().?;
-            events.emit(self.options.events, .{ .started = .{ .index = next_idx, .slot = next_slot, .label = nodes[next_idx].id } });
+            events.emit(self.options.events, .{ .started = .{ .slot = next_slot, .label = nodes[next_idx].id } });
             state.mutex.unlock(pool_io);
 
             group.async(pool_io, workerRunNode, .{ &state, next_idx, next_slot });
@@ -513,7 +494,6 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
     defer {
         state.free_slots.appendAssumeCapacity(slot);
         events.emit(state.scheduler.options.events, .{ .finished = .{
-            .index = idx,
             .slot = slot,
             .outcome = finished,
             .attempt = @intCast(state.failed_attempts[idx].len + 1),
@@ -642,7 +622,7 @@ fn markDependents(state: *SharedState, idx: usize, comptime outcome: Outcome) vo
         for (state.dependents[cur].items) |child| {
             if (state.outcomes[child] == .skipped or state.outcomes[child] == .incompatible) continue;
             state.outcomes[child] = outcome;
-            events.emit(state.scheduler.options.events, .{ .finished = .{ .index = child, .slot = null, .outcome = outcome } });
+            events.emit(state.scheduler.options.events, .{ .finished = .{ .slot = null, .outcome = outcome } });
             @field(state.stats, @tagName(outcome)) += 1;
             state.completed += 1;
             stack.append(alloc, child) catch |e| {
@@ -745,7 +725,7 @@ fn executeAttempts(
     };
     var number: u32 = 1;
     while (true) : (number += 1) {
-        const stages: ?events.StageReporter = if (state.scheduler.options.events) |l| .{ .listener = l, .index = idx, .slot = slot } else null;
+        const stages: ?events.StageReporter = if (state.scheduler.options.events) |l| .{ .listener = l, .slot = slot } else null;
         const result = executeOne(state, allocator, node, slot, number > 1, stages, failure, diag);
         if (result) |ok| return ok else |err| {
             if (number >= node.attempts or err != error.ActionFailed or !failure.isRecorded() or diag.get() != null) return err;
@@ -760,7 +740,7 @@ fn executeAttempts(
             return err;
         };
         failure.deinit();
-        events.emit(state.scheduler.options.events, .{ .retrying = .{ .index = idx, .slot = slot, .attempt = number + 1, .attempts = node.attempts } });
+        events.emit(state.scheduler.options.events, .{ .retrying = .{ .slot = slot, .attempt = number + 1, .attempts = node.attempts } });
     }
 }
 

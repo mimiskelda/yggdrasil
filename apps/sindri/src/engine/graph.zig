@@ -17,13 +17,6 @@ pub const Target = build_file_mod.Target;
 pub const AttrEntry = build_file_mod.AttrEntry;
 pub const AttrValue = build_file_mod.AttrValue;
 
-pub const GraphError = error{
-    TargetNotFound,
-    PackageNotFound,
-    DependencyCycle,
-    VisibilityViolation,
-};
-
 pub const ResolvedGraph = struct {
     arena: std.heap.ArenaAllocator,
     root: []const u8,
@@ -431,7 +424,6 @@ fn reportVisibilityViolation(
 }
 
 const VisitColor = enum(u2) {
-    unvisited,
     visiting,
     visited,
 };
@@ -457,7 +449,6 @@ fn dfsCycle(
         switch (c) {
             .visiting => return error.DependencyCycle,
             .visited => return,
-            .unvisited => {},
         }
     }
 
