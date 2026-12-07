@@ -374,6 +374,8 @@ terraform_apply "apply" {
 }
 ```
 
+The [`terraform` sync resolver](../../zig/sync-terraform/README.md#format-validate-plan-and-apply-targets) creates these targets, and `terraform_fmt` ones, next to each module it finds ([decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md)).
+
 - `terraform_fmt_check.roc`: `<binary> fmt -check -diff <dir>` in a cached, sandboxed action, which fails with the diff. Only the module's own directory is checked; a called module has its own target. Declares `CheckInfo`.
 - `terraform_fmt.roc`: `<binary> fmt [args after --] <dir>`, a run target that rewrites the files in the workspace. Declares `FixInfo`.
 - `terraform_validate.roc`: `<binary> -chdir=<dir> init -backend=false -input=false` with an empty `-plugin-dir` and a scratch `TF_DATA_DIR`, then `validate`, in a cached, sandboxed action with no network: `HTTP(S)_PROXY` point at a closed port and `GIT_ALLOW_PROTOCOL=none` (best effort where the sandbox has network: loopback addresses bypass the proxy). It passes for modules whose providers are all built in (`terraform_data`) and whose module calls are all local; a module that needs a downloaded provider or a remote module fails in `init`, followed by a line saying the rule does not download them (hoddmimir issue 1058 tracks offline providers). Declares `CheckInfo`.

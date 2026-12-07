@@ -191,27 +191,38 @@ fn isIdentChar(c: u8) bool {
 
 const End = enum { line, block };
 
+const Context = enum { top, module, terraform, required_providers, check, other };
+
+pub const builtin_provider = "terraform";
+
+pub const Scan = struct {
+    modules: []const Module = &.{},
+    providers: []const []const u8 = &.{},
+};
+
 const Parser = struct {
     a: Allocator,
     lexer: Lexer,
     modules: std.ArrayList(Module) = .empty,
+    providers: std.ArrayList([]const u8) = .empty,
 
-    fn body(self: *Parser, top: bool, source: ?*?[]const u8) Allocator.Error!void {
+    fn body(self: *Parser, ctx: Context, source: ?*?[]const u8) Allocator.Error!void {
         while (true) {
             const t = try self.lexer.next();
             switch (t.tag) {
                 .eof => return,
                 .newline => {},
-                .rbrace => if (!top) return,
-                .ident => if (try self.item(t, top, source) == .block and !top) return,
-                else => if (try self.rest(t) == .block and !top) return,
+                .rbrace => if (ctx != .top) return,
+                .ident => if (try self.item(t, ctx, source) == .block and ctx != .top) return,
+                else => if (try self.rest(t) == .block and ctx != .top) return,
             }
         }
     }
 
-    fn item(self: *Parser, ident: Token, top: bool, source: ?*?[]const u8) Allocator.Error!End {
+    fn item(self: *Parser, ident: Token, ctx: Context, source: ?*?[]const u8) Allocator.Error!End {
         var t = try self.lexer.next();
         if (t.tag == .equals) {
+            if (ctx == .required_providers) try self.provider(ident.text);
             const value = try self.lexer.next();
             if (source) |s| if (s.* == null and std.mem.eql(u8, ident.text, "source") and value.tag == .string and value.literal != null) {
                 const after = try self.lexer.peek();
@@ -225,16 +236,39 @@ const Parser = struct {
         var labels: std.ArrayList(Token) = .empty;
         while (t.tag == .string or t.tag == .ident) : (t = try self.lexer.next()) try labels.append(self.a, t);
         if (t.tag != .lbrace) return self.rest(t);
-        const label: ?[]const u8 = if (labels.items.len != 1) null else switch (labels.items[0].tag) {
+        const first: ?[]const u8 = if (labels.items.len == 0) null else switch (labels.items[0].tag) {
             .ident => labels.items[0].text,
             else => labels.items[0].literal,
         };
-        if (top and std.mem.eql(u8, ident.text, "module") and label != null) {
-            var found: ?[]const u8 = null;
-            try self.body(false, &found);
-            try self.modules.append(self.a, .{ .name = label.?, .source = found });
-        } else try self.body(false, null);
+        const kind = ident.text;
+        var inner: Context = .other;
+        switch (ctx) {
+            .top => if (std.mem.eql(u8, kind, "module") and labels.items.len == 1 and first != null) {
+                var found: ?[]const u8 = null;
+                try self.body(.module, &found);
+                try self.modules.append(self.a, .{ .name = first.?, .source = found });
+                return .line;
+            } else if (isResource(kind) and first != null) {
+                try self.provider(impliedProvider(first.?));
+            } else if (std.mem.eql(u8, kind, "provider") and first != null) {
+                try self.provider(first.?);
+            } else if (std.mem.eql(u8, kind, "terraform") and labels.items.len == 0) {
+                inner = .terraform;
+            } else if (std.mem.eql(u8, kind, "check")) {
+                inner = .check;
+            },
+            .terraform => if (std.mem.eql(u8, kind, "required_providers") and labels.items.len == 0) {
+                inner = .required_providers;
+            },
+            .check => if (std.mem.eql(u8, kind, "data") and first != null) try self.provider(impliedProvider(first.?)),
+            else => {},
+        }
+        try self.body(inner, null);
         return .line;
+    }
+
+    fn provider(self: *Parser, name: []const u8) Allocator.Error!void {
+        if (!std.mem.eql(u8, name, builtin_provider)) try self.providers.append(self.a, name);
     }
 
     fn rest(self: *Parser, first: Token) Allocator.Error!End {
@@ -256,23 +290,35 @@ const Parser = struct {
     }
 };
 
-pub fn modules(a: Allocator, src: []const u8) Allocator.Error![]const Module {
+fn isResource(kind: []const u8) bool {
+    return std.mem.eql(u8, kind, "resource") or std.mem.eql(u8, kind, "data") or std.mem.eql(u8, kind, "ephemeral");
+}
+
+pub fn impliedProvider(resource_type: []const u8) []const u8 {
+    return resource_type[0 .. std.mem.indexOfScalar(u8, resource_type, '_') orelse resource_type.len];
+}
+
+pub fn scan(a: Allocator, src: []const u8) Allocator.Error!Scan {
     var p: Parser = .{ .a = a, .lexer = .{ .a = a, .src = src } };
-    try p.body(true, null);
-    return p.modules.items;
+    try p.body(.top, null);
+    return .{ .modules = p.modules.items, .providers = p.providers.items };
+}
+
+pub fn modules(a: Allocator, src: []const u8) Allocator.Error![]const Module {
+    return (try scan(a, src)).modules;
 }
 
 pub const JsonError = error{InvalidJson} || Allocator.Error;
 
-pub fn jsonModules(a: Allocator, src: []const u8) JsonError![]const Module {
+pub fn jsonScan(a: Allocator, src: []const u8) JsonError!Scan {
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, src, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJson,
     };
     if (root != .object) return error.InvalidJson;
     var out: std.ArrayList(Module) = .empty;
-    const block = root.object.get("module") orelse return out.items;
-    for (try objects(a, block)) |names| {
+    var providers: std.ArrayList([]const u8) = .empty;
+    if (root.object.get("module")) |block| for (try objects(a, block)) |names| {
         var it = names.iterator();
         while (it.next()) |entry| {
             for (try objects(a, entry.value_ptr.*)) |m| {
@@ -283,6 +329,36 @@ pub fn jsonModules(a: Allocator, src: []const u8) JsonError![]const Module {
                 try out.append(a, .{ .name = entry.key_ptr.*, .source = source });
             }
         }
+    };
+    for ([_][]const u8{ "resource", "data", "ephemeral" }) |kind| {
+        if (root.object.get(kind)) |block| for (try keys(a, block)) |t| try addProvider(a, &providers, impliedProvider(t));
+    }
+    if (root.object.get("provider")) |block| for (try keys(a, block)) |name| try addProvider(a, &providers, name);
+    if (root.object.get("terraform")) |block| for (try objects(a, block)) |settings| {
+        if (settings.get("required_providers")) |req| for (try keys(a, req)) |name| try addProvider(a, &providers, name);
+    };
+    if (root.object.get("check")) |block| for (try objects(a, block)) |names| {
+        var it = names.iterator();
+        while (it.next()) |entry| for (try objects(a, entry.value_ptr.*)) |c| {
+            if (c.get("data")) |data| for (try keys(a, data)) |t| try addProvider(a, &providers, impliedProvider(t));
+        };
+    };
+    return .{ .modules = out.items, .providers = providers.items };
+}
+
+pub fn jsonModules(a: Allocator, src: []const u8) JsonError![]const Module {
+    return (try jsonScan(a, src)).modules;
+}
+
+fn addProvider(a: Allocator, providers: *std.ArrayList([]const u8), name: []const u8) Allocator.Error!void {
+    if (!std.mem.eql(u8, name, builtin_provider)) try providers.append(a, name);
+}
+
+fn keys(a: Allocator, value: std.json.Value) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (try objects(a, value)) |o| {
+        var it = o.iterator();
+        while (it.next()) |entry| try out.append(a, entry.key_ptr.*);
     }
     return out.items;
 }
