@@ -46,7 +46,7 @@ Keep both in sync when bumping a toolchain (see [CONTRIBUTING.md](CONTRIBUTING.m
 
 ## Decision records
 
-Design decisions and the alternatives they rejected are recorded in [docs/decisions/](docs/decisions/README.md). Records that came from hoddmimir keep their hoddmimir numbers.
+Design decisions and the alternatives they rejected are recorded in [docs/decisions/](docs/decisions/README.md). New records are named `YYYY-MM-DD-short-title.md`; the numbered records up to `0237` keep their names, and those that came from hoddmimir keep their hoddmimir numbers. `bun scripts/decisions.ts` lists them all.
 
 ## Contributing
 
