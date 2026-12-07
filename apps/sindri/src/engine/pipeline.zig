@@ -756,6 +756,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
             const failed: test_report.Result = .{
                 .label = try a.dupe(u8, step.label),
                 .status = if (res.timed_out) .timed_out else .failed,
+                .ran = true,
                 .exit_code = if (res.timed_out) null else res.exit_code,
                 .output = try std.mem.concat(a, u8, &.{ res.stdout, res.stderr }),
             };
@@ -771,6 +772,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         if (result) |r| {
             r.status = outcome.status;
             r.cached = outcome.cached;
+            r.ran = outcome.ran;
             r.exit_code = outcome.exit_code;
             r.output = outcome.output;
             r.failed_attempts = tries.items;
