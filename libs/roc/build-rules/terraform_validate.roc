@@ -33,7 +33,7 @@ expect {
 			(argv == ["/bin/sh", "-c", script, "--"])
 				and (env.contains({ key: "PATH", value: "/usr/bin:/bin" }))
 				and (env.contains({ key: "HTTPS_PROXY", value: "http://127.0.0.1:9" }))
-				and (env.contains({ key: "GIT_ALLOW_PROTOCOL", value: "file" }))
+				and (env.contains({ key: "GIT_ALLOW_PROTOCOL", value: "none" }))
 		_ => Bool.False
 	}
 }

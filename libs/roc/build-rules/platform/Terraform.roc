@@ -57,7 +57,7 @@ Terraform :: [].{
 		{ key: "HTTPS_PROXY", value: "http://127.0.0.1:9" },
 		{ key: "HTTP_PROXY", value: "http://127.0.0.1:9" },
 		{ key: "NO_PROXY", value: "" },
-		{ key: "GIT_ALLOW_PROTOCOL", value: "file" },
+		{ key: "GIT_ALLOW_PROTOCOL", value: "none" },
 	]
 
 	cached_check : Input, Tool, List(Step), List(Rule.EnvVar) -> Output
@@ -80,8 +80,8 @@ Terraform :: [].{
 		init = RunToStderr(Terraform.in_module(t, dir, "init"))
 		match change {
 			Plan => [init, Run(plan.rest())]
-			Apply => [init, dry_run_plan(plan), Run(Terraform.in_module(t, dir, "apply").rest())]
-			Destroy => [init, dry_run_plan(plan.flag("-destroy")), Run(Terraform.in_module(t, dir, "destroy").rest())]
+			Apply => [init, plan_on_dry_run(plan, Terraform.in_module(t, dir, "apply"))]
+			Destroy => [init, plan_on_dry_run(plan.flag("-destroy"), Terraform.in_module(t, dir, "destroy"))]
 		}
 	}
 
@@ -111,8 +111,8 @@ empty_plugin_dir = "SINDRI_TF_NO_PLUGINS"
 offline_hint : Str -> Str
 offline_hint = |dir| "${dir}: init failed offline. terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and local modules, and does not download providers or remote modules."
 
-dry_run_plan : Cmd -> Step
-dry_run_plan = |plan|
+plan_on_dry_run : Cmd, Cmd -> Step
+plan_on_dry_run = |plan, change|
 	Script(
 		[
 			"if [ \"\${SINDRI_DRY_RUN:-}\" = 1 ]; then",
@@ -123,6 +123,7 @@ dry_run_plan = |plan|
 			"  done",
 			"  ${plan.rest().exec_line()}",
 			"fi",
+			change.rest().exec_line(),
 		],
 		[],
 	)

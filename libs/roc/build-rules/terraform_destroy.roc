@@ -33,7 +33,7 @@ expected = |binary|
 	Str.join_with(
 		["set -eu", "cd \"\$SINDRI_WORKSPACE_ROOT\"", "'${binary}' '-chdir=infra/live' 'init' >&2"]
 			.concat(dry_run(binary, "'plan' '-destroy'"))
-			.append("'${binary}' '-chdir=infra/live' 'destroy' \"\$@\""),
+			.append("exec '${binary}' '-chdir=infra/live' 'destroy' \"\$@\""),
 		"\n",
 	)
 
