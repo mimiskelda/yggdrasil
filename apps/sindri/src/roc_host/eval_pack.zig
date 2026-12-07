@@ -20,7 +20,7 @@ pub const EvalPack = struct {
     allocator: Allocator,
     data: []u8 = &.{},
     entries: std.AutoArrayHashMapUnmanaged(Key, Stored) = .empty,
-    used: std.AutoArrayHashMapUnmanaged(Key, []const u8) = .empty,
+    used: std.AutoArrayHashMapUnmanaged(Key, Stored) = .empty,
     owned: std.ArrayList([]u8) = .empty,
     dirty: bool = false,
 
@@ -53,12 +53,12 @@ pub const EvalPack = struct {
     }
 
     pub fn lookup(self: *EvalPack, key: Key) Allocator.Error!?[]const u8 {
-        if (self.used.get(key)) |out| return out;
+        if (self.used.get(key)) |hit| return hit.output;
         const stored = self.entries.get(key) orelse return null;
         var actual: [32]u8 = undefined;
         Sha256.hash(stored.output, &actual, .{});
         if (!std.mem.eql(u8, &actual, &stored.hash)) return null;
-        try self.used.put(self.allocator, key, stored.output);
+        try self.used.put(self.allocator, key, stored);
         return stored.output;
     }
 
@@ -67,7 +67,9 @@ pub const EvalPack = struct {
         try self.owned.ensureUnusedCapacity(self.allocator, 1);
         const copy = try self.allocator.dupe(u8, output);
         errdefer self.allocator.free(copy);
-        try self.used.put(self.allocator, key, copy);
+        var hash: [32]u8 = undefined;
+        Sha256.hash(copy, &hash, .{});
+        try self.used.put(self.allocator, key, .{ .hash = hash, .output = copy });
         self.owned.appendAssumeCapacity(copy);
         self.dirty = true;
     }
@@ -77,10 +79,8 @@ pub const EvalPack = struct {
         var total: usize = magic.len;
         var it = self.used.iterator();
         while (it.next()) |e| {
-            var hash: [32]u8 = undefined;
-            Sha256.hash(e.value_ptr.*, &hash, .{});
-            try writeRecord(w, e.key_ptr.*, hash, e.value_ptr.*);
-            total += record_header_len + e.value_ptr.len;
+            try writeRecord(w, e.key_ptr.*, e.value_ptr.hash, e.value_ptr.output);
+            total += record_header_len + e.value_ptr.output.len;
         }
         var old = self.entries.iterator();
         while (old.next()) |e| {
@@ -178,6 +178,32 @@ test "EvalPack round-trips used entries and keeps old ones under the size limit"
     defer fourth.deinit();
     try std.testing.expectEqual(@as(usize, 2), fourth.entries.count());
     try std.testing.expect(!fourth.entries.contains(keyOf(1)));
+}
+
+test "EvalPack writes hashes that verify for looked-up, added and replaced entries" {
+    const gpa = std.testing.allocator;
+    var first: EvalPack = .{ .allocator = gpa };
+    defer first.deinit();
+    try first.add(keyOf(1), "kept");
+    try first.add(keyOf(2), "stale");
+    const original = try encodeAlloc(gpa, &first, max_bytes);
+    defer gpa.free(original);
+
+    var second = try EvalPack.parse(gpa, try gpa.dupe(u8, original));
+    defer second.deinit();
+    try std.testing.expectEqualStrings("kept", (try second.lookup(keyOf(1))).?);
+    try second.add(keyOf(2), "fresh");
+    try second.add(keyOf(3), "new");
+    const reencoded = try encodeAlloc(gpa, &second, max_bytes);
+    defer gpa.free(reencoded);
+    const kept_record_len = record_header_len + "kept".len;
+    try std.testing.expectEqualSlices(u8, original[0 .. magic.len + kept_record_len], reencoded[0 .. magic.len + kept_record_len]);
+
+    var third = try EvalPack.parse(gpa, try gpa.dupe(u8, reencoded));
+    defer third.deinit();
+    try std.testing.expectEqualStrings("kept", (try third.lookup(keyOf(1))).?);
+    try std.testing.expectEqualStrings("fresh", (try third.lookup(keyOf(2))).?);
+    try std.testing.expectEqualStrings("new", (try third.lookup(keyOf(3))).?);
 }
 
 test "EvalPack rejects bad framing and ignores an entry whose output was altered" {

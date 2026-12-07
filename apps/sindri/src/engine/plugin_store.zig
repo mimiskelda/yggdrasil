@@ -577,15 +577,14 @@ const Fill = struct {
         const hash = try Digest.parseHexHash(ar.sha256);
 
         job.step = "fetch";
-        var blob = f.cas.statHash(io, hash) orelse try f.fetchVerified(ar.url, hash, &job.failure);
-
-        job.step = "verify";
-        var file = try package_store.openVerified(io, f.cas, blob, Sha256, hash) orelse retry: {
-            const hex = blob.toHex();
-            f.cas.blobs_dir.deleteFile(io, &hex) catch {};
-            blob = try f.fetchVerified(ar.url, hash, &job.failure);
-            break :retry try package_store.openVerified(io, f.cas, blob, Sha256, hash) orelse return error.HashMismatch;
-        };
+        var file = if (f.cas.statHash(io, hash)) |blob| cached: {
+            job.step = "verify";
+            break :cached try package_store.openVerified(io, f.cas, blob, Sha256, hash) orelse retry: {
+                const hex = blob.toHex();
+                f.cas.blobs_dir.deleteFile(io, &hex) catch {};
+                break :retry try f.fetchVerified(ar.url, hash, &job.failure);
+            };
+        } else try f.fetchVerified(ar.url, hash, &job.failure);
         defer file.close(io);
 
         job.step = "unpack";
@@ -597,11 +596,11 @@ const Fill = struct {
         try archive.extractWith(io, f.gpa, &reader, ar.format, dest, null, .{ .strip_components = ar.strip_components });
     }
 
-    fn fetchVerified(f: *const Fill, url: []const u8, hash: [32]u8, failure: *fetch_mod.Failure) !Digest {
+    fn fetchVerified(f: *const Fill, url: []const u8, hash: [32]u8, failure: *fetch_mod.Failure) !Io.File {
         var fetcher = fetch_mod.Fetcher.init(f.io, f.gpa, f.cas);
         var attempt: usize = 1;
         while (true) : (attempt += 1) {
-            if (fetcher.fetchPinned(url, Sha256, hash)) |d| return d else |err| switch (err) {
+            if (fetcher.fetchPinned(url, Sha256, hash)) |p| return p.file else |err| switch (err) {
                 error.HashMismatch, error.OutOfMemory => return err,
                 else => if (attempt == package_store.fetch_attempts) {
                     failure.* = fetcher.last_failure;

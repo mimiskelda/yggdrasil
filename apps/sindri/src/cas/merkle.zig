@@ -53,7 +53,7 @@ pub const BuiltTree = struct {
 
     pub fn storeInto(self: *const BuiltTree, io: Io, cas: *LocalCas) !Digest {
         for (self.blobs) |blob| {
-            _ = try cas.putBytes(io, blob.bytes);
+            try cas.putBytesWithDigest(io, blob.bytes, blob.digest);
         }
         return self.root_digest;
     }

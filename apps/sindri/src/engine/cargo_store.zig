@@ -101,15 +101,14 @@ fn installCrate(s: *const Shared, job: *Job) !void {
     const url = try crateUrl(&url_buf, s.download_base, c);
 
     job.step = "fetch";
-    var blob = s.cas.statHash(s.io, c.checksum) orelse try fetchVerified(s, url, c.checksum, &job.failure);
-
-    job.step = "verify";
-    var file = try package_store.openVerified(s.io, s.cas, blob, Sha256, c.checksum) orelse retry: {
-        const hex = blob.toHex();
-        s.cas.blobs_dir.deleteFile(s.io, &hex) catch {};
-        blob = try fetchVerified(s, url, c.checksum, &job.failure);
-        break :retry try package_store.openVerified(s.io, s.cas, blob, Sha256, c.checksum) orelse return error.HashMismatch;
-    };
+    var file = if (s.cas.statHash(s.io, c.checksum)) |blob| cached: {
+        job.step = "verify";
+        break :cached try package_store.openVerified(s.io, s.cas, blob, Sha256, c.checksum) orelse retry: {
+            const hex = blob.toHex();
+            s.cas.blobs_dir.deleteFile(s.io, &hex) catch {};
+            break :retry try fetchVerified(s, url, c.checksum, &job.failure);
+        };
+    } else try fetchVerified(s, url, c.checksum, &job.failure);
     defer file.close(s.io);
 
     job.step = "unpack";
@@ -127,11 +126,11 @@ fn installCrate(s: *const Shared, job: *Job) !void {
     try dest.writeFile(s.io, .{ .sub_path = ".cargo-checksum.json", .data = json });
 }
 
-fn fetchVerified(s: *const Shared, url: []const u8, checksum: [32]u8, failure: *fetch_mod.Failure) !Digest {
+fn fetchVerified(s: *const Shared, url: []const u8, checksum: [32]u8, failure: *fetch_mod.Failure) !Io.File {
     var fetcher = fetch_mod.Fetcher.init(s.io, s.gpa, s.cas);
     var attempt: usize = 1;
     while (true) : (attempt += 1) {
-        if (fetcher.fetchPinned(url, Sha256, checksum)) |d| return d else |err| switch (err) {
+        if (fetcher.fetchPinned(url, Sha256, checksum)) |p| return p.file else |err| switch (err) {
             error.HashMismatch, error.OutOfMemory => return err,
             else => if (attempt == package_store.fetch_attempts) {
                 failure.* = fetcher.last_failure;
@@ -333,6 +332,9 @@ test "install re-checks a CAS blob before extracting it" {
     const lib = try ws.tmp.dir.readFileAlloc(io, ".sindri/toolchains/crates/a-1.0.0/src/lib.rs", gpa, .limited(64));
     defer gpa.free(lib);
     try testing.expectEqualStrings("real", lib);
+    const repaired = try ws.cas.getBytes(io, gpa, Digest.fromBytes(real));
+    defer gpa.free(repaired);
+    try testing.expectEqualSlices(u8, real, repaired);
 }
 
 test "install reports unsupported sources and a changed lockfile without fetching" {

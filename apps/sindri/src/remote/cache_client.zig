@@ -575,6 +575,10 @@ pub const CacheClient = struct {
         const batch_resp = try proto.BatchReadBlobsResponse.decode(allocator, resp.messages[0]);
         defer batch_resp.freeDecoded(allocator);
 
+        const stored = try allocator.alloc(bool, digests.len);
+        defer allocator.free(stored);
+        @memset(stored, false);
+
         for (batch_resp.responses) |r| {
             if (r.status) |st| {
                 if (st.code != 0) return codeError(st.code, error.RemoteRpcFailed);
@@ -582,12 +586,13 @@ pub const CacheClient = struct {
             const pd = r.digest orelse return error.InvalidRemoteDigest;
             const expected = pd.toCas() catch return error.InvalidRemoteDigest;
             if (!CasDigest.fromBytes(r.data).eql(expected)) return error.DownloadHashMismatch;
-            if (!containsDigest(digests, expected)) continue;
-            _ = try cas.putBytes(io, r.data);
+            const i = indexOfDigest(digests, expected) orelse continue;
+            try cas.putBytesWithDigest(io, r.data, expected);
+            stored[i] = true;
             _ = self.stats.blobs_downloaded.fetchAdd(1, .monotonic);
             _ = self.stats.bytes_downloaded.fetchAdd(r.data.len, .monotonic);
         }
-        for (digests) |d| if (!cas.contains(io, d)) return error.RemoteBlobMissing;
+        for (digests, stored) |d, s| if (!s and !cas.contains(io, d)) return error.RemoteBlobMissing;
     }
 };
 
@@ -685,9 +690,9 @@ fn batchReadEntryLen(digest: CasDigest) usize {
     return proto.BatchUpdateBlobsRequest.entryLen(digest) + batch_read_status_bytes;
 }
 
-fn containsDigest(digests: []const CasDigest, d: CasDigest) bool {
-    for (digests) |x| if (x.eql(d)) return true;
-    return false;
+fn indexOfDigest(digests: []const CasDigest, d: CasDigest) ?usize {
+    for (digests, 0..) |x, i| if (x.eql(d)) return i;
+    return null;
 }
 
 pub fn exceedsActionResultBlobs(allocator: Allocator, result: *const ActionResult) Allocator.Error!bool {
@@ -849,6 +854,7 @@ const CountingCas = struct {
     batch_update_calls: std.ArrayList(usize) = .empty,
     batch_read_calls: std.ArrayList(usize) = .empty,
     corrupt: ?[32]u8 = null,
+    omit: ?[32]u8 = null,
     max_message_bytes: ?usize = null,
     bytestream_writes: usize = 0,
     entry_status: i32 = 0,
@@ -936,7 +942,13 @@ const CountingCas = struct {
                 }
                 if (self.entry_status != 0) r.* = .{ .digest = pd, .status = .{ .code = self.entry_status } };
             }
-            const body = try (proto.BatchReadBlobsResponse{ .responses = resps }).encode(alloc);
+            var kept: usize = 0;
+            for (resps) |r| {
+                if (self.omit) |h| if (std.mem.eql(u8, &h, &(try r.digest.?.toCas()).hash)) continue;
+                resps[kept] = r;
+                kept += 1;
+            }
+            const body = try (proto.BatchReadBlobsResponse{ .responses = resps[0..kept] }).encode(alloc);
             if (self.max_message_bytes) |limit| if (body.len > limit) {
                 alloc.free(body);
                 return error.ResponseOverLimit;
@@ -1096,6 +1108,47 @@ test "a BatchUpdateBlobs entry's status maps to the error of its code" {
         defer client.deinit();
         try std.testing.expectError(c.err, client.uploadBlobs(io, gpa, &cas, &.{}, &.{digest}));
     }
+}
+
+test "a BatchReadBlobs response that leaves out a requested blob fails with RemoteBlobMissing after storing the rest" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+
+    var server: CountingCas = .{};
+    defer server.deinit(gpa);
+    var client = try CacheClient.init(gpa, server.transport(), .{});
+    defer client.deinit();
+
+    const blobs = [_][]const u8{ "first blob", "second blob", "third blob" };
+    var digests: [blobs.len]CasDigest = undefined;
+    for (blobs, &digests) |b, *d| d.* = try cas.putBytes(io, b);
+    try client.uploadBlobs(io, gpa, &cas, &.{}, &digests);
+
+    var tmp2 = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp2.cleanup();
+    const root2 = try tmp2.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root2);
+    var fresh = try LocalCas.init(io, gpa, root2);
+    defer fresh.deinit(io);
+
+    server.omit = digests[1].hash;
+    try std.testing.expectError(error.RemoteBlobMissing, client.fetchIntoCas(io, gpa, &fresh, &digests));
+    try std.testing.expectEqualSlices(usize, &.{3}, server.batch_read_calls.items);
+    try std.testing.expect(fresh.contains(io, digests[0]));
+    try std.testing.expect(!fresh.contains(io, digests[1]));
+    try std.testing.expect(fresh.contains(io, digests[2]));
+    try std.testing.expectEqual(2, client.stats.blobs_downloaded.load(.monotonic));
+
+    server.omit = null;
+    try client.fetchIntoCas(io, gpa, &fresh, &digests);
+    try std.testing.expectEqualSlices(usize, &.{ 3, 1 }, server.batch_read_calls.items);
+    for (digests) |d| try std.testing.expect(fresh.contains(io, d));
 }
 
 test "a BatchReadBlobs entry's status maps to the error of its code" {

@@ -89,11 +89,13 @@ pub const LocalCas = struct {
 
     pub fn putBytes(self: *LocalCas, io: Io, bytes: []const u8) !Digest {
         const digest = Digest.fromBytes(bytes);
-        if (self.contains(io, digest)) {
-            return digest;
-        }
-        try self.writeBlob(io, bytes, digest);
+        try self.putBytesWithDigest(io, bytes, digest);
         return digest;
+    }
+
+    pub fn putBytesWithDigest(self: *LocalCas, io: Io, bytes: []const u8, digest: Digest) !void {
+        if (self.contains(io, digest)) return;
+        try self.writeBlob(io, bytes, digest);
     }
 
     fn writeBlob(self: *LocalCas, io: Io, bytes: []const u8, digest: Digest) !void {
@@ -306,6 +308,41 @@ test "LocalCas atomic putBytes, getBytes, deduplication, and clean tmp dir" {
 
     const missing = Digest.fromBytes("not stored");
     try std.testing.expectError(error.BlobNotFound, cas.getBytes(io, gpa, missing));
+}
+
+test "LocalCas putBytesWithDigest stores a readable blob once under the given digest" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+
+    const payload = "serialized directory blob";
+    const digest = Digest.fromBytes(payload);
+    try cas.putBytesWithDigest(io, payload, digest);
+    try std.testing.expect(cas.contains(io, digest));
+    try std.testing.expectEqual(@as(usize, 1), try cas.blobCount(io));
+    try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
+
+    const hex = digest.toHex();
+    const before = try cas.blobs_dir.statFile(io, &hex, .{});
+    try cas.putBytesWithDigest(io, payload, digest);
+    const after = try cas.blobs_dir.statFile(io, &hex, .{});
+    try std.testing.expectEqual(before.inode, after.inode);
+    try std.testing.expectEqual(@as(usize, 1), try cas.blobCount(io));
+    try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
+
+    try std.testing.expect((try cas.putBytes(io, payload)).eql(digest));
+    try std.testing.expectEqual(@as(usize, 1), try cas.blobCount(io));
+
+    const fetched = try cas.getBytes(io, gpa, digest);
+    defer gpa.free(fetched);
+    try std.testing.expectEqualStrings(payload, fetched);
 }
 
 test "LocalCas putFile streams and deduplicates against putBytes" {
