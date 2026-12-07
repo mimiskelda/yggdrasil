@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { sha256Hex } from '../lib/release.mjs';
-import { assetName, hashReleaseComplete, hashTag, planRules, publishRules, uploadRules } from './sindri-rules.mjs';
+import { POINTER_NAME, assetName, hashReleaseComplete, hashTag, planRules, publishRules, uploadRules } from './sindri-rules.mjs';
 
 const repo = 'acme/rules';
 const hash = 'a'.repeat(64);
@@ -91,6 +91,8 @@ test('upload creates the hash prerelease with the archive and a checksum naming 
   assert.equal(result.sha256, sha256Hex(archive));
   assert.equal(result.url, `https://github.com/${repo}/releases/download/${hashTag(hash)}/${assetName(hash)}`);
   assert.equal(fs.readFileSync(path.join(dir, 'out', `${assetName(hash)}.sha256`), 'utf8'), `${result.sha256}  ${assetName(hash)}\n`);
+  assert.equal(fs.readFileSync(path.join(dir, 'out', POINTER_NAME), 'utf8'), `${result.sha256}  ${assetName(hash)}\n`);
+  assert.ok(create.some((f) => path.basename(f) === POINTER_NAME));
 });
 
 function releaseRoot(t, tagCommit) {
@@ -116,7 +118,9 @@ test('publish copies the hash release asset to the build-rules release, never re
   const result = publishRules({ repo, hash, downloadDir: downloads, root, gh, git });
   assert.equal(result.tag, 'build-rules-v2.8.0');
   assert.equal(result.sha256, sha);
-  assert.ok(calls.some((args) => args[1] === 'upload' && args[2] === 'build-rules-v2.8.0'));
+  const upload = calls.find((args) => args[1] === 'upload' && args[2] === 'build-rules-v2.8.0');
+  assert.ok(upload.some((f) => path.basename(f) === POINTER_NAME));
+  assert.equal(fs.readFileSync(path.join(downloads, POINTER_NAME), 'utf8'), `${sha}  ${assetName(hash)}\n`);
   assert.ok(!calls.some((args) => args[1] === 'create'));
 });
 

@@ -12,6 +12,7 @@ export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export const hashTag = (hash) => `${HASH_RELEASE_PREFIX}${hash}`;
 export const assetName = (hash) => `${HASH_RELEASE_PREFIX}${hash}.tar.gz`;
+export const POINTER_NAME = 'sindri-rules.sha256';
 export const assetUrl = (repo, tag, hash) => `https://github.com/${repo}/releases/download/${tag}/${assetName(hash)}`;
 
 function requireHash(hash) {
@@ -60,7 +61,15 @@ function verifiedArchive(dir, hash) {
   if (!fs.existsSync(sidecar)) throw new Error(`checksum file missing for ${assetName(hash)}`);
   const sha256 = sha256Hex(file);
   if (parseSidecar(fs.readFileSync(sidecar, 'utf8'), assetName(hash)) !== sha256) throw new Error(`checksum mismatch for ${assetName(hash)}`);
-  return { files: [file, sidecar], sha256 };
+  const pointer = path.join(dir, POINTER_NAME);
+  fs.copyFileSync(sidecar, pointer);
+  return { files: [file, sidecar, pointer], sha256 };
+}
+
+function requirePublished(assetNames, tag, hash) {
+  if (!hashReleaseComplete(assetNames, hash) || !(assetNames || []).includes(POINTER_NAME)) {
+    throw new Error(`${tag} lacks ${assetName(hash)}, its checksum or ${POINTER_NAME} after upload`);
+  }
 }
 
 export function uploadRules({ repo, hash, builtHash, headSha, archive, assetsDir, gh = defaultGh }) {
@@ -81,7 +90,7 @@ export function uploadRules({ repo, hash, builtHash, headSha, archive, assetsDir
   } else {
     rgh(['release', 'upload', tag, ...files, '--clobber']);
   }
-  if (!hashReleaseComplete(hashReleaseAssets(rgh, tag), hash)) throw new Error(`${tag} lacks ${assetName(hash)} or its checksum after upload`);
+  requirePublished(hashReleaseAssets(rgh, tag), tag, hash);
   return { tag, sha256, url: assetUrl(repo, tag, hash) };
 }
 
@@ -103,7 +112,7 @@ export function publishRules({ repo, hash, downloadDir, root = process.cwd(), gh
   rgh(['release', 'view', tag, '--json', 'tagName']);
   rgh(['release', 'upload', tag, ...files, '--clobber']);
   const listing = JSON.parse(rgh(['release', 'view', tag, '--json', 'assets', '--jq', '[.assets[].name]']));
-  if (!hashReleaseComplete(listing, hash)) throw new Error(`${tag} lacks ${assetName(hash)} or its checksum after upload`);
+  requirePublished(listing, tag, hash);
   return { tag, source, sha256, url: assetUrl(repo, tag, hash) };
 }
 

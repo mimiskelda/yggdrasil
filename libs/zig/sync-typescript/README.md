@@ -28,6 +28,8 @@ sync {
 
 Sindri fetches it into its CAS on first use, checks the sha256 and then works offline ([`sync`](../../../apps/sindri/README.md#sync)).
 
+To move it to another release, run `sindri pin resolver typescript <version> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sync-typescript-v{}/sync-typescript.wasm'`: it checks the module against its `.sha256` and rewrites only `url=` and `sha256=` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)).
+
 ## What it reads
 
 `package.json`, `BUILD.kdl` and `tsconfig*.json` files, and `.ts`, `.tsx`, `.mts` and `.cts` sources.
