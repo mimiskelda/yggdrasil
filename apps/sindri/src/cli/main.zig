@@ -2226,7 +2226,7 @@ test "parseArgs frees every list it built when an allocation fails" {
     })});
 }
 
-test "runCli returns a failing exit code instead of exiting, so SINDRI_PROFILE_JSON is flushed" {
+test "runCli returns a failing exit code to main instead of exiting the process" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
