@@ -92,7 +92,9 @@ test('the wake-keeping wrapper passes the exit status through, and is a no-op of
   expect(awakeCommand('linux', ['true'])).toEqual(['true']);
 });
 
-function cli(setup: (git: (...args: string[]) => void) => void, args: string[] = []) {
+const FAKE_SINDRI = '#!/bin/sh\ncase "$1" in test) exit 3;; esac\nexit 0\n';
+
+function cli(setup: (git: (...args: string[]) => void) => void, args: string[] = [], sindri = FAKE_SINDRI) {
   const dir = mkdtempSync(join(tmpdir(), 'validate-cli-'));
   try {
     const git = (...a: string[]) => {
@@ -101,7 +103,7 @@ function cli(setup: (git: (...args: string[]) => void) => void, args: string[] =
     };
     git('init', '-q', '-b', 'work');
     git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'base');
-    writeFileSync(join(dir, 'sindri'), '#!/bin/sh\ncase "$1" in test) exit 3;; esac\nexit 0\n');
+    writeFileSync(join(dir, 'sindri'), sindri);
     chmodSync(join(dir, 'sindri'), 0o755);
     setup(git);
     const env = { ...process.env, HODDMIMIR_VALIDATE_LOCK: join(dir, 'lock') };
@@ -128,4 +130,14 @@ test.skipIf(!hasLockTool)('the CLI runs every step and exits 1 when one fails', 
   expect(run.stdout).toContain('| `./sindri sync --check` | pass |');
   expect(run.stdout).toContain('| `./sindri test --affected --allow-empty //...` | fail (exit 3) |');
   expect(run.stdout).toContain('| `./sindri check --affected --allow-empty //...` | pass |');
+});
+
+test.skipIf(!hasLockTool || process.platform !== 'darwin').each([
+  ['names the Sindri test target', 'echo //apps/sindri:test', true],
+  ['names nothing', 'true', false],
+  ['fails', 'exit 2', true],
+])('on darwin the CLI runs the macOS toolchain tests when the affected query %s', (_, query, runs) => {
+  const sindri = `#!/bin/sh\ncase "$1" in query) ${query};; esac\nexit 0\n`;
+  const run = cli((git) => git('update-ref', 'refs/remotes/origin/main', 'HEAD'), [], sindri);
+  expect(run.stdout.includes(`| \`${MACOS}\` | pass |`)).toBe(runs);
 });
