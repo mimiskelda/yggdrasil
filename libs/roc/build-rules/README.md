@@ -49,6 +49,14 @@ rules {
 - `<hash>` is the rules content hash: `bun libs/roc/build-rules/rules-archive.ts hash --zig-version <zig pin>` prints it from a checkout without building. A change to a rule, the platform, a script, this README, `platform/host.zig` or the Zig pin gives a new one; tests and the changelog do not.
 - The releases are public, so the fetch needs no token. Sindri's archive fetch sends no credentials, so a fork published from a private repository cannot be pinned this way; use the local override instead.
 - Pair the pin with a Sindri release whose rule protocol range contains `protocol_version` in `platform/Rule.roc`; a mismatch fails at load naming both versions.
+- **Bumping it**: `sindri pin rules` downloads, verifies and extracts the new archive, prints its rule protocol (warning when the running Sindri does not speak it) and rewrites only `url=` and `sha256=` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)). Releases cut after decision 0226 also carry `sindri-rules.sha256`, a stable-named copy of the checksum line, so a version or a hash fits a URL template:
+
+  ```sh
+  sindri pin rules 2.10.0 --from='https://github.com/mimiskelda/yggdrasil/releases/download/build-rules-v{}/sindri-rules.sha256'
+  sindri pin rules <hash> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sindri-rules-{}/sindri-rules-{}.tar.gz'
+  ```
+
+  An older release has no `sindri-rules.sha256`; pass its archive URL instead. Sindri cannot tell a release from a prerelease, so it does not warn about a per-hash pin: keep the hash form for trying a change.
 - **Local override**: to change a rule while working in the consuming workspace, run Sindri with `--rules-dir <path to a yggdrasil checkout>/libs/roc/build-rules` (or `SINDRI_RULES_DIR`). It replaces the pin for that command; run any `./sindri` command in the yggdrasil checkout first, which builds the platform host object the checkout does not commit.
 - **Compiling nothing**: the publishing job compiles every rule from the archive into yggdrasil's remote cache (instance `yggdrasil`). A consumer whose remote cache token can read that instance, and which runs the same Roc, fetches each compiled rule instead of compiling it. Without it, the first build on a machine compiles the rules it uses, once.
 

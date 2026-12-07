@@ -23,6 +23,7 @@ pub const sync = @import("engine/sync.zig");
 pub const sync_runner = @import("engine/sync_runner.zig");
 pub const selection = @import("engine/selection.zig");
 pub const rules_source = @import("engine/rules_source.zig");
+pub const pin = @import("engine/pin.zig");
 pub const rule_decls = @import("engine/rule_decls.zig");
 pub const query_graph = @import("engine/query_graph.zig");
 pub const query_expr = @import("engine/query_expr.zig");
@@ -182,6 +183,8 @@ test {
     _ = @import("engine/incompatible_e2e_test.zig");
     _ = @import("engine/phase4_e2e_test.zig");
     _ = @import("engine/shared_store_e2e_test.zig");
+    _ = pin;
+    _ = @import("engine/pin_e2e_test.zig");
     _ = remote.proto;
     _ = remote.grpc;
     _ = remote.executor;

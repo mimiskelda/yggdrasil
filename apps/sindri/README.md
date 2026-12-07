@@ -834,6 +834,23 @@ Sindri calls `sindri_resolve` twice, each time on a fresh instance:
 
 Any language that compiles to such a module works. The test resolver [`src/engine/testdata/sync_fixture_resolver.zig`](src/engine/testdata/sync_fixture_resolver.zig) is Zig built for `wasm32-freestanding` (`entry = .disabled`, `rdynamic = true` in `build.zig`), and it is the smallest complete example. The protocol is versioned separately from the rule protocol: an incompatible change bumps `protocol`, and Sindri rejects a response from another version.
 
+## Pin
+
+`sindri pin` moves a pin in `WORKSPACE.kdl` to another published file without anyone copying a sha256 by hand ([decision 0226](../../docs/decisions/0226-sindri-pin-command.md)):
+
+```sh
+sindri pin rules <source> [--from=<URL template>]
+sindri pin resolver <name> <source> [--from=<URL template>]
+```
+
+- `pin rules` rewrites `rules { http_archive url=... sha256=... }`; `pin resolver <name>` rewrites `resolver "<name>"` in the `sync` block, which must already be pinned by `url=` and `sha256=`. A workspace on `rules_dir`, or a resolver built from `wasm=`, fails before anything is downloaded.
+- `<source>` is a URL, either of the file itself or of a checksum file. A checksum file holds one `sha256sum` line, `<sha256>  <file name>`, and the file it names sits beside it (same URL up to the last `/`). A file's URL is checked against its sidecar, `<URL>.sha256`, which must name that file.
+- With `--from`, `<source>` is a version or a digest (letters, digits, `.`, `-`, `_`, `+`) that replaces every `{}` in the template. Sindri knows no host and no release layout; the workspace keeps its templates (in a task runner, for example) and passes them in.
+- Sindri downloads the checksum file and then the file, with the fetcher every pin uses, and checks the file against the published sha256. A missing checksum file (an unknown version), a mismatch or a resolver that is not a Wasm module fails and leaves `WORKSPACE.kdl` untouched.
+- For rules it extracts the archive into the store, exactly as a build would (so the next build is offline), reads `platform/Rule.roc` and prints the [rule protocol](#rule-protocol) the new rules speak. When this Sindri does not speak it, or the rules declare none, it warns on stderr and says which side to update; it still writes the pin.
+- It rewrites only the two property values, `url=` and `sha256=`, in place: comments, spacing, line endings, property order and every other node stay byte for byte. Pinning what is already pinned writes nothing.
+- `--cwd` and `--ci` work as for `cache`.
+
 ## Action output
 
 `sindri build` and `sindri run` print the stdout and stderr of every successful action that wrote any, as one block on stderr, whether the action ran or came from a cache. A cached action replays the output it recorded, as Bazel does, so compiler warnings show on every build, not only the first:

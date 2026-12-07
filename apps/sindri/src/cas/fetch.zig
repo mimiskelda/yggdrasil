@@ -130,6 +130,26 @@ pub const Fetcher = struct {
         return .{ .digest = actual, .cache_hit = false };
     }
 
+    pub fn fetchUnpinned(self: *Fetcher, url: []const u8) !Digest {
+        var tmp_name_buf: [64]u8 = undefined;
+        const tmp_name = LocalCas.nextTempName("http", &tmp_name_buf);
+        var cleanup_tmp = true;
+        defer if (cleanup_tmp) self.cas.tmp_dir.deleteFile(self.io, tmp_name) catch {};
+        var attempt: usize = 1;
+        while (true) : (attempt += 1) {
+            const tmp_file = try self.cas.tmp_dir.createFile(self.io, tmp_name, .{ .truncate = true });
+            if (self.download(url, tmp_file)) |_| break else |err| {
+                self.last_failure.attempts = attempt;
+                if (attempt == download_attempts) return err;
+                try self.io.sleep(.{ .nanoseconds = self.retry_delay.nanoseconds * @as(i96, @intCast(attempt)) }, .awake);
+            }
+        }
+        const actual = try local_cas.hashFile(self.io, self.cas.tmp_dir, tmp_name);
+        try self.cas.commitTempFile(self.io, tmp_name, actual);
+        cleanup_tmp = false;
+        return actual;
+    }
+
     pub fn fetchSha512(self: *Fetcher, url: []const u8, expected: [64]u8) !Digest {
         return self.fetchPinned(url, std.crypto.hash.sha2.Sha512, expected);
     }

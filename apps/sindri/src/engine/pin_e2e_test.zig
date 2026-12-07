@@ -1,0 +1,353 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const pin = @import("pin.zig");
+const archive_mod = @import("archive.zig");
+const externals = @import("externals.zig");
+const rules_source = @import("rules_source.zig");
+const diagnostic = @import("diagnostic.zig");
+const wat_fixture = @import("../roc_host/wat_fixture.zig");
+
+const testing = std.testing;
+
+fn hex64(comptime c: u8) [64]u8 {
+    return @splat(c);
+}
+
+const Route = struct { path: []const u8, body: []const u8 };
+
+const Server = struct {
+    server: Io.net.Server,
+    routes: []const Route,
+    requests: std.atomic.Value(usize) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    thread: std.Thread = undefined,
+    port: u16 = 0,
+
+    fn start(self: *Server, routes: []const Route) !void {
+        const io = testing.io;
+        const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        self.* = .{ .server = try addr.listen(io, .{ .reuse_address = true }), .routes = routes };
+        self.port = self.server.socket.address.getPort();
+        self.thread = try std.Thread.spawn(.{}, loop, .{self});
+    }
+
+    fn stop(self: *Server) void {
+        const io = testing.io;
+        self.stopping.store(true, .release);
+        if (Io.net.IpAddress.parseIp4("127.0.0.1", self.port)) |addr| {
+            if (addr.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        } else |_| {}
+        self.thread.join();
+        self.server.deinit(io);
+    }
+
+    fn loop(self: *Server) void {
+        const io = testing.io;
+        while (true) {
+            var stream = self.server.accept(io) catch return;
+            defer stream.close(io);
+            if (self.stopping.load(.acquire)) return;
+            var recv_buf: [4096]u8 = undefined;
+            var send_buf: [4096]u8 = undefined;
+            var net_reader = stream.reader(io, &recv_buf);
+            var net_writer = stream.writer(io, &send_buf);
+            var http_server = std.http.Server.init(&net_reader.interface, &net_writer.interface);
+            var req = http_server.receiveHead() catch continue;
+            _ = self.requests.fetchAdd(1, .monotonic);
+            const target = req.head.target;
+            const body = for (self.routes) |r| {
+                if (std.mem.eql(u8, r.path, target)) break r.body;
+            } else {
+                req.respond("not found", .{ .status = .not_found, .keep_alive = false }) catch {};
+                continue;
+            };
+            req.respond(body, .{ .keep_alive = false }) catch {};
+        }
+    }
+};
+
+fn sha256Hex(bytes: []const u8) [64]u8 {
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+fn rulesArchive(gpa: Allocator, rule_roc: []const u8, readme: []const u8) ![]u8 {
+    return archive_mod.buildArchive(gpa, .tar_gz, &.{
+        .{ .name = "genrule.roc", .data = "app [rule] { pf: platform \"platform/main.roc\" }\n" },
+        .{ .name = "platform/Rule.roc", .data = rule_roc },
+        .{ .name = "README.md", .data = readme },
+    });
+}
+
+const old_rules_url = "https://rules.example/old/sindri-rules-old.tar.gz";
+const old_rules_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+const old_resolver_url = "https://rules.example/old/sync-typescript.wasm";
+const old_resolver_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+
+const workspace_src = "workspace \"pin-fixture\"\r\n" ++
+    "// The rules: keep this comment, the CRLF above and the odd spacing below.\n" ++
+    "rules {\n" ++
+    "\thttp_archive   sha256=\"" ++ old_rules_sha ++ "\"  url=\"" ++ old_rules_url ++ "\" // trailing\n" ++
+    "}\n" ++
+    "\n" ++
+    "sync {\n" ++
+    "    resolver \"typescript\" url=\"" ++ old_resolver_url ++ "\" sha256=\"" ++ old_resolver_sha ++ "\" {\n" ++
+    "        include \"apps/**\"\n" ++
+    "    }\n" ++
+    "    resolver \"rust\" url=\"" ++ old_rules_url ++ "\" sha256=\"" ++ old_rules_sha ++ "\" {\n" ++
+    "        include \"**\"\n" ++
+    "    }\n" ++
+    "}\n" ++
+    "/- tags {\n    tag \"x\" url=\"" ++ old_rules_url ++ "\"\n}\n";
+
+const Fixture = struct {
+    tmp: testing.TmpDir,
+    ws_root: [:0]u8,
+    store: [:0]u8,
+
+    fn init(gpa: Allocator, src: []const u8) !Fixture {
+        const io = testing.io;
+        var tmp = testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "ws");
+        try tmp.dir.createDirPath(io, "store");
+        try tmp.dir.writeFile(io, .{ .sub_path = "ws/WORKSPACE.kdl", .data = src });
+        const ws_root = try tmp.dir.realPathFileAlloc(io, "ws", gpa);
+        errdefer gpa.free(ws_root);
+        const store = try tmp.dir.realPathFileAlloc(io, "store", gpa);
+        return .{ .tmp = tmp, .ws_root = ws_root, .store = store };
+    }
+
+    fn workspace(self: *Fixture, gpa: Allocator) ![]u8 {
+        return self.tmp.dir.readFileAlloc(testing.io, "ws/WORKSPACE.kdl", gpa, .unlimited);
+    }
+
+    fn deinit(self: *Fixture, gpa: Allocator) void {
+        var store_dir = self.tmp.dir.openDir(testing.io, "store", .{}) catch unreachable;
+        externals.deleteTreeForce(testing.io, store_dir, rules_source.store_subdir);
+        store_dir.close(testing.io);
+        gpa.free(self.ws_root);
+        gpa.free(self.store);
+        self.tmp.cleanup();
+    }
+};
+
+const Run = struct {
+    arena: std.heap.ArenaAllocator,
+    out: Io.Writer.Allocating,
+    warn: Io.Writer.Allocating,
+    diag: diagnostic.Diagnostic,
+    result: anyerror!pin.Outcome,
+
+    fn deinit(self: *Run) void {
+        self.diag.deinit();
+        self.out.deinit();
+        self.warn.deinit();
+        self.arena.deinit();
+    }
+};
+
+fn runPin(gpa: Allocator, fx: *Fixture, target: pin.Target, source: []const u8, template: ?[]const u8, run: *Run) void {
+    run.* = .{
+        .arena = .init(gpa),
+        .out = .init(gpa),
+        .warn = .init(gpa),
+        .diag = .init(gpa),
+        .result = undefined,
+    };
+    run.result = pin.run(testing.io, run.arena.allocator(), .{
+        .ws_root = fx.ws_root,
+        .store_root = fx.store,
+        .target = target,
+        .source = source,
+        .template = template,
+        .retry_delay = .fromMilliseconds(1),
+    }, &run.out.writer, &run.warn.writer, &run.diag);
+}
+
+fn expectOnlyReplaced(gpa: Allocator, before: []const u8, after: []const u8, pairs: []const [2][]const u8) !void {
+    var expected = try gpa.dupe(u8, before);
+    defer gpa.free(expected);
+    for (pairs) |pair| {
+        const at = std.mem.indexOf(u8, expected, pair[0]).?;
+        const next = try std.mem.concat(gpa, u8, &.{ expected[0..at], pair[1], expected[at + pair[0].len ..] });
+        gpa.free(expected);
+        expected = next;
+    }
+    try testing.expectEqualStrings(expected, after);
+}
+
+test "pin rules to a version rewrites only the rules url and sha256, verified against the release's checksum file" {
+    const gpa = testing.allocator;
+    const archive = try rulesArchive(gpa, wat_fixture.rule_protocol_source, "v2.10.0\n");
+    defer gpa.free(archive);
+    const sha = sha256Hex(archive);
+    const asset = "sindri-rules-" ++ hex64('c') ++ ".tar.gz";
+    const pointer = try std.fmt.allocPrint(gpa, "{s}  {s}\n", .{ &sha, asset });
+    defer gpa.free(pointer);
+    const routes = [_]Route{
+        .{ .path = "/build-rules-v2.10.0/sindri-rules.sha256", .body = pointer },
+        .{ .path = "/build-rules-v2.10.0/" ++ asset, .body = archive },
+    };
+    var server: Server = undefined;
+    try server.start(&routes);
+    defer server.stop();
+    const template = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/build-rules-v{{}}/sindri-rules.sha256", .{server.port});
+    defer gpa.free(template);
+
+    var fx = try Fixture.init(gpa, workspace_src);
+    defer fx.deinit(gpa);
+    var run: Run = undefined;
+    runPin(gpa, &fx, .rules, "2.10.0", template, &run);
+    defer run.deinit();
+    const outcome = run.result catch |err| {
+        std.debug.print("{s}: {s}\n", .{ @errorName(err), run.diag.get() orelse "" });
+        return err;
+    };
+    try testing.expect(outcome.changed);
+    const new_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/build-rules-v2.10.0/{s}", .{ server.port, asset });
+    defer gpa.free(new_url);
+    try testing.expectEqualStrings(new_url, outcome.url);
+
+    const after = try fx.workspace(gpa);
+    defer gpa.free(after);
+    try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_rules_sha, &sha }, .{ old_rules_url, new_url } });
+
+    const report = run.out.written();
+    try testing.expect(std.mem.indexOf(u8, report, "rule protocol " ++ std.fmt.comptimePrint("{d}", .{@import("../loader/rule_protocol.zig").supported.max})) != null);
+    try testing.expectEqualStrings("", run.warn.written());
+
+    var again: Run = undefined;
+    runPin(gpa, &fx, .rules, "2.10.0", template, &again);
+    defer again.deinit();
+    try testing.expect(!(try again.result).changed);
+    const unchanged = try fx.workspace(gpa);
+    defer gpa.free(unchanged);
+    try testing.expectEqualStrings(after, unchanged);
+}
+
+test "pin rules to a per-hash digest through the archive's sidecar, warning when this Sindri does not speak the new protocol" {
+    const gpa = testing.allocator;
+    const archive = try rulesArchive(gpa, "Rule :: [].{\n\tprotocol_version = 99\n}\n", "digest\n");
+    defer gpa.free(archive);
+    const sha = sha256Hex(archive);
+    const digest = hex64('d');
+    const asset = "sindri-rules-" ++ digest ++ ".tar.gz";
+    const sidecar = try std.fmt.allocPrint(gpa, "{s}  {s}\n", .{ &sha, asset });
+    defer gpa.free(sidecar);
+    const routes = [_]Route{
+        .{ .path = "/sindri-rules-" ++ digest ++ "/" ++ asset ++ ".sha256", .body = sidecar },
+        .{ .path = "/sindri-rules-" ++ digest ++ "/" ++ asset, .body = archive },
+    };
+    var server: Server = undefined;
+    try server.start(&routes);
+    defer server.stop();
+    const template = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/sindri-rules-{{}}/sindri-rules-{{}}.tar.gz", .{server.port});
+    defer gpa.free(template);
+
+    var fx = try Fixture.init(gpa, workspace_src);
+    defer fx.deinit(gpa);
+    var run: Run = undefined;
+    runPin(gpa, &fx, .rules, &digest, template, &run);
+    defer run.deinit();
+    const outcome = try run.result;
+    try testing.expect(outcome.changed);
+    try testing.expectEqual(pin.Protocol{ .speaks = 99 }, outcome.protocol.?);
+    try testing.expect(std.mem.indexOf(u8, run.warn.written(), "rule protocol 99") != null);
+    try testing.expect(std.mem.indexOf(u8, run.warn.written(), "update Sindri") != null);
+
+    const after = try fx.workspace(gpa);
+    defer gpa.free(after);
+    try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_rules_sha, &sha }, .{ old_rules_url, outcome.url } });
+}
+
+test "pin rules to an unknown version fails naming the checksum URL and leaves WORKSPACE.kdl untouched" {
+    const gpa = testing.allocator;
+    var server: Server = undefined;
+    try server.start(&.{});
+    defer server.stop();
+    const template = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/build-rules-v{{}}/sindri-rules.sha256", .{server.port});
+    defer gpa.free(template);
+
+    var fx = try Fixture.init(gpa, workspace_src);
+    defer fx.deinit(gpa);
+    var run: Run = undefined;
+    runPin(gpa, &fx, .rules, "9.9.9", template, &run);
+    defer run.deinit();
+    try testing.expectError(error.HttpFailed, run.result);
+    try testing.expect(std.mem.indexOf(u8, run.diag.get().?, "/build-rules-v9.9.9/sindri-rules.sha256") != null);
+    const after = try fx.workspace(gpa);
+    defer gpa.free(after);
+    try testing.expectEqualStrings(workspace_src, after);
+}
+
+test "pin refuses an archive that does not match its published checksum" {
+    const gpa = testing.allocator;
+    const archive = try rulesArchive(gpa, wat_fixture.rule_protocol_source, "tampered\n");
+    defer gpa.free(archive);
+    const pointer = hex64('e') ++ "  sindri-rules-x.tar.gz\n";
+    const routes = [_]Route{
+        .{ .path = "/v1/sindri-rules.sha256", .body = pointer },
+        .{ .path = "/v1/sindri-rules-x.tar.gz", .body = archive },
+    };
+    var server: Server = undefined;
+    try server.start(&routes);
+    defer server.stop();
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1/sindri-rules.sha256", .{server.port});
+    defer gpa.free(url);
+
+    var fx = try Fixture.init(gpa, workspace_src);
+    defer fx.deinit(gpa);
+    var run: Run = undefined;
+    runPin(gpa, &fx, .rules, url, null, &run);
+    defer run.deinit();
+    try testing.expectError(error.HashMismatch, run.result);
+    const after = try fx.workspace(gpa);
+    defer gpa.free(after);
+    try testing.expectEqualStrings(workspace_src, after);
+}
+
+test "pin resolver rewrites only that resolver's url and sha256" {
+    const gpa = testing.allocator;
+    const module = "\x00asm\x01\x00\x00\x00";
+    const sha = sha256Hex(module);
+    const sidecar = try std.fmt.allocPrint(gpa, "{s}  sync-typescript.wasm\n", .{&sha});
+    defer gpa.free(sidecar);
+    const routes = [_]Route{
+        .{ .path = "/sync-typescript-v1.5.0/sync-typescript.wasm.sha256", .body = sidecar },
+        .{ .path = "/sync-typescript-v1.5.0/sync-typescript.wasm", .body = module },
+    };
+    var server: Server = undefined;
+    try server.start(&routes);
+    defer server.stop();
+    const template = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/sync-typescript-v{{}}/sync-typescript.wasm", .{server.port});
+    defer gpa.free(template);
+
+    var fx = try Fixture.init(gpa, workspace_src);
+    defer fx.deinit(gpa);
+    var run: Run = undefined;
+    runPin(gpa, &fx, .{ .resolver = "typescript" }, "1.5.0", template, &run);
+    defer run.deinit();
+    const outcome = try run.result;
+    try testing.expectEqual(null, outcome.protocol);
+    const after = try fx.workspace(gpa);
+    defer gpa.free(after);
+    try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_resolver_url, outcome.url }, .{ old_resolver_sha, &sha } });
+}
+
+test "pin fails before any download when the workspace pins nothing to bump" {
+    const gpa = testing.allocator;
+    const src = "workspace \"local\"\nrules_dir \"rules\"\n";
+    var fx = try Fixture.init(gpa, src);
+    defer fx.deinit(gpa);
+    var run: Run = undefined;
+    runPin(gpa, &fx, .rules, "http://127.0.0.1:1/sindri-rules.sha256", null, &run);
+    defer run.deinit();
+    try testing.expectError(error.NotPinned, run.result);
+    var missing: Run = undefined;
+    runPin(gpa, &fx, .{ .resolver = "go" }, "http://127.0.0.1:1/sync-go.wasm", null, &missing);
+    defer missing.deinit();
+    try testing.expectError(error.NotPinned, missing.result);
+}
