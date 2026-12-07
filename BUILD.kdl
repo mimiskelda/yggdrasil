@@ -126,6 +126,16 @@ bun_test "test-rules-consumer" {
     pass_through_env "SINDRI_ROC" "SINDRI_ZIG" "SINDRI_BUN"
 }
 
+bun_test "test-terraform-rules" {
+    hermetic #false
+    deps ":bun-workspace"
+    srcs "sindri" "WORKSPACE.kdl" {
+        glob "libs/roc/build-rules/**"
+    }
+    paths "libs/roc/build-rules/terraform.test.ts"
+    pass_through_env "SINDRI_ROC" "SINDRI_ZIG" "SINDRI_BUN"
+}
+
 bun_test "test-scripts" {
     deps ":bun-workspace" "//scripts:scripts"
     srcs "bunfig.toml" "sindri" "mise.toml" "WORKSPACE.kdl" "apps/sindri/BUILD.kdl" "apps/sindri/wasmtime.version" "apps/sindri/README.md" "apps/sindri/nativelink-config.json"

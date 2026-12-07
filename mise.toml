@@ -4,6 +4,7 @@ zig = "0.17.1"
 # Protobuf tooling for interactive shells; the Buf rules' tests use the
 # WORKSPACE.kdl `buf` toolchain (same version).
 buf = "1.75.0"
+opentofu = "1.13.11"
 # Rust through rustup; Sindri's Rust rules use the WORKSPACE.kdl `rust`
 # toolchain (same version, same components and cross targets).
 rust = { version = "1.100.0", components = "rustfmt,clippy", targets = "x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu" }
