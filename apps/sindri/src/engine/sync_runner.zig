@@ -16,14 +16,6 @@ const fetch_mod = @import("../cas/fetch.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
-pub const RunnerError = error{
-    NoResolvers,
-    ResolverModuleMissing,
-    ResolverModuleCorrupt,
-    ResolverTrapped,
-    InvalidSourceFile,
-};
-
 pub const ModuleBuilder = struct {
     ctx: *anyopaque,
     buildFn: *const fn (ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*Diagnostic) anyerror![]const []const u8,

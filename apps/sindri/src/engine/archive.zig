@@ -23,15 +23,6 @@ pub const Format = enum {
     }
 };
 
-pub const ArchiveError = error{
-    ArchiveEntryPathUnsafe,
-    ArchiveEntryThroughSymlink,
-    ArchiveSymlinkEscapes,
-    UnsupportedArchiveEntry,
-    ArchiveWindowTooLarge,
-    ArchiveEntryExists,
-};
-
 pub const max_zstd_window_len: u64 = 1 << 30;
 
 pub const magic_len = 512;

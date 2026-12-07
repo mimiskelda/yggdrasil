@@ -17,7 +17,6 @@ const ArtifactRegistry = wasm_host.ArtifactRegistry;
 const LocalCas = local_cas.LocalCas;
 const WasmHost = wasm_host.WasmHost;
 const RuleEngine = rule_cache.RuleEngine;
-const RuleInput = wasm_host.RuleInput;
 const DepProviders = wasm_host.DepProviders;
 
 const concat_template =

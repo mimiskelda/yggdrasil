@@ -489,15 +489,6 @@ pub const RemoteExecutor = struct {
         return missing.len;
     }
 
-    pub fn uploadViaByteStream(
-        self: *RemoteExecutor,
-        allocator: Allocator,
-        digest: CasDigest,
-        data: []const u8,
-    ) !void {
-        return self.client.uploadViaByteStream(allocator, digest, data);
-    }
-
     const ExecuteOutcome = struct {
         result: ActionResult,
         cached_result: bool,
@@ -1508,13 +1499,13 @@ const StageRecorder = struct {
     len: usize = 0,
 
     fn reporter(self: *StageRecorder) events.StageReporter {
-        return .{ .listener = .{ .ptr = self, .onActionFn = onAction }, .index = 3, .slot = 1 };
+        return .{ .listener = .{ .ptr = self, .onActionFn = onAction }, .slot = 1 };
     }
 
     fn onAction(ptr: *anyopaque, event: events.ActionEvent) void {
         const self: *StageRecorder = @ptrCast(@alignCast(ptr));
         const st = event.stage;
-        std.debug.assert(st.index == 3 and st.slot == 1);
+        std.debug.assert(st.slot == 1);
         self.stages[self.len] = st.stage;
         const n = @min(st.worker.len, 16);
         @memcpy(self.workers[self.len][0..n], st.worker[0..n]);
@@ -1829,7 +1820,7 @@ const StagesSeen = struct {
     executing: std.atomic.Value(bool) = .init(false),
 
     fn reporter(self: *StagesSeen) events.StageReporter {
-        return .{ .listener = .{ .ptr = self, .onActionFn = onAction }, .index = 0, .slot = 0 };
+        return .{ .listener = .{ .ptr = self, .onActionFn = onAction }, .slot = 0 };
     }
 
     fn onAction(ptr: *anyopaque, event: events.ActionEvent) void {

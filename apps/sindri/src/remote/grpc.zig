@@ -14,9 +14,6 @@ pub const GrpcError = error{
     DataAfterTrailerFrame,
     InvalidHeader,
     Timeout,
-    HttpError,
-    GrpcStatusError,
-    NotFound,
     InvalidUrl,
 } || Allocator.Error;
 
@@ -429,15 +426,6 @@ pub const Transport = struct {
         request_proto: []const u8,
     ) anyerror!RpcResponse {
         return self.vtable.call(self.ptr, allocator, method_path, &.{request_proto});
-    }
-
-    pub fn callStreaming(
-        self: Transport,
-        allocator: Allocator,
-        method_path: []const u8,
-        request_frames: []const []const u8,
-    ) anyerror!RpcResponse {
-        return self.vtable.call(self.ptr, allocator, method_path, request_frames);
     }
 };
 

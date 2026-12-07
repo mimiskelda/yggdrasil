@@ -62,7 +62,7 @@ const InProcessCache = struct {
     }
 
     fn blobStore(self: *InProcessCache) http_blobs.BlobStore {
-        return .{ .ptr = self, .vtable = &.{ .put = httpPut, .get = httpGet, .contains = httpContains } };
+        return .{ .ptr = self, .vtable = &.{ .put = httpPut, .get = httpGet } };
     }
 
     fn httpPut(ptr: *anyopaque, io: Io, digest: CasDigest, src: Io.File) anyerror!void {
@@ -92,13 +92,6 @@ const InProcessCache = struct {
             return dest.write(tampered);
         };
         try dest.write(data);
-    }
-
-    fn httpContains(ptr: *anyopaque, io: Io, digest: CasDigest) anyerror!bool {
-        const self: *InProcessCache = @ptrCast(@alignCast(ptr));
-        try self.mutex.lock(io);
-        defer self.mutex.unlock(io);
-        return self.blobs.contains(digest.hash);
     }
 
     fn grpcWeb(self: *InProcessCache) pipeline.RemoteCacheConfig {
@@ -698,7 +691,7 @@ test "remote cache over gRPC-web: an HTTP 429 on an upload skips it and the buil
     f.wipe(io);
 
     var config = server.grpcWeb();
-    config.blob_store = .{ .ptr = &server, .vtable = &.{ .put = rateLimitedPut, .get = InProcessCache.httpGet, .contains = InProcessCache.httpContains } };
+    config.blob_store = .{ .ptr = &server, .vtable = &.{ .put = rateLimitedPut, .get = InProcessCache.httpGet } };
     var sum = try f.build(io, gpa, config);
     defer sum.deinit();
     try std.testing.expectEqual(@as(usize, 3), sum.stats.executed);

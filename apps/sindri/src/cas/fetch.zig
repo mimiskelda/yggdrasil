@@ -16,17 +16,6 @@ pub const HttpArchiveSpec = workspace_mod.HttpArchiveSpec;
 pub const GitRepoSpec = workspace_mod.GitRepoSpec;
 pub const ExternalSpec = workspace_mod.ExternalSpec;
 
-pub const FetchError = error{
-    HashMismatch,
-    InvalidHexDigest,
-    HttpFailed,
-    FetchStalled,
-    FetchFailed,
-    CurlInitFailed,
-    GitCommandFailed,
-    UnsupportedArchiveUrl,
-};
-
 pub const FetchResult = struct {
     digest: Digest,
     cache_hit: bool,
