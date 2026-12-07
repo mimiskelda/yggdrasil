@@ -1,4 +1,4 @@
-export interface FixtureOptions {
+interface FixtureOptions {
   seed: number;
   targets: number;
   layers?: number;
@@ -25,7 +25,7 @@ export interface FixtureStats {
 
 export const defaultSeed = 1;
 export const defaultTargets = 3000;
-export const defaultLayers = 8;
+const defaultLayers = 8;
 
 export function prng(seed: number): () => number {
   let a = seed >>> 0;

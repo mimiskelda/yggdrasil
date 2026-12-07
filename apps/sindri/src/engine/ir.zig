@@ -278,83 +278,6 @@ pub const RuleOutput = struct {
     }
 };
 
-pub fn canonicalizeRuleOutput(
-    allocator: Allocator,
-    actions_in: []const Action,
-    run_spec_in: ?RunSpec,
-    providers_in: []const Provider,
-) Allocator.Error!RuleOutput {
-    var arena = std.heap.ArenaAllocator.init(allocator);
-    errdefer arena.deinit();
-    const a = arena.allocator();
-
-    const actions = try a.alloc(Action, actions_in.len);
-    for (actions_in, 0..) |act, i| {
-        const argv = try dupeStringSlice(a, act.argv);
-        const outputs = try dupeStringSlice(a, act.outputs);
-
-        const env = try a.alloc(EnvVar, act.env.len);
-        for (act.env, 0..) |e, j| {
-            env[j] = .{
-                .key = try a.dupe(u8, e.key),
-                .value = try a.dupe(u8, e.value),
-            };
-        }
-        std.mem.sort(EnvVar, env, {}, EnvVar.lessThan);
-
-        const props = try a.alloc(Property, act.platform_properties.len);
-        for (act.platform_properties, 0..) |p, j| {
-            props[j] = .{
-                .key = try a.dupe(u8, p.key),
-                .value = try a.dupe(u8, p.value),
-            };
-        }
-        std.mem.sort(Property, props, {}, Property.lessThan);
-
-        actions[i] = .{
-            .argv = argv,
-            .env = env,
-            .input_depset = act.input_depset,
-            .outputs = outputs,
-            .platform_properties = props,
-            .toolchains = try dupeStringSlice(a, act.toolchains),
-            .exec = act.exec,
-        };
-    }
-
-    const run_spec: ?RunSpec = if (run_spec_in) |rs| .{
-        .entrypoint = try dupeStringSlice(a, rs.entrypoint),
-        .pass_through_env = try dupeStringSlice(a, rs.pass_through_env),
-        .input_depset = rs.input_depset,
-        .toolchains = try dupeStringSlice(a, rs.toolchains),
-        .exec = rs.exec,
-    } else null;
-
-    const providers = try a.alloc(Provider, providers_in.len);
-    for (providers_in, 0..) |prov, i| {
-        const fields = try a.alloc(ProviderField, prov.fields.len);
-        for (prov.fields, 0..) |f, j| {
-            fields[j] = .{
-                .key = try a.dupe(u8, f.key),
-                .value = try dupeProviderValue(a, f.value),
-            };
-        }
-        std.mem.sort(ProviderField, fields, {}, ProviderField.lessThan);
-        providers[i] = .{
-            .name = try a.dupe(u8, prov.name),
-            .fields = fields,
-        };
-    }
-    std.mem.sort(Provider, providers, {}, Provider.lessThan);
-
-    return .{
-        .arena = arena,
-        .actions = actions,
-        .run_spec = run_spec,
-        .providers = providers,
-    };
-}
-
 pub fn parseRuleOutputJson(allocator: Allocator, json_bytes: []const u8) IrError!RuleOutput {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
@@ -626,24 +549,6 @@ fn parseU64(val: std.json.Value) IrError!u64 {
     };
 }
 
-fn dupeStringSlice(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
-    const out = try a.alloc([]const u8, items.len);
-    for (items, 0..) |s, i| {
-        out[i] = try a.dupe(u8, s);
-    }
-    return out;
-}
-
-fn dupeProviderValue(a: Allocator, v: ProviderValue) Allocator.Error!ProviderValue {
-    return switch (v) {
-        .string => |s| .{ .string = try a.dupe(u8, s) },
-        .integer => |n| .{ .integer = n },
-        .boolean => |b| .{ .boolean = b },
-        .depset => |id| .{ .depset = id },
-        .string_list => |items| .{ .string_list = try dupeStringSlice(a, items) },
-    };
-}
-
 test "a toolchain requested twice by an action or run spec is one request, in first-seen order" {
     var out = try parseRuleOutputJson(std.testing.allocator,
         \\{"depsets":[{"direct":[],"generated":[],"transitive":[]}],
@@ -658,48 +563,22 @@ test "a toolchain requested twice by an action or run spec is one request, in fi
     try std.testing.expectEqual(@as(usize, 1), out.run_spec.?.toolchains.len);
 }
 
-test "RuleOutput canonicalization sorts env, platform_properties, and providers deterministically" {
+test "RuleOutput parsing sorts env, platform_properties, and provider fields deterministically" {
     const gpa = std.testing.allocator;
 
-    const actions_a = [_]Action{.{
-        .argv = &.{ "/bin/sh", "-c", "cat a b > out" },
-        .env = &.{
-            .{ .key = "Z_VAR", .value = "1" },
-            .{ .key = "A_VAR", .value = "2" },
-        },
-        .input_depset = 7,
-        .outputs = &.{"out.txt"},
-        .platform_properties = &.{
-            .{ .key = "os", .value = "linux" },
-            .{ .key = "arch", .value = "x86_64" },
-        },
-    }};
-    const actions_b = [_]Action{.{
-        .argv = &.{ "/bin/sh", "-c", "cat a b > out" },
-        .env = &.{
-            .{ .key = "A_VAR", .value = "2" },
-            .{ .key = "Z_VAR", .value = "1" },
-        },
-        .input_depset = 7,
-        .outputs = &.{"out.txt"},
-        .platform_properties = &.{
-            .{ .key = "arch", .value = "x86_64" },
-            .{ .key = "os", .value = "linux" },
-        },
-    }};
-    const providers = [_]Provider{
-        .{
-            .name = "DefaultInfo",
-            .fields = &.{
-                .{ .key = "files", .value = .{ .depset = 7 } },
-                .{ .key = "executable", .value = .{ .boolean = false } },
-            },
-        },
-    };
-
-    var out_a = try canonicalizeRuleOutput(gpa, &actions_a, null, &providers);
+    var out_a = try parseRuleOutputJson(gpa,
+        \\{"actions":[{"argv":["/bin/sh","-c","cat a b > out"],"input_depset":7,"outputs":["out.txt"],
+        \\  "env":[{"key":"Z_VAR","value":"1"},{"key":"A_VAR","value":"2"}],
+        \\  "platform_properties":[{"key":"os","value":"linux"},{"key":"arch","value":"x86_64"}]}],
+        \\ "providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":7}},{"key":"executable","value":{"type":"boolean","value":false}}]}]}
+    );
     defer out_a.deinit();
-    var out_b = try canonicalizeRuleOutput(gpa, &actions_b, null, &providers);
+    var out_b = try parseRuleOutputJson(gpa,
+        \\{"actions":[{"argv":["/bin/sh","-c","cat a b > out"],"input_depset":7,"outputs":["out.txt"],
+        \\  "env":[{"key":"A_VAR","value":"2"},{"key":"Z_VAR","value":"1"}],
+        \\  "platform_properties":[{"key":"arch","value":"x86_64"},{"key":"os","value":"linux"}]}],
+        \\ "providers":[{"name":"DefaultInfo","fields":[{"key":"executable","value":{"type":"boolean","value":false}},{"key":"files","value":{"type":"depset","value":7}}]}]}
+    );
     defer out_b.deinit();
 
     try std.testing.expectEqualStrings("A_VAR", out_a.actions[0].env[0].key);

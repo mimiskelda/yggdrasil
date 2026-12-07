@@ -1,6 +1,6 @@
 import { median, quantile, type BenchResult, type Scenario } from './scenarios.ts';
 
-export interface PooledScenario {
+interface PooledScenario {
   wallMs: number[];
   wallRounds: number[][];
   peakRssBytes: number[];
@@ -83,7 +83,7 @@ export function isGatedCounter(name: string): boolean {
   return !name.endsWith('_hits') && name !== 'targets' && name !== 'universe_targets';
 }
 
-export const wallQuantile = 0.1;
+const wallQuantile = 0.1;
 
 export function differingInputs(base: readonly BenchResult[], head: readonly BenchResult[], only?: readonly string[]): string[] {
   const all = [...base, ...head];
@@ -114,23 +114,23 @@ export function wallGatedScenarios(
   );
 }
 
-export interface Thresholds {
+interface Thresholds {
   wall: number;
   rss: number;
   wallFloorMs: number;
 }
 
-export type Metric = { kind: 'wall' } | { kind: 'rss' } | { kind: 'phase'; name: string } | { kind: 'counter'; name: string };
+type Metric = { kind: 'wall' } | { kind: 'rss' } | { kind: 'phase'; name: string } | { kind: 'counter'; name: string };
 
-export type Status = 'regression' | 'improvement' | 'unchanged' | 'changed' | 'added' | 'removed';
+type Status = 'regression' | 'improvement' | 'unchanged' | 'changed' | 'added' | 'removed';
 
-export interface Sampled {
+interface Sampled {
   median: number;
   mad: number;
   runs: number;
 }
 
-export interface Row {
+interface Row {
   scenario: string;
   metric: Metric;
   base: number | null;
@@ -141,12 +141,12 @@ export interface Row {
   change?: number;
 }
 
-export interface CompareOptions {
+interface CompareOptions {
   gateWall: (scenario: string) => boolean;
   paired?: boolean;
 }
 
-export interface Comparison {
+interface Comparison {
   rows: Row[];
   regressions: Row[];
 }
@@ -180,7 +180,7 @@ function sampledRow(
   return { scenario, metric, base: b, head: h, baseSampled: sampled(base), headSampled: sampled(head), status };
 }
 
-export interface WallChange {
+interface WallChange {
   relative: number;
   ms: number;
   consistent: (threshold: number) => boolean;
@@ -273,7 +273,7 @@ export const commentMarker = '<!-- sindri-bench -->';
 
 export const signOffLabel = 'perf-regression-accepted';
 
-export interface CommentContext {
+interface CommentContext {
   baseSha: string;
   headSha: string;
   thresholds: Thresholds;
