@@ -239,7 +239,12 @@ test "DepsetStore flattens the same before and after an artifact id past the bit
     };
 
     for (0..2) |round| {
-        if (round == 1) _ = try store.create(&.{5000000}, &.{c});
+        if (round == 1) {
+            const d = try store.create(&.{ 5000000, 9 }, &.{c});
+            const flat_d = try store.flatten(gpa, d, .postorder);
+            defer gpa.free(flat_d);
+            try std.testing.expectEqualSlices(ArtifactId, &.{ 7, 3, 100000, 9, 5000000 }, flat_d);
+        }
         for (expected) |e| {
             const post = try store.flatten(gpa, e.id, .postorder);
             defer gpa.free(post);
@@ -250,6 +255,45 @@ test "DepsetStore flattens the same before and after an artifact id past the bit
             try std.testing.expectEqualSlices(ArtifactId, e.pre, pre);
         }
     }
+}
+
+test "DepsetStore flattens artifact ids at the bitset limit and up to the largest u64" {
+    const gpa = std.testing.allocator;
+    var store = DepsetStore.init(gpa);
+    defer store.deinit();
+
+    const max = std.math.maxInt(ArtifactId);
+    const below = try store.create(&.{ bitset_limit - 1, 1, bitset_limit - 1 }, &.{});
+    const at = try store.create(&.{ bitset_limit, 1 }, &.{below});
+    const top = try store.create(&.{ max, max - 1, max }, &.{ at, below });
+
+    const post = try store.flatten(gpa, top, .postorder);
+    defer gpa.free(post);
+    try std.testing.expectEqualSlices(ArtifactId, &.{ bitset_limit - 1, 1, bitset_limit, max, max - 1 }, post);
+
+    const pre = try store.flatten(gpa, top, .preorder);
+    defer gpa.free(pre);
+    try std.testing.expectEqualSlices(ArtifactId, &.{ max, max - 1, bitset_limit, 1, bitset_limit - 1 }, pre);
+}
+
+test "DepsetStore flattens a diamond whose depset ids are past the bitset limit" {
+    const gpa = std.testing.allocator;
+    var store = DepsetStore.init(gpa);
+    defer store.deinit();
+
+    for (0..bitset_limit) |_| _ = try store.create(&.{}, &.{});
+    const shared = try store.create(&.{ 1, 2 }, &.{});
+    const left = try store.create(&.{3}, &.{shared});
+    const right = try store.create(&.{ 4, 1 }, &.{shared});
+    const top = try store.create(&.{5}, &.{ left, right, shared });
+
+    const post = try store.flatten(gpa, top, .postorder);
+    defer gpa.free(post);
+    try std.testing.expectEqualSlices(ArtifactId, &.{ 1, 2, 3, 4, 5 }, post);
+
+    const pre = try store.flatten(gpa, top, .preorder);
+    defer gpa.free(pre);
+    try std.testing.expectEqualSlices(ArtifactId, &.{ 5, 3, 1, 2, 4 }, pre);
 }
 
 test "DepsetStore 1000-node diamond DAG O(1) creation and deterministic flattening" {
