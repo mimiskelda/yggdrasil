@@ -130,6 +130,17 @@ const Lexer = struct {
                         'n' => try value.append(self.a, '\n'),
                         'r' => try value.append(self.a, '\r'),
                         't' => try value.append(self.a, '\t'),
+                        'u', 'U' => {
+                            const len: usize = if (e == 'u') 4 else 8;
+                            const end = self.pos + len;
+                            const code = if (end <= self.src.len) std.fmt.parseInt(u21, self.src[self.pos..end], 16) catch null else null;
+                            var buf: [4]u8 = undefined;
+                            const n = if (code) |cp| std.unicode.utf8Encode(cp, &buf) catch null else null;
+                            if (n) |count| {
+                                try value.appendSlice(self.a, buf[0..count]);
+                                self.pos = end;
+                            } else literal = false;
+                        },
                         else => literal = false,
                     }
                 },
@@ -171,11 +182,11 @@ const Lexer = struct {
 };
 
 fn isIdentStart(c: u8) bool {
-    return std.ascii.isAlphabetic(c) or c == '_';
+    return std.ascii.isAlphabetic(c) or c == '_' or c >= 0x80;
 }
 
 fn isIdentChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c >= 0x80;
 }
 
 const End = enum { line, block };
@@ -266,12 +277,31 @@ pub fn jsonModules(a: Allocator, src: []const u8) JsonError![]const Module {
         while (it.next()) |entry| {
             for (try objects(a, entry.value_ptr.*)) |m| {
                 const source: ?[]const u8 = if (m.get("source")) |s| switch (s) {
-                    .string => |v| if (std.mem.indexOf(u8, v, "${") == null and std.mem.indexOf(u8, v, "%{") == null) v else null,
+                    .string => |v| try jsonLiteral(a, v),
                     else => null,
                 } else null;
                 try out.append(a, .{ .name = entry.key_ptr.*, .source = source });
             }
         }
+    }
+    return out.items;
+}
+
+fn jsonLiteral(a: Allocator, v: []const u8) Allocator.Error!?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < v.len) {
+        const c = v[i];
+        if ((c == '$' or c == '%') and i + 1 < v.len) {
+            if (v[i + 1] == '{') return null;
+            if (v[i + 1] == c and i + 2 < v.len and v[i + 2] == '{') {
+                try out.appendSlice(a, &.{ c, '{' });
+                i += 3;
+                continue;
+            }
+        }
+        try out.append(a, c);
+        i += 1;
     }
     return out.items;
 }

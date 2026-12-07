@@ -35,7 +35,7 @@ To move it to another release, run `sindri pin resolver terraform <version> --fr
 ## Modules and targets
 
 - **A module** is a directory that holds at least one `.tf`, `.tofu`, `.tf.json` or `.tofu.json` file, as Terraform defines it. Subdirectories are modules of their own. Root and child modules are not told apart.
-- **One `terraform_module` per module.** It is the `terraform_module` in that directory's `BUILD.kdl` named after the directory, else the first `terraform_module` there. If there is none, `sync` creates `terraform_module "<directory name>"` (`"root"` at the workspace root) with one `glob` per extension the module uses (`*.tf`, `*.tofu`, `*.tf.json`, `*.tofu.json`).
+- **One `terraform_module` per module.** It is the `terraform_module` in that directory's `BUILD.kdl` named after the directory, else the first `terraform_module` there. If there is none, `sync` creates `terraform_module "<directory name>"` (`"root"` at the workspace root) with one `glob` per extension the module uses (`*.tf`, `*.tofu`, `*.tf.json`, `*.tofu.json`). If another rule's target already has that name, `sync` fails with a conflict, as for the other resolvers: add a `terraform_module` with another name to the `BUILD.kdl` and `sync` keeps it.
 - **`sync` keeps its `srcs` in line** with the module's files, as for the other resolvers. A file the module reads that is not Terraform (a `templatefile` template, a policy JSON) is marked `(keep)`: `srcs (keep)"templates/user-data.sh"`.
 
 ## Module calls and deps

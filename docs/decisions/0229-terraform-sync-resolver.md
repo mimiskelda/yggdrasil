@@ -5,7 +5,7 @@
 
 ## Context
 
-The owner asked for Terraform and OpenTofu support in `sindri sync`: a minimal parser that finds module sources, so that module dependencies are inferred and `BUILD.kdl` files are created automatically (hoddmimir issue 1056, under hoddmimir issue 1049). `sync` needs a rule kind to write, and the build rules had none for Terraform. Neither this repository nor its private consumer has any `.tf` file yet, so the design is proven with fixtures.
+The owner asked for Terraform and OpenTofu support in `sindri sync`: a minimal parser that finds module sources, so that module dependencies are inferred and `BUILD.kdl` files are created automatically (hoddmimir issue 1056, under hoddmimir issue 1049). `sync` needs a rule kind to write, and the build rules had none for Terraform. This repository has no `.tf` file, so the design is proven with fixtures.
 
 ## Decision
 

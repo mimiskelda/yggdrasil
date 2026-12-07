@@ -131,7 +131,11 @@ const cases = [_]Case{
     \\module "unicode" {
     \\  source = "./\u0061"
     \\}
-    , .expected = &.{ "esc=./a\\b", "dollar=./${x}", "unicode=<none>" } },
+    \\module "bad" {
+    \\  source = "./\uZZ"
+    \\}
+    , .expected = &.{ "esc=./a\\b", "dollar=./${x}", "unicode=./a", "bad=<none>" } },
+    .{ .name = "unicode heredoc marker", .src = "locals {\n  h = <<終\nmodule \"fake\" {\n  source = \"./fake\"\n}\n終\n}\nmodule \"m\" { source = \"./m\" }\n", .expected = &.{"m=./m"} },
     .{ .name = "templates with nested strings and braces", .src =
     \\locals {
     \\  t = "${jsonencode({ a = "}" })} %{ if true }{%{ endif }"
@@ -242,12 +246,13 @@ test "jsonModules" {
         \\    "a": { "source": "./a" },
         \\    "b": [{ "source": "../b", "version": "1" }],
         \\    "t": { "source": "./${var.x}" },
+        \\    "e": { "source": "./$${x}/%%{y}" },
         \\    "n": { "count": 1 }
         \\  },
         \\  "resource": { "terraform_data": { "x": { "source": "./not" } } }
         \\}
     ;
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "a=./a", "b=../b", "t=<none>", "n=<none>" }), try render(a, try hcl.jsonModules(a, src)));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "a=./a", "b=../b", "t=<none>", "e=./${x}/%{y}", "n=<none>" }), try render(a, try hcl.jsonModules(a, src)));
     try testing.expectEqualDeep(@as([]const []const u8, &.{"m=./m"}), try render(a, try hcl.jsonModules(a, "{\"module\": [{\"m\": {\"source\": \"./m\"}}]}")));
     try testing.expectEqual(@as(usize, 0), (try hcl.jsonModules(a, "{}")).len);
     try testing.expectError(error.InvalidJson, hcl.jsonModules(a, "{"));
