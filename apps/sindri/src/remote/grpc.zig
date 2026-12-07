@@ -959,6 +959,7 @@ fn streamReadCallback(buffer: [*c]u8, size: usize, nitems: usize, userdata: ?*an
 fn streamWriteCallback(ptr: [*c]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) callconv(.c) usize {
     const ctx: *StreamCtx = @ptrCast(@alignCast(userdata orelse return 0));
     const total = size * nmemb;
+    if (total == 0) return 0;
     var status: c_long = 0;
     _ = curl.curl_easy_getinfo(ctx.easy, curl.CURLINFO_RESPONSE_CODE, &status);
     if (status != 200) return total;
