@@ -1226,7 +1226,7 @@ fn executeHermeticPhase(
         loaded = .{ .arena = .init(gpa), .root = "", .roots = &.{}, .workspace_root = opts.workspace_root, .targets = &.{}, .parsed_packages = &.{} };
         break :blk &loaded.?;
     } else blk: {
-        loaded = graph_mod.loadTargetGraphRoots(io, gpa, opts.workspace_root, opts.target_labels, opts.config) catch |err| {
+        loaded = graph_mod.loadTargetGraphRootsWith(io, gpa, opts.workspace_root, opts.target_labels, opts.config, .{ .diagnostic = opts.diagnostic }) catch |err| {
             if (opts.trace) |t| t.span("load_graph", .phase, t_load, nowNs(io), .{});
             return err;
         };

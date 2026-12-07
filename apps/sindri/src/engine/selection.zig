@@ -380,7 +380,8 @@ fn narrowToAffected(
 
     var workspace_targets: std.ArrayList([]const u8) = .empty;
     if (global_input == null and sel.labels.len > 0) {
-        var g = graph_mod.loadTargetGraphRoots(io, gpa, workspace_root, sel.labels, config) catch |err| {
+        var g = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, sel.labels, config, .{ .diagnostic = diag }) catch |err| {
+            if (err == error.VisibilityViolation) return err;
             diagnostic.report(diag, "failed to load the dependency graph of the selected targets ({s})", .{@errorName(err)});
             return err;
         };

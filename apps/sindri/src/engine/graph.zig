@@ -7,6 +7,8 @@ const build_file_mod = @import("../loader/build_file.zig");
 const select_mod = @import("../loader/select.zig");
 const fs_mod = @import("../loader/fs.zig");
 const tags_mod = @import("../loader/target_tags.zig");
+const glob_match = @import("../loader/glob_match.zig");
+const diagnostic = @import("diagnostic.zig");
 
 pub const Label = label_mod.Label;
 pub const BuildConfig = select_mod.BuildConfig;
@@ -243,6 +245,7 @@ pub fn loadTargetGraphRoots(
 
 pub const LoadOptions = struct {
     check_visibility: bool = true,
+    diagnostic: ?*diagnostic.Diagnostic = null,
 };
 
 pub fn loadTargetGraphRootsWith(
@@ -344,7 +347,10 @@ pub fn loadTargetGraphRootsWith(
 
             for (target.deps) |dep_str| {
                 const dep_lbl = try Label.parseCanonical(dep_str);
-                if (options.check_visibility) try ws_config.checkDependency(target.package, dep_lbl.package);
+                if (options.check_visibility) ws_config.checkDependency(target.package, dep_lbl.package) catch |err| {
+                    reportVisibilityViolation(gpa, options.diagnostic, &ws_config, target.label, target.package, dep_str);
+                    return err;
+                };
 
                 if (!expanded_targets.contains(dep_str)) {
                     try next_frontier.append(gpa, try gpa.dupe(u8, dep_str));
@@ -400,6 +406,32 @@ pub fn loadTargetGraphRootsWith(
         .targets = targets_slice,
         .parsed_packages = parsed_pkgs_slice,
     };
+}
+
+fn reportVisibilityViolation(
+    gpa: Allocator,
+    diag: ?*diagnostic.Diagnostic,
+    ws_config: *const WorkspaceConfig,
+    from_label: []const u8,
+    from_pkg: []const u8,
+    dep_label: []const u8,
+) void {
+    const d = diag orelse return;
+    var allowed: Io.Writer.Allocating = .init(gpa);
+    defer allowed.deinit();
+    var count: usize = 0;
+    for (ws_config.visibility_rules) |rule| {
+        if (!glob_match.match(rule.from, from_pkg)) continue;
+        for (rule.to) |to_pattern| {
+            allowed.writer.print("{s}\"{s}\"", .{ if (count == 0) "" else ", ", to_pattern }) catch return;
+            count += 1;
+        }
+    }
+    if (count == 0) {
+        d.set("target {s} may not depend on {s}: no allow_deps rule in the WORKSPACE.kdl visibility block matches package \"{s}\"", .{ from_label, dep_label, from_pkg });
+    } else {
+        d.set("target {s} may not depend on {s}: the WORKSPACE.kdl visibility block lets package \"{s}\" depend only on its own targets and packages matching {s}", .{ from_label, dep_label, from_pkg, allowed.written() });
+    }
 }
 
 const VisitColor = enum(u2) {
@@ -666,7 +698,7 @@ test "integration: lazy parallel loader parses only reachable packages and emits
     try std.testing.expectEqualStrings("libs/zig/kdl", small.parsed_packages[0]);
 }
 
-test "visibility violation: libs depending on apps fails with error.VisibilityViolation" {
+test "visibility violation names the target, the dep and the patterns its package may depend on" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -687,9 +719,48 @@ test "visibility violation: libs depending on apps fails with error.VisibilityVi
     var cfg = BuildConfig.init(gpa, "linux", "x86_64");
     defer cfg.deinit();
 
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
     try std.testing.expectError(
         error.VisibilityViolation,
-        loadTargetGraph(io, gpa, fixture.root, "//libs/zig/bad:bad", &cfg),
+        loadTargetGraphRootsWith(io, gpa, fixture.root, &.{"//libs/zig/bad:bad"}, &cfg, .{ .diagnostic = &diag }),
+    );
+    try std.testing.expectEqualStrings(
+        "target //libs/zig/bad:bad may not depend on //apps/api:server: the WORKSPACE.kdl visibility block lets package \"libs/zig/bad\" depend only on its own targets and packages matching \"libs/**\"",
+        diag.get().?,
+    );
+}
+
+test "visibility violation from a package no allow_deps rule covers says so" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try FixtureRepo.create(gpa);
+    defer fixture.deinit();
+
+    try fixture.tmp.dir.createDirPath(io, "tools/gen");
+    try fixture.tmp.dir.writeFile(io, .{
+        .sub_path = "tools/gen/BUILD.kdl",
+        .data =
+        \\zig_library "gen" {
+        \\    deps "//libs/zig/kdl:lib"
+        \\}
+        \\
+        ,
+    });
+
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(
+        error.VisibilityViolation,
+        loadTargetGraphRootsWith(io, gpa, fixture.root, &.{"//tools/gen:gen"}, &cfg, .{ .diagnostic = &diag }),
+    );
+    try std.testing.expectEqualStrings(
+        "target //tools/gen:gen may not depend on //libs/zig/kdl:lib: no allow_deps rule in the WORKSPACE.kdl visibility block matches package \"tools/gen\"",
+        diag.get().?,
     );
 }
 
