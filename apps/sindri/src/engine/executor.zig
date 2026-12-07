@@ -312,31 +312,7 @@ pub const SandboxExecutor = struct {
         const sandbox_real = if (req.action.outputs.len > 0) try sandbox_dir.realPathFileAlloc(io, ".", allocator) else "";
         defer if (req.action.outputs.len > 0) allocator.free(sandbox_real);
         for (req.action.outputs) |out_path| {
-            const real = sandbox_dir.realPathFileAlloc(io, out_path, allocator) catch |err| switch (err) {
-                error.FileNotFound, error.NotDir => {
-                    diagnostic.report(req.diag, "action succeeded but did not create its declared output '{s}'", .{out_path});
-                    return error.MissingDeclaredOutput;
-                },
-                else => return err,
-            };
-            defer allocator.free(real);
-            const in_sandbox = inSandbox(sandbox_real, real) orelse {
-                diagnostic.report(req.diag, "declared output '{s}' resolves to '{s}', outside the action's sandbox (a symlink out of the sandbox is never followed)", .{ out_path, real });
-                return error.OutputEscapesSandbox;
-            };
-            const st = try sandbox_dir.statFile(io, in_sandbox, .{ .follow_symlinks = false });
-            if (st.kind != .file) {
-                diagnostic.report(req.diag, "declared output '{s}' is not a regular file", .{out_path});
-                return error.MissingDeclaredOutput;
-            }
-
-            const is_exec = isExecutableMode(st.permissions);
-            const digest = try self.cas.putFile(io, sandbox_dir, in_sandbox);
-            try outputs.append(allocator, .{
-                .path = out_path,
-                .digest = digest,
-                .is_executable = is_exec,
-            });
+            try outputs.append(allocator, try ingestOutput(io, allocator, self.cas, sandbox_dir, sandbox_real, out_path, req.diag, no_swap));
         }
 
         var result = try ActionResult.create(
@@ -497,6 +473,80 @@ pub fn cleanupSandboxDir(io: Io, parent_dir: Io.Dir, sandbox_name: []const u8) v
 pub fn isExecutableMode(perms: Io.File.Permissions) bool {
     if (!Io.File.Permissions.has_executable_bit) return false;
     return (perms.toMode() & 0o111) != 0;
+}
+
+const CheckedOutput = struct {
+    file: Io.File,
+    is_executable: bool,
+};
+
+const no_swap = struct {
+    fn run(_: Io, _: Io.Dir, _: []const u8) !void {}
+};
+
+fn ingestOutput(io: Io, allocator: Allocator, cas: *LocalCas, sandbox_dir: Io.Dir, sandbox_real: []const u8, out_path: []const u8, diag: ?*diagnostic.Diagnostic, after_check: anytype) !OutputFile {
+    const checked = try openCheckedOutput(io, allocator, sandbox_dir, sandbox_real, out_path, diag);
+    defer checked.file.close(io);
+    try after_check.run(io, sandbox_dir, out_path);
+    return .{
+        .path = out_path,
+        .digest = try cas.putReadFile(io, checked.file),
+        .is_executable = checked.is_executable,
+    };
+}
+
+fn openCheckedOutput(io: Io, allocator: Allocator, sandbox_dir: Io.Dir, sandbox_real: []const u8, out_path: []const u8, diag: ?*diagnostic.Diagnostic) !CheckedOutput {
+    const real = sandbox_dir.realPathFileAlloc(io, out_path, allocator) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => {
+            diagnostic.report(diag, "action succeeded but did not create its declared output '{s}'", .{out_path});
+            return error.MissingDeclaredOutput;
+        },
+        else => return err,
+    };
+    defer allocator.free(real);
+    const in_sandbox = try checkInSandbox(sandbox_real, real, out_path, diag);
+    const lst = try sandbox_dir.statFile(io, in_sandbox, .{ .follow_symlinks = false });
+    if (lst.kind != .file) return notRegular(out_path, diag);
+
+    const probe_flags: posix.O = if (builtin.os.tag == .linux)
+        .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }
+    else
+        .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true };
+    const probe_fd = posix.openat(sandbox_dir.handle, in_sandbox, probe_flags, 0) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => {
+            diagnostic.report(diag, "declared output '{s}' changed while Sindri was reading it", .{out_path});
+            return error.OutputEscapesSandbox;
+        },
+        else => return err,
+    };
+    const probe: Io.File = .{ .handle = probe_fd, .flags = .{ .nonblocking = builtin.os.tag != .linux } };
+    var keep_probe = false;
+    defer if (!keep_probe) probe.close(io);
+    var real_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    _ = try checkInSandbox(sandbox_real, real_buf[0..try probe.realPath(io, &real_buf)], out_path, diag);
+    const st = try probe.stat(io);
+    if (st.kind != .file) return notRegular(out_path, diag);
+    const file: Io.File = if (builtin.os.tag == .linux) blk: {
+        var proc_buf: [32]u8 = undefined;
+        const proc_path = std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}", .{probe_fd}) catch unreachable;
+        break :blk .{ .handle = try posix.openat(posix.AT.FDCWD, proc_path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0), .flags = .{ .nonblocking = true } };
+    } else blk: {
+        keep_probe = true;
+        break :blk probe;
+    };
+    return .{ .file = file, .is_executable = isExecutableMode(st.permissions) };
+}
+
+fn checkInSandbox(sandbox_real: []const u8, real: []const u8, out_path: []const u8, diag: ?*diagnostic.Diagnostic) ![]const u8 {
+    return inSandbox(sandbox_real, real) orelse {
+        diagnostic.report(diag, "declared output '{s}' resolves to '{s}', outside the action's sandbox (a symlink out of the sandbox is never followed)", .{ out_path, real });
+        return error.OutputEscapesSandbox;
+    };
+}
+
+fn notRegular(out_path: []const u8, diag: ?*diagnostic.Diagnostic) error{MissingDeclaredOutput} {
+    diagnostic.report(diag, "declared output '{s}' is not a regular file", .{out_path});
+    return error.MissingDeclaredOutput;
 }
 
 fn inSandbox(sandbox_real: []const u8, real: []const u8) ?[]const u8 {
@@ -1273,6 +1323,106 @@ test "SandboxExecutor rejects a declared output that is a symlink out of the san
     defer res.deinit();
     try std.testing.expectEqualStrings("out.txt", res.output_files[0].path);
     try std.testing.expect(res.output_files[0].digest.eql(try cas.putBytes(io, "inside\n")));
+}
+
+test "ingestOutput stores the file it checked: a path swapped for a host link after the check never reaches the CAS" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    try tmp.dir.createDirPath(io, "host/d");
+    try tmp.dir.writeFile(io, .{ .sub_path = "host/out.txt", .data = "host-secret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "host/d/out.txt", .data = "host-secret" });
+    const host_file = try Io.Dir.path.join(gpa, &.{ root, "host", "out.txt" });
+    defer gpa.free(host_file);
+    const host_dir = try Io.Dir.path.join(gpa, &.{ root, "host", "d" });
+    defer gpa.free(host_dir);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+
+    try tmp.dir.createDirPath(io, "sandbox/d");
+    var sandbox_dir = try tmp.dir.openDir(io, "sandbox", .{});
+    defer sandbox_dir.close(io);
+    const sandbox_real = try sandbox_dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(sandbox_real);
+
+    const Swap = struct {
+        target: []const u8,
+        parent: bool,
+
+        fn run(self: @This(), io_: Io, dir: Io.Dir, out_path: []const u8) !void {
+            if (self.parent) {
+                try dir.rename("d", dir, "d.checked", io_);
+                try dir.symLink(io_, self.target, "d", .{ .is_directory = true });
+            } else {
+                try dir.deleteFile(io_, out_path);
+                try dir.symLink(io_, self.target, out_path, .{});
+            }
+            const swapped = try dir.readFileAlloc(io_, out_path, std.testing.allocator, .unlimited);
+            defer std.testing.allocator.free(swapped);
+            try std.testing.expectEqualStrings("host-secret", swapped);
+        }
+    };
+    const cases = [_]struct { []const u8, Swap }{
+        .{ "out.txt", .{ .target = host_file, .parent = false } },
+        .{ "d/out.txt", .{ .target = host_dir, .parent = true } },
+    };
+    for (cases) |case| {
+        try sandbox_dir.writeFile(io, .{ .sub_path = case[0], .data = "inside\n" });
+        const out = try ingestOutput(io, gpa, &cas, sandbox_dir, sandbox_real, case[0], null, case[1]);
+        try std.testing.expectEqualStrings(case[0], out.path);
+        try std.testing.expect(out.digest.eql(Digest.fromBytes("inside\n")));
+        try std.testing.expect(!cas.contains(io, Digest.fromBytes("host-secret")));
+    }
+}
+
+test "SandboxExecutor rejects a FIFO declared output without blocking on it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    var empty_tree = try merkle.buildTree(gpa, &.{});
+    defer empty_tree.deinit();
+    const empty_root = try empty_tree.storeInto(io, &cas);
+
+    const action: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "mkfifo out.txt" },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{"out.txt"},
+        .platform_properties = &.{},
+    };
+    const d = try action_cache.computeActionDigest(gpa, action, empty_root);
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.MissingDeclaredOutput, sb.execute(io, gpa, .{
+        .action = action,
+        .action_digest = d,
+        .input_root_digest = empty_root,
+        .diag = &diag,
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "not a regular file") != null);
 }
 
 test "SandboxExecutor fails a timed-out action with its output so far and never caches it" {

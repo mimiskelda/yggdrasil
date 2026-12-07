@@ -129,7 +129,10 @@ pub const LocalCas = struct {
     pub fn putFile(self: *LocalCas, io: Io, dir: Io.Dir, sub_path: []const u8) !Digest {
         var src = try dir.openFile(io, sub_path, .{});
         defer src.close(io);
+        return self.putReadFile(io, src);
+    }
 
+    pub fn putReadFile(self: *LocalCas, io: Io, src: Io.File) !Digest {
         var chunk: [small_file_limit + 1]u8 = undefined;
         const first = try src.readPositionalAll(io, &chunk, 0);
         if (first <= small_file_limit) {
