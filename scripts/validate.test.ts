@@ -9,7 +9,10 @@ import { join } from 'node:path';
 
 import { awakeCommand, lockedCommand, parseArgs, probeCommand, summary, validationSteps } from './validate.ts';
 
-const commands = (argv: readonly string[], platform = 'darwin') => validationSteps(parseArgs(argv), platform, 'arm64').map((s) => s.argv.join(' '));
+const commands = (argv: readonly string[], platform = 'darwin', sindriTestAffected = false) =>
+  validationSteps(parseArgs(argv), platform, 'arm64', sindriTestAffected).map((s) => s.argv.join(' '));
+
+const MACOS = './sindri run //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox';
 
 test('the default suite checks sync and the comment ratchet, then the affected tests and checks', () => {
   expect(commands([])).toEqual([
@@ -20,8 +23,22 @@ test('the default suite checks sync and the comment ratchet, then the affected t
   ]);
 });
 
-test('--all runs every test and check instead of the affected ones', () => {
-  expect(commands(['--all'])).toEqual(['./sindri sync --check', 'bun scripts/comment-ratchet.ts', './sindri test //...', './sindri check //...']);
+test('--all runs every test and check instead of the affected ones, and the macOS toolchain tests on darwin', () => {
+  expect(commands(['--all'])).toEqual(['./sindri sync --check', 'bun scripts/comment-ratchet.ts', './sindri test //...', './sindri check //...', MACOS]);
+  expect(commands(['--all'], 'linux')).not.toContain(MACOS);
+});
+
+test('on darwin the macOS toolchain tests run when the change affects Sindri tests', () => {
+  expect(commands([], 'darwin', true).at(-1)).toBe(MACOS);
+  expect(commands([], 'darwin', false)).not.toContain(MACOS);
+  expect(commands([], 'linux', true)).not.toContain(MACOS);
+});
+
+test('--native on darwin runs the macOS toolchain tests before the native build check', () => {
+  expect(commands(['--native'], 'darwin').slice(-2)).toEqual([
+    MACOS,
+    'bun .github/actions/native-build/native-build.mjs --os darwin --arch arm64 --mode check --project sindri',
+  ]);
 });
 
 test('--native adds the Sindri native build check for the host', () => {
@@ -75,7 +92,9 @@ test('the wake-keeping wrapper passes the exit status through, and is a no-op of
   expect(awakeCommand('linux', ['true'])).toEqual(['true']);
 });
 
-function cli(setup: (git: (...args: string[]) => void) => void, args: string[] = []) {
+const FAKE_SINDRI = '#!/bin/sh\ncase "$1" in test) exit 3;; esac\nexit 0\n';
+
+function cli(setup: (git: (...args: string[]) => void) => void, args: string[] = [], sindri = FAKE_SINDRI) {
   const dir = mkdtempSync(join(tmpdir(), 'validate-cli-'));
   try {
     const git = (...a: string[]) => {
@@ -84,7 +103,7 @@ function cli(setup: (git: (...args: string[]) => void) => void, args: string[] =
     };
     git('init', '-q', '-b', 'work');
     git('-c', 'user.name=t', '-c', 'user.email=t@example.test', 'commit', '-q', '--allow-empty', '-m', 'base');
-    writeFileSync(join(dir, 'sindri'), '#!/bin/sh\ncase "$1" in test) exit 3;; esac\nexit 0\n');
+    writeFileSync(join(dir, 'sindri'), sindri);
     chmodSync(join(dir, 'sindri'), 0o755);
     setup(git);
     const env = { ...process.env, HODDMIMIR_VALIDATE_LOCK: join(dir, 'lock') };
@@ -111,4 +130,14 @@ test.skipIf(!hasLockTool)('the CLI runs every step and exits 1 when one fails', 
   expect(run.stdout).toContain('| `./sindri sync --check` | pass |');
   expect(run.stdout).toContain('| `./sindri test --affected --allow-empty //...` | fail (exit 3) |');
   expect(run.stdout).toContain('| `./sindri check --affected --allow-empty //...` | pass |');
+});
+
+test.skipIf(!hasLockTool || process.platform !== 'darwin').each([
+  ['names the Sindri test target', 'echo //apps/sindri:test', true],
+  ['names nothing', 'true', false],
+  ['fails', 'exit 2', true],
+])('on darwin the CLI runs the macOS toolchain tests when the affected query %s', (_, query, runs) => {
+  const sindri = `#!/bin/sh\ncase "$1" in query) ${query};; esac\nexit 0\n`;
+  const run = cli((git) => git('update-ref', 'refs/remotes/origin/main', 'HEAD'), [], sindri);
+  expect(run.stdout.includes(`| \`${MACOS}\` | pass |`)).toBe(runs);
 });

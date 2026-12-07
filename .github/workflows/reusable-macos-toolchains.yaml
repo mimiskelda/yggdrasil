@@ -1,9 +1,15 @@
 name: Toolchains (macOS)
-# Lean macOS check of Sindri's pinned toolchains and action sandbox: only the
-# toolchain and sandbox Zig tests. on-pull-request.yaml calls it when a branch
-# changes what they cover (decision 0221).
+# Lean macOS check of Sindri's pinned toolchains and action sandbox: the
+# toolchain and sandbox Zig tests, run uncached. on-push-main.yaml calls it on
+# every push to main; workers run the same command locally (decision 0231).
 on:
   workflow_call:
+    secrets:
+      remote-cache-token:
+        description: >-
+          The Draupnir token for this run (decision 0084). Absent: Sindri
+          builds everything locally.
+        required: false
 
 permissions:
   contents: read
@@ -14,11 +20,45 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+      - name: Locate the launcher's binary cache
+        id: launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SINDRI_LAUNCHER_CACHE=$RUNNER_TEMP/sindri-launcher" >> "$GITHUB_ENV"
+          echo "dir=$RUNNER_TEMP/sindri-launcher" >> "$GITHUB_OUTPUT"
+          echo "key=sindri-launcher-darwin-arm64-$(./sindri --launcher-hash)" >> "$GITHUB_OUTPUT"
+      - name: Restore the Sindri binary for these sources
+        id: launcher-cache
+        uses: actions/cache/restore@v6
+        with:
+          key: ${{ steps.launcher.outputs.key }}
+          path: ${{ steps.launcher.outputs.dir }}
       - uses: ./.github/actions/setup-sindri
         with:
-          # //apps/sindri:test compiles Sindri (wasmtime.h).
           compile-deps: always
+          remote-cache-token: ${{ secrets.remote-cache-token }}
+          remote-instance-name: yggdrasil
       - name: Toolchain and sandbox tests
         shell: bash
         working-directory: ${{ github.workspace }}
         run: ./sindri run //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox
+      - name: Find a Sindri binary to save
+        id: launcher-built
+        if: ${{ always() && steps.launcher-cache.outputs.cache-hit != 'true' }}
+        shell: bash
+        env:
+          DIR: ${{ steps.launcher.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if compgen -G "$DIR/*/sindri-*" >/dev/null; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save the Sindri binary for these sources
+        if: ${{ always() && steps.launcher-built.outputs.found == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ steps.launcher.outputs.key }}
+          path: ${{ steps.launcher.outputs.dir }}
