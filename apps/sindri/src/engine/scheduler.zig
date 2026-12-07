@@ -141,26 +141,25 @@ pub const ArtifactRegistry = struct {
     ) !merkle.BuiltTree {
         const artifact_ids = try depsets.flatten(allocator, depset_id, .postorder);
         defer allocator.free(artifact_ids);
+        const tree_entries = try allocator.alloc(merkle.TreeEntry, artifact_ids.len);
+        defer allocator.free(tree_entries);
+        try self.treeEntries(artifact_ids, tree_entries);
+        return merkle.buildTree(allocator, tree_entries);
+    }
 
-        var tree_entries: std.ArrayList(merkle.TreeEntry) = .empty;
-        defer tree_entries.deinit(allocator);
-
-        var seen_paths = std.StringHashMapUnmanaged(void).empty;
-        defer seen_paths.deinit(allocator);
-
-        for (artifact_ids) |aid| {
+    pub fn treeEntries(
+        self: *const ArtifactRegistry,
+        artifact_ids: []const ArtifactId,
+        out: []merkle.TreeEntry,
+    ) error{ MissingArtifact, UnresolvedArtifactDigest }!void {
+        for (artifact_ids, out) |aid, *tree_entry| {
             const entry = self.get(aid) orelse return error.MissingArtifact;
-            const digest = entry.digest orelse return error.UnresolvedArtifactDigest;
-            const gop = try seen_paths.getOrPut(allocator, entry.exec_path);
-            if (gop.found_existing) continue;
-            try tree_entries.append(allocator, .{
+            tree_entry.* = .{
                 .path = entry.exec_path,
-                .digest = digest,
+                .digest = entry.digest orelse return error.UnresolvedArtifactDigest,
                 .is_executable = entry.is_executable,
-            });
+            };
         }
-
-        return merkle.buildTree(allocator, tree_entries.items);
     }
 };
 
@@ -471,6 +470,7 @@ const SharedState = struct {
     ready_at: []i96,
 
     mutex: Io.Mutex = .init,
+    output_mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     ready: std.ArrayList(usize),
     free_slots: std.ArrayList(usize),
@@ -504,6 +504,10 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
         } else |_| {}
     }
 
+    if (state.scheduler.options.action_output) |w| if (run_result) |outcome| {
+        if (block.written().len > 0 or !streams.inMemory()) printActionOutput(state, w, node.id, outcome.cache_hit, &block, &streams);
+    } else |_| {};
+
     var finished: events.Outcome = .failed;
     state.mutex.lockUncancelable(state.pool_io);
     defer {
@@ -530,15 +534,6 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
             var owned = outcome.result;
             owned.deinit();
             return;
-        }
-        if (state.scheduler.options.action_output) |w| {
-            if (block.written().len > 0) {
-                w.writeAll(block.written()) catch {};
-                w.flush() catch {};
-            } else if (!streams.inMemory()) {
-                writeActionOutputStreams(state.io, w, node.id, outcome.cache_hit, streams.stdout, streams.stderr) catch {};
-                w.flush() catch {};
-            }
         }
         state.results[idx] = outcome.result;
         if (outcome.cache_hit) {
@@ -585,6 +580,23 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
                 }, node.id, node.action.argv, &failure);
             }
         }
+    }
+}
+
+fn printActionOutput(state: *SharedState, w: *Io.Writer, id: []const u8, cached: bool, block: *Io.Writer.Allocating, streams: *const Streams) void {
+    state.output_mutex.lockUncancelable(state.pool_io);
+    defer state.output_mutex.unlock(state.pool_io);
+    {
+        state.mutex.lockUncancelable(state.pool_io);
+        defer state.mutex.unlock(state.pool_io);
+        if (state.first_error != null) return;
+    }
+    if (block.written().len > 0) {
+        w.writeAll(block.written()) catch {};
+        w.flush() catch {};
+    } else {
+        writeActionOutputStreams(state.io, w, id, cached, streams.stdout, streams.stderr) catch {};
+        w.flush() catch {};
     }
 }
 
@@ -782,11 +794,16 @@ fn executeOne(
     failure: *failure_report.ActionFailure,
     diag: *diagnostic.Diagnostic,
 ) anyerror!NodeOutcome {
-    var built_tree = blk: {
+    const artifact_ids = try state.depsets.flatten(allocator, node.action.input_depset, .postorder);
+    defer allocator.free(artifact_ids);
+    const tree_entries = try allocator.alloc(merkle.TreeEntry, artifact_ids.len);
+    defer allocator.free(tree_entries);
+    {
         try state.mutex.lock(state.pool_io);
         defer state.mutex.unlock(state.pool_io);
-        break :blk try state.artifacts.buildMerkleTreeForDepset(allocator, state.depsets, node.action.input_depset);
-    };
+        try state.artifacts.treeEntries(artifact_ids, tree_entries);
+    }
+    var built_tree = try merkle.buildTree(allocator, tree_entries);
     defer built_tree.deinit();
 
     const input_root_digest = try built_tree.storeInto(state.io, state.scheduler.cas);
@@ -843,6 +860,50 @@ fn executeOne(
         .result = result,
         .cache_hit = false,
     };
+}
+
+test "input tree entries hold each path once when a path is registered again or reached through several depsets" {
+    const gpa = std.testing.allocator;
+
+    var depsets = DepsetStore.init(gpa);
+    defer depsets.deinit();
+    var artifacts = ArtifactRegistry.init(gpa);
+    defer artifacts.deinit();
+
+    const shared = try artifacts.registerSource("src/shared.txt", Digest.fromBytes("old"), false);
+    const out = try artifacts.registerGenerated("out/x.txt");
+    try std.testing.expectEqual(shared, try artifacts.registerSource("src/shared.txt", Digest.fromBytes("new"), true));
+    try std.testing.expectEqual(out, try artifacts.registerGenerated("out/x.txt"));
+    try std.testing.expectEqual(shared, try artifacts.registerGenerated("src/shared.txt"));
+    artifacts.setDigest(out, Digest.fromBytes("x"), false);
+
+    const left = try depsets.create(&.{ shared, out }, &.{});
+    const right = try depsets.create(&.{shared}, &.{left});
+    const top = try depsets.create(&.{ out, shared }, &.{ left, right });
+
+    const ids = try depsets.flatten(gpa, top, .postorder);
+    defer gpa.free(ids);
+    const entries = try gpa.alloc(merkle.TreeEntry, ids.len);
+    defer gpa.free(entries);
+    try artifacts.treeEntries(ids, entries);
+
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expect(!std.mem.eql(u8, entries[0].path, entries[1].path));
+    for (entries) |e| {
+        if (std.mem.eql(u8, e.path, "src/shared.txt")) {
+            try std.testing.expect(e.digest.eql(Digest.fromBytes("new")));
+            try std.testing.expect(e.is_executable);
+        }
+    }
+
+    var built = try artifacts.buildMerkleTreeForDepset(gpa, &depsets, top);
+    defer built.deinit();
+    var expected = try merkle.buildTree(gpa, &.{
+        .{ .path = "out/x.txt", .digest = Digest.fromBytes("x"), .is_executable = false },
+        .{ .path = "src/shared.txt", .digest = Digest.fromBytes("new"), .is_executable = true },
+    });
+    defer expected.deinit();
+    try std.testing.expect(built.root_digest.eql(expected.root_digest));
 }
 
 test "Scheduler executes diamond DAG topologically, caches results, and respects -j" {
