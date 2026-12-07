@@ -18,7 +18,7 @@ function pinnedToolchain(source: string, name: string): string {
 const opentofu = pinnedToolchain(readFileSync(join(root, 'WORKSPACE.kdl'), 'utf8'), 'opentofu');
 
 const files: Record<string, string> = {
-  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${opentofu}\nplugin "terraform" wasm="plugin-terraform.wasm" {\n    sync {\n        include "**"\n    }\n}\n`,
+  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${opentofu}\nplugin "terraform" wasm="plugin-terraform.wasm" {\n    sync {\n        include "**"\n    }\n    store "tf_pinned" lockfile="pinned/.terraform.lock.hcl"\n}\n`,
   'live/main.tf': [
     '# module "commented" { source = "../modules/unused" }',
     'module "network" {',
@@ -31,11 +31,15 @@ const files: Record<string, string> = {
     '}',
     '',
   ].join('\n'),
+  'live/.terraform.lock.hcl': '',
   'live/variables.tofu': 'variable "prefix" {\n  default = "t"\n}\n',
   'live/BUILD.kdl': 'terraform_module "live" {\n    srcs {\n        glob "*.tf"\n    }\n}\n',
   'modules/network/main.tf': 'resource "terraform_data" "net" {\n  input = var.name\n}\n',
   'modules/network/variables.tf.json': '{"variable": {"name": {"type": "string"}}}',
   'modules/unused/main.tf': '',
+  'pinned/.terraform.lock.hcl': '',
+  'pinned/main.tf': 'resource "aws_s3_bucket" "b" {}\n',
+  'unpinned/main.tf': 'resource "aws_s3_bucket" "b" {}\n',
 };
 
 let dir = '';
@@ -74,16 +78,25 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
 
   expect(sindri('sync').code).toBe(0);
   const live = readFileSync(join(dir, 'live/BUILD.kdl'), 'utf8');
-  expect(live).toStartWith('terraform_module "live" {\n    srcs {\n        glob "*.tf" "*.tofu"\n    }\n    deps "//modules/network:network"\n}\n');
+  expect(live).toStartWith(
+    'terraform_module "live" {\n    srcs ".terraform.lock.hcl" {\n        glob "*.tf" "*.tofu"\n    }\n    deps "//modules/network:network"\n}\n',
+  );
   expect(live).toContain('terraform_plan "plan" {\n    deps ":live"\n}\n');
   expect(live).toContain('terraform_apply "apply" {\n    deps ":live"\n}\n');
   expect(live).not.toContain('terraform_validate');
   const network = readFileSync(join(dir, 'modules/network/BUILD.kdl'), 'utf8');
   expect(network).toContain('terraform_module "network" {');
   expect(network).toContain('glob "*.tf" "*.tf.json"');
+  expect(network).not.toContain('.terraform.lock.hcl');
   expect(network).toContain('terraform_validate "validate" {\n    deps ":network"\n}\n');
   expect(network).not.toContain('terraform_plan');
   expect(readFileSync(join(dir, 'modules/unused/BUILD.kdl'), 'utf8')).toContain('terraform_module "unused" {');
+  const pinned = readFileSync(join(dir, 'pinned/BUILD.kdl'), 'utf8');
+  expect(pinned).toContain('terraform_module "pinned" {\n    srcs ".terraform.lock.hcl" {\n        glob "*.tf"\n    }\n}\n');
+  expect(pinned).toContain('terraform_validate "validate" {\n    providers "tf_pinned"\n    deps ":pinned"\n}\n');
+  const unpinned = readFileSync(join(dir, 'unpinned/BUILD.kdl'), 'utf8');
+  expect(unpinned).toContain('terraform_fmt_check "fmt-check"');
+  expect(unpinned).not.toContain('terraform_validate');
 
   const clean = sindri('sync', '--check');
   expect(clean.out).not.toContain('out of date');
@@ -98,7 +111,7 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
 test(
   'the created checks pass offline',
   () => {
-    const check = sindri('check', '//...');
+    const check = sindri('check', '//...', '-//pinned/...');
     expect(check.out).toContain('//live:fmt-check');
     expect(check.out).toContain('//modules/network:validate');
     expect(check.code).toBe(0);
@@ -109,7 +122,7 @@ test(
 test(
   'the created targets build offline, and a change in a module affects its dependants',
   () => {
-    expect(sindri('build', '//...').code).toBe(0);
+    expect(sindri('build', '//...', '-//pinned/...').code).toBe(0);
 
     const git = (...args: string[]) => {
       const result = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir });

@@ -22,6 +22,7 @@ const Request = struct {
     protocol: i64,
     request: []const u8,
     files: []const resolve.File = &.{},
+    stores: []const resolve.Store = &.{},
 };
 
 pub fn respond(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
@@ -38,7 +39,7 @@ pub fn respond(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, request.request, "resolve")) return failure(a, "unknown request");
 
     var message: []const u8 = "";
-    const packages = resolve.resolve(a, request.files, &message) catch |err| switch (err) {
+    const packages = resolve.resolve(a, request.files, request.stores, &message) catch |err| switch (err) {
         error.InvalidInput => return failure(a, message),
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -84,6 +85,15 @@ fn writePackages(jws: *std.json.Stringify, packages: []const resolve.Package) st
                 .target => |t| try jws.write(.{ .dir = t.dir, .name = t.name }),
             };
             try jws.endArray();
+            if (p.attrs.len > 0) {
+                try jws.objectField("attrs");
+                try jws.beginObject();
+                for (p.attrs) |attr| {
+                    try jws.objectField(attr.key);
+                    try jws.write(attr.value);
+                }
+                try jws.endObject();
+            }
             try jws.endObject();
         }
         try jws.endArray();
