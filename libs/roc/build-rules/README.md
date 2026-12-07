@@ -499,7 +499,7 @@ A consuming workspace can add rules of its own beside these, or replace one of t
 - A rule with a new name is added. A rule with the name of one here replaces it only when `WORKSPACE.kdl` lists `override "<name>"`; otherwise loading fails. Keeping the name keeps every `BUILD.kdl` and every `sindri sync` resolver working unchanged.
 - Scripts: the overlay's rules can request the `rule_scripts` mount like any rule. A script of the workspace's own reaches an action through a label attribute the target sets, as a declared input.
 
-For example, a workspace whose pinned rules supply the stock `terraform_plan` (this package has only `terraform_module` so far) can change only the command it runs: copy `terraform_plan.roc` from the pinned rules into the overlay directory under the same name, keep its header, `declared_providers` and the attributes it reads, and change the command it builds:
+For example, to send `plan` through a Terraform-compatible service CLI (`acme-tf` here, found on the caller's `PATH`) while keeping the rule's name, attributes and `init` step, put a `terraform_plan.roc` in the overlay directory and list it in `WORKSPACE.kdl`. It builds from the same `pf.Terraform` pieces as the stock rule ([Terraform / OpenTofu](#terraform--opentofu)); every `terraform_plan` target, generated or not, then runs it:
 
 ```kdl
 rules_overlay "tools/sindri-rules" {
@@ -510,28 +510,23 @@ rules_overlay "tools/sindri-rules" {
 ```roc
 app [declared_providers, rule] { pf: platform "platform/main.roc" }
 
-import pf.Action exposing [Step]
-import pf.Attr
+import pf.Action
 import pf.Cmd
 import pf.Rule exposing [Input, Output]
 import pf.Target
+import pf.Terraform
 
 declared_providers = ["DefaultInfo"]
 
 rule : Input -> Try(Output, Str)
 rule = |input| {
-	toolchain = Attr.string_or(input, "toolchain", "opentofu")
-	binary = Attr.string_or(input, "binary", "tofu")
-	Ok(Target.run_target(input, { entrypoint: Action.render(steps(input, binary), Workspace), pass_through_env: ["*"], externals: [], toolchains: [toolchain] }))
-}
-
-steps : Input, Str -> List(Step)
-steps = |input, binary| {
-	tofu = Cmd.new(binary).arg("-chdir=${input.pkg}")
-	[
-		RunToStderr(tofu.arg("init").flag("-input=false")),
-		Run(tofu.arg("plan").flag("-input=false").flag("-lock-timeout=5m").rest()),
+	dir = Terraform.module_dir(input)?
+	t = Terraform.tool(input)
+	steps = [
+		RunToStderr(Terraform.in_module(t, dir, "init")),
+		Run(Cmd.new("acme-tf").arg("plan").arg("--dir=${dir}").rest()),
 	]
+	Ok(Target.run_target(input, { entrypoint: Action.render(steps, Workspace), pass_through_env: ["*"], externals: [], toolchains: [t.toolchain] }))
 }
 ```
 
