@@ -11,7 +11,7 @@
 
 - The default prefixes depend on the build host: the three above on macOS, `/usr/local` alone elsewhere. No Homebrew path is tried or named off macOS.
 - `build.zig` checks for `<prefix>/include/wasmtime.h`, for an explicit `-Dwasmtime-prefix` as for the defaults. When it is missing, translate-c depends on a `Fail` step whose message names the header or the prefixes searched, how the prefix was chosen (`-Dwasmtime-prefix`, or the host's defaults) and how to install Wasmtime or set the prefix. Only steps that compile against Wasmtime fail; `zig build --help` and steps that do not need it still work.
-- Zig 0.17 caches the configure phase. Each probe records what it saw: a header it found with `dependOnFileMetadata`, a missing header with `dependOnDirectoryMetadata` on its nearest existing ancestor directory. Installing or removing Wasmtime there then reruns the configure phase instead of replaying a stale result.
+- Zig 0.17 caches the configure phase. Each probe records what it saw: a header it found with `dependOnFileMetadata`; for a missing one, the nearest path that exists (the header if it is a directory, or an ancestor) with `dependOnDirectoryMetadata`, or `dependOnFileMetadata` when it is a file, such as a prefix that names a file. Installing or removing Wasmtime there then reruns the configure phase instead of replaying a stale result.
 
 ## Alternatives rejected
 

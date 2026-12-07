@@ -182,16 +182,19 @@ fn defaultWasmtimePrefixes(os_tag: std.Target.Os.Tag) []const []const u8 {
 fn wasmtimeHeaderExists(b: *std.Build, prefix: []const u8) bool {
     const header = b.pathJoin(&.{ prefix, "include", "wasmtime.h" });
     const cwd = std.Io.Dir.cwd();
-    if (cwd.access(b.graph.io, header, .{})) |_| {
-        b.dependOnFileMetadata(.{ .cwd_relative = header });
-        return true;
-    } else |_| {}
-    var dir = std.fs.path.dirname(header);
-    while (dir) |d| : (dir = std.fs.path.dirname(d)) {
-        if (cwd.access(b.graph.io, d, .{})) |_| {
-            b.dependOnDirectoryMetadata(.{ .cwd_relative = d });
-            return false;
+    var path: []const u8 = header;
+    while (true) {
+        if (cwd.statFile(b.graph.io, path, .{})) |stat| switch (stat.kind) {
+            .directory => {
+                b.dependOnDirectoryMetadata(.{ .cwd_relative = path });
+                return false;
+            },
+            else => {
+                b.dependOnFileMetadata(.{ .cwd_relative = path });
+                return path.len == header.len;
+            },
         } else |_| {}
+        path = std.fs.path.dirname(path) orelse break;
     }
     b.dependOnDirectoryMetadata(.{ .cwd_relative = "." });
     return false;
