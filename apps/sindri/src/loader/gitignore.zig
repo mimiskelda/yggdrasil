@@ -71,36 +71,45 @@ fn matches(rule: Rule, path: []const u8, is_dir: bool) bool {
         const base_name = if (std.mem.lastIndexOfScalar(u8, rel, '/')) |s| rel[s + 1 ..] else rel;
         return matchSegment(rule.pattern, base_name);
     }
-    var pat_buf: [64][]const u8 = undefined;
-    var path_buf: [256][]const u8 = undefined;
-    const pat = split(rule.pattern, &pat_buf) orelse return false;
-    const segs = split(rel, &path_buf) orelse return false;
-    return matchSegments(pat, segs);
+    return matchSegments(rule.pattern, rel);
 }
 
-fn split(s: []const u8, out: [][]const u8) ?[]const []const u8 {
-    var n: usize = 0;
-    var it = std.mem.splitScalar(u8, s, '/');
-    while (it.next()) |seg| {
-        if (n == out.len) return null;
-        out[n] = seg;
-        n += 1;
-    }
-    return out[0..n];
+const Split = struct { head: []const u8, rest: ?[]const u8 };
+
+fn splitFirst(s: []const u8) Split {
+    if (std.mem.indexOfScalar(u8, s, '/')) |i| return .{ .head = s[0..i], .rest = s[i + 1 ..] };
+    return .{ .head = s, .rest = null };
 }
 
-fn matchSegments(pat: []const []const u8, path: []const []const u8) bool {
-    if (pat.len == 0) return path.len == 0;
-    if (std.mem.eql(u8, pat[0], "**")) {
-        if (pat.len == 1) return path.len > 0;
-        var i: usize = 0;
-        while (i <= path.len) : (i += 1) {
-            if (matchSegments(pat[1..], path[i..])) return true;
-        }
-        return false;
+fn matchSegments(pattern: ?[]const u8, path: ?[]const u8) bool {
+    var pat = pattern;
+    var rest = path;
+    var star: ?struct { pat: ?[]const u8, rest: ?[]const u8 } = null;
+    while (true) {
+        if (pat) |ps| {
+            const p = splitFirst(ps);
+            if (std.mem.eql(u8, p.head, "**")) {
+                if (p.rest != null) {
+                    star = .{ .pat = p.rest, .rest = rest };
+                    pat = p.rest;
+                    continue;
+                }
+                if (rest != null) return true;
+            } else if (rest) |rs| {
+                const s = splitFirst(rs);
+                if (matchSegment(p.head, s.head)) {
+                    pat = p.rest;
+                    rest = s.rest;
+                    continue;
+                }
+            }
+        } else if (rest == null) return true;
+        const st = star orelse return false;
+        const next = splitFirst(st.rest orelse return false).rest;
+        star = .{ .pat = st.pat, .rest = next };
+        pat = st.pat;
+        rest = next;
     }
-    if (path.len == 0 or !matchSegment(pat[0], path[0])) return false;
-    return matchSegments(pat[1..], path[1..]);
 }
 
 fn matchSegment(pat: []const u8, text: []const u8) bool {
@@ -263,4 +272,43 @@ test "an escaped backslash does not protect a trailing space" {
     try testing.expect(!try ignored("foo\\\\ \n", "foo\\ ", false));
     try testing.expect(try ignored("foo\\  \n", "foo ", false));
     try testing.expect(try ignored("foo\\\\\\  \n", "foo\\ ", false));
+}
+
+fn repeated(a: std.mem.Allocator, part: []const u8, n: usize, tail: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (0..n) |_| try out.appendSlice(a, part);
+    try out.appendSlice(a, tail);
+    return out.items;
+}
+
+test "anchored rules match beyond 64 pattern and 256 path segments" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deep = try repeated(a, "d/", 300, "x.zig");
+    try testing.expect(try ignored("d/**/x.zig\n", deep, false));
+    try testing.expect(!try ignored("e/**/x.zig\n", deep, false));
+    try testing.expect(!try ignored("*.zig\n!d/**/x.zig\n", deep, false));
+    try testing.expect(try ignored("**/d/x.zig\n", deep, false));
+
+    const long_rule = try repeated(a, "d/", 70, "x.zig\n");
+    try testing.expect(try ignored(long_rule, try repeated(a, "d/", 70, "x.zig"), false));
+    try testing.expect(!try ignored(long_rule, try repeated(a, "d/", 69, "x.zig"), false));
+    try testing.expect(!try ignored(long_rule, try repeated(a, "d/", 71, "x.zig"), false));
+    try testing.expect(!try ignored(try std.mem.concat(a, u8, &.{ "*.zig\n!", try repeated(a, "*/", 70, "x.zig\n") }), try repeated(a, "d/", 70, "x.zig"), false));
+}
+
+test "many double-star segments match without deep recursion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stars = try repeated(a, "**/", 100_000, "x\n");
+    try testing.expect(try ignored(stars, "x", false));
+    try testing.expect(try ignored(stars, "a/b/x", false));
+    try testing.expect(!try ignored(stars, "a", false));
+    try testing.expect(!try ignored(stars, "a/xa", false));
+    try testing.expect(!try ignored("a/**/**\n", "a", true));
+    try testing.expect(try ignored("a/**/**\n", "a/b", false));
+    try testing.expect(try ignored("a/**/b/**/c\n", "a/b/x/b/c", false));
+    try testing.expect(!try ignored("a/**/b/**/c\n", "a/c/b", false));
 }
