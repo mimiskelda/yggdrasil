@@ -506,7 +506,10 @@ pub fn runQuery(
                 try stdout_writer.writeAll("{\"root\":null,\"roots\":[],\"targets\":[]}\n");
             } else {
                 const t_load = if (trace != null) sindri.trace.now(io) else 0;
-                var resolved = sindri.graph.loadTargetGraphRootsWith(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg, .{ .diagnostic = diag }) catch |err| {
+                var resolved = (if (ctx.preloaded()) |g|
+                    g.subgraph(gpa, sel.labels)
+                else
+                    sindri.graph.loadTargetGraphRootsWith(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg, .{ .diagnostic = diag })) catch |err| {
                     if (trace) |t| t.span("load_graph", .phase, t_load, sindri.trace.now(io), .{});
                     return err;
                 };
@@ -521,9 +524,9 @@ pub fn runQuery(
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
             const a = arena.allocator();
-            var resolved: ?sindri.ResolvedGraph = if (sel.labels.len == 0) null else try sindri.graph.loadTargetGraphRootsWith(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg, .{ .check_visibility = false });
+            var resolved: ?sindri.ResolvedGraph = if (sel.labels.len == 0 or ctx.preloaded() != null) null else try sindri.graph.loadTargetGraphRootsWith(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg, .{ .check_visibility = false });
             defer if (resolved) |*r| r.deinit();
-            const targets = if (resolved) |r| r.targets else &.{};
+            const targets = if (resolved) |r| r.targets else if (sel.labels.len == 0) &.{} else ctx.preloaded().?.targets;
             const nodes = try a.alloc(sindri.query_graph.Node, targets.len);
             for (nodes, targets) |*n, t| n.* = .{ .label = t.label, .deps = t.deps };
             const g = try sindri.query_graph.Graph.init(a, nodes);

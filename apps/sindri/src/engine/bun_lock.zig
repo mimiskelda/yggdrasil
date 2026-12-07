@@ -33,9 +33,11 @@ pub const Lockfile = struct {
 pub fn parse(gpa: Allocator, bytes: []const u8, registry: []const u8, diag: ?*Diagnostic) ParseError!Lockfile {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const a = arena.allocator();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const s = scratch.allocator();
 
-    const root = try parseDocument(a, bytes, diag);
+    const root = try parseDocument(s, bytes, diag);
     const packages = root.get("packages") orelse
         return fail(diag, error.InvalidLockfile, "missing \"packages\"", .{});
     if (packages != .object) return fail(diag, error.InvalidLockfile, "\"packages\" is not an object", .{});
@@ -47,16 +49,16 @@ pub fn parse(gpa: Allocator, bytes: []const u8, registry: []const u8, diag: ?*Di
     var it = packages.object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        const pkg = try parseEntry(a, key, entry.value_ptr.*, reg, diag) orelse continue;
+        const pkg = try parseEntry(s, key, entry.value_ptr.*, reg, diag) orelse continue;
         const id = entry.value_ptr.array.items[0].string;
-        const gop = try by_id.getOrPut(a, id);
+        const gop = try by_id.getOrPut(s, id);
         if (gop.found_existing) {
             if (!std.mem.eql(u8, &list.items[gop.value_ptr.*].integrity, &pkg.integrity))
                 return fail(diag, error.InvalidLockfile, "package \"{s}\": conflicting integrity for \"{s}\"", .{ key, id });
             continue;
         }
         gop.value_ptr.* = list.items.len;
-        try list.append(a, pkg);
+        try list.append(s, pkg);
     }
 
     std.mem.sort(Package, list.items, {}, struct {
@@ -65,7 +67,25 @@ pub fn parse(gpa: Allocator, bytes: []const u8, registry: []const u8, diag: ?*Di
         }
     }.lessThan);
 
-    return .{ .arena = arena, .packages = list.items };
+    const a = arena.allocator();
+    const owned = try a.alloc(Package, list.items.len);
+    for (owned, list.items) |*o, p| o.* = .{
+        .name = try a.dupe(u8, p.name),
+        .version = try a.dupe(u8, p.version),
+        .url = try a.dupe(u8, p.url),
+        .integrity = p.integrity,
+        .os = try dupeStrings(a, p.os),
+        .cpu = try dupeStrings(a, p.cpu),
+        .cache_folder = try a.dupe(u8, p.cache_folder),
+    };
+    return .{ .arena = arena, .packages = owned };
+}
+
+fn dupeStrings(a: Allocator, strings: []const []const u8) Allocator.Error![]const []const u8 {
+    if (strings.len == 0) return &.{};
+    const out = try a.alloc([]const u8, strings.len);
+    for (out, strings) |*o, str| o.* = try a.dupe(u8, str);
+    return out;
 }
 
 pub fn parseDocument(a: Allocator, bytes: []const u8, diag: ?*Diagnostic) ParseError!std.json.ObjectMap {
