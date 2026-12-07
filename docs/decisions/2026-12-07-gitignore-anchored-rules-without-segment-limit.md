@@ -9,17 +9,18 @@ Sindri's `.gitignore` matcher (`apps/sindri/src/loader/gitignore.zig`) split an 
 
 ## Decision
 
-The matcher walks the rule and the path in place, one `/`-separated segment at a time, with no buffer and no bound. It recurses only at a `**` segment, as before, so the stack grows with the number of `**` segments in the rule, not with the path's depth. Its answers are otherwise unchanged; the new test's cases were checked against `git check-ignore --no-index`.
+The matcher walks the rule and the path in place, one `/`-separated segment at a time, with no buffer, no bound and no recursion. Like `matchSegment` within a segment, it remembers only the last non-trailing `**` and, on a mismatch, lets that `**` take one more path segment and retries the rest of the rule; a trailing `**` still needs at least one segment. The old recursion at each `**` was bounded by the 64-segment buffer; without it, a rule of many `**` segments would have overflowed the stack. Its answers are otherwise unchanged; the new tests' cases were checked against `git check-ignore --no-index` (on paths whose parent directories the rule does not match, since git also reports a path under an ignored directory, which Sindri prunes while walking).
 
 ## Alternatives rejected
 
 - **Keep a bound and fail when it is exceeded:** a gitignore rule or path that git handles would then stop the load, and no bound is needed once nothing is buffered.
-- **Reuse `glob_match.match`, which is linear:** its semantics differ (it skips empty segments, `a/**` matches `a`, its segment matcher has no character classes or escapes). Making gitignore matching linear is hoddmimir issue 677; this change leaves its time complexity as it was.
+- **Keep the recursion at `**`, now unbounded:** a `.gitignore` line of many `**/` segments overflows the stack and crashes Sindri (found in review).
+- **Reuse `glob_match.match`:** its semantics differ (it skips empty segments, `a/**` matches `a`, its segment matcher has no character classes or escapes). Making gitignore matching linear time is hoddmimir issue 677.
 
 ## Consequences
 
-- An anchored rule matches at any depth, and the test "anchored rules match beyond 64 pattern and 256 path segments" pins it for the linear rework.
-- Matching time is unchanged: still backtracking at each `**`.
+- An anchored rule matches at any depth, with constant stack. The tests "anchored rules match beyond 64 pattern and 256 path segments" and "many double-star segments match without deep recursion" pin it for the linear-time rework.
+- Matching an anchored rule takes at most time proportional to the rule's segments times the path's, instead of exponential time in the number of `**` segments.
 
 ## Links
 
