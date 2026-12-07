@@ -15,7 +15,7 @@ An audit of every non-`.roc` file under `libs/roc/build-rules` found:
 
 ## Decision
 
-- Under a workspace-local `rules_dir`, the global inputs are `{rules_dir}/**/*.roc`, `{rules_dir}/platform/host.zig` and `{rules_dir}/scripts/**`. Any other file there is an ordinary package source: it affects the targets that own it, as anywhere else.
+- Under a workspace-local `rules_dir`, the global inputs are `{rules_dir}/**/*.roc`, `{rules_dir}/platform/host.zig`, `{rules_dir}/platform/targets/**` (git-ignored here, but a workspace may track a built host) and `{rules_dir}/scripts/**`. Any other file there is an ordinary package source: it affects the targets that own it, as anywhere else.
 - `scripts/**` stays global because it is a toolchain, like a `mise.toml` pin: its consumers are found only by evaluating rules, and selection and `--affected` stay parse-only.
 - Unchanged: a `rules_dir` outside the workspace or a `--rules-dir`/`SINDRI_RULES_DIR` override marks everything; a rules archive pinned in `WORKSPACE.kdl` has no files in the workspace, so its changes arrive as a pin change, which is a `WORKSPACE.kdl` change and marks everything.
 
@@ -25,7 +25,7 @@ An audit of every non-`.roc` file under `libs/roc/build-rules` found:
 - **Only `.roc` and `platform/host.zig`, as the issue proposed:** a change to `scripts/` would no longer select a target whose cached action runs one of them through `rule_scripts`; the cache key would change but CI would skip the target. Latent here (only test fixtures use those rules), wrong in another workspace with a local `rules_dir`.
 - **Declare each script as a dep of the targets that use it:** the scripts are not reached through declared deps at all; rules request the `rule_scripts` toolchain, and asking every BUILD.kdl to repeat that would duplicate what the rule already knows.
 - **Affect only the targets whose actions request `rule_scripts`:** that needs each target's toolchains, which only rule evaluation yields; `--affected` must stay parse-only.
-- **Match the rules context digest exactly (`.roc` and `platform/targets/`):** `platform/targets/` is git-ignored and never shows in a diff; its source, `platform/host.zig`, does.
+- **Match the rules context digest exactly (`.roc` and `platform/targets/`):** `platform/targets/` is git-ignored here and never shows in a diff; its source, `platform/host.zig`, does, so both are global.
 
 ## Consequences
 

@@ -309,7 +309,7 @@ pub fn select(
     return result;
 }
 
-const rules_global_inputs = [_][]const u8{ "**/*.roc", "platform/host.zig", "scripts/**" };
+const rules_global_inputs = [_][]const u8{ "**/*.roc", "platform/host.zig", "platform/targets/**", "scripts/**" };
 
 fn rulesGlobalInputs(a: Allocator, rules_dir: []const u8) ![rules_global_inputs.len][]const u8 {
     const dir = std.mem.trimEnd(u8, rules_dir, "/");
@@ -1177,7 +1177,7 @@ test "--affected: source changes propagate to dependents; tag-only edits do not 
     try std.testing.expectEqual(@as(usize, 4), sel.labels.len);
 }
 
-test "--affected: under rules_dir only .roc files, platform/host.zig and scripts/ mark everything; other files there are package sources" {
+test "--affected: under rules_dir only .roc files, the platform host and scripts/ mark everything; other files there are package sources" {
     var fx = try Fixture.create();
     defer fx.deinit();
     try fx.write("rules/BUILD.kdl", "check \"test\" {\n    srcs \"README.md\" \"stack.test.mjs\"\n}\n");
@@ -1191,13 +1191,17 @@ test "--affected: under rules_dir only .roc files, platform/host.zig and scripts
     try fx.write("rules/CHANGELOG.md", "# changelog v2\n");
     try fx.expectLabels(req, &.{});
 
-    try fx.write("rules/README.md", "# rules v2\n");
-    try fx.write("rules/stack.test.mjs", "// v2\n");
-    {
-        var sel = try fx.run("", req);
-        defer sel.deinit();
-        try std.testing.expect(sel.affected.?.global_input == null);
-        try expectStrings(&.{"//rules:test"}, sel.labels);
+    for ([_][]const u8{ "rules/README.md", "rules/stack.test.mjs" }) |path| {
+        const original = try fx.tmp.dir.readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(4096));
+        defer std.testing.allocator.free(original);
+        try fx.write(path, "v2\n");
+        {
+            var sel = try fx.run("", req);
+            defer sel.deinit();
+            try std.testing.expect(sel.affected.?.global_input == null);
+            try expectStrings(&.{"//rules:test"}, sel.labels);
+        }
+        try fx.write(path, original);
     }
 
     try fx.write("rules/platform/host.zig", "const v = 2;\n");
