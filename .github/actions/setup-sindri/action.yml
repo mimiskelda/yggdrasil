@@ -19,7 +19,7 @@ description: >-
   On Linux it installs bubblewrap, lets it create user namespaces under
   Ubuntu's AppArmor restriction, and sets SINDRI_REQUIRE_SANDBOX=1, so a
   Sindri command that would run actions outside the bwrap sandbox fails
-  instead of falling back (decision 0234).
+  instead of falling back (decision 0235).
 inputs:
   wasmtime-version:
     description: >-
@@ -145,7 +145,7 @@ runs:
           if [ -n "$sha" ] &&
             curl -fsSL --retry 2 -o "$deb" "https://launchpad.net/ubuntu/+archive/primary/+files/$(basename "$deb")" &&
             echo "$sha  $deb" | sha256sum -c --quiet - &&
-            sudo dpkg -i "$deb" >/dev/null; then
+            dpkg-deb --fsys-tarfile "$deb" | sudo tar -x -C / ./usr/bin/bwrap; then
             rm -f "$deb"
           else
             echo "::warning::The pinned bubblewrap $BWRAP_DEB_VERSION package could not be installed; installing it with apt-get"
