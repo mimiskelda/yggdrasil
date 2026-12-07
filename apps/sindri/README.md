@@ -456,7 +456,7 @@ A target whose rule declares **`WorkspaceInfo`** reads workspace files no `srcs`
 A change to a **global input** marks every target in the universe:
 
 - `mise.toml`
-- anything under `rules_dir`. When `rules_dir` lies outside the workspace, or the `--rules-dir` / `SINDRI_RULES_DIR` override is set, git cannot see the rules' changes, so every target is affected. A rules archive's changes show as a change of its pin in `WORKSPACE.kdl`.
+- under `rules_dir`, what can change a rule's evaluation or a rule action's tools: `.roc` files, `platform/host.zig` and `scripts/**` (the `rule_scripts` toolchain); any other file there is an ordinary package source ([decision 0224](../../docs/decisions/0224-sindri-affected-rules-dir-global-inputs.md)). When `rules_dir` lies outside the workspace, or the `--rules-dir` / `SINDRI_RULES_DIR` override is set, git cannot see the rules' changes, so every target is affected. A rules archive's changes show as a change of its pin in `WORKSPACE.kdl`.
 - `WORKSPACE.kdl`, compared structurally (edits to its `tags` block alone are ignored; any `toolchain` pin change counts)
 - the patterns in `WORKSPACE.kdl`'s `affected { global_inputs "..." }`. This repository lists the `./sindri` launcher, `apps/sindri/**`, `libs/zig/kdl/**` and `libs/zig/curl/**` there, which is what Sindri is built from.
 
