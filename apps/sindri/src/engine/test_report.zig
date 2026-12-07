@@ -341,8 +341,8 @@ test "writeFailureLogs prints failed and timed-out run steps, silent ones includ
         .{ .label = "//d:silent", .status = .timed_out, .ran = true },
         .{ .label = "//d:build", .status = .timed_out },
         .{ .label = "//f:flaky", .status = .flaky, .failed_attempts = &.{
-            .{ .id = "//f:flaky#0", .number = 1, .timed_out = false, .log_path = "/ws/.sindri/logs/f_flaky_0.attempt-1.log" },
-            .{ .id = "//f:flaky", .number = 1, .timed_out = true, .log_path = "/ws/.sindri/logs/f_flaky_run.attempt-1.log" },
+            .{ .id = "//f:flaky#0", .number = 1, .timed_out = false, .log_path = "/ws/.sindri/logs/f+flaky=0.attempt-1.log" },
+            .{ .id = "//f:flaky", .number = 1, .timed_out = true, .log_path = "/ws/.sindri/logs/f+flaky=run.attempt-1.log" },
         } },
         .{ .label = "//g:flaky", .status = .flaky, .failed_attempts = &.{
             .{ .id = "//g:flaky#0", .number = 1, .timed_out = false, .log_path = null },
@@ -357,8 +357,8 @@ test "writeFailureLogs prints failed and timed-out run steps, silent ones includ
         \\error: test //d:silent timed out and was killed with no output
         \\error: run target //e:exe, which tests depend on, failed (exit code 1) with no output
         \\warning: test //f:flaky is flaky: it passed after 2 failed attempts; their logs:
-        \\  /ws/.sindri/logs/f_flaky_0.attempt-1.log
-        \\  /ws/.sindri/logs/f_flaky_run.attempt-1.log
+        \\  /ws/.sindri/logs/f+flaky=0.attempt-1.log
+        \\  /ws/.sindri/logs/f+flaky=run.attempt-1.log
         \\warning: test //g:flaky is flaky: it passed after 1 failed attempt
         \\
     , buf.written());
@@ -380,7 +380,7 @@ test "buildStates and status: a failure beats a timeout, which beats a skip, whi
         .{ .id = "//f:t#0", .action = dummy, .depends_on = &.{} },
         .{ .id = "//f:t#1", .action = dummy, .depends_on = &.{} },
     };
-    const retried = [_]scheduler.FailedAttempt{.{ .number = 1, .timed_out = true, .log_path = "/ws/.sindri/logs/d_t_0.attempt-1.log" }};
+    const retried = [_]scheduler.FailedAttempt{.{ .number = 1, .timed_out = true, .log_path = "/ws/.sindri/logs/d+t=0.attempt-1.log" }};
     const states = try buildStates(
         arena.allocator(),
         &nodes,
