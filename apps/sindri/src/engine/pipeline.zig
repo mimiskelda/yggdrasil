@@ -35,6 +35,7 @@ const rule_decl = @import("../loader/rule_decl.zig");
 const rule_decls = @import("rule_decls.zig");
 const rules_source = @import("rules_source.zig");
 const process_group = @import("process_group.zig");
+const Stream = @import("captured_stream.zig").Stream;
 const timeout_mod = @import("../loader/timeout.zig");
 const profile_mod = @import("profile.zig");
 const trace_mod = @import("trace.zig");
@@ -559,7 +560,7 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         step_opts.dry_run = opts.dry_run and behaviourOfOutput(state.rule_outputs.getPtr(step.label).?) == .publish;
         const t_run = if (opts.trace != null) nowNs(io) else 0;
         const timeout_s = state.target_timeouts.get(step.label).?;
-        var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, timeout_s);
+        var res = try runTargetStep(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, timeout_s);
         if (opts.trace) |t| t.span(step.label, .run, t_run, nowNs(io), .{ .target = step.label });
         if (res.timed_out) {
             if (opts.keep_going) {
@@ -745,22 +746,26 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         var number: u32 = 1;
         const outcome: test_report.Result = while (true) : (number += 1) {
             const t_run = if (opts.trace != null) nowNs(io) else 0;
-            var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, state.target_timeouts.get(step.label).?);
-            defer res.deinit(gpa);
+            var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, run_spec, state.target_timeouts.get(step.label).?, true);
+            defer res.deinit(gpa, io);
             if (opts.trace) |t| t.span(step.label, .run, t_run, nowNs(io), .{ .target = step.label });
-            if (!res.timed_out and res.exit_code == 0) break .{
+            const exit_code = exitCodeOf(res.term);
+            if (!res.timed_out and exit_code == 0) break .{
                 .label = step.label,
                 .status = if (tries.items.len > 0) .flaky else .passed,
                 .cached = own.allCached() and step_opts.extra_args.len == 0 and tries.items.len == 0,
             };
-            const failed: test_report.Result = .{
+            var failed: test_report.Result = .{
                 .label = try a.dupe(u8, step.label),
                 .status = if (res.timed_out) .timed_out else .failed,
                 .ran = true,
-                .exit_code = if (res.timed_out) null else res.exit_code,
-                .output = try std.mem.concat(a, u8, &.{ res.stdout, res.stderr }),
+                .exit_code = if (res.timed_out) null else exit_code,
+                .output = .{ .captured = .{ res.stdout, res.stderr } },
             };
-            if (number >= attempts) break failed;
+            if (number >= attempts) {
+                failed.output = try keepRunOutput(io, a, opts.workspace_root, failed.label, res.stdout, res.stderr);
+                break failed;
+            }
             try tries.append(a, .{
                 .id = failed.label,
                 .number = number,
@@ -811,15 +816,62 @@ fn dupeAttempts(arena: Allocator, attempts: []const test_report.Attempt) Allocat
 }
 
 fn writeRunAttemptLog(io: Io, arena: Allocator, ws_root: []const u8, failed: test_report.Result, number: u32) Allocator.Error!?[]const u8 {
-    var buf: Io.Writer.Allocating = .init(arena);
-    test_report.writeRunAttemptLog(&buf.writer, failed, number) catch return null;
-    const run_label = try std.fmt.allocPrint(arena, "{s}#run", .{failed.label});
-    const name = try failure_report.attemptLogFileName(arena, run_label, number);
+    const Log = struct {
+        fn write(i: Io, w: *Io.Writer, args: struct { test_report.Result, u32 }) Io.Writer.Error!void {
+            try test_report.writeRunAttemptLog(i, w, args[0], args[1]);
+        }
+    };
+    return writeRunLog(io, arena, ws_root, failed.label, number, Log.write, .{ failed, number }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
+}
+
+fn keepRunOutput(io: Io, arena: Allocator, ws_root: []const u8, label: []const u8, stdout: Stream, stderr: Stream) Allocator.Error!test_report.Output {
+    if (stdout == .bytes and stderr == .bytes) return .{ .bytes = try std.mem.concat(arena, u8, &.{ stdout.bytes, stderr.bytes }) };
+    const Raw = struct {
+        fn write(i: Io, w: *Io.Writer, streams: [2]Stream) Io.Writer.Error!void {
+            try test_report.writeRawOutput(i, w, .{ .captured = streams });
+        }
+    };
+    const streams: [2]Stream = .{ stdout, stderr };
+    if (writeRunLog(io, arena, ws_root, label, null, Raw.write, streams)) |path| {
+        return .{ .saved = .{ .path = path, .len = stdout.len() + stderr.len() } };
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    }
+    var parts: [2][]const u8 = undefined;
+    for ([_]Stream{ stdout, stderr }, &parts) |s, *part| {
+        part.* = s.readAlloc(arena, io) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try std.fmt.allocPrint(arena, "(output cannot be read: {s})\n", .{@errorName(err)}),
+        };
+    }
+    return .{ .bytes = try std.mem.concat(arena, u8, &parts) };
+}
+
+fn writeRunLog(
+    io: Io,
+    arena: Allocator,
+    ws_root: []const u8,
+    label: []const u8,
+    attempt: ?u32,
+    comptime writeFn: anytype,
+    args: anytype,
+) ![]const u8 {
+    const run_label = try std.fmt.allocPrint(arena, "{s}#run", .{label});
+    const name = try failure_report.attemptLogFileName(arena, run_label, attempt);
     const rel = try Io.Dir.path.join(arena, &.{ ".sindri", "logs", name });
-    var ws_dir = Io.Dir.openDirAbsolute(io, ws_root, .{}) catch return null;
+    var ws_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
     defer ws_dir.close(io);
-    ws_dir.createDirPath(io, ".sindri/logs") catch return null;
-    ws_dir.writeFile(io, .{ .sub_path = rel, .data = buf.written() }) catch return null;
+    try ws_dir.createDirPath(io, ".sindri/logs");
+    var file = try ws_dir.createFile(io, rel, .{ .truncate = true });
+    defer file.close(io);
+    var buf: [16 * 1024]u8 = undefined;
+    var fw = file.writer(io, &buf);
+    writeFn(io, &fw.interface, args) catch return fw.err orelse error.WriteFailed;
+    fw.interface.flush() catch return fw.err orelse error.WriteFailed;
     return try Io.Dir.path.join(arena, &.{ ws_root, rel });
 }
 
@@ -948,7 +1000,7 @@ pub fn runOrder(
     return out.toOwnedSlice(gpa);
 }
 
-fn runOne(
+fn runTargetStep(
     io: Io,
     gpa: Allocator,
     opts: RunOptions,
@@ -959,6 +1011,29 @@ fn runOne(
     run_spec: ir.RunSpec,
     timeout_s: ?u64,
 ) !RunResult {
+    const label_copy = try gpa.dupe(u8, label);
+    errdefer gpa.free(label_copy);
+    var res = try runOne(io, gpa, opts, state, cas, remote_ptr, run_spec, timeout_s, false);
+    return .{
+        .label = label_copy,
+        .exit_code = exitCodeOf(res.term),
+        .stdout = @constCast(res.stdout.take().bytes),
+        .stderr = @constCast(res.stderr.take().bytes),
+        .timed_out = res.timed_out,
+    };
+}
+
+fn runOne(
+    io: Io,
+    gpa: Allocator,
+    opts: RunOptions,
+    state: *HermeticState,
+    cas: *LocalCas,
+    remote_ptr: ?*remote_exec.RemoteExecutor,
+    run_spec: ir.RunSpec,
+    timeout_s: ?u64,
+    spool: bool,
+) !process_group.CapturedResult {
     if (remote_ptr) |re| {
         const run_ids = try state.depsets.flatten(gpa, run_spec.input_depset, .postorder);
         defer gpa.free(run_ids);
@@ -1017,23 +1092,13 @@ fn runOne(
     defer if (argv0) |p| gpa.free(p);
     if (argv0) |p| argv.items[0] = p;
 
-    const label_copy = try gpa.dupe(u8, label);
-    errdefer gpa.free(label_copy);
-
-    const res = try process_group.run(gpa, io, .{
+    return process_group.runCaptured(gpa, io, .{
         .argv = argv.items,
         .cwd = run_abs,
         .environ_map = &filtered_env,
         .stdio = if (opts.capture_output) .capture else .inherit,
         .timeout_s = timeout_s,
-    });
-    return .{
-        .label = label_copy,
-        .exit_code = exitCodeOf(res.term),
-        .stdout = res.stdout,
-        .stderr = res.stderr,
-        .timed_out = res.timed_out,
-    };
+    }, if (spool) .{ .dir = run_parent } else null);
 }
 
 fn exitCodeOf(term: std.process.Child.Term) i32 {

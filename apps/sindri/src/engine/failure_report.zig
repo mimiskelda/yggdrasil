@@ -279,9 +279,11 @@ pub fn persist(
             .limits = limits,
             .log_path = log_path,
         }) catch return;
+    } else if (log_path) |p| {
+        diagnostic.writeInclude(io, &buf.writer, p) catch return;
+        buf.writer.print("  full output: {s}\n", .{p}) catch return;
     } else {
         writeFullReport(io, &buf.writer, label, argv, failure) catch return;
-        if (log_path) |p| buf.writer.print("  full output: {s}\n", .{p}) catch return;
     }
     d.set("{s}", .{std.mem.trimEnd(u8, buf.written(), "\n")});
 }
@@ -573,7 +575,10 @@ test "a file stream renders exactly as the same bytes in memory, in the log and 
             texts[i][0] = try gpa.dupe(u8, diag.get().?);
             texts[i][1] = try tmp.dir.readFileAlloc(io, ".sindri/logs/p_t_0.log", gpa, .unlimited);
             persist(io, gpa, &diag, .{ .workspace_root = root, .truncate = false }, "//p:t#0", &.{"tool"}, f);
-            texts[i][2] = try gpa.dupe(u8, diag.get().?);
+            var ci: Io.Writer.Allocating = .init(gpa);
+            defer ci.deinit();
+            try diagnostic.writeMessage(io, &ci.writer, diag.get().?);
+            texts[i][2] = try ci.toOwnedSlice();
         }
         defer for (texts) |set| for (set) |t| gpa.free(t);
         for (texts[0], texts[1]) |a, b| try std.testing.expectEqualStrings(a, b);
@@ -581,5 +586,10 @@ test "a file stream renders exactly as the same bytes in memory, in the log and 
         const full = try renderAlloc(gpa, .{ .label = "//p:t#0", .argv = &.{"tool"}, .term = .{ .exited = 1 }, .stdout = out, .stderr = err, .limits = null });
         defer gpa.free(full);
         try std.testing.expectEqualStrings(full, texts[1][1]);
+        const log_line = try std.fmt.allocPrint(gpa, "  full output: {s}/.sindri/logs/p_t_0.log", .{root});
+        defer gpa.free(log_line);
+        const ci_report = try std.mem.concat(gpa, u8, &.{ full, log_line });
+        defer gpa.free(ci_report);
+        try std.testing.expectEqualStrings(ci_report, texts[1][2]);
     };
 }

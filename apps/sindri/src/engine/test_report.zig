@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const ir = @import("ir.zig");
 const scheduler = @import("scheduler.zig");
+const Stream = @import("captured_stream.zig").Stream;
 
 pub const Status = enum {
     passed,
@@ -30,7 +31,7 @@ pub const Result = struct {
     cached: bool = false,
     ran: bool = false,
     exit_code: ?i32 = null,
-    output: []const u8 = "",
+    output: Output = .none,
     failed_attempts: []const Attempt = &.{},
 
     pub fn ok(self: Result) bool {
@@ -39,6 +40,27 @@ pub const Result = struct {
 
     pub fn fails(self: Result) bool {
         return !self.ok() and self.status != .incompatible;
+    }
+};
+
+pub const Output = union(enum) {
+    bytes: []const u8,
+    captured: [2]Stream,
+    saved: Saved,
+
+    pub const Saved = struct {
+        path: []const u8,
+        len: u64,
+    };
+
+    pub const none: Output = .{ .bytes = "" };
+
+    pub fn len(o: Output) u64 {
+        return switch (o) {
+            .bytes => |b| b.len,
+            .captured => |s| s[0].len() + s[1].len(),
+            .saved => |s| s.len,
+        };
     }
 };
 
@@ -145,18 +167,18 @@ pub fn prune(
     return out.items;
 }
 
-pub fn writeFailureLogs(w: *Io.Writer, tests: []const Result, dependencies: []const Result) Io.Writer.Error!void {
+pub fn writeFailureLogs(io: Io, w: *Io.Writer, tests: []const Result, dependencies: []const Result) Io.Writer.Error!void {
     for (tests) |r| {
         if (r.status != .failed and r.status != .timed_out) continue;
         if (!r.ran) continue;
         try w.print("error: test {s} ", .{r.label});
         try writeEnd(w, r);
-        try writeOutput(w, r.output);
+        try writeOutput(io, w, r.output);
     }
     for (dependencies) |r| {
         try w.print("error: run target {s}, which tests depend on, ", .{r.label});
         try writeEnd(w, r);
-        try writeOutput(w, r.output);
+        try writeOutput(io, w, r.output);
     }
     for (tests) |r| {
         if (r.status != .flaky) continue;
@@ -175,10 +197,15 @@ fn hasLogs(attempts: []const Attempt) bool {
     return false;
 }
 
-pub fn writeRunAttemptLog(w: *Io.Writer, r: Result, number: u32) Io.Writer.Error!void {
+pub fn writeRunAttemptLog(io: Io, w: *Io.Writer, r: Result, number: u32) Io.Writer.Error!void {
     try w.print("test {s} attempt {d} ", .{ r.label, number });
     try writeEnd(w, r);
-    try writeOutput(w, r.output);
+    try writeOutput(io, w, r.output);
+}
+
+pub fn writeRawOutput(io: Io, w: *Io.Writer, output: Output) Io.Writer.Error!void {
+    var sink: Sink = .{ .w = w };
+    try writeChunks(io, &sink, output);
 }
 
 fn writeEnd(w: *Io.Writer, r: Result) Io.Writer.Error!void {
@@ -186,14 +213,60 @@ fn writeEnd(w: *Io.Writer, r: Result) Io.Writer.Error!void {
         try w.print("failed (exit code {d})", .{code})
     else
         try w.writeAll("timed out and was killed");
-    try w.writeAll(if (r.output.len > 0) "; its output:\n" else " with no output\n");
+    try w.writeAll(if (r.output.len() > 0) "; its output:\n" else " with no output\n");
 }
 
-fn writeOutput(w: *Io.Writer, output: []const u8) Io.Writer.Error!void {
-    if (output.len == 0) return;
-    try w.writeAll(output);
-    if (output[output.len - 1] != '\n') try w.writeByte('\n');
+fn writeOutput(io: Io, w: *Io.Writer, output: Output) Io.Writer.Error!void {
+    if (output.len() == 0) return;
+    var sink: Sink = .{ .w = w };
+    try writeChunks(io, &sink, output);
+    if (sink.last != '\n') try w.writeByte('\n');
 }
+
+fn writeChunks(io: Io, sink: *Sink, output: Output) Io.Writer.Error!void {
+    switch (output) {
+        .bytes => |b| try sink.write(b),
+        .captured => |streams| for (streams) |s| s.forEachChunk(io, sink) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            else => return sink.unreadable("captured output", err),
+        },
+        .saved => |saved| readSaved(io, sink, saved) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            else => return sink.unreadable(saved.path, err),
+        },
+    }
+}
+
+fn readSaved(io: Io, sink: *Sink, saved: Output.Saved) !void {
+    const file = try Io.Dir.openFileAbsolute(io, saved.path, .{});
+    defer file.close(io);
+    var buf: [16 * 1024]u8 = undefined;
+    var off: u64 = 0;
+    while (off < saved.len) {
+        const want: usize = @intCast(@min(buf.len, saved.len - off));
+        const n = try file.readPositional(io, &.{buf[0..want]}, off);
+        if (n == 0) return error.EndOfStream;
+        try sink.write(buf[0..n]);
+        off += n;
+    }
+}
+
+const Sink = struct {
+    w: *Io.Writer,
+    last: u8 = '\n',
+
+    pub fn write(self: *Sink, chunk: []const u8) Io.Writer.Error!void {
+        if (chunk.len == 0) return;
+        try self.w.writeAll(chunk);
+        self.last = chunk[chunk.len - 1];
+    }
+
+    fn unreadable(self: *Sink, what: []const u8, err: anyerror) Io.Writer.Error!void {
+        if (self.last != '\n') try self.w.writeByte('\n');
+        try self.w.print("(the rest of its output cannot be read from {s}: {s})\n", .{ what, @errorName(err) });
+        self.last = '\n';
+    }
+};
 
 pub fn writeSummary(w: *Io.Writer, results: []const Result) Io.Writer.Error!void {
     var width: usize = 0;
@@ -229,7 +302,7 @@ test "writeSummary lists each test with its status and counts the totals" {
     try writeSummary(&buf.writer, &.{
         .{ .label = "//a:test", .status = .passed, .cached = true },
         .{ .label = "//b/long:test", .status = .passed },
-        .{ .label = "//c:smoke", .status = .failed, .exit_code = 3, .output = "boom" },
+        .{ .label = "//c:smoke", .status = .failed, .exit_code = 3, .output = .{ .bytes = "boom" } },
         .{ .label = "//d:test", .status = .failed },
         .{ .label = "//e:test", .status = .timed_out },
         .{ .label = "//f:test", .status = .skipped },
@@ -260,11 +333,11 @@ test "writeSummary lists each test with its status and counts the totals" {
 test "writeFailureLogs prints failed and timed-out run steps, silent ones included, not failed actions or passes" {
     var buf: Io.Writer.Allocating = .init(std.testing.allocator);
     defer buf.deinit();
-    try writeFailureLogs(&buf.writer, &.{
-        .{ .label = "//a:test", .status = .passed, .output = "" },
+    try writeFailureLogs(std.testing.io, &buf.writer, &.{
+        .{ .label = "//a:test", .status = .passed },
         .{ .label = "//b:action", .status = .failed },
-        .{ .label = "//c:smoke", .status = .failed, .ran = true, .exit_code = 3, .output = "out\nerr" },
-        .{ .label = "//d:slow", .status = .timed_out, .ran = true, .output = "started\n" },
+        .{ .label = "//c:smoke", .status = .failed, .ran = true, .exit_code = 3, .output = .{ .bytes = "out\nerr" } },
+        .{ .label = "//d:slow", .status = .timed_out, .ran = true, .output = .{ .bytes = "started\n" } },
         .{ .label = "//d:silent", .status = .timed_out, .ran = true },
         .{ .label = "//d:build", .status = .timed_out },
         .{ .label = "//f:flaky", .status = .flaky, .failed_attempts = &.{
@@ -364,8 +437,8 @@ test "prune keeps the cone's actions and renumbers their dependencies" {
 test "writeRunAttemptLog says which try failed and how, then its output" {
     var buf: Io.Writer.Allocating = .init(std.testing.allocator);
     defer buf.deinit();
-    try writeRunAttemptLog(&buf.writer, .{ .label = "//s:smoke", .status = .failed, .exit_code = 2, .output = "boom" }, 1);
-    try writeRunAttemptLog(&buf.writer, .{ .label = "//s:smoke", .status = .timed_out }, 2);
+    try writeRunAttemptLog(std.testing.io, &buf.writer, .{ .label = "//s:smoke", .status = .failed, .exit_code = 2, .output = .{ .bytes = "boom" } }, 1);
+    try writeRunAttemptLog(std.testing.io, &buf.writer, .{ .label = "//s:smoke", .status = .timed_out }, 2);
     try std.testing.expectEqualStrings(
         \\test //s:smoke attempt 1 failed (exit code 2); its output:
         \\boom
