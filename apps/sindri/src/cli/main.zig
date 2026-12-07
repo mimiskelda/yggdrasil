@@ -753,6 +753,7 @@ pub fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *s
         .platform = args.remote_platform,
         .download_outputs = args.download_outputs,
         .ci_mode = args.ci_mode,
+        .require_sandbox = envFlag(env.get("SINDRI_REQUIRE_SANDBOX")),
         .cache = .{
             .endpoint = cache_endpoint,
             .wire = wire,
@@ -761,6 +762,11 @@ pub fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *s
             .max_upload_blob_bytes = args.remote_cache_max_upload,
         },
     };
+}
+
+fn envFlag(v: ?[]const u8) bool {
+    const s = v orelse return false;
+    return s.len > 0 and !std.mem.eql(u8, s, "0");
 }
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -2111,6 +2117,26 @@ test "remoteConfig: transport and instance name come from the environment unless
     try std.testing.expectError(error.InvalidRemoteCacheTransport, remoteConfig(plain, &env, &diag));
     try std.testing.expect(diag.get() != null);
     try std.testing.expect((try remoteConfig(exec, &env, &diag)).endpoint != null);
+}
+
+test "remoteConfig: SINDRI_REQUIRE_SANDBOX set to anything but empty or 0 requires the sandbox" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+    var plain = try parseArgs(gpa, &.{ "sindri", "test", "//..." });
+    defer plain.deinit(gpa);
+
+    try std.testing.expect(!(try remoteConfig(plain, &env, &diag)).require_sandbox);
+    for ([_][]const u8{ "", "0" }) |off| {
+        try env.put("SINDRI_REQUIRE_SANDBOX", off);
+        try std.testing.expect(!(try remoteConfig(plain, &env, &diag)).require_sandbox);
+    }
+    for ([_][]const u8{ "1", "true" }) |on| {
+        try env.put("SINDRI_REQUIRE_SANDBOX", on);
+        try std.testing.expect((try remoteConfig(plain, &env, &diag)).require_sandbox);
+    }
 }
 
 test "resolveRocBin prefers a non-empty SINDRI_ROC over PATH roc" {

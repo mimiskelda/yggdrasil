@@ -16,6 +16,10 @@ description: >-
   selections builds a target that compiles apps/sindri (compile-deps.mjs).
   The fetched binary is cached under the user cache directory, so later
   `./sindri` calls in the job reuse it without GH_TOKEN.
+  On Linux it installs bubblewrap, lets it create user namespaces under
+  Ubuntu's AppArmor restriction, and sets SINDRI_REQUIRE_SANDBOX=1, so a
+  Sindri command that would run actions outside the bwrap sandbox fails
+  instead of falling back (decision 0234).
 inputs:
   wasmtime-version:
     description: >-
@@ -121,6 +125,38 @@ runs:
           mise install http:bun
         fi
         "$(mise which bun)" --revision
+
+    - name: Run actions in the bwrap sandbox (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        start=$(date +%s%N)
+        if [ ! -x /usr/bin/bwrap ]; then
+          if ! sudo apt-get install -y --no-install-recommends bubblewrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap >/dev/null
+          fi
+        fi
+        installed=$(date +%s%N)
+
+        if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)" = 1 ]; then
+          sudo tee /etc/apparmor.d/sindri-bwrap >/dev/null <<'PROFILE'
+        abi <abi/4.0>,
+        include <tunables/global>
+
+        profile sindri-bwrap /usr/bin/bwrap flags=(unconfined) {
+          userns,
+        }
+        PROFILE
+          sudo apparmor_parser -r /etc/apparmor.d/sindri-bwrap
+        fi
+        done_ns=$(date +%s%N)
+
+        /usr/bin/bwrap --unshare-net --ro-bind / / /bin/true
+        echo "SINDRI_REQUIRE_SANDBOX=1" >> "$GITHUB_ENV"
+        echo "bubblewrap $(/usr/bin/bwrap --version | cut -d' ' -f2): install $(( (installed - start) / 1000000 )) ms, AppArmor $(( (done_ns - installed) / 1000000 )) ms"
 
     - name: Fetch a prebuilt Sindri binary
       id: prebuilt
