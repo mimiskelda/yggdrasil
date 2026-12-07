@@ -532,6 +532,7 @@ fn srcsEdits(
     var glob_survivor: ?usize = null;
     var insertions: std.ArrayList(Edit) = .empty;
     var first_receives = false;
+    var glob_into_first_block = false;
     if (literal_args.len > 0) {
         first_receives = first_receives or last_literal == null;
         const at = last_literal orelse first.name_span.end;
@@ -548,6 +549,7 @@ fn srcsEdits(
             first_receives = true;
             const glob_line: NewChild = .{ .head = try std.mem.concat(a, u8, &.{ "glob", glob_args }) };
             if (first.children_span != null) {
+                glob_into_first_block = true;
                 var going: std.ArrayList(kdl.Span) = .empty;
                 for (glob_nodes.items) |gn| {
                     if (gn.parent == 0 and !gn.kept and gn.node.properties.len == 0) try going.append(a, gn.node.span);
@@ -579,7 +581,8 @@ fn srcsEdits(
         for (glob_nodes.items, 0..) |gn, gi| {
             if (gn.parent == i and !gn.kept and gn.node.properties.len == 0 and glob_survivor != gi) emptied += 1;
         }
-        if (sn.node.children_span) |block| if (emptied > 0 and emptied == sn.node.children.len) {
+        const receives_glob = i == 0 and glob_into_first_block;
+        if (sn.node.children_span) |block| if (emptied > 0 and emptied == sn.node.children.len and !receives_glob) {
             try edits.append(a, .{ .start = backOverSpace(src, block.start), .end = block.end, .text = "" });
             continue;
         };
@@ -1224,6 +1227,28 @@ test "rewrite adds a literal and a glob block to a srcs node without a block" {
 test "rewrite removes an emptied first srcs node when the additions go to a later one" {
     const src = "ts_library \"a\" {\n    srcs \"gone.txt\"\n    srcs \"package.json\"\n}\n";
     _ = try expectRewrite("p", src, &.{.{ .rule = "ts_library", .name = "a", .files = &.{ "package.json", "tsconfig.json" } }}, "ts_library \"a\" {\n    srcs \"package.json\" \"tsconfig.json\"\n}\n");
+}
+
+test "rewrite adds a glob to a srcs block whose excluded globs it empties" {
+    const src =
+        \\ts_library "a" {
+        \\    srcs "package.json" {
+        \\        glob "gone/*.ts" {
+        \\            exclude "gone/x.ts"
+        \\        }
+        \\    }
+        \\}
+        \\
+    ;
+    _ = try expectRewrite("p", src, &.{.{ .rule = "ts_library", .name = "a", .globs = &.{"*.ts"}, .files = &.{ "a.ts", "package.json" } }},
+        \\ts_library "a" {
+        \\    srcs "package.json" {
+        \\        glob "*.ts"
+        \\    }
+        \\}
+        \\
+    );
+    _ = try expectRewrite("p", "ts_library \"a\" { srcs { glob \"gone/*.ts\" { exclude \"gone/x.ts\" } } }\n", &.{.{ .rule = "ts_library", .name = "a", .globs = &.{"*.ts"}, .files = &.{"a.ts"} }}, "ts_library \"a\" { srcs {  glob \"*.ts\" } }\n");
 }
 
 test "parseResolveResponse reads files and rejects a path that is not package-relative" {
