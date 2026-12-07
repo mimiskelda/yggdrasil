@@ -129,12 +129,26 @@ runs:
     - name: Run actions in the bwrap sandbox (Linux)
       if: runner.os == 'Linux'
       shell: bash
+      env:
+        BWRAP_DEB_VERSION: 0.9.0-1ubuntu0.3
       run: |
         set -euo pipefail
 
         start=$(date +%s%N)
         if [ ! -x /usr/bin/bwrap ]; then
-          if ! sudo apt-get install -y --no-install-recommends bubblewrap >/dev/null 2>&1; then
+          case "$(dpkg --print-architecture)" in
+            amd64) sha=2461f1beee9cb04c8942739fe1a2b37e7b7c2a3d518f0779dc75f9245baa3094 ;;
+            arm64) sha=dce3a2e5f0302eab717a64fe9c9411fe2d40469e2a7946e0f2ce1420a61025c3 ;;
+            *) sha= ;;
+          esac
+          deb="$RUNNER_TEMP/bubblewrap_${BWRAP_DEB_VERSION}_$(dpkg --print-architecture).deb"
+          if [ -n "$sha" ] &&
+            curl -fsSL --retry 2 -o "$deb" "https://launchpad.net/ubuntu/+archive/primary/+files/$(basename "$deb")" &&
+            echo "$sha  $deb" | sha256sum -c --quiet - &&
+            sudo dpkg -i "$deb" >/dev/null; then
+            rm -f "$deb"
+          else
+            echo "::warning::The pinned bubblewrap $BWRAP_DEB_VERSION package could not be installed; installing it with apt-get"
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends bubblewrap >/dev/null
           fi
