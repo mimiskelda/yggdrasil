@@ -28,6 +28,7 @@ pub const Result = struct {
     label: []const u8,
     status: Status,
     cached: bool = false,
+    ran: bool = false,
     exit_code: ?i32 = null,
     output: []const u8 = "",
     failed_attempts: []const Attempt = &.{},
@@ -147,7 +148,7 @@ pub fn prune(
 pub fn writeFailureLogs(w: *Io.Writer, tests: []const Result, dependencies: []const Result) Io.Writer.Error!void {
     for (tests) |r| {
         if (r.status != .failed and r.status != .timed_out) continue;
-        if (r.exit_code == null and r.output.len == 0) continue;
+        if (!r.ran) continue;
         try w.print("error: test {s} ", .{r.label});
         try writeEnd(w, r);
         try writeOutput(w, r.output);
@@ -256,14 +257,16 @@ test "writeSummary lists each test with its status and counts the totals" {
     try std.testing.expectEqualStrings("//a:test  PASSED\n1 test: 1 passed\n", buf.written());
 }
 
-test "writeFailureLogs prints failed run steps' output, not failed actions or passes" {
+test "writeFailureLogs prints failed and timed-out run steps, silent ones included, not failed actions or passes" {
     var buf: Io.Writer.Allocating = .init(std.testing.allocator);
     defer buf.deinit();
     try writeFailureLogs(&buf.writer, &.{
         .{ .label = "//a:test", .status = .passed, .output = "" },
         .{ .label = "//b:action", .status = .failed },
-        .{ .label = "//c:smoke", .status = .failed, .exit_code = 3, .output = "out\nerr" },
-        .{ .label = "//d:slow", .status = .timed_out, .output = "started\n" },
+        .{ .label = "//c:smoke", .status = .failed, .ran = true, .exit_code = 3, .output = "out\nerr" },
+        .{ .label = "//d:slow", .status = .timed_out, .ran = true, .output = "started\n" },
+        .{ .label = "//d:silent", .status = .timed_out, .ran = true },
+        .{ .label = "//d:build", .status = .timed_out },
         .{ .label = "//f:flaky", .status = .flaky, .failed_attempts = &.{
             .{ .id = "//f:flaky#0", .number = 1, .timed_out = false, .log_path = "/ws/.sindri/logs/f_flaky_0.attempt-1.log" },
             .{ .id = "//f:flaky", .number = 1, .timed_out = true, .log_path = "/ws/.sindri/logs/f_flaky_run.attempt-1.log" },
@@ -278,6 +281,7 @@ test "writeFailureLogs prints failed run steps' output, not failed actions or pa
         \\err
         \\error: test //d:slow timed out and was killed; its output:
         \\started
+        \\error: test //d:silent timed out and was killed with no output
         \\error: run target //e:exe, which tests depend on, failed (exit code 1) with no output
         \\warning: test //f:flaky is flaky: it passed after 2 failed attempts; their logs:
         \\  /ws/.sindri/logs/f_flaky_0.attempt-1.log

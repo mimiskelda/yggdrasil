@@ -28,6 +28,7 @@ fn writeWorkspace(io: Io, dir: Io.Dir) !void {
         "test_" ++ genrule("skipped", "    deps \"//lib:bad\"\n", "true") ++
         genrule("check", "", "exit 9") ++
         run("test_run", "smoke", "", "echo smoke-out; echo smoke-err >&2; exit 3") ++
+        run("test_run", "hang", "    timeout \"1s\"\n", "sleep 10") ++
         run("test_run", "smoke_ok", "    deps \"//r:exe\"\n", "true") ++
         run("test_run", "needs_bad_exe", "    deps \"//r:bad_exe\"\n", "true") });
 }
@@ -65,7 +66,7 @@ test "test runs only the tests, reports each outcome and serves unchanged passes
     try host_env.put("PATH", "/usr/bin:/bin");
 
     const roots: []const []const u8 = &.{
-        "//lib:gen", "//r:exe",     "//t:broken", "//t:check", "//t:needs_bad_exe",
+        "//lib:gen", "//r:exe",     "//t:broken", "//t:check", "//t:hang",     "//t:needs_bad_exe",
         "//t:pass",  "//t:skipped", "//t:slow",   "//t:smoke", "//t:smoke_ok",
     };
     var diag = pipeline.Diagnostic.init(gpa);
@@ -87,19 +88,21 @@ test "test runs only the tests, reports each outcome and serves unchanged passes
     try test_report.writeSummary(&out.writer, sum.results);
     try std.testing.expectEqualStrings(
         \\//t:broken         FAILED
+        \\//t:hang           TIMED OUT
         \\//t:needs_bad_exe  SKIPPED (a dependency failed)
         \\//t:pass           PASSED
         \\//t:skipped        SKIPPED (a dependency failed)
         \\//t:slow           TIMED OUT
         \\//t:smoke          FAILED (exit code 3)
         \\//t:smoke_ok       PASSED
-        \\7 tests: 2 passed, 2 failed, 1 timed out, 2 skipped
+        \\8 tests: 2 passed, 2 failed, 2 timed out, 2 skipped
         \\
     , out.written());
 
     out.clearRetainingCapacity();
     try test_report.writeFailureLogs(&out.writer, sum.results, sum.dependency_failures);
     try std.testing.expectEqualStrings(
+        \\error: test //t:hang timed out and was killed with no output
         \\error: test //t:smoke failed (exit code 3); its output:
         \\smoke-out
         \\smoke-err

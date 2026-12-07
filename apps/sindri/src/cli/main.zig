@@ -1237,54 +1237,52 @@ fn runPin(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
     return 0;
 }
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     sindri.process_group.installInterruptHandler();
-    const io = init.io;
-    const t_start = sindri.trace.now(io);
-    const gpa = init.gpa;
-    const arena = init.arena.allocator();
+    const argv = try init.minimal.args.toSlice(init.arena.allocator());
+    return runCli(init.io, init.gpa, argv, init.environ_map, .stdout(), .stderr());
+}
 
-    const argv = try init.minimal.args.toSlice(arena);
+fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map, stdout: Io.File, stderr: Io.File) !u8 {
+    const t_start = sindri.trace.now(io);
 
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .initStreaming(.stdout(), io, &stdout_buf);
+    var stdout_file_writer: Io.File.Writer = .initStreaming(stdout, io, &stdout_buf);
     var stdout_writer = &stdout_file_writer.interface;
 
     var stderr_buf: [1024]u8 = undefined;
-    var stderr_file_writer: Io.File.Writer = .initStreaming(.stderr(), io, &stderr_buf);
+    var stderr_file_writer: Io.File.Writer = .initStreaming(stderr, io, &stderr_buf);
     var stderr_writer = &stderr_file_writer.interface;
 
     if (argv.len >= 2 and (std.mem.eql(u8, argv[1], "-h") or std.mem.eql(u8, argv[1], "--help") or std.mem.eql(u8, argv[1], "help"))) {
         try printUsage(stdout_writer);
         try stdout_writer.flush();
-        return;
+        return 0;
     }
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "pin")) {
-        const code = runPin(io, gpa, argv[2..], init.environ_map, stdout_writer, stderr_writer) catch |err| blk: {
+        const code = runPin(io, gpa, argv[2..], env, stdout_writer, stderr_writer) catch |err| blk: {
             try stderr_writer.print("error: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
         try stdout_writer.flush();
         try stderr_writer.flush();
-        if (code != 0) std.process.exit(code);
-        return;
+        return code;
     }
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "cache")) {
-        const code = runCache(io, gpa, argv[2..], init.environ_map, stdout_writer, stderr_writer) catch |err| blk: {
+        const code = runCache(io, gpa, argv[2..], env, stdout_writer, stderr_writer) catch |err| blk: {
             try stderr_writer.print("error: {s}\n", .{@errorName(err)});
             break :blk 1;
         };
         try stdout_writer.flush();
         try stderr_writer.flush();
-        if (code != 0) std.process.exit(code);
-        return;
+        return code;
     }
 
     var parsed = parseArgs(gpa, argv) catch |err| {
         try stderr_writer.print("error: {s}\n", .{@errorName(err)});
         try printUsage(stderr_writer);
         try stderr_writer.flush();
-        std.process.exit(2);
+        return 2;
     };
     defer parsed.deinit(gpa);
     if (parsed.kinds.len > 0) {
@@ -1295,13 +1293,13 @@ pub fn main(init: std.process.Init) !void {
     var tree: sindri.progress.Tree = .{ .command = @tagName(parsed.command) };
     defer tree.stop();
     var locked_stdout_buf: [4096]u8 = undefined;
-    var locked_stdout: sindri.progress.LockedWriter = .init(io, .stdout(), &locked_stdout_buf);
+    var locked_stdout: sindri.progress.LockedWriter = .init(io, stdout, &locked_stdout_buf);
     var locked_stderr_buf: [64 * 1024]u8 = undefined;
-    var locked_stderr: sindri.progress.LockedWriter = .init(io, .stderr(), &locked_stderr_buf);
-    var locked_shared: sindri.progress.LockedWriter = .init(io, .stderr(), &.{});
+    var locked_stderr: sindri.progress.LockedWriter = .init(io, stderr, &locked_stderr_buf);
+    var locked_shared: sindri.progress.LockedWriter = .init(io, stderr, &.{});
     const shared_stderr = &locked_shared.interface;
-    const progress: ?*sindri.progress.Tree = if (sindri.progress.wanted(parsed.no_progress, parsed.ci_mode, init.environ_map.get("SINDRI_NO_PROGRESS")) and
-        (Io.File.stderr().isTty(io) catch false))
+    const progress: ?*sindri.progress.Tree = if (sindri.progress.wanted(parsed.no_progress, parsed.ci_mode, env.get("SINDRI_NO_PROGRESS")) and
+        (stderr.isTty(io) catch false))
     blk: {
         if (!tree.start(io)) break :blk null;
         stdout_writer = &locked_stdout.interface;
@@ -1309,19 +1307,19 @@ pub fn main(init: std.process.Init) !void {
         break :blk &tree;
     } else null;
 
-    const roc_bin = resolveRocBin(init.environ_map);
+    const roc_bin = resolveRocBin(env);
     var diag = sindri.Diagnostic.init(gpa);
     defer diag.deinit();
 
     var profile_json: ProfileJsonFile = .{};
-    profile_json.open(io, init.environ_map) catch |err| {
+    profile_json.open(io, env) catch |err| {
         try stderr_writer.print("error: cannot create SINDRI_PROFILE_JSON file: {s}\n", .{@errorName(err)});
         try stderr_writer.flush();
-        std.process.exit(1);
+        return 1;
     };
     defer profile_json.close(io);
     const profile: sindri.profile.Sink = .{
-        .line = profileWriter(init.environ_map, stderr_writer),
+        .line = profileWriter(env, stderr_writer),
         .json = profile_json.writer(),
         .command = @tagName(parsed.command),
     };
@@ -1332,14 +1330,14 @@ pub fn main(init: std.process.Init) !void {
 
     const exit_code: u8 = switch (parsed.command) {
         .query => blk: {
-            runQuery(io, gpa, parsed, init.environ_map, &diag, stdout_writer, stderr_writer, profile, trace_ptr, progress) catch |err| {
+            runQuery(io, gpa, parsed, env, &diag, stdout_writer, stderr_writer, profile, trace_ptr, progress) catch |err| {
                 try printError(stderr_writer, err, &diag);
                 break :blk 1;
             };
             break :blk 0;
         },
         .build => blk: {
-            var summary = runBuild(io, gpa, parsed, init.environ_map, roc_bin, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+            var summary = runBuild(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
                 try printError(stderr_writer, err, &diag);
                 break :blk 1;
             };
@@ -1347,7 +1345,7 @@ pub fn main(init: std.process.Init) !void {
             break :blk 0;
         },
         .run, .check => blk: {
-            const maybe_summary = runRun(io, gpa, parsed, init.environ_map, roc_bin, &diag, stderr_writer, shared_stderr, false, profile, trace_ptr, progress) catch |err| {
+            const maybe_summary = runRun(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, false, profile, trace_ptr, progress) catch |err| {
                 try printError(stderr_writer, err, &diag);
                 break :blk 1;
             };
@@ -1361,7 +1359,7 @@ pub fn main(init: std.process.Init) !void {
             break :blk if (summary.exit_code > 0 and summary.exit_code <= 255) @intCast(summary.exit_code) else 1;
         },
         .@"test" => blk: {
-            const maybe_summary = runTest(io, gpa, parsed, init.environ_map, roc_bin, &diag, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+            const maybe_summary = runTest(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
                 try printError(stderr_writer, err, &diag);
                 break :blk 1;
             };
@@ -1375,7 +1373,7 @@ pub fn main(init: std.process.Init) !void {
             break :blk if (summary.failed()) 1 else 0;
         },
         .sync => blk: {
-            const summary = runSync(io, gpa, parsed, init.environ_map, roc_bin, &diag, stdout_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+            const summary = runSync(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
                 try printError(stderr_writer, err, &diag);
                 break :blk 1;
             };
@@ -1386,9 +1384,9 @@ pub fn main(init: std.process.Init) !void {
     if (trace_ptr) |t| writeTraceFile(io, gpa, parsed.trace_path.?, t) catch |err| {
         try stderr_writer.print("error: cannot write --trace file {s}: {s}\n", .{ parsed.trace_path.?, @errorName(err) });
         try stderr_writer.flush();
-        if (exit_code == 0) std.process.exit(1);
+        if (exit_code == 0) return 1;
     };
-    if (exit_code != 0) std.process.exit(exit_code);
+    return exit_code;
 }
 
 fn writeTraceFile(io: Io, gpa: Allocator, path: []const u8, trace: *const sindri.trace.Trace) !void {
@@ -2226,4 +2224,40 @@ test "parseArgs frees every list it built when an allocation fails" {
         "--kind",   "bun_test", "--provides", "TestInfo",  "--feature",      "fast",   "--",
         "--filter", "x",
     })});
+}
+
+test "runCli returns a failing exit code instead of exiting, so SINDRI_PROFILE_JSON is flushed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"t\"\n" });
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/BUILD.kdl", .data = "genrule \"g\" {\n    outs \"g.out\"\n    cmd \"true\"\n}\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const profile_path = try std.fs.path.join(gpa, &.{ root, "profile.json" });
+    defer gpa.free(profile_path);
+    const trace_path = try std.fs.path.join(gpa, &.{ root, "missing", "trace.json" });
+    defer gpa.free(trace_path);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("SINDRI_PROFILE_JSON", profile_path);
+    const stdout = try tmp.dir.createFile(io, "stdout", .{});
+    defer stdout.close(io);
+    const stderr = try tmp.dir.createFile(io, "stderr", .{});
+    defer stderr.close(io);
+
+    const code = try runCli(io, gpa, &.{ "sindri", "query", "//...", "--cwd", root, "--trace", trace_path }, &env, stdout, stderr);
+    try std.testing.expectEqual(@as(u8, 1), code);
+
+    const err_out = try tmp.dir.readFileAlloc(io, "stderr", gpa, .limited(1 << 16));
+    defer gpa.free(err_out);
+    try std.testing.expect(std.mem.indexOf(u8, err_out, "cannot write --trace file") != null);
+    const profile = try tmp.dir.readFileAlloc(io, "profile.json", gpa, .limited(1 << 16));
+    defer gpa.free(profile);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, profile, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("query", parsed.value.object.get("command").?.string);
 }
