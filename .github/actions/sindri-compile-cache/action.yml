@@ -60,13 +60,22 @@ runs:
         set -euo pipefail
         if [ -r /proc/cpuinfo ]; then
           model=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1)
+          if [ -z "$model" ]; then
+            model=$(grep -E '^CPU (implementer|architecture|variant|part|revision)' /proc/cpuinfo | tr -s ' \t' ' ' | sort -u | paste -sd ';' - || true)
+          fi
+          if [ -z "$model" ]; then
+            echo "::warning::/proc/cpuinfo names no CPU model; the Zig caches are neither restored nor saved"
+            echo "known=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
         else
           model=$(sysctl -n machdep.cpu.brand_string)
         fi
         echo "CPU: $model"
+        echo "known=true" >> "$GITHUB_OUTPUT"
         echo "id=$(printf '%s' "$model" | shasum -a 256 | cut -c 1-12)" >> "$GITHUB_OUTPUT"
     - name: Restore the Zig caches
-      if: inputs.phase == 'zig'
+      if: inputs.phase == 'zig' && steps.cpu.outputs.known == 'true'
       id: zig-cache
       uses: actions/cache/restore@v6
       with:
@@ -76,7 +85,7 @@ runs:
           ~/.cache/zig
           apps/sindri/.zig-cache
     - name: Record the Zig cache result
-      if: inputs.phase == 'zig'
+      if: inputs.phase == 'zig' && steps.cpu.outputs.known == 'true'
       shell: bash
       env:
         KEY: ${{ steps.zig-cache.outputs.cache-primary-key }}

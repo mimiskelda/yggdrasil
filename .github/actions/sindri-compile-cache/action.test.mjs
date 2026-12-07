@@ -55,3 +55,43 @@ test('every Zig cache key and restore prefix names the runner OS and architectur
     assert.match(key, /\$\{\{ runner\.arch \}\}/, key);
   }
 });
+
+function runCpuStep(t, cpuinfo) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-compile-cache-cpu-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const info = path.join(dir, 'cpuinfo');
+  fs.writeFileSync(info, cpuinfo);
+  const output = path.join(dir, 'output');
+  fs.writeFileSync(output, '');
+  const result = spawnSync('bash', ['-c', step('cpu').run.replaceAll('/proc/cpuinfo', info)], {
+    cwd: dir,
+    env: { PATH: process.env.PATH, GITHUB_OUTPUT: output },
+    encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const out = fs.readFileSync(output, 'utf8');
+  return { known: out.match(/^known=(.*)$/m)[1], id: out.match(/^id=(.*)$/m)?.[1], stdout: result.stdout };
+}
+
+const arm64Cpuinfo = (part) =>
+  [0, 1]
+    .map(
+      (n) =>
+        `processor\t: ${n}\nBogoMIPS\t: 2000.00\nFeatures\t: fp asimd\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: ${part}\nCPU revision\t: 0\n`,
+    )
+    .join('\n');
+
+test('arm64 runners, whose cpuinfo has no model name, get a Zig cache id per CPU part', (t) => {
+  const n2 = runCpuStep(t, arm64Cpuinfo('0xd49'));
+  const n1 = runCpuStep(t, arm64Cpuinfo('0xd0c'));
+  assert.notEqual(n2.id, n1.id);
+  assert.match(n2.stdout, /CPU part : 0xd49/);
+  assert.equal(runCpuStep(t, arm64Cpuinfo('0xd49')).id, n2.id);
+});
+
+test('a cpuinfo without any CPU model restores and saves no Zig cache', (t) => {
+  const unknown = runCpuStep(t, 'processor\t: 0\n');
+  assert.equal(unknown.known, 'false');
+  assert.equal(unknown.id, undefined);
+  assert.match(unknown.stdout, /no CPU model/);
+});
