@@ -2020,11 +2020,34 @@ fn wrapOverlayCompileDiagnostic(
 ) Allocator.Error!void {
     const d = diag orelse return;
     const overlay = paths_of.overlay.?;
-    const inner = try std.mem.replaceOwned(u8, gpa, d.get() orelse "roc failed", paths_of.overlay_tree.?, overlay.dir);
+    const inner = try overlayPathsShown(gpa, d.get() orelse "roc failed", paths_of.overlay_tree.?, overlay.dir);
     defer gpa.free(inner);
     var protocol_buf: [32]u8 = undefined;
     const speaks = if (protocol) |p| std.fmt.bufPrint(&protocol_buf, ", rule protocol {d}", .{p}) catch "" else "";
     d.set("overlay rule '{s}' ({s}/{s}.roc) for {s} does not compile against the platform of the base rules ({s}{s}): update the overlay rule for the base, or pin base rules it supports\n{s}", .{ target.rule, overlay.dir, target.rule, target.label, origin, speaks, inner });
+}
+
+fn overlayPathsShown(gpa: Allocator, message: []const u8, tree: []const u8, shown: []const u8) Allocator.Error![]u8 {
+    const tree_name = std.fs.path.basenamePosix(tree);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var rest = message;
+    while (std.mem.indexOf(u8, rest, tree_name)) |at| {
+        var start = at;
+        while (start > 0 and !std.ascii.isWhitespace(rest[start - 1])) start -= 1;
+        try out.appendSlice(gpa, rest[0..start]);
+        try out.appendSlice(gpa, shown);
+        rest = rest[at + tree_name.len ..];
+    }
+    try out.appendSlice(gpa, rest);
+    return out.toOwnedSlice(gpa);
+}
+
+test "overlayPathsShown rewrites absolute and relative paths into the composed tree to the overlay directory" {
+    const gpa = std.testing.allocator;
+    const got = try overlayPathsShown(gpa, "roc failed to compile /s/rules/overlay-ab/x.roc:\n── ✗ ─ ../../s/rules/overlay-ab/x.roc:2:3\nok", "/s/rules/overlay-ab", "tools/rules");
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("roc failed to compile tools/rules/x.roc:\n── ✗ ─ tools/rules/x.roc:2:3\nok", got);
 }
 
 fn wrapRuleDiagnostic(diag: ?*Diagnostic, err: anyerror, target: *const Target) void {
