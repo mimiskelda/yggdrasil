@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { type Policy, archiveCountProblems, checkTarball, loadPolicy, validPackageName, validVersion } from './npm-package-checks.ts';
+import { type Policy, archiveCountProblems, checkTarball, loadPackageNames, loadPolicy, validPackageName, validVersion } from './npm-package-checks.ts';
 
 type Mode = { kind: 'publish' } | { kind: 'record' | 'guarded' | 'verify'; nonce: string };
 
@@ -16,7 +16,6 @@ type Arguments = {
   tag: string;
   dryRun: boolean;
   checkNames: string[];
-  releaseConfig: string | undefined;
   mode: Mode;
 };
 
@@ -67,7 +66,6 @@ function github(endpoint: string, field: string, allowMissing = false): string |
 
 function parseArgs(argv: readonly string[]): Arguments {
   let policy: string | undefined;
-  let releaseConfig: string | undefined;
   let name: string | undefined;
   let version: string | undefined;
   let tag = 'latest';
@@ -83,11 +81,10 @@ function parseArgs(argv: readonly string[]): Arguments {
       if (!nonce) throw new Error(`missing value for ${arg}`);
       if (!validNonce(nonce)) throw new Error(`invalid ${arg} nonce: expected 8 to 128 letters, digits or dashes, starting with a letter or digit`);
       modes.push([arg, { kind, nonce }]);
-    } else if (['--policy', '--release-config', '--name', '--version', '--tag', '--check-name'].includes(arg)) {
+    } else if (['--policy', '--name', '--version', '--tag', '--check-name'].includes(arg)) {
       const value = args.next().value;
       if (!value) throw new Error(`missing value for ${arg}`);
       if (arg === '--policy') policy = value;
-      else if (arg === '--release-config') releaseConfig = value;
       else if (arg === '--name') name = value;
       else if (arg === '--version') version = value;
       else if (arg === '--tag') tag = value;
@@ -99,7 +96,7 @@ function parseArgs(argv: readonly string[]): Arguments {
   if (!name) throw new Error('missing required --name');
   if (version && !validVersion(version)) throw new Error(`invalid version: ${version}`);
   if (!tag || /\s/.test(tag) || validVersion(tag)) throw new Error(`invalid npm tag: ${tag}`);
-  return { policy, name, version, tag, dryRun, checkNames: names, releaseConfig, mode: modes[0]?.[1] ?? { kind: 'publish' } };
+  return { policy, name, version, tag, dryRun, checkNames: names, mode: modes[0]?.[1] ?? { kind: 'publish' } };
 }
 
 export function validNonce(nonce: string): boolean {
@@ -143,24 +140,10 @@ export function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-export function releaseConfigNames(configPath: string, scope: string): string[] {
-  const config = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { packages?: Record<string, { 'release-type'?: unknown }> };
-  const base = path.dirname(configPath);
-  const names: string[] = [];
-  for (const [dir, entry] of Object.entries(config.packages ?? {})) {
-    if (entry['release-type'] !== 'node') continue;
-    const manifest = path.join(base, dir, 'package.json');
-    if (!fs.existsSync(manifest)) continue;
-    const { name } = JSON.parse(fs.readFileSync(manifest, 'utf8')) as { name?: unknown };
-    if (typeof name === 'string' && name.startsWith(scope)) names.push(name);
-  }
-  return names;
-}
-
 async function resolveOptions(args: Arguments): Promise<PublishOptions> {
   const policy = await loadPolicy(args.policy);
-  const fromConfig = args.releaseConfig ? releaseConfigNames(args.releaseConfig, policy.scope) : [];
-  const names = [...new Set([args.name, ...args.checkNames, ...fromConfig])];
+  const fromPolicy = await loadPackageNames(args.policy);
+  const names = [...new Set([args.name, ...args.checkNames, ...fromPolicy])];
   for (const each of names) {
     if (!validPackageName(each, policy.scope)) throw new Error(`invalid package name for scope ${policy.scope}: ${each}`);
   }

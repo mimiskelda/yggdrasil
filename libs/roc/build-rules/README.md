@@ -31,8 +31,8 @@ The rules assume nothing about the workspace they build beyond these conventions
   - `//:zig-cc-runtime`: a `zig_cc_runtime` target, for every Cargo target.
   - `//:buf-workspace`: `buf.yaml` and `buf.gen.yaml`, for the cached Buf actions.
 - `WORKSPACE.kdl` toolchains under the names the rules request: `bun` (with `bun_packages` for the lockfile), `buf`, `zig`, `roc`, `rust`, and the ones a target names itself. `rule_scripts` is reserved (below).
-- Policy the rules take as attributes with no default: `npm_package`'s `policy` (a module exporting `scope` and `registry`), `release_config`'s and `release_config_check`'s `script`, and `buf_generate`'s `scope`.
-- Layout the Buf rules fix: protos under `proto/<org>/<name>/v<N>/`, generated packages under `gen/<lang>/<name>` with `gen/BUILD.kdl` as `//gen:tree`. `npm_publish` reads `release-please-config.json` at the workspace root when there is one.
+- Policy the rules take as attributes with no default: `npm_package`'s `policy` (a module exporting `scope` and `registry`, and for `npm_publish` `packageNames`), `release_config`'s and `release_config_check`'s `script`, and `buf_generate`'s `scope`.
+- Layout the Buf rules fix: protos under `proto/<org>/<name>/v<N>/`, generated packages under `gen/<lang>/<name>` with `gen/BUILD.kdl` as `//gen:tree`.
 
 ## Pinning the published archive
 
@@ -53,6 +53,28 @@ rules {
 - **Compiling nothing**: the publishing job compiles every rule from the archive into yggdrasil's remote cache (instance `yggdrasil`). A consumer whose remote cache token can read that instance, and which runs the same Roc, fetches each compiled rule instead of compiling it. Without it, the first build on a machine compiles the rules it uses, once.
 
 The archive is built by `//libs/roc/build-rules:archive` (`rules-archive.ts pack`): the `*.roc` rules, `platform/*.roc`, `platform/targets/wasm32/host.wasm` built with the launcher's flags, `scripts/**` and this README, at the archive root, sorted, mtime 0, owner 0:0, modes 0644 or 0755, gzip with no name or time. The same sources give the same bytes. `consumer.test.ts` checks that its host object is byte-identical to the one the launcher builds in this repository (so both give the same compile keys), that a workspace pinned to it builds without compiling a rule the local tree already compiled, and that an archive for another rule protocol fails with both versions.
+
+## Migrating across a breaking release
+
+- **`npm_publish` takes the names to privacy-check from the policy** ([decision 0224](../../../docs/decisions/0224-npm-publish-names-from-the-policy.md)). It no longer reads `release-please-config.json` or passes `--release-config`. Export `packageNames` from the npm policy module, for example to keep the old set:
+
+  ```ts
+  export async function packageNames(): Promise<string[]> {
+    const root = new URL('..', import.meta.url).pathname;
+    const config = await Bun.file(`${root}release-please-config.json`).json();
+    const names = [];
+    for (const [dir, entry] of Object.entries(config.packages)) {
+      if (entry['release-type'] !== 'node') continue;
+      const manifest = Bun.file(`${root}${dir}/package.json`);
+      if (!(await manifest.exists())) continue;
+      const { name } = await manifest.json();
+      if (typeof name === 'string' && name.startsWith(scope)) names.push(name);
+    }
+    return names;
+  }
+  ```
+
+  Resolve paths from the module's own location: the publish runs in a temporary directory.
 
 ## Helper scripts (`rule_scripts`)
 
@@ -106,7 +128,7 @@ Run targets (`bun_install`, `bun_run`, `bun_fmt`, the `bun_*_workspace` checks, 
   - The validation action runs the rules' deterministic archive checks (`scripts/npm-package-checks.ts` here, run from the [`rule_scripts` mount](#helper-scripts-rule_scripts)) offline: a name in the policy's scope and a valid version, the policy's registry with restricted access, no unresolved `workspace:` ranges, no tests, TypeScript sources or credentials files. The policy is the consuming workspace's: the required `policy` attribute (no default) names one of `deps` whose single file is a module exporting `scope` (such as `@acme/`) and `registry` (an `https:` URL). Only this action reads it, so changing the policy, or a check script, revalidates archives without repacking them. The policy must be a source file: `npm_publish` reads it from the workspace.
 
   Both are built from `Action` steps; Sindri prints their output, also on a cache hit. The validation action has no outputs: Sindri runs every action of a dependency before its dependents, so nothing uses an archive that failed the checks. `DefaultInfo.files` holds the archive, and the `NpmPackageInfo` provider names it. The run step copies the archive into the workspace.
-- `npm_publish.roc`: Publishes the validated archive of its `npm_package` dep (exactly one, found through `NpmPackageInfo`) to private GitHub Packages npm with `bun publish`, with privacy checks before and after upload and a lockfile (`scripts/npm-publish.ts` from the `rule_scripts` mount). The scope, registry and GitHub organisation come from the archive's npm policy (`NpmPackageInfo.policy`); the privacy checks also cover every `node` package in that scope listed in the workspace's `release-please-config.json`, when it has one. `sindri run` builds and validates the archive first and the run step uploads that archive as is; nothing is rebuilt at publish time. Arguments after `--` go to the script (`--dry-run`, `--version`, `--tag`, and for a release driver the nonce-bound `--privacy-guard-record`, `--privacy-guard` and `--privacy-guard-verify`, which check every package once before and once after a release instead of in every publish; [decision 0220](../../../docs/decisions/0220-npm-privacy-guard-once-per-release.md)). Re-exports `NpmPackageInfo`.
+- `npm_publish.roc`: Publishes the validated archive of its `npm_package` dep (exactly one, found through `NpmPackageInfo`) to private GitHub Packages npm with `bun publish`, with privacy checks before and after upload and a lockfile (`scripts/npm-publish.ts` from the `rule_scripts` mount). The scope, registry and GitHub organisation come from the archive's npm policy (`NpmPackageInfo.policy`); the privacy checks also cover every package the policy's `packageNames` export lists: a string array or a (possibly async) function returning one, every name in the policy's scope ([decision 0224](../../../docs/decisions/0224-npm-publish-names-from-the-policy.md)). The rule reads nothing else from the workspace; how the policy finds the names (a list, its own `release-please-config.json`, the package manifests) is the workspace's business. A policy without `packageNames` fails the publish before any lookup, naming the export to add. `sindri run` builds and validates the archive first and the run step uploads that archive as is; nothing is rebuilt at publish time. Arguments after `--` go to the script (`--dry-run`, `--version`, `--tag`, and for a release driver the nonce-bound `--privacy-guard-record`, `--privacy-guard` and `--privacy-guard-verify`, which check every package once before and once after a release instead of in every publish; [decision 0220](../../../docs/decisions/0220-npm-privacy-guard-once-per-release.md)). Re-exports `NpmPackageInfo`.
 - `zig_test.roc`: Runs a Zig package's tests (`zig build test --summary all`) in a cached action, like the Bun ones; `hermetic #false` makes it an uncached run target in the workspace. Exposes `TestInfo`. See [Zig tests](#zig-tests).
 - `zig_cache.roc`: Runs `zig build <step>` (`step`, default `test`) in a cached action with a fresh Zig cache and writes that global cache to `<package>/<name>.tar.xz`, the seed of the `zig_test` actions that depend on it. Not runnable; `sindri build` builds it. See [Zig tests](#zig-tests).
 - `zig_install.roc`: Runs `zig build <step> --prefix <name>` (`step`, `option` and `outs` required; `flags` adds options) in a cached action like `zig_test`'s and declares `outs`, the files it installs under `<package>/<name>`. Its dependents' Zig actions get `-D<option>=<that prefix>` (their uncached `--` re-runs do not). Not runnable; `sindri build` builds it. See [Zig tests](#zig-tests).

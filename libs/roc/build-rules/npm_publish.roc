@@ -33,8 +33,6 @@ script = [
 	"POLICY=\"\$SINDRI_WORKSPACE_ROOT/\$3\"",
 	"shift 3",
 	"if [ \"\${SINDRI_DRY_RUN:-}\" = 1 ]; then set -- \"\$@\" --dry-run; fi",
-	"RELEASE_CONFIG=\"\$SINDRI_WORKSPACE_ROOT/release-please-config.json\"",
-	"if [ -f \"\$RELEASE_CONFIG\" ]; then set -- --release-config \"\$RELEASE_CONFIG\" \"\$@\"; fi",
 	"STAGE=\"\$(mktemp -d)\"",
 	"trap 'rm -rf \"\$STAGE\"' EXIT",
 	"cp \"\$TARBALL\" \"\$STAGE/\"",
@@ -63,7 +61,7 @@ expect
 expect
 	match Rule.run_spec_of(rule(regent)) {
 		Ok({ entrypoint: ["/bin/sh", "-c", s, ..], .. }) =>
-			!s.contains("bun install") and !s.contains("build") and !s.contains("pm pack")
+			!s.contains("bun install") and !s.contains("build") and !s.contains("pm pack") and !s.contains("release-please")
 		_ => Bool.False
 	}
 
