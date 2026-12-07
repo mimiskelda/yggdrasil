@@ -140,8 +140,16 @@ bun_test "test-scripts" {
     deps ":bun-workspace" "//scripts:scripts"
     srcs "bunfig.toml" "sindri" "mise.toml" "WORKSPACE.kdl" "apps/sindri/BUILD.kdl" "apps/sindri/wasmtime.version" "apps/sindri/README.md" "apps/sindri/nativelink-config.json"
     paths "scripts"
-    // They read the whole tree; //:test-workflows and //:test-comments run them.
-    exclude "scripts/workflow-timeouts.test.ts" "scripts/comment-ratchet.test.ts"
+    // Run by //:test-workflows, //:test-comments and //:test-decisions.
+    exclude "scripts/workflow-timeouts.test.ts" "scripts/comment-ratchet.test.ts" "scripts/decisions.test.ts"
+}
+
+bun_test "test-decisions" {
+    deps ":bun-workspace" "//scripts:scripts"
+    srcs {
+        glob "docs/decisions/**"
+    }
+    paths "scripts/decisions.test.ts"
 }
 
 bun_test "test-comments" {

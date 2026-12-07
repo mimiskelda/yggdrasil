@@ -1,7 +1,8 @@
-# NNNN. Title of the decision
+# Title of the decision
 
 - Status: Accepted
 - Date: YYYY-MM-DD
+- Supersedes: [0000-old-record](0000-old-record.md) (which part, if not all); delete this line when the record supersedes nothing
 
 ## Context
 
