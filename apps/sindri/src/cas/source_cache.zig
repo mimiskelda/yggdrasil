@@ -570,6 +570,40 @@ test "ingest does not memoize a failed stat, so a file created later in the run 
     try testing.expectEqual(@as(u32, 1), cache.ingested.count());
 }
 
+test "ingest owns the memoized path and drops a cached entry once the file is racy again" {
+    const io = testing.io;
+    const Case = enum { new_path, cached_entry_now_racy };
+    for (std.enums.values(Case)) |case| {
+        var fx = try IngestFixture.init("content");
+        defer fx.deinit();
+        const st = try fx.currentStat();
+        var cache = try fx.laterCache();
+        defer cache.deinit();
+        if (case == .cached_entry_now_racy) {
+            try fx.seed(&cache, st, Digest.fromBytes("content"), cache.now_ns - s_ns);
+            cache.now_ns = @max(st.mtime_ns, st.ctime_ns);
+        }
+
+        const borrowed = try testing.allocator.dupe(u8, "src.txt");
+        const first = cache.ingest(io, &fx.cas, fx.tmp.dir, borrowed);
+        testing.allocator.free(borrowed);
+        const got = try first;
+        const hashed = cache.files_hashed;
+
+        const again = try cache.ingest(io, &fx.cas, fx.tmp.dir, "src.txt");
+        try testing.expect(again.digest.eql(got.digest));
+        try testing.expectEqual(hashed, cache.files_hashed);
+        try testing.expectEqual(@as(u32, 1), cache.ingested.count());
+        switch (case) {
+            .new_path => try testing.expect(cache.entries.get("src.txt") != null),
+            .cached_entry_now_racy => {
+                try testing.expect(cache.entries.get("src.txt") == null);
+                try testing.expect(cache.dirty);
+            },
+        }
+    }
+}
+
 test "save writes atomically, load restores entries, and a corrupt cache file is ignored" {
     const io = testing.io;
     var fx = try IngestFixture.init("persist me");
