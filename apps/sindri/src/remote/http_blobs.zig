@@ -321,6 +321,7 @@ const WriteCtx = struct {
 fn writeCallback(ptr: [*c]const u8, size: usize, nmemb: usize, userdata: ?*anyopaque) callconv(.c) usize {
     const ctx: *WriteCtx = @ptrCast(@alignCast(userdata orelse return 0));
     const total = size * nmemb;
+    if (total == 0) return 0;
     var status: c_long = 0;
     _ = curl.curl_easy_getinfo(ctx.easy, curl.CURLINFO_RESPONSE_CODE, &status);
     if (status != 200) return total;

@@ -28,6 +28,7 @@ pub const WasmHostError = error{
     WasmTrap,
     WasmMemoryOutOfBounds,
     WasmInvalidResult,
+    WasmInputTooLarge,
 };
 
 pub const RuleError = error{
@@ -431,7 +432,7 @@ pub const WasmHost = struct {
             return error.WasmCompileFailed;
         }
         defer c.wasm_byte_vec_delete(&vec);
-        return allocator.dupe(u8, vec.data[0..vec.size]);
+        return allocator.dupe(u8, byteVecBytes(&vec));
     }
 
     pub fn deserializeModule(self: *WasmHost, bytes: []const u8) WasmHostError!*Module {
@@ -525,38 +526,42 @@ pub const WasmHost = struct {
         const alloc_fn = (try requireExport(context, &instance, "sindri_alloc", c.WASMTIME_EXTERN_FUNC, diag)).of.func;
         const eval_fn = (try requireExport(context, &instance, entry, c.WASMTIME_EXTERN_FUNC, diag)).of.func;
 
+        const input_len = guestLen(input_json.len) catch |err| {
+            diagnostic.report(diag, "rule input of {d} bytes does not fit a wasm32 guest", .{input_json.len});
+            return err;
+        };
         var alloc_args = [_]c.wasmtime_val_t{
-            .{ .kind = c.WASMTIME_I32, .of = .{ .i32 = @intCast(input_json.len) } },
+            .{ .kind = c.WASMTIME_I32, .of = .{ .i32 = input_len } },
         };
         var alloc_results = [_]c.wasmtime_val_t{undefined};
         try callFunc(context, &alloc_fn, &alloc_args, &alloc_results, &cb_env, diag);
+        try expectResultKind(alloc_results[0], c.WASMTIME_I32, "sindri_alloc", diag);
         const guest_in_ptr: usize = @intCast(@as(u32, @bitCast(alloc_results[0].of.i32)));
 
         {
-            const mem_data = c.wasmtime_memory_data(context, &memory);
-            const mem_size = c.wasmtime_memory_data_size(context, &memory);
-            if (guest_in_ptr + input_json.len > mem_size) return error.WasmMemoryOutOfBounds;
-            @memcpy(mem_data[guest_in_ptr .. guest_in_ptr + input_json.len], input_json);
+            const mem = memoryBytes(context, &memory);
+            if (guest_in_ptr + input_json.len > mem.len) return error.WasmMemoryOutOfBounds;
+            @memcpy(mem[guest_in_ptr .. guest_in_ptr + input_json.len], input_json);
         }
 
         var eval_args = [_]c.wasmtime_val_t{
-            .{ .kind = c.WASMTIME_I32, .of = .{ .i32 = @bitCast(@as(u32, @intCast(guest_in_ptr))) } },
-            .{ .kind = c.WASMTIME_I32, .of = .{ .i32 = @intCast(input_json.len) } },
+            .{ .kind = c.WASMTIME_I32, .of = .{ .i32 = alloc_results[0].of.i32 } },
+            .{ .kind = c.WASMTIME_I32, .of = .{ .i32 = input_len } },
         };
         var eval_results = [_]c.wasmtime_val_t{undefined};
         try callFunc(context, &eval_fn, &eval_args, &eval_results, &cb_env, diag);
+        try expectResultKind(eval_results[0], c.WASMTIME_I64, entry, diag);
 
         const packed_res: u64 = @bitCast(eval_results[0].of.i64);
         const out_ptr: usize = @intCast(packed_res >> 32);
         const out_len: usize = @intCast(packed_res & 0xFFFF_FFFF);
 
-        const mem_data = c.wasmtime_memory_data(context, &memory);
-        const mem_size = c.wasmtime_memory_data_size(context, &memory);
-        if (out_ptr + out_len > mem_size) {
+        const mem = memoryBytes(context, &memory);
+        if (out_ptr + out_len > mem.len) {
             diagnostic.report(diag, "rule returned an output buffer outside its linear memory", .{});
             return error.WasmMemoryOutOfBounds;
         }
-        return allocator.dupe(u8, mem_data[out_ptr .. out_ptr + out_len]);
+        return allocator.dupe(u8, mem[out_ptr .. out_ptr + out_len]);
     }
 
     pub fn evaluateRuleJson(
@@ -641,15 +646,52 @@ fn ruleErrorCallback(
     {
         return makeTrap("rule_error: caller missing exported memory");
     }
-    const ctx = c.wasmtime_caller_context(caller);
-    const mem_data = c.wasmtime_memory_data(ctx, &mem_ext.of.memory);
-    const mem_size = c.wasmtime_memory_data_size(ctx, &mem_ext.of.memory);
-    if (ptr + len > mem_size) return makeTrap("rule_error: memory out of bounds");
+    const mem = memoryBytes(c.wasmtime_caller_context(caller), &mem_ext.of.memory);
+    if (ptr + len > mem.len) return makeTrap("rule_error: memory out of bounds");
 
-    const msg = env.allocator.dupe(u8, mem_data[ptr .. ptr + len]) catch return makeTrap("rule_error: oom");
+    const msg = env.allocator.dupe(u8, mem[ptr .. ptr + len]) catch return makeTrap("rule_error: oom");
     if (env.rule_error) |old| env.allocator.free(old);
     env.rule_error = msg;
     return null;
+}
+
+fn cBytes(ptr: [*c]u8, len: usize) []u8 {
+    if (len == 0) return &.{};
+    return ptr[0..len];
+}
+
+fn byteVecBytes(vec: *const c.wasm_byte_vec_t) []const u8 {
+    return cBytes(@ptrCast(vec.data), vec.size);
+}
+
+fn memoryBytes(context: ?*c.wasmtime_context_t, memory: *const c.wasmtime_memory_t) []u8 {
+    return cBytes(c.wasmtime_memory_data(context, memory), c.wasmtime_memory_data_size(context, memory));
+}
+
+fn guestLen(len: usize) WasmHostError!i32 {
+    return std.math.cast(i32, len) orelse error.WasmInputTooLarge;
+}
+
+fn valKindName(kind: c.wasmtime_valkind_t) []const u8 {
+    return switch (kind) {
+        c.WASMTIME_I32 => "i32",
+        c.WASMTIME_I64 => "i64",
+        c.WASMTIME_F32 => "f32",
+        c.WASMTIME_F64 => "f64",
+        c.WASMTIME_V128 => "v128",
+        else => "a reference",
+    };
+}
+
+fn expectResultKind(
+    result: c.wasmtime_val_t,
+    kind: c.wasmtime_valkind_t,
+    entry: []const u8,
+    diag: ?*Diagnostic,
+) WasmHostError!void {
+    if (result.kind == kind) return;
+    diagnostic.report(diag, "rule export `{s}` must return one {s}, not {s}", .{ entry, valKindName(kind), valKindName(result.kind) });
+    return error.WasmInvalidResult;
 }
 
 fn makeTrap(msg: []const u8) ?*c.wasm_trap_t {
@@ -662,7 +704,7 @@ fn reportWasmtimeError(diag: ?*Diagnostic, what: []const u8, err: *c.wasmtime_er
         var msg: c.wasm_byte_vec_t = undefined;
         c.wasmtime_error_message(err, &msg);
         defer c.wasm_byte_vec_delete(&msg);
-        d.set("{s}: {s}", .{ what, msg.data[0..msg.size] });
+        d.set("{s}: {s}", .{ what, byteVecBytes(&msg) });
     }
 }
 
@@ -672,7 +714,7 @@ fn reportTrap(diag: ?*Diagnostic, trap: *c.wasm_trap_t) void {
         var msg: c.wasm_byte_vec_t = undefined;
         c.wasm_trap_message(trap, &msg);
         defer c.wasm_byte_vec_delete(&msg);
-        const text = std.mem.trimEnd(u8, msg.data[0..msg.size], "\x00");
+        const text = std.mem.trimEnd(u8, byteVecBytes(&msg), "\x00");
         d.set("rule trapped: {s}", .{text});
     }
 }
@@ -736,7 +778,7 @@ pub fn wat2wasm(allocator: Allocator, wat: []const u8) ![]u8 {
         return error.WasmCompileFailed;
     }
     defer c.wasm_byte_vec_delete(&bytes);
-    return allocator.dupe(u8, bytes.data[0..bytes.size]);
+    return allocator.dupe(u8, byteVecBytes(&bytes));
 }
 
 const wat_fixture = @import("wat_fixture.zig");
@@ -934,6 +976,59 @@ test "WasmHost links unknown imports as traps: calling one fails the rule" {
     defer diag.deinit();
     try std.testing.expectError(error.WasmCallFailed, host.evaluateRaw(gpa, wasm, "{}", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "fd_write") != null);
+}
+
+test "WasmHost rejects a guest whose sindri_eval returns an i32 instead of the packed i64" {
+    const gpa = std.testing.allocator;
+    const wasm = try wat2wasm(gpa,
+        \\(module
+        \\  (memory (export "memory") 1)
+        \\  (func (export "sindri_alloc") (param i32) (result i32) (i32.const 1024))
+        \\  (func (export "sindri_eval") (param i32 i32) (result i32) (i32.const 0))
+        \\)
+    );
+    defer gpa.free(wasm);
+
+    var host = try WasmHost.init(gpa);
+    defer host.deinit();
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.WasmInvalidResult, host.evaluateRaw(gpa, wasm, "{}", &diag));
+    try std.testing.expectEqualStrings("rule export `sindri_eval` must return one i64, not i32", diag.get().?);
+}
+
+test "WasmHost rejects a guest whose sindri_alloc returns an i64 instead of an i32 pointer" {
+    const gpa = std.testing.allocator;
+    const wasm = try wat2wasm(gpa,
+        \\(module
+        \\  (memory (export "memory") 1)
+        \\  (func (export "sindri_alloc") (param i32) (result i64) (i64.const 1024))
+        \\  (func (export "sindri_eval") (param i32 i32) (result i64) (i64.const 0))
+        \\)
+    );
+    defer gpa.free(wasm);
+
+    var host = try WasmHost.init(gpa);
+    defer host.deinit();
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.WasmInvalidResult, host.evaluateRaw(gpa, wasm, "{}", &diag));
+    try std.testing.expectEqualStrings("rule export `sindri_alloc` must return one i32, not i64", diag.get().?);
+}
+
+test "cBytes views a null C pointer of zero length as an empty slice" {
+    const empty: [*c]u8 = null;
+    try std.testing.expectEqual(@as(usize, 0), cBytes(empty, 0).len);
+    var buf = [_]u8{ 'a', 'b', 'c' };
+    const some: [*c]u8 = &buf;
+    try std.testing.expectEqualStrings("ab", cBytes(some, 2));
+}
+
+test "guestLen passes a length up to the largest i32 and refuses a larger one" {
+    try std.testing.expectEqual(@as(i32, 3), try guestLen(3));
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), try guestLen(std.math.maxInt(i32)));
+    try std.testing.expectError(error.WasmInputTooLarge, guestLen(@as(usize, std.math.maxInt(i32)) + 1));
+    try std.testing.expectError(error.WasmInputTooLarge, guestLen(std.math.maxInt(u32)));
 }
 
 test "canonicalizeInput makes the input JSON independent of host id numbering" {
