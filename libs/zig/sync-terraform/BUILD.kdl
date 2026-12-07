@@ -1,0 +1,36 @@
+zig_library "lib" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/*.zig"
+    }
+    deps "//libs/zig/kdl:lib"
+}
+
+zig_test "test" {
+    deps ":lib" "//libs/zig/curl:zig-cache"
+}
+
+zig_fmt "fmt" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+zig_fmt_check "fmt-check" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+genrule "wasm" {
+    deps ":lib" "//libs/zig/curl:zig-cache"
+    toolchains "zig"
+    outs "sync-terraform.wasm"
+    cmd "R=\"$PWD\"; export ZIG_GLOBAL_CACHE_DIR=\"$R/.zig-global-cache\" ZIG_LOCAL_CACHE_DIR=\"$R/.zig-cache\"; mkdir -p \"$ZIG_GLOBAL_CACHE_DIR\" && tar -xJf libs/zig/curl/zig-cache.tar.xz -C \"$ZIG_GLOBAL_CACHE_DIR\" && (cd libs/zig/sync-terraform && zig build -Doptimize=ReleaseSmall --prefix \"$R/.zig-out\") && cp .zig-out/bin/sync-terraform.wasm libs/zig/sync-terraform/sync-terraform.wasm"
+}
+
+bun_test "sync-test" {
+    hermetic #false
+    srcs "sync.test.ts"
+    deps ":wasm"
+    paths "libs/zig/sync-terraform/sync.test.ts"
+}

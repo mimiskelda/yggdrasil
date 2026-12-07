@@ -37,6 +37,10 @@
       "component": "sync-rust",
       "release-type": "simple"
     },
+    "libs/zig/sync-terraform": {
+      "component": "sync-terraform",
+      "release-type": "simple"
+    },
     "libs/zig/sync-typescript": {
       "component": "sync-typescript",
       "release-type": "simple"

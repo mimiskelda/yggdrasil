@@ -4,12 +4,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { RESOLVERS, publishResolvers, releasedResolvers, stageModule } from './sync-resolvers.mjs';
+import { publishResolvers, releasedResolvers, resolvers, resolversFrom, stageModule } from './sync-resolvers.mjs';
 
 const repo = 'acme/tools';
 const head = 'b'.repeat(40);
 const wasm = (body) => Buffer.concat([Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), Buffer.from(body)]);
-const [typescript, rust] = RESOLVERS;
+const typescript = { path: 'libs/zig/sync-typescript', asset: 'sync-typescript.wasm' };
+const rust = { path: 'libs/zig/sync-rust', asset: 'sync-rust.wasm' };
+const terraform = { path: 'libs/zig/sync-terraform', asset: 'sync-terraform.wasm' };
+const config = {
+  packages: {
+    'apps/sindri': { component: 'sindri' },
+    'libs/zig/kdl': { component: 'kdl' },
+    [typescript.path]: { component: 'sync-typescript' },
+    [rust.path]: { component: 'sync-rust' },
+    [terraform.path]: { component: 'sync-terraform' },
+  },
+};
 
 function tmp(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-resolvers-'));
@@ -25,17 +36,19 @@ function writeBuild(dir, resolver, bytes) {
 
 function workspace(t, { tsBytes = wasm('ts'), rustBytes = wasm('rs'), tsCheck = tsBytes, rustCheck = rustBytes } = {}) {
   const root = tmp(t);
+  fs.writeFileSync(path.join(root, 'release-please-config.json'), JSON.stringify(config));
   fs.writeFileSync(
-    path.join(root, 'release-please-config.json'),
-    JSON.stringify({ packages: { [typescript.path]: { component: 'sync-typescript' }, [rust.path]: { component: 'sync-rust' } } }),
+    path.join(root, '.release-please-manifest.json'),
+    JSON.stringify({ [typescript.path]: '1.4.0', [rust.path]: '1.2.0', [terraform.path]: '0.1.0' }),
   );
-  fs.writeFileSync(path.join(root, '.release-please-manifest.json'), JSON.stringify({ [typescript.path]: '1.4.0', [rust.path]: '1.2.0' }));
   const builtDir = path.join(root, 'built');
   const checkDir = path.join(root, 'check');
   writeBuild(builtDir, typescript, tsBytes);
   writeBuild(builtDir, rust, rustBytes);
+  writeBuild(builtDir, terraform, wasm('tf'));
   writeBuild(checkDir, typescript, tsCheck);
   writeBuild(checkDir, rust, rustCheck);
+  writeBuild(checkDir, terraform, wasm('tf'));
   return { root, builtDir, checkDir, assetsDir: path.join(root, 'assets'), downloadDir: path.join(root, 'dl') };
 }
 
@@ -69,10 +82,30 @@ function fakeGh(releases, published = {}) {
 
 const tagsAtHead = () => `${head}\n`;
 
+test('every libs/zig/sync-<language> package in the release config is a resolver', () => {
+  assert.deepEqual(resolversFrom(config), [rust, terraform, typescript]);
+  assert.deepEqual(resolversFrom({ packages: { 'apps/sindri': { component: 'sindri' } } }), []);
+  assert.deepEqual(resolversFrom({}), []);
+});
+
+test('the repository release config names the resolvers it publishes', () => {
+  const root = path.resolve(import.meta.dirname, '../../..');
+  const found = resolvers(root).map((r) => r.path);
+  assert.ok(found.includes(typescript.path) && found.includes(rust.path));
+  assert.ok(found.every((p) => p.startsWith('libs/zig/sync-')));
+});
+
+test('a resolver package whose component does not match its directory is refused', () => {
+  assert.throws(() => resolversFrom({ packages: { [terraform.path]: { component: 'terraform' } } }), /component sync-<language>/);
+  assert.throws(() => resolversFrom({ packages: { 'libs/zig/sync-x/sub': { component: 'sub' } } }), /component sync-<language>/);
+});
+
 test('only the resolvers release-please released are published', () => {
-  assert.deepEqual(releasedResolvers(['apps/sindri', rust.path]), [rust]);
-  assert.deepEqual(releasedResolvers([]), []);
-  assert.deepEqual(releasedResolvers(undefined), []);
+  const all = resolversFrom(config);
+  assert.deepEqual(releasedResolvers(['apps/sindri', rust.path], all), [rust]);
+  assert.deepEqual(releasedResolvers([terraform.path, typescript.path], all), [terraform, typescript]);
+  assert.deepEqual(releasedResolvers([], all), []);
+  assert.deepEqual(releasedResolvers(undefined, all), []);
 });
 
 test('a module that two fresh builds do not reproduce is refused', (t) => {
@@ -147,4 +180,15 @@ test('a rerun repairs a checksum that does not name the published module', (t) =
     uploads[0].slice(3, -2).map((a) => path.basename(a)),
     ['sync-rust.wasm.sha256', '--clobber'],
   );
+});
+
+test('a resolver added to the release config is published without naming it anywhere else', (t) => {
+  const ws = workspace(t);
+  const releases = { 'sync-terraform-v0.1.0': [] };
+  const { gh } = fakeGh(releases);
+  const [r, ...others] = publishResolvers({ repo, pathsReleased: [terraform.path], ...ws, gh, git: tagsAtHead });
+  assert.equal(others.length, 0);
+  assert.equal(r.tag, 'sync-terraform-v0.1.0');
+  assert.equal(r.url, `https://github.com/${repo}/releases/download/sync-terraform-v0.1.0/sync-terraform.wasm`);
+  assert.deepEqual(releases['sync-terraform-v0.1.0'].toSorted(), ['sync-terraform.wasm', 'sync-terraform.wasm.sha256']);
 });

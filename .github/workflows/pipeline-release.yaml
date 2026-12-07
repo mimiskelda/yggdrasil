@@ -453,8 +453,7 @@ jobs:
     if: >-
       always() && needs.release-please.result == 'success' && needs.verify.result == 'success' &&
       needs.release-please.outputs.releases_created == 'true' &&
-      (contains(fromJSON(needs.release-please.outputs.paths_released || '[]'), 'libs/zig/sync-typescript') ||
-      contains(fromJSON(needs.release-please.outputs.paths_released || '[]'), 'libs/zig/sync-rust'))
+      contains(needs.release-please.outputs.paths_released || '', '"libs/zig/sync-')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -471,11 +470,17 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          targets=(//libs/zig/sync-typescript:wasm //libs/zig/sync-rust:wasm)
+          paths_out="$(bun .github/actions/sync-resolvers/sync-resolvers.mjs list)"
+          mapfile -t paths <<<"$paths_out"
+          targets=()
+          for path in "${paths[@]}"; do
+            targets+=("//$path:wasm")
+          done
           SINDRI_CACHE_DIR="$RUNNER_TEMP/resolvers-store" ./sindri build --ci "${targets[@]}"
-          for name in sync-typescript sync-rust; do
-            mkdir -p "$RUNNER_TEMP/resolvers-built/libs/zig/$name"
-            cp -L "sindri-out/libs/zig/$name/$name.wasm" "$RUNNER_TEMP/resolvers-built/libs/zig/$name/"
+          for path in "${paths[@]}"; do
+            name="${path##*/}"
+            mkdir -p "$RUNNER_TEMP/resolvers-built/$path"
+            cp -L "sindri-out/$path/$name.wasm" "$RUNNER_TEMP/resolvers-built/$path/"
           done
           SINDRI_CACHE_DIR="$RUNNER_TEMP/resolvers-store-check" ./sindri build --ci "${targets[@]}"
       - name: Attach the resolver modules to their releases
