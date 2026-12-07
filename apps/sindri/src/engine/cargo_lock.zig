@@ -112,6 +112,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostic) ParseError!L
     }
 
     var crates: std.ArrayList(Crate) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (entries.items) |e| {
         const name = e.name orelse {
             diagnostic.report(diag, "Cargo.lock line {d}: [[package]] has no name", .{e.line});
@@ -141,6 +142,11 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostic) ParseError!L
         const decoded = std.fmt.hexToBytes(&checksum, hex) catch &[_]u8{};
         if (hex.len != 64 or decoded.len != 32) {
             diagnostic.report(diag, "Cargo.lock: crate {s} {s} has an invalid checksum '{s}'", .{ name, ver, hex });
+            return error.InvalidLockfile;
+        }
+        const id = try std.fmt.allocPrint(a, "{s} {s}", .{ name, ver });
+        if ((try seen.getOrPut(a, id)).found_existing) {
+            diagnostic.report(diag, "Cargo.lock: crate {s} {s} is listed more than once", .{ name, ver });
             return error.InvalidLockfile;
         }
         try crates.append(a, .{ .name = name, .version = ver, .checksum = checksum });
@@ -239,6 +245,7 @@ const Reader = struct {
 
     fn key(r: *Reader, a: Allocator) ParseError![]const u8 {
         if (r.peek() == '"') return r.basicString(a);
+        if (r.peek() == '\'') return r.literalString(a);
         const start = r.pos;
         while (r.pos < r.src.len) : (r.pos += 1) {
             const c = r.src[r.pos];
@@ -251,7 +258,7 @@ const Reader = struct {
     fn value(r: *Reader, a: Allocator) ParseError!Value {
         switch (r.peek()) {
             '"' => return .{ .string = try r.basicString(a) },
-            '\'' => return .{ .string = try r.literalString() },
+            '\'' => return .{ .string = try r.literalString(a) },
             '[' => {
                 try r.skipArray(a);
                 return .other;
@@ -281,7 +288,8 @@ const Reader = struct {
             switch (c) {
                 '"' => return out.toOwnedSlice(a),
                 '\\' => {
-                    const e = r.peek();
+                    if (r.pos >= r.src.len or r.src[r.pos] == '\n') return r.fail("unterminated string", .{});
+                    const e = r.src[r.pos];
                     r.pos += 1;
                     try out.append(a, switch (e) {
                         '"' => '"',
@@ -297,12 +305,13 @@ const Reader = struct {
         }
     }
 
-    fn literalString(r: *Reader) ParseError![]const u8 {
+    fn literalString(r: *Reader, a: Allocator) ParseError![]const u8 {
         _ = r.consume('\'');
+        if (std.mem.startsWith(u8, r.src[r.pos..], "''")) return r.fail("multi-line strings are not supported", .{});
         const start = r.pos;
         while (r.pos < r.src.len and r.src[r.pos] != '\'' and r.src[r.pos] != '\n') r.pos += 1;
         if (!r.consume('\'')) return r.fail("unterminated string", .{});
-        return r.src[start .. r.pos - 1];
+        return a.dupe(u8, r.src[start .. r.pos - 1]);
     }
 
     fn skipArray(r: *Reader, a: Allocator) ParseError!void {
@@ -476,4 +485,62 @@ test "parse rejects old or unknown lockfile versions and malformed input" {
         \\source = "registry+https://github.com/rust-lang/crates.io-index"
         \\checksum = "4148"
     , error.InvalidLockfile, &.{"short 1.0.0"});
+}
+
+test "parse keeps single-quoted names and versions after the input is freed" {
+    const src = try testing.allocator.dupe(u8,
+        \\version = 4
+        \\[[package]]
+        \\name = 'literal'
+        \\version = '1.2.3'
+        \\source = 'registry+https://github.com/rust-lang/crates.io-index'
+        \\checksum = '4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba'
+    );
+    var lock = parse(testing.allocator, src, null) catch |err| {
+        testing.allocator.free(src);
+        return err;
+    };
+    defer lock.deinit();
+    testing.allocator.free(src);
+    try testing.expectEqual(@as(usize, 1), lock.crates.len);
+    try testing.expectEqualStrings("literal", lock.crates[0].name);
+    try testing.expectEqualStrings("1.2.3", lock.crates[0].version);
+}
+
+test "parse accepts single-quoted keys" {
+    var lock = try parse(testing.allocator,
+        \\version = 4
+        \\[[package]]
+        \\'name' = "quoted-key"
+        \\'version' = "0.1.0"
+        \\source = "sparse+https://index.crates.io/"
+        \\'checksum' = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+    , null);
+    defer lock.deinit();
+    try testing.expectEqual(@as(usize, 1), lock.crates.len);
+    try testing.expectEqualStrings("quoted-key", lock.crates[0].name);
+}
+
+test "parse rejects a crate listed twice" {
+    try expectParseError(
+        \\version = 4
+        \\[[package]]
+        \\name = "dup"
+        \\version = "1.0.0"
+        \\source = "registry+https://github.com/rust-lang/crates.io-index"
+        \\checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+        \\
+        \\[[package]]
+        \\name = "dup"
+        \\version = "1.0.0"
+        \\source = "sparse+https://index.crates.io/"
+        \\checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+    , error.InvalidLockfile, &.{ "dup 1.0.0", "more than once" });
+}
+
+test "parse names unterminated escapes and multi-line literal strings" {
+    try expectParseError("version = 4\n[[package]]\nname = \"a\\", error.InvalidLockfile, &.{ "line 3", "unterminated string" });
+    try expectParseError("version = 4\n[[package]]\nname = \"a\\\nversion = \"1\"\n", error.InvalidLockfile, &.{ "line 3", "unterminated string" });
+    try expectParseError("version = 4\n[[package]]\nname = '''a'''\n", error.InvalidLockfile, &.{ "line 3", "multi-line strings are not supported" });
+    try expectParseError("version = 4\n[[package]]\nname = '''\na\n'''\n", error.InvalidLockfile, &.{ "line 3", "multi-line strings are not supported" });
 }

@@ -160,10 +160,7 @@ pub fn parseBuildFile(
         for (node.properties) |prop| {
             if (std.mem.eql(u8, prop.key, timeout_attr) or std.mem.eql(u8, prop.key, attempts_attr) or
                 std.mem.eql(u8, prop.key, runs_on_attr)) return error.InvalidAttribute;
-            try attrs.append(a, .{
-                .key = try a.dupe(u8, prop.key),
-                .value = try convertScalarValue(a, prop.value),
-            });
+            try upsertAttr(a, &attrs, prop.key, try convertScalarValue(a, prop.value));
         }
 
         for (node.children) |child| {
@@ -323,7 +320,7 @@ fn targetNameOf(node: kdl.Node) BuildFileError![]const u8 {
     if (node.name.len == 0) return error.InvalidTarget;
     if (node.args.len != 1) return error.InvalidTarget;
     const name = node.args[0].asString() orelse return error.InvalidTarget;
-    if (name.len == 0) return error.InvalidTarget;
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, ":/\\") != null) return error.InvalidTarget;
     return name;
 }
 
@@ -830,4 +827,33 @@ test "indexBuildFile reads names, rules and tags without evaluating select or gl
     try std.testing.expectEqualStrings("package", pkg_rule.rule);
     try std.testing.expectEqualStrings("//apps/api:pkg_rule", pkg_rule.label);
     try std.testing.expectEqual(@as(usize, 1), pkg_rule.tags.len);
+}
+
+test "a target name a label cannot address is rejected by both parsers" {
+    const gpa = std.testing.allocator;
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    for ([_][]const u8{ "lib \"a/b\"", "lib \"a:b\"", "lib \"a\\\\b\"" }) |src| {
+        try std.testing.expectError(error.InvalidTarget, parseBuildFile(gpa, "p", src, &cfg, null));
+        try std.testing.expectError(error.InvalidTarget, indexBuildFile(gpa, "p", src));
+    }
+}
+
+test "a repeated attribute keeps one entry, the last one given" {
+    const gpa = std.testing.allocator;
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    var pkg = try parseBuildFile(gpa, "p",
+        \\lib "props" mode="a" mode="b"
+        \\lib "mixed" mode="a" {
+        \\    mode "c"
+        \\}
+    , &cfg, null);
+    defer pkg.deinit();
+    for ([_][2][]const u8{ .{ "props", "b" }, .{ "mixed", "c" } }) |case| {
+        const attrs = pkg.findTarget(case[0]).?.attrs;
+        try std.testing.expectEqual(@as(usize, 1), attrs.len);
+        try std.testing.expectEqualStrings("mode", attrs[0].key);
+        try std.testing.expectEqualStrings(case[1], attrs[0].value.string);
+    }
 }

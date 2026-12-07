@@ -237,7 +237,7 @@ const Version = struct {
         var nums: [3]u64 = undefined;
         for (&nums) |*num| {
             const digits = parts.next() orelse return null;
-            if (digits.len == 0) return null;
+            if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
             for (digits) |c| if (!std.ascii.isDigit(c)) return null;
             num.* = std.fmt.parseInt(u64, digits, 10) catch return null;
         }
@@ -547,4 +547,20 @@ test "wyhash11 matches Bun's legacy wyhash on every tail length" {
         .{ "beta.10", 0x34e818d16cdc73f9 },
     };
     for (cases) |c| try testing.expectEqual(c[1], wyhash11(0, c[0]));
+}
+
+test "parse rejects versions with leading zeros, which would share another version's cache folder" {
+    try expectParseError(error.InvalidLockfile, entryLockfile("[\"x@1.02.0\", \"\", {}, \"" ++ hello_sri ++ "\"]"), "invalid version \"1.02.0\"");
+    try expectParseError(error.InvalidLockfile, entryLockfile("[\"x@01.2.0\", \"\", {}, \"" ++ hello_sri ++ "\"]"), "invalid version");
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("x@0.10.0@@@1", try cacheFolderName(&buf, "x", "0.10.0"));
+    try testing.expectError(error.InvalidVersion, cacheFolderName(&buf, "x", "0.010.0"));
+}
+
+test "parse rejects a lockfile with comments instead of misreading it" {
+    try expectParseError(error.InvalidLockfile,
+        \\{ "lockfileVersion": 1, // "a, }
+        \\  "packages": {}, }
+    , "not valid JSON");
+    try expectParseError(error.InvalidLockfile, "{ \"lockfileVersion\": 1, /* , ] */ \"packages\": {} }", "not valid JSON");
 }
