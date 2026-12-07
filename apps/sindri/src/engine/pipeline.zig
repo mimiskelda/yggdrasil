@@ -52,6 +52,7 @@ pub const RemoteConfig = struct {
     instance_name: []const u8 = "",
     download_outputs: DownloadOutputs = .toplevel,
     ci_mode: bool = false,
+    require_sandbox: bool = false,
     platform: ?toolchains_mod.Platform = null,
     cache: RemoteCacheConfig = .{},
 };
@@ -175,6 +176,7 @@ pub const PipelineError = error{
     NoTargets,
     BuildFailed,
     IncompatibleActions,
+    SandboxUnavailable,
 };
 
 pub const BuildOptions = struct {
@@ -1679,6 +1681,10 @@ fn executeHermeticPhase(
     else blk: {
         maybe_sb = try executor_mod.SandboxExecutor.init(io, gpa, opts.workspace_root, cas, ac);
         maybe_sb.?.warn_writer = opts.warn_writer;
+        if (opts.remote.require_sandbox and nodes.len > 0) if (maybe_sb.?.unsandboxedReason()) |reason| {
+            if (opts.diagnostic) |d| d.set("SINDRI_REQUIRE_SANDBOX is set, but actions cannot run in the sandbox: {s}", .{reason});
+            return error.SandboxUnavailable;
+        };
         if (maybe_caching) |*c| {
             c.inner = maybe_sb.?.executor();
             break :blk c.executor();
