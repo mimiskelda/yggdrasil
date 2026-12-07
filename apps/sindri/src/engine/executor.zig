@@ -25,14 +25,6 @@ pub const Action = ir.Action;
 pub const ActionFailure = failure_report.ActionFailure;
 pub const Termination = failure_report.Termination;
 
-pub const ExecutorError = error{
-    EmptyArgv,
-    MissingDeclaredOutput,
-    InvalidOutputPath,
-    OutputEscapesSandbox,
-    ActionFailed,
-};
-
 pub const ExecuteRequest = struct {
     action: Action,
     action_digest: ActionDigest,
@@ -91,14 +83,12 @@ var global_sandbox_counter: std.atomic.Value(u64) = .init(0);
 
 pub const SandboxExecutor = struct {
     allocator: Allocator,
-    monorepo_root: []u8,
     sandbox_parent_dir: Io.Dir,
     sandbox_parent_abs: []u8,
     cas: *LocalCas,
     action_cache: *ActionCache,
     warn_writer: ?*Io.Writer = null,
     warned_fallback: std.atomic.Value(bool) = .init(false),
-    executed_count: std.atomic.Value(usize) = .init(0),
     bwrap_path: ?[]u8 = null,
     fallback_warning: []u8 = &.{},
     fallback_reason: []u8 = &.{},
@@ -110,9 +100,6 @@ pub const SandboxExecutor = struct {
         cas: *LocalCas,
         ac: *ActionCache,
     ) !SandboxExecutor {
-        const root_copy = try allocator.dupe(u8, monorepo_root);
-        errdefer allocator.free(root_copy);
-
         var root_dir = try Io.Dir.openDirAbsolute(io, monorepo_root, .{});
         defer root_dir.close(io);
 
@@ -134,7 +121,6 @@ pub const SandboxExecutor = struct {
 
         return .{
             .allocator = allocator,
-            .monorepo_root = root_copy,
             .sandbox_parent_dir = sandbox_parent_dir,
             .sandbox_parent_abs = sandbox_parent_abs,
             .cas = cas,
@@ -151,7 +137,6 @@ pub const SandboxExecutor = struct {
         self.allocator.free(self.fallback_warning);
         self.allocator.free(self.fallback_reason);
         self.allocator.free(self.sandbox_parent_abs);
-        self.allocator.free(self.monorepo_root);
         self.* = undefined;
     }
 
@@ -281,8 +266,6 @@ pub const SandboxExecutor = struct {
             try spawn_argv.appendSlice(allocator, env_prefix);
             try spawn_argv.appendSlice(allocator, argv);
         }
-
-        _ = self.executed_count.fetchAdd(1, .monotonic);
 
         const inherit_fd = write_fd;
         write_fd = null;

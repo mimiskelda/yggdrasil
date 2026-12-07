@@ -18,19 +18,6 @@ const rules_source = @import("rules_source.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
-pub const SelectionError = error{
-    NoTargetsMatched,
-    NoTestTargets,
-    NoCheckTargets,
-    PatternMatchedNothing,
-    PackageNotFound,
-    TargetNotFound,
-    UndeclaredTag,
-    InvalidTag,
-    GitFailed,
-    GitNotFound,
-};
-
 pub const AffectedRequest = struct {
     base_ref: ?[]const u8 = null,
 };
@@ -386,7 +373,7 @@ fn narrowToAffected(
                 switch (change) {
                     .global => |why| {
                         try bun_inputs.append(a, .{ .path = path, .fallback = why });
-                        if (global_input == null) global_input = path;
+                        global_input = path;
                     },
                     .packages => |pkgs| {
                         const full = try a.alloc([]const u8, pkgs.len);
@@ -820,13 +807,6 @@ fn gitShowOptional(io: Io, a: Allocator, cwd: []const u8, rev: []const u8, rel: 
 
 fn joinAlloc(a: Allocator, parts: []const []const u8) ![]const u8 {
     return std.mem.join(a, " ", parts);
-}
-
-fn containsStr(list: []const []const u8, needle: []const u8) bool {
-    for (list) |s| {
-        if (std.mem.eql(u8, s, needle)) return true;
-    }
-    return false;
 }
 
 fn matchesAnyKind(kinds: []const []const u8, rule: []const u8) bool {

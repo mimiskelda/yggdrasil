@@ -1,7 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const ir = @import("ir.zig");
 const scheduler = @import("scheduler.zig");
 const Stream = @import("captured_stream.zig").Stream;
 
@@ -65,9 +64,6 @@ pub const Output = union(enum) {
 };
 
 pub const Attempt = struct {
-    id: []const u8,
-    number: u32,
-    timed_out: bool,
     log_path: ?[]const u8,
 };
 
@@ -123,48 +119,11 @@ pub fn buildStates(
         const all = try arena.alloc(Attempt, s.failed_attempts.len + tries.len);
         @memcpy(all[0..s.failed_attempts.len], s.failed_attempts);
         for (tries, all[s.failed_attempts.len..]) |t, *dst| dst.* = .{
-            .id = node.id,
-            .number = t.number,
-            .timed_out = t.timed_out,
             .log_path = if (t.log_path) |p| try arena.dupe(u8, p) else null,
         };
         s.failed_attempts = all;
     }
     return states;
-}
-
-pub fn cone(
-    arena: Allocator,
-    roots: []const []const u8,
-    deps: *const std.StringHashMapUnmanaged([]const []const u8),
-) Allocator.Error!std.StringHashMapUnmanaged(void) {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var stack: std.ArrayList([]const u8) = .empty;
-    try stack.appendSlice(arena, roots);
-    while (stack.pop()) |label| {
-        if ((try seen.getOrPut(arena, label)).found_existing) continue;
-        if (deps.get(label)) |ds| try stack.appendSlice(arena, ds);
-    }
-    return seen;
-}
-
-pub fn prune(
-    arena: Allocator,
-    nodes: []const scheduler.ScheduledAction,
-    keep: *const std.StringHashMapUnmanaged(void),
-) Allocator.Error![]scheduler.ScheduledAction {
-    const new_index = try arena.alloc(?usize, nodes.len);
-    var out: std.ArrayList(scheduler.ScheduledAction) = .empty;
-    for (nodes, new_index) |node, *ni| {
-        ni.* = if (keep.contains(scheduler.actionTarget(node.id))) out.items.len else null;
-        if (ni.* != null) try out.append(arena, node);
-    }
-    for (out.items) |*node| {
-        const deps = try arena.alloc(usize, node.depends_on.len);
-        for (node.depends_on, deps) |d, *nd| nd.* = new_index[d].?;
-        node.depends_on = deps;
-    }
-    return out.items;
 }
 
 pub fn writeFailureLogs(io: Io, w: *Io.Writer, tests: []const Result, dependencies: []const Result) Io.Writer.Error!void {
@@ -308,8 +267,8 @@ test "writeSummary lists each test with its status and counts the totals" {
         .{ .label = "//f:test", .status = .skipped },
         .{ .label = "//h:test", .status = .incompatible },
         .{ .label = "//g:test", .status = .flaky, .failed_attempts = &.{
-            .{ .id = "//g:test#0", .number = 1, .timed_out = true, .log_path = null },
-            .{ .id = "//g:test#0", .number = 2, .timed_out = false, .log_path = null },
+            .{ .log_path = null },
+            .{ .log_path = null },
         } },
     });
     try std.testing.expectEqualStrings(
@@ -341,11 +300,11 @@ test "writeFailureLogs prints failed and timed-out run steps, silent ones includ
         .{ .label = "//d:silent", .status = .timed_out, .ran = true },
         .{ .label = "//d:build", .status = .timed_out },
         .{ .label = "//f:flaky", .status = .flaky, .failed_attempts = &.{
-            .{ .id = "//f:flaky#0", .number = 1, .timed_out = false, .log_path = "/ws/.sindri/logs/f+flaky=0.attempt-1.log" },
-            .{ .id = "//f:flaky", .number = 1, .timed_out = true, .log_path = "/ws/.sindri/logs/f+flaky=run.attempt-1.log" },
+            .{ .log_path = "/ws/.sindri/logs/f+flaky=0.attempt-1.log" },
+            .{ .log_path = "/ws/.sindri/logs/f+flaky=run.attempt-1.log" },
         } },
         .{ .label = "//g:flaky", .status = .flaky, .failed_attempts = &.{
-            .{ .id = "//g:flaky#0", .number = 1, .timed_out = false, .log_path = null },
+            .{ .log_path = null },
         } },
     }, &.{.{ .label = "//e:exe", .status = .failed, .exit_code = 1 }});
     try std.testing.expectEqualStrings(
@@ -401,37 +360,8 @@ test "buildStates and status: a failure beats a timeout, which beats a skip, whi
     try std.testing.expect(!states.get("//d:t").?.allCached());
     const d_tries = states.get("//d:t").?.failed_attempts;
     try std.testing.expectEqual(@as(usize, 1), d_tries.len);
-    try std.testing.expectEqualStrings("//d:t#0", d_tries[0].id);
-    try std.testing.expect(d_tries[0].timed_out);
     try std.testing.expectEqual(@as(usize, 0), a.failed_attempts.len);
     try std.testing.expect(!(BuildState{}).allCached());
-}
-
-test "prune keeps the cone's actions and renumbers their dependencies" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var deps: std.StringHashMapUnmanaged([]const []const u8) = .empty;
-    try deps.put(a, "//t:test", &.{"//lib:lib"});
-    try deps.put(a, "//lib:lib", &.{});
-    try deps.put(a, "//other:check", &.{"//lib:lib"});
-    const keep = try cone(a, &.{"//t:test"}, &deps);
-    try std.testing.expectEqual(@as(u32, 2), keep.count());
-
-    const dummy: scheduler.Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
-    const nodes = [_]scheduler.ScheduledAction{
-        .{ .id = "//other:check#0", .action = dummy, .depends_on = &.{1} },
-        .{ .id = "//lib:lib#0", .action = dummy, .depends_on = &.{} },
-        .{ .id = "//other:check#1", .action = dummy, .depends_on = &.{ 0, 1 } },
-        .{ .id = "//t:test#0", .action = dummy, .depends_on = &.{1} },
-        .{ .id = "//t:test#1", .action = dummy, .depends_on = &.{ 1, 3 } },
-    };
-    const kept = try prune(a, &nodes, &keep);
-    try std.testing.expectEqual(@as(usize, 3), kept.len);
-    try std.testing.expectEqualStrings("//lib:lib#0", kept[0].id);
-    try std.testing.expectEqualStrings("//t:test#0", kept[1].id);
-    try std.testing.expectEqualSlices(usize, &.{0}, kept[1].depends_on);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, kept[2].depends_on);
 }
 
 test "writeRunAttemptLog says which try failed and how, then its output" {
