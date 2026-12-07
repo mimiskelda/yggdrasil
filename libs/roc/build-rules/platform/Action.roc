@@ -19,7 +19,6 @@ Action :: {
 		TempDir(Str),
 		RequireFiles(List(Str), Str),
 		BunOfflineInstall,
-		AbsolutePath,
 		Untar(Arg, Str),
 		Tar(Str, Arg),
 		MkdirParent(Arg),
@@ -91,7 +90,6 @@ script = |list, place| {
 			Sandbox => []
 			Workspace => (if (copies) ["SINDRI_OUTPUTS=\"\$PWD\""] else []).append("cd \"\$SINDRI_WORKSPACE_ROOT\"")
 		}
-	absolute_toolchains = dedup(Cmd.toolchains_of(list.join_map(step_args))).map(absolute_toolchain)
 	(init, last) =
 		match list.last() {
 			Ok(Run(cmd)) if !list.any(keeps_shell) => (list.drop_last(1), [cmd.exec_line()])
@@ -105,13 +103,7 @@ script = |list, place| {
 				(lines.concat(more), after)
 			},
 		)
-	Str.join_with(["set -eu"].concat(enter).concat(absolute_toolchains).concat(body).concat(last), "\n")
-}
-
-absolute_toolchain : Str -> Str
-absolute_toolchain = |name| {
-	env_var = "SINDRI_TOOLCHAIN_${name.with_ascii_uppercased()}"
-	"case \"\$${env_var}\" in /*) ;; *) ${env_var}=\"\$PWD/\$${env_var}\" ;; esac"
+	Str.join_with(["set -eu"].concat(enter).concat(body).concat(last), "\n")
 }
 
 step_lines : Step, [Sandbox, Workspace], Str, List(Str) -> (List(Str), List(Str))
@@ -160,15 +152,6 @@ lines_of = |s, place, root|
 			"link_packages() { [ -e \"\$1\" ] || return 0; ln -s \"\$@\" \"\$BUN_CACHE/\"; }",
 			"link_packages \"\$(cd \"\$SINDRI_TOOLCHAIN_BUN_PACKAGES\" && pwd)\"/*",
 			"bun install --frozen-lockfile --offline --cache-dir \"\$BUN_CACHE\"",
-		]
-		AbsolutePath => [
-			"set -f",
-			"sindri_path=",
-			"IFS=:",
-			"for sindri_d in \$PATH; do case \"\$sindri_d\" in /*) ;; *) sindri_d=\"${root}/\$sindri_d\" ;; esac; sindri_path=\"\${sindri_path:+\$sindri_path:}\$sindri_d\"; done",
-			"unset IFS",
-			"set +f",
-			"export PATH=\"\$sindri_path\"",
 		]
 		Untar(archive, dir) => ["mkdir -p \"${dir}\"", "tar -xf ${Cmd.shell_word(archive)} -C \"${dir}\""]
 		Tar(dir, archive) => {
@@ -292,20 +275,12 @@ expect {
 
 expect {
 	build = zig.args([Lit("test"), OptEq("-Dwasmtime-prefix", Toolchain("wasmtime")), OptEq("-Drust-ffi", In("dist/libffi.a"))])
-	steps = [Scratch(["HOME", "ZIG_GLOBAL_CACHE_DIR"]), AbsolutePath, Untar(In("libs/zig/curl/zig-cache.tar.xz"), "\$ZIG_GLOBAL_CACHE_DIR"), Run(zig.flag("--fetch")), Run(build), Tar("\$ZIG_GLOBAL_CACHE_DIR", Out("apps/sindri/cache.tar.xz"))]
+	steps = [Scratch(["HOME", "ZIG_GLOBAL_CACHE_DIR"]), Untar(In("libs/zig/curl/zig-cache.tar.xz"), "\$ZIG_GLOBAL_CACHE_DIR"), Run(zig.flag("--fetch")), Run(build), Tar("\$ZIG_GLOBAL_CACHE_DIR", Out("apps/sindri/cache.tar.xz"))]
 	expected = Str.join_with(
 		[
 			"set -eu",
-			"case \"\$SINDRI_TOOLCHAIN_WASMTIME\" in /*) ;; *) SINDRI_TOOLCHAIN_WASMTIME=\"\$PWD/\$SINDRI_TOOLCHAIN_WASMTIME\" ;; esac",
 			"export TMPDIR=/tmp HOME=\"\$PWD/.sindri-home\" ZIG_GLOBAL_CACHE_DIR=\"\$PWD/.sindri-zig-cache\"",
 			"mkdir -p \"\$HOME\" \"\$ZIG_GLOBAL_CACHE_DIR\"",
-			"set -f",
-			"sindri_path=",
-			"IFS=:",
-			"for sindri_d in \$PATH; do case \"\$sindri_d\" in /*) ;; *) sindri_d=\"\$PWD/\$sindri_d\" ;; esac; sindri_path=\"\${sindri_path:+\$sindri_path:}\$sindri_d\"; done",
-			"unset IFS",
-			"set +f",
-			"export PATH=\"\$sindri_path\"",
 			"mkdir -p \"\$ZIG_GLOBAL_CACHE_DIR\"",
 			"tar -xf 'libs/zig/curl/zig-cache.tar.xz' -C \"\$ZIG_GLOBAL_CACHE_DIR\"",
 			"(cd 'apps/sindri' && 'zig' 'build' '--fetch')",

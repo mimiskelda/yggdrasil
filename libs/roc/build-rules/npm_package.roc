@@ -143,7 +143,7 @@ expect {
 		],
 		"\n",
 	)
-	check_script = "set -eu\ncase \"\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\" in /*) ;; *) SINDRI_TOOLCHAIN_RULE_SCRIPTS=\"\$PWD/\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\" ;; esac\nexport TMPDIR=/tmp HOME=\"\$PWD/.sindri-home\"\nmkdir -p \"\$HOME\"\nexec 'bun' \"\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/npm-package-checks.ts' '--policy' '${policy_file}' '${archive}' '@mimiskelda/result'"
+	check_script = "set -eu\nexport TMPDIR=/tmp HOME=\"\$PWD/.sindri-home\"\nmkdir -p \"\$HOME\"\nexec 'bun' \"\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/npm-package-checks.ts' '--policy' '${policy_file}' '${archive}' '@mimiskelda/result'"
 	match rule(result_pkg) {
 		Ok({ depsets, actions: [pack, check], run_spec: Some(spec), providers, .. }) =>
 			(depsets == [{ direct: [3], generated: [], transitive: [1, 2] }, { direct: [], generated: [archive], transitive: [9] }, { direct: [], generated: [archive], transitive: [] }])
