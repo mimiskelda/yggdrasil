@@ -1,4 +1,4 @@
-# 0228. A `terraform` sync resolver and the `terraform_module` source-group rule
+# 0229. A `terraform` sync resolver and the `terraform_module` source-group rule
 
 - Status: Accepted
 - Date: 2026-12-07

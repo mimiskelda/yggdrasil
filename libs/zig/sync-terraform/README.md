@@ -1,6 +1,6 @@
 # sync-terraform
 
-The `terraform` resolver for [`sindri sync`](../../../apps/sindri/README.md#sync). It is a Wasm module (resolver protocol v1) that finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, and derives each target's `srcs` and its deps on the local modules it calls. It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design and rejected alternatives: [decision 0228](../../../docs/decisions/0228-terraform-sync-resolver.md); the rule is in [`libs/roc/build-rules`](../../roc/build-rules/README.md#rules).
+The `terraform` resolver for [`sindri sync`](../../../apps/sindri/README.md#sync). It is a Wasm module (resolver protocol v1) that finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, and derives each target's `srcs` and its deps on the local modules it calls. It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md); the rule is in [`libs/roc/build-rules`](../../roc/build-rules/README.md#rules).
 
 ```kdl
 // WORKSPACE.kdl
