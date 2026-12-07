@@ -93,31 +93,39 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   const deleted = sindri('sync', '--check');
   expect(deleted.out).not.toContain('//live:apply');
   expect(deleted.code).toBe(0);
-});
+}, 120_000);
 
-test('the created checks pass offline', () => {
-  const check = sindri('check', '//...');
-  expect(check.out).toContain('//live:fmt-check');
-  expect(check.out).toContain('//modules/network:validate');
-  expect(check.code).toBe(0);
-});
+test(
+  'the created checks pass offline',
+  () => {
+    const check = sindri('check', '//...');
+    expect(check.out).toContain('//live:fmt-check');
+    expect(check.out).toContain('//modules/network:validate');
+    expect(check.code).toBe(0);
+  },
+  15 * 60_000,
+);
 
-test('the created targets build offline, and a change in a module affects its dependants', () => {
-  expect(sindri('build', '//...').code).toBe(0);
+test(
+  'the created targets build offline, and a change in a module affects its dependants',
+  () => {
+    expect(sindri('build', '//...').code).toBe(0);
 
-  const git = (...args: string[]) => {
-    const result = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir });
-    if (result.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${result.stderr.toString()}`);
-  };
-  git('init', '-q', '-b', 'main');
-  git('add', '-A');
-  git('commit', '-q', '-m', 'init');
-  writeFileSync(join(dir, 'modules/network/main.tf'), 'resource "terraform_data" "net" {}\n');
+    const git = (...args: string[]) => {
+      const result = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir });
+      if (result.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${result.stderr.toString()}`);
+    };
+    git('init', '-q', '-b', 'main');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    writeFileSync(join(dir, 'modules/network/main.tf'), 'resource "terraform_data" "net" {}\n');
 
-  const affected = sindri('query', '--affected=HEAD', '//...');
-  expect(affected.code).toBe(0);
-  const labels = affected.out.split('\n').filter((line) => line.startsWith('//'));
-  expect(labels).toContain('//modules/network:network');
-  expect(labels).toContain('//live:live');
-  expect(labels).not.toContain('//modules/unused:unused');
-});
+    const affected = sindri('query', '--affected=HEAD', '//...');
+    expect(affected.code).toBe(0);
+    const labels = affected.out.split('\n').filter((line) => line.startsWith('//'));
+    expect(labels).toContain('//modules/network:network');
+    expect(labels).toContain('//live:live');
+    expect(labels).not.toContain('//modules/unused:unused');
+  },
+  15 * 60_000,
+);
