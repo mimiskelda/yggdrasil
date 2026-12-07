@@ -222,8 +222,13 @@ const Parser = struct {
     fn item(self: *Parser, ident: Token, ctx: Context, source: ?*?[]const u8) Allocator.Error!End {
         var t = try self.lexer.next();
         if (t.tag == .equals) {
-            if (ctx == .required_providers) try self.provider(ident.text);
             const value = try self.lexer.next();
+            if (ctx == .required_providers) {
+                var found: ?[]const u8 = null;
+                if (value.tag == .lbrace) try self.body(.other, &found);
+                if (!isBuiltin(ident.text, if (value.tag == .lbrace) found orelse "" else null)) try self.providers.append(self.a, ident.text);
+                return if (value.tag == .lbrace) .line else self.rest(value);
+            }
             if (source) |s| if (s.* == null and std.mem.eql(u8, ident.text, "source") and value.tag == .string and value.literal != null) {
                 const after = try self.lexer.peek();
                 if (after.tag == .newline or after.tag == .rbrace or after.tag == .eof) {
@@ -290,6 +295,12 @@ const Parser = struct {
     }
 };
 
+const builtin_source = "terraform.io/builtin/terraform";
+
+fn isBuiltin(name: []const u8, source: ?[]const u8) bool {
+    return std.mem.eql(u8, name, builtin_provider) and (source == null or std.mem.eql(u8, source.?, builtin_source));
+}
+
 fn isResource(kind: []const u8) bool {
     return std.mem.eql(u8, kind, "resource") or std.mem.eql(u8, kind, "data") or std.mem.eql(u8, kind, "ephemeral");
 }
@@ -335,7 +346,19 @@ pub fn jsonScan(a: Allocator, src: []const u8) JsonError!Scan {
     }
     if (root.object.get("provider")) |block| for (try keys(a, block)) |name| try addProvider(a, &providers, name);
     if (root.object.get("terraform")) |block| for (try objects(a, block)) |settings| {
-        if (settings.get("required_providers")) |req| for (try keys(a, req)) |name| try addProvider(a, &providers, name);
+        if (settings.get("required_providers")) |req| for (try objects(a, req)) |o| {
+            var it = o.iterator();
+            while (it.next()) |entry| {
+                const source: ?[]const u8 = switch (entry.value_ptr.*) {
+                    .object => |spec| if (spec.get("source")) |v| switch (v) {
+                        .string => |str| str,
+                        else => "",
+                    } else "",
+                    else => null,
+                };
+                if (!isBuiltin(entry.key_ptr.*, source)) try providers.append(a, entry.key_ptr.*);
+            }
+        };
     };
     if (root.object.get("check")) |block| for (try objects(a, block)) |names| {
         var it = names.iterator();

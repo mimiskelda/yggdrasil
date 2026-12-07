@@ -305,6 +305,26 @@ test "scan: the providers a module needs, besides the built-in one" {
         \\resource null_resource bare {}
     , &.{ "aws", "legacy", "google", "random", "http", "vault", "dns", "null" });
     try expectProviders("resource \"terraform_data\" \"x\" {}\ndata \"terraform_remote_state\" \"s\" {}\n", &.{});
+    try expectProviders(
+        \\terraform {
+        \\  required_providers {
+        \\    terraform = { source = "hashicorp/random" }
+        \\  }
+        \\}
+        \\terraform {
+        \\  required_providers {
+        \\    terraform = { version = ">= 1" }
+        \\  }
+        \\}
+        \\terraform {
+        \\  required_providers {
+        \\    terraform = "~> 1.0"
+        \\    terraform = {
+        \\      source = "terraform.io/builtin/terraform"
+        \\    }
+        \\  }
+        \\}
+    , &.{ "terraform", "terraform" });
     try expectProviders("variable \"v\" {}\noutput \"o\" { value = 1 }\nlocals { a = 1 }\n", &.{});
 }
 
@@ -314,7 +334,7 @@ test "jsonScan: providers" {
     const a = arena.allocator();
     const src =
         \\{
-        \\  "terraform": [{ "required_providers": { "aws": { "source": "hashicorp/aws" }, "terraform": {} } }],
+        \\  "terraform": [{ "required_providers": { "aws": { "source": "hashicorp/aws" }, "terraform": { "source": "terraform.io/builtin/terraform" } } }],
         \\  "provider": { "google": {} },
         \\  "resource": { "terraform_data": { "x": {} }, "random_id": { "r": {} } },
         \\  "data": [{ "http": { "h": {} } }],
@@ -325,4 +345,5 @@ test "jsonScan: providers" {
     ;
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "random", "http", "vault", "google", "aws", "dns" }), (try hcl.jsonScan(a, src)).providers);
     try testing.expectEqual(@as(usize, 0), (try hcl.jsonScan(a, "{\"resource\": {\"terraform_data\": {}}}")).providers.len);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"terraform"}), (try hcl.jsonScan(a, "{\"terraform\": {\"required_providers\": {\"terraform\": {\"source\": \"hashicorp/random\"}}}}")).providers);
 }

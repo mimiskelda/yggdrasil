@@ -218,6 +218,24 @@ test "an example that calls its module is a root, and the module is not" {
     });
 }
 
+test "a called module keeps a hand-written plan, and gets no apply" {
+    try expectTargets(&.{
+        .{ .path = "live/main.tf", .contents = "module \"shared\" { source = \"../shared\" }\n" },
+        .{ .path = "shared/BUILD.kdl", .contents = "terraform_module \"shared\" {}\nterraform_plan \"plan\" {}\n" },
+        .{ .path = "shared/main.tf", .contents = "" },
+    }, &.{
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "shared:fmt-check terraform_fmt_check -> :shared",
+        "shared:fmt terraform_fmt -> :shared",
+        "shared:validate terraform_validate -> :shared",
+        "shared:plan terraform_plan -> :shared",
+    });
+}
+
 test "plan and apply come only with a module's first generated targets, so a deleted one stays deleted" {
     try expectTargets(&.{
         .{ .path = "kept/BUILD.kdl", .contents = "terraform_module \"kept\" {}\nterraform_fmt_check \"fmt-check\" { deps \":kept\" }\nterraform_plan \"plan\" { deps \":kept\" }\n" },
