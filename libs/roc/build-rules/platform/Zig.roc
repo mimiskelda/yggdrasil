@@ -41,7 +41,7 @@ Zig :: [].{
 					.append(Run(Zig.fetch(input.pkg)))
 					.append(Run(zig_build.args(prefixes).args(toolchain_args).args(install.args)))
 					.concat(cache_steps)
-			built = Action.new(0).steps(steps).toolchains(toolchains).extra_outputs(install.outs)
+			built = Action.new(0).steps(steps).toolchains(toolchains).extra_outputs(install.outs).env(Zig.debug_tools.key, Zig.debug_tools.value)
 			action = (if (spec.archive.is_empty()) built else built.env(Rust.zig_cache_epoch.key, Rust.zig_cache_epoch.value)).build()
 			Ok({
 				depsets: [Target.inputs_depset(input), { direct: [], generated: action.outputs, transitive: [] }],
@@ -54,6 +54,9 @@ Zig :: [].{
 			Ok(Target.run_target(input, { entrypoint: Action.render([Run(zig_build.args(toolchain_args).rest())], Workspace), pass_through_env, externals: [], toolchains }))
 		}
 	}
+
+	debug_tools : { key : Str, value : Str }
+	debug_tools = { key: "ZIG_DEBUG_CMD", value: "1" }
 
 	build : Str, Str -> Cmd
 	build = |pkg, step| Cmd.new("zig").arg("build").arg(step).opt("--summary", "all").in_dir(pkg)
@@ -207,7 +210,7 @@ expect
 			(depsets == [{ direct: [], generated: [], transitive: [6] }, { direct: [], generated: [], transitive: [] }])
 				and (action.argv == script_argv(["set -eu", "export TMPDIR=/tmp HOME=\"\$PWD/.sindri-home\" ZIG_GLOBAL_CACHE_DIR=\"\$PWD/.sindri-zig-cache\"", "mkdir -p \"\$HOME\" \"\$ZIG_GLOBAL_CACHE_DIR\"", "(cd 'libs/zig/kdl' && 'zig' 'build' '--fetch')", "cd 'libs/zig/kdl' && exec 'zig' 'build' 'test' '--summary' 'all'"]))
 				and (action.outputs == [])
-				and (action.env == [{ key: "PATH", value: "/usr/bin:/bin" }])
+				and (action.env == [{ key: "PATH", value: "/usr/bin:/bin" }, Zig.debug_tools])
 				and (action.platform_properties == [])
 				and (action.toolchains == ["zig"])
 				and (spec.entrypoint == script_argv(["set -eu", "cd \"\$SINDRI_WORKSPACE_ROOT\"", "[ \"\$#\" -gt 0 ] || exit 0", "cd 'libs/zig/kdl' && exec 'zig' 'build' 'test' '--summary' 'all' \"\$@\""]))
@@ -241,7 +244,7 @@ expect
 		Ok({ depsets: [_, generated], actions: [action], run_spec: None, providers, .. }) =>
 			(action.argv == script_argv(cache_action_lines))
 				and (action.outputs == ["apps/app/zig-cache.tar.xz"])
-				and (action.env == [{ key: "PATH", value: "/usr/bin:/bin" }, Rust.zig_cache_epoch])
+				and (action.env == [{ key: "PATH", value: "/usr/bin:/bin" }, Zig.debug_tools, Rust.zig_cache_epoch])
 				and (generated.generated == action.outputs)
 				and (providers == [Target.default_info(1), Zig.cache_info("apps/app/zig-cache.tar.xz")])
 		_ => Bool.False
