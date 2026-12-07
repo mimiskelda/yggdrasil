@@ -1,0 +1,13 @@
+.{
+    .name = .plugin_typescript,
+    .version = "0.1.0",
+    .fingerprint = 0x378fe22ae2535c94,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+    },
+}

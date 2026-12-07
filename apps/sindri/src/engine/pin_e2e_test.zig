@@ -83,7 +83,7 @@ fn rulesArchive(gpa: Allocator, rule_roc: []const u8, readme: []const u8) ![]u8 
 
 const old_rules_url = "https://rules.example/old/sindri-rules-old.tar.gz";
 const old_rules_sha = "1111111111111111111111111111111111111111111111111111111111111111";
-const old_plugin_url = "https://rules.example/old/sync-typescript.wasm";
+const old_plugin_url = "https://rules.example/old/plugin-typescript.wasm";
 const old_plugin_sha = "2222222222222222222222222222222222222222222222222222222222222222";
 
 const workspace_src = "workspace \"pin-fixture\"\r\n" ++
@@ -318,16 +318,16 @@ test "pin plugin rewrites only that plugin's url and sha256 and reads a module w
     );
     defer gpa.free(module);
     const sha = sha256Hex(module);
-    const sidecar = try std.fmt.allocPrint(gpa, "{s}  sync-typescript.wasm\n", .{&sha});
+    const sidecar = try std.fmt.allocPrint(gpa, "{s}  plugin-typescript.wasm\n", .{&sha});
     defer gpa.free(sidecar);
     const routes = [_]Route{
-        .{ .path = "/sync-typescript-v1.5.0/sync-typescript.wasm.sha256", .body = sidecar },
-        .{ .path = "/sync-typescript-v1.5.0/sync-typescript.wasm", .body = module },
+        .{ .path = "/plugin-typescript-v1.5.0/plugin-typescript.wasm.sha256", .body = sidecar },
+        .{ .path = "/plugin-typescript-v1.5.0/plugin-typescript.wasm", .body = module },
     };
     var server: Server = undefined;
     try server.start(&routes);
     defer server.stop();
-    const template = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/sync-typescript-v{{}}/sync-typescript.wasm", .{server.port});
+    const template = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/plugin-typescript-v{{}}/plugin-typescript.wasm", .{server.port});
     defer gpa.free(template);
 
     var fx = try Fixture.init(gpa, workspace_src);
@@ -362,11 +362,11 @@ test "pin fails before any download when the workspace pins nothing to bump" {
 
 test "pin plugin fails before any download when the plugin is built from the workspace" {
     const gpa = testing.allocator;
-    const src = "plugin \"ts\" wasm=\"//libs/zig/sync-typescript:wasm\" {\n    sync { include \"**\"; }\n}\n";
+    const src = "plugin \"ts\" wasm=\"//libs/zig/plugin-typescript:wasm\" {\n    sync { include \"**\"; }\n}\n";
     var fx = try Fixture.init(gpa, src);
     defer fx.deinit(gpa);
     var run: Run = undefined;
-    runPin(gpa, &fx, .{ .plugin = "ts" }, "http://127.0.0.1:1/sync-typescript.wasm", null, &run);
+    runPin(gpa, &fx, .{ .plugin = "ts" }, "http://127.0.0.1:1/plugin-typescript.wasm", null, &run);
     defer run.deinit();
     try testing.expectError(error.NotPinned, run.result);
     try testing.expectEqualStrings("WORKSPACE.kdl pins no plugin \"ts\" by url= and sha256=: declare it as `plugin \"ts\" url=\"...\" sha256=\"...\"` first", run.diag.get().?);

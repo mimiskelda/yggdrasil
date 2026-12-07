@@ -6,11 +6,11 @@ import path from 'node:path';
 import { blobsToKeep, cacheKey, keyFiles, main, zigPin } from './sync-cache.mjs';
 
 const workspace = () => ({
-  'libs/zig/sync-typescript/BUILD.kdl': 'genrule "wasm" { cmd "zig build -Doptimize=ReleaseSmall" }',
-  'libs/zig/sync-typescript/build.zig': 'pub fn build() void {}',
-  'libs/zig/sync-typescript/build.zig.zon': '.{ .name = .sync_typescript }',
-  'libs/zig/sync-typescript/src/root.zig': 'pub const x = 1;',
-  'libs/zig/sync-typescript/src/nested/scan.zig': 'pub const y = 1;',
+  'libs/zig/plugin-typescript/BUILD.kdl': 'genrule "wasm" { cmd "zig build -Doptimize=ReleaseSmall" }',
+  'libs/zig/plugin-typescript/build.zig': 'pub fn build() void {}',
+  'libs/zig/plugin-typescript/build.zig.zon': '.{ .name = .plugin_typescript }',
+  'libs/zig/plugin-typescript/src/root.zig': 'pub const x = 1;',
+  'libs/zig/plugin-typescript/src/nested/scan.zig': 'pub const y = 1;',
   'libs/zig/kdl/BUILD.kdl': 'zig_library "lib" {}',
   'libs/zig/kdl/build.zig': 'kdl',
   'libs/zig/kdl/build.zig.zon': '.{ .name = .kdl }',
@@ -33,11 +33,11 @@ const keyOf = (ws, overrides = {}) => {
 test('the resolver source, its command and its dependency change the key', () => {
   const ws = workspace();
   const base = keyOf(ws);
-  assert.notEqual(keyOf({ ...ws, 'libs/zig/sync-typescript/src/nested/scan.zig': 'pub const y = 2;' }), base);
-  assert.notEqual(keyOf({ ...ws, 'libs/zig/sync-typescript/BUILD.kdl': 'genrule "wasm" { cmd "zig build" }' }), base);
+  assert.notEqual(keyOf({ ...ws, 'libs/zig/plugin-typescript/src/nested/scan.zig': 'pub const y = 2;' }), base);
+  assert.notEqual(keyOf({ ...ws, 'libs/zig/plugin-typescript/BUILD.kdl': 'genrule "wasm" { cmd "zig build" }' }), base);
   assert.notEqual(keyOf({ ...ws, 'libs/zig/kdl/src/root.zig': 'pub const kdl = 2;' }), base);
-  assert.notEqual(keyOf({ ...ws, 'libs/zig/sync-typescript/src/new.zig': 'pub const z = 1;' }), base);
-  assert.notEqual(keyOf({ ...ws, 'libs/zig/sync-rust/src/root.zig': 'pub const r = 1;' }), base);
+  assert.notEqual(keyOf({ ...ws, 'libs/zig/plugin-typescript/src/new.zig': 'pub const z = 1;' }), base);
+  assert.notEqual(keyOf({ ...ws, 'libs/zig/plugin-rust/src/root.zig': 'pub const r = 1;' }), base);
 });
 
 test('the rules, the action key format, the Zig pin and the platform change the key', () => {

@@ -582,7 +582,7 @@ Cost: every pattern is resolved like a plain selector. The dependency graph of t
   //apps/sindri:smoke         FAILED (exit code 1)
   //libs/ts/result:test       FAILED
   //libs/zig/kdl:test         TIMED OUT
-  //libs/zig/sync-rust:test   SKIPPED (a dependency failed)
+  //libs/zig/plugin-rust:test   SKIPPED (a dependency failed)
   5 tests: 1 passed (1 cached), 2 failed, 1 timed out, 1 skipped
   ```
 
@@ -847,7 +847,7 @@ Each changed file is printed with one line per change (`//libs/b:b: + dep //libs
 Nothing runs unless `WORKSPACE.kdl` declares a plugin with a `sync` child; without one, `sync` fails with ``WORKSPACE.kdl declares no plugin with a `sync` capability``. Below, a resolver is the sync side of such a plugin.
 
 ```kdl
-plugin "typescript" wasm="//libs/zig/sync-typescript:wasm" {
+plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
     sync {
         include "apps/**" "libs/ts/**" "infra/**" "stacks/**"
         exclude "apps/legacy/**"
@@ -856,11 +856,11 @@ plugin "typescript" wasm="//libs/zig/sync-typescript:wasm" {
 ```
 
 - `wasm` is a workspace-relative `.wasm` file, or the label of a target whose only `.wasm` output is the module. `sync` first builds every label, together in one scheduler run (so the modules build concurrently), through the normal cached pipeline. It takes the remote cache configuration of `build` (`--remote-cache` and its flags, `SINDRI_REMOTE_CACHE*`), so a module another machine built is a remote cache hit, and an unreachable cache only means a local build. `SINDRI_PROFILE`, `SINDRI_PROFILE_JSON` and `--trace` cover that build ([decision 0110](../../docs/decisions/0110-sync-resolvers-through-the-remote-cache.md)). The module's compiled code is cached under `<store>/cache/modules/` like a rule's.
-- A repository without the resolver's sources pins a released module instead: `url="https://example.com/sync-typescript.wasm" sha256="<64 lowercase hex>"` in place of `wasm`. The URL serves the `.wasm` file itself. `sync` downloads it (three attempts), checks its sha256 and keeps it in the store's CAS, so later runs, in every worktree sharing the store, read it from there without the network. A download that does not match its pin fails `sync` with the expected and actual sha256 and is neither used nor kept; a failed download names the plugin and the URL. A plugin takes either `wasm` or `url` with `sha256`.
+- A repository without the resolver's sources pins a released module instead: `url="https://example.com/plugin-typescript.wasm" sha256="<64 lowercase hex>"` in place of `wasm`. The URL serves the `.wasm` file itself. `sync` downloads it (three attempts), checks its sha256 and keeps it in the store's CAS, so later runs, in every worktree sharing the store, read it from there without the network. A download that does not match its pin fails `sync` with the expected and actual sha256 and is neither used nor kept; a failed download names the plugin and the URL. A plugin takes either `wasm` or `url` with `sha256`.
 - Before asking for files, `sync` checks the module's capabilities ([Plugins](#plugins)): a module that does not offer `sync` at protocol 1 fails `sync`.
 - `include` and `exclude`, in the plugin's `sync` child, are workspace-relative globs. They limit both the files the resolver may read and the package directories whose `BUILD.kdl` it may edit; `exclude` wins. `**` covers the root package.
 - Files the workspace's `.gitignore` files ignore never reach a resolver, so git-ignored build output (`dist/*.d.ts` after a local build) cannot make `sync --check` drift. Sindri reads the `.gitignore` at the root and in every directory it enters, with gitignore(5)'s rules (negation, directory-only and anchored patterns, `**`, a deeper file overriding its parents), and does not enter an ignored directory. `.gitignore` files above the workspace root, `.git/info/exclude` and `core.excludesFile` are not read, and `git` is not run, so every clone gets the same answer; a tracked file a `.gitignore` matches is skipped too. Hidden directories, `node_modules` and `sindri-out` are never entered ([decision 0079](../../docs/decisions/0079-sindri-sync-skips-git-ignored-files.md)).
-- The repository declares two: `typescript` ([`libs/zig/sync-typescript`](../../libs/zig/sync-typescript/README.md)), which derives deps from imports, and `rust` ([`libs/zig/sync-rust`](../../libs/zig/sync-rust/README.md)), which derives the Rust targets' `srcs` and `deps` from `Cargo.toml`.
+- The repository declares two: `typescript` ([`libs/zig/plugin-typescript`](../../libs/zig/plugin-typescript/README.md)), which derives deps from imports, and `rust` ([`libs/zig/plugin-rust`](../../libs/zig/plugin-rust/README.md)), which derives the Rust targets' `srcs` and `deps` from `Cargo.toml`.
 - Resolvers run in the order of their `plugin` nodes. Two resolvers that return the same target, or two targets that `provide` the same key, are an error.
 - A plugin's `sync` children do not count as a `WORKSPACE.kdl` change for `--affected`, and neither does a plugin node that has nothing else. A plugin with `store` children counts, `url=` and `sha256=` included, because its stores feed actions.
 

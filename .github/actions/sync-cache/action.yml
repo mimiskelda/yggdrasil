@@ -1,7 +1,7 @@
 name: Sync resolver cache
 description: >-
-  Restore the `sindri sync` resolver modules (//libs/zig/sync-typescript:wasm,
-  //libs/zig/sync-rust:wasm) from the GitHub Actions cache and copy their
+  Restore the `sindri sync` resolver modules (//libs/zig/plugin-typescript:wasm,
+  //libs/zig/plugin-rust:wasm) from the GitHub Actions cache and copy their
   Sindri action cache entries into .sindri/cas, so `./sindri sync` neither
   downloads Zig nor builds the modules. The key is computed by sync-cache.mjs
   from the genrule's inputs and the action key format. On a miss, run

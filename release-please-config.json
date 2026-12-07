@@ -33,17 +33,20 @@
       "component": "kdl",
       "release-type": "simple"
     },
-    "libs/zig/sync-rust": {
-      "component": "sync-rust",
-      "release-type": "simple"
+    "libs/zig/plugin-rust": {
+      "component": "plugin-rust",
+      "release-type": "simple",
+      "initial-version": "2.0.0"
     },
-    "libs/zig/sync-terraform": {
-      "component": "sync-terraform",
-      "release-type": "simple"
+    "libs/zig/plugin-terraform": {
+      "component": "plugin-terraform",
+      "release-type": "simple",
+      "initial-version": "2.0.0"
     },
-    "libs/zig/sync-typescript": {
-      "component": "sync-typescript",
-      "release-type": "simple"
+    "libs/zig/plugin-typescript": {
+      "component": "plugin-typescript",
+      "release-type": "simple",
+      "initial-version": "2.0.0"
     }
   }
 }
