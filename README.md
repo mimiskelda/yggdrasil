@@ -19,6 +19,7 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 - [curl](libs/zig/curl/README.md)
 - [KDL](libs/zig/kdl/README.md)
 - [Sindri sync Rust resolver](libs/zig/sync-rust/README.md)
+- [Sindri sync Terraform / OpenTofu resolver](libs/zig/sync-terraform/README.md)
 - [Sindri sync TypeScript resolver](libs/zig/sync-typescript/README.md)
 
 ### Roc (`libs/roc/`)

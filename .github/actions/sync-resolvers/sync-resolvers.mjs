@@ -4,10 +4,7 @@ import path from 'node:path';
 import { STABLE_VERSION_RE, bindTagToHead, readConfig, readManifest, run, sha256Hex, tagFor } from '../lib/release.mjs';
 import { parseSidecar } from '../sindri-prebuilt/sindri-prebuilt.mjs';
 
-export const RESOLVERS = [
-  { path: 'libs/zig/sync-typescript', asset: 'sync-typescript.wasm' },
-  { path: 'libs/zig/sync-rust', asset: 'sync-rust.wasm' },
-];
+export const RESOLVER_PREFIX = 'libs/zig/sync-';
 export const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
 
@@ -23,9 +20,24 @@ function repoGh(gh, repo) {
 const defaultGh = (args) => run('gh', args, { capture: true });
 const defaultGit = (root) => (args) => run('git', args, { cwd: root, capture: true });
 
-export function releasedResolvers(pathsReleased) {
+export function resolversFrom(config) {
+  return Object.entries(config?.packages || {})
+    .filter(([pkgPath]) => pkgPath.startsWith(RESOLVER_PREFIX))
+    .map(([pkgPath, settings]) => {
+      const name = path.posix.basename(pkgPath);
+      if (pkgPath !== `libs/zig/${name}` || !/^sync-[a-z0-9-]+$/.test(name) || settings?.component !== name) {
+        throw new Error(`${pkgPath}: a resolver package must be libs/zig/sync-<language> with component sync-<language>`);
+      }
+      return { path: pkgPath, asset: `${name}.wasm` };
+    })
+    .toSorted((a, b) => a.path.localeCompare(b.path));
+}
+
+export const resolvers = (root = process.cwd()) => resolversFrom(readConfig(root));
+
+export function releasedResolvers(pathsReleased, all) {
   const released = new Set(pathsReleased || []);
-  return RESOLVERS.filter((r) => released.has(r.path));
+  return all.filter((r) => released.has(r.path));
 }
 
 function readModule(file, what) {
@@ -112,7 +124,7 @@ export function publishResolvers({
   gh = defaultGh,
   git = defaultGit(root),
 }) {
-  return releasedResolvers(pathsReleased).map((resolver) => {
+  return releasedResolvers(pathsReleased, resolvers(root)).map((resolver) => {
     const staged = stageModule({ resolver, builtDir, checkDir, assetsDir });
     return { resolver, ...publishResolver({ repo, resolver, staged, downloadDir, root, gh, git }) };
   });
@@ -138,9 +150,14 @@ function writeSummary(lines) {
 
 export function main(argv, env = process.env) {
   const [command, ...rest] = argv;
-  if (command === 'stage') {
+  if (command === 'list') {
+    parseArgs(rest, []);
+    const all = resolvers();
+    if (all.length === 0) throw new Error('release-please-config.json names no resolver package');
+    for (const resolver of all) console.log(resolver.path);
+  } else if (command === 'stage') {
     const opts = parseArgs(rest, ['built-dir', 'check-dir', 'assets-dir']);
-    for (const resolver of RESOLVERS) {
+    for (const resolver of resolvers()) {
       const staged = stageModule({ resolver, builtDir: opts['built-dir'], checkDir: opts['check-dir'], assetsDir: opts['assets-dir'] });
       console.log(`sync-resolvers: ${staged.file} sha256 ${staged.sha256}`);
     }
@@ -161,7 +178,7 @@ export function main(argv, env = process.env) {
     for (const line of lines) console.log(`sync-resolvers: ${line}`);
     writeSummary(lines);
   } else {
-    throw new Error('usage: sync-resolvers.mjs stage | publish [options]');
+    throw new Error('usage: sync-resolvers.mjs list | stage | publish [options]');
   }
 }
 
