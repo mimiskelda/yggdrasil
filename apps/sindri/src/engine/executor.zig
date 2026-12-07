@@ -435,10 +435,7 @@ fn writeMaterialized(
         if (Io.Dir.hardLink(cas.blobs_dir, &hex, dest_dir, rel_path, io, .{})) |_| {
             linked = true;
             if (Io.File.Permissions.has_executable_bit) {
-                if (dest_dir.openFile(io, rel_path, .{})) |f| {
-                    defer f.close(io);
-                    f.setPermissions(io, Io.File.Permissions.fromMode(0o444)) catch {};
-                } else |_| {}
+                dest_dir.setFilePermissions(io, rel_path, Io.File.Permissions.fromMode(0o444), .{}) catch {};
             }
         } else |_| {
             linked = false;
