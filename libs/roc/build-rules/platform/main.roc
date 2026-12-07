@@ -3,7 +3,7 @@ platform ""
 		declared_providers : List(Str),
 		rule : Rule.Input -> Try(Rule.Output, Str)
 	}
-	exposes [Action, Attr, Buf, Bun, Cmd, Exec, JsonValue, Npm, Release, Rule, Rust, Target, Toolchain, Zig]
+	exposes [Action, Attr, Buf, Bun, Cmd, Exec, JsonValue, Npm, Release, Rule, Rust, Target, Terraform, Toolchain, Zig]
 	packages {}
 	provides { "sindri_rule": rule_for_host }
 	targets: {
@@ -21,6 +21,7 @@ import Target
 import JsonValue
 import Bun
 import Buf
+import Terraform
 import Toolchain
 import Cmd
 import Action

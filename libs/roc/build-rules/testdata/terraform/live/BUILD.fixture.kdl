@@ -1,0 +1,30 @@
+terraform_module "live" {
+    srcs {
+        glob "*.tf"
+    }
+    deps "//modules/greet:greet"
+}
+
+terraform_fmt "fmt" {
+    deps ":live"
+}
+
+terraform_fmt_check "fmt-check" {
+    deps ":live"
+}
+
+terraform_validate "validate" {
+    deps ":live"
+}
+
+terraform_plan "plan" {
+    deps ":live"
+}
+
+terraform_apply "apply" {
+    deps ":live"
+}
+
+terraform_destroy "destroy" {
+    deps ":live"
+}

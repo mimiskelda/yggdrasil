@@ -1,0 +1,13 @@
+terraform_module "greet" {
+    srcs {
+        glob "*.tf"
+    }
+}
+
+terraform_fmt_check "fmt-check" {
+    deps ":greet"
+}
+
+terraform_validate "validate" {
+    deps ":greet"
+}

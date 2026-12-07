@@ -238,6 +238,14 @@ toolchain "wasmtime" version="50.0.2" strip_components=1 {
     platform os="linux" arch="x86_64" url="https://github.com/bytecodealliance/wasmtime/releases/download/v50.0.2/wasmtime-v50.0.2-x86_64-linux-c-api.tar.xz" sha256="6e41f86b5d3bc2bf4517d54795d6bea5b28a61ed30529000896a82c6d94618f3"
 }
 
+toolchain "opentofu" version="1.13.11" {
+    path "."
+    platform os="macos" arch="aarch64" url="https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_darwin_arm64.tar.gz" sha256="c8ee182ccaef2385133724d5267143aa209908f959abfa90be327348f21d9c4e"
+    platform os="macos" arch="x86_64" url="https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_darwin_amd64.tar.gz" sha256="d0710fc9792e7a5ff5b4d5e04a60c509c0bcb36cb85dbcb7c762e63a8c64597b"
+    platform os="linux" arch="aarch64" url="https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_linux_arm64.tar.gz" sha256="f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa"
+    platform os="linux" arch="x86_64" url="https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_linux_amd64.tar.gz" sha256="a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44"
+}
+
 // Protobuf tooling for the buf_generate, buf_lint and buf_breaking rules.
 toolchain "buf" version="1.75.0" strip_components=1 {
     path "bin"
