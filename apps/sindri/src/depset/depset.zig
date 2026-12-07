@@ -18,10 +18,50 @@ pub const DepsetNode = struct {
     transitive: []const DepsetId,
 };
 
+const bitset_limit: u64 = 1 << 18;
+
+const VisitedSet = union(enum) {
+    bits: std.DynamicBitSetUnmanaged,
+    map: std.AutoHashMapUnmanaged(u64, void),
+
+    fn init(allocator: Allocator, bound: u64) Allocator.Error!VisitedSet {
+        if (bound <= bitset_limit) {
+            return .{ .bits = try std.DynamicBitSetUnmanaged.initEmpty(allocator, @intCast(bound)) };
+        }
+        return .{ .map = .empty };
+    }
+
+    fn deinit(self: *VisitedSet, allocator: Allocator) void {
+        switch (self.*) {
+            .bits => |*b| b.deinit(allocator),
+            .map => |*m| m.deinit(allocator),
+        }
+    }
+
+    fn contains(self: *const VisitedSet, id: u64) bool {
+        return switch (self.*) {
+            .bits => |b| b.isSet(@intCast(id)),
+            .map => |m| m.contains(id),
+        };
+    }
+
+    fn insert(self: *VisitedSet, allocator: Allocator, id: u64) Allocator.Error!bool {
+        switch (self.*) {
+            .bits => |*b| {
+                if (b.isSet(@intCast(id))) return false;
+                b.set(@intCast(id));
+                return true;
+            },
+            .map => |*m| return !(try m.getOrPut(allocator, id)).found_existing,
+        }
+    }
+};
+
 pub const DepsetStore = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
     nodes: std.ArrayList(DepsetNode),
+    artifact_bound: u64 = 0,
 
     pub fn init(gpa: Allocator) DepsetStore {
         return .{
@@ -61,6 +101,10 @@ pub const DepsetStore = struct {
         else
             try a.dupe(DepsetId, transitive);
 
+        for (direct) |art| {
+            if (art >= self.artifact_bound) self.artifact_bound = art +| 1;
+        }
+
         const id: DepsetId = @intCast(current_len);
         try self.nodes.append(self.gpa, .{
             .direct = direct_copy,
@@ -82,10 +126,10 @@ pub const DepsetStore = struct {
     ) DepsetError![]ArtifactId {
         if (id >= self.nodes.items.len) return error.InvalidDepsetId;
 
-        var visited_depsets = std.AutoHashMapUnmanaged(DepsetId, void).empty;
+        var visited_depsets = try VisitedSet.init(allocator, id + 1);
         defer visited_depsets.deinit(allocator);
 
-        var visited_artifacts = std.AutoHashMapUnmanaged(ArtifactId, void).empty;
+        var visited_artifacts = try VisitedSet.init(allocator, self.artifact_bound);
         defer visited_artifacts.deinit(allocator);
 
         var result: std.ArrayList(ArtifactId) = .empty;
@@ -98,13 +142,11 @@ pub const DepsetStore = struct {
 
                 try stack.append(allocator, id);
                 while (stack.pop()) |cur_id| {
-                    const gop = try visited_depsets.getOrPut(allocator, cur_id);
-                    if (gop.found_existing) continue;
+                    if (!try visited_depsets.insert(allocator, cur_id)) continue;
 
                     const node = self.nodes.items[@intCast(cur_id)];
                     for (node.direct) |art| {
-                        const agop = try visited_artifacts.getOrPut(allocator, art);
-                        if (!agop.found_existing) {
+                        if (try visited_artifacts.insert(allocator, art)) {
                             try result.append(allocator, art);
                         }
                     }
@@ -132,14 +174,12 @@ pub const DepsetStore = struct {
                     const node = self.nodes.items[@intCast(frame.id)];
                     if (frame.expanded) {
                         for (node.direct) |art| {
-                            const agop = try visited_artifacts.getOrPut(allocator, art);
-                            if (!agop.found_existing) {
+                            if (try visited_artifacts.insert(allocator, art)) {
                                 try result.append(allocator, art);
                             }
                         }
                     } else {
-                        const gop = try visited_depsets.getOrPut(allocator, frame.id);
-                        if (gop.found_existing) continue;
+                        if (!try visited_depsets.insert(allocator, frame.id)) continue;
 
                         try stack.append(allocator, .{ .id = frame.id, .expanded = true });
                         var i: usize = node.transitive.len;
@@ -179,6 +219,37 @@ test "DepsetStore postorder and preorder deduplicated traversal" {
 
     try std.testing.expectError(error.InvalidDepsetId, store.create(&.{1}, &.{999}));
     try std.testing.expectError(error.InvalidDepsetId, store.flatten(gpa, 999, .postorder));
+}
+
+test "DepsetStore flattens the same before and after an artifact id past the bitset limit" {
+    const gpa = std.testing.allocator;
+    var store = DepsetStore.init(gpa);
+    defer store.deinit();
+
+    const empty = try store.create(&.{}, &.{});
+    const a = try store.create(&.{ 7, 3, 7 }, &.{empty});
+    const b = try store.create(&.{ 100000, 3 }, &.{a});
+    const c = try store.create(&.{ 3, 9 }, &.{ b, a });
+
+    const expected = [_]struct { id: DepsetId, post: []const ArtifactId, pre: []const ArtifactId }{
+        .{ .id = empty, .post = &.{}, .pre = &.{} },
+        .{ .id = a, .post = &.{ 7, 3 }, .pre = &.{ 7, 3 } },
+        .{ .id = b, .post = &.{ 7, 3, 100000 }, .pre = &.{ 100000, 3, 7 } },
+        .{ .id = c, .post = &.{ 7, 3, 100000, 9 }, .pre = &.{ 3, 9, 100000, 7 } },
+    };
+
+    for (0..2) |round| {
+        if (round == 1) _ = try store.create(&.{5000000}, &.{c});
+        for (expected) |e| {
+            const post = try store.flatten(gpa, e.id, .postorder);
+            defer gpa.free(post);
+            try std.testing.expectEqualSlices(ArtifactId, e.post, post);
+
+            const pre = try store.flatten(gpa, e.id, .preorder);
+            defer gpa.free(pre);
+            try std.testing.expectEqualSlices(ArtifactId, e.pre, pre);
+        }
+    }
 }
 
 test "DepsetStore 1000-node diamond DAG O(1) creation and deterministic flattening" {
