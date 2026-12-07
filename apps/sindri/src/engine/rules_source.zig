@@ -24,14 +24,289 @@ pub const Override = struct {
     }
 };
 
+pub const RuleSource = enum {
+    base,
+    overlay,
+    override,
+
+    pub fn describe(self: RuleSource) []const u8 {
+        return switch (self) {
+            .base => "base",
+            .overlay => "overlay (added)",
+            .override => "overlay (overrides base)",
+        };
+    }
+};
+
+pub const Overlay = struct {
+    dir: []const u8,
+    dir_abs: []const u8,
+    rules: []const []const u8,
+    modules: []const []const u8,
+    overrides: []const []const u8,
+
+    pub fn has(self: Overlay, rule: []const u8) bool {
+        return contains(self.rules, rule);
+    }
+
+    pub fn source(self: Overlay, rule: []const u8) ?RuleSource {
+        if (!self.has(rule)) return null;
+        return if (contains(self.overrides, rule)) .override else .overlay;
+    }
+};
+
 pub const Root = struct {
     dir: []const u8,
     origin: []const u8,
+    overlay: ?Overlay = null,
 
     pub fn scriptsDir(self: Root, a: Allocator, ws_root: []const u8) Allocator.Error![]u8 {
         return Io.Dir.path.resolve(a, &.{ ws_root, self.dir, "scripts" });
     }
+
+    pub fn source(self: Root, rule: []const u8) RuleSource {
+        const o = self.overlay orelse return .base;
+        return o.source(rule) orelse .base;
+    }
+
+    pub fn fromOverlay(self: Root, rule: []const u8) bool {
+        return self.source(rule) != .base;
+    }
+
+    pub fn ruleFileAbs(self: Root, a: Allocator, ws_root: []const u8, rule: []const u8) Allocator.Error![]u8 {
+        const file = try std.fmt.allocPrint(a, "{s}.roc", .{rule});
+        defer a.free(file);
+        if (self.overlay) |o| if (o.has(rule)) return Io.Dir.path.join(a, &.{ o.dir_abs, file });
+        return Io.Dir.path.resolve(a, &.{ ws_root, self.dir, file });
+    }
+
+    pub fn ruleFileShown(self: Root, a: Allocator, rule: []const u8) Allocator.Error![]u8 {
+        if (self.overlay) |o| if (o.has(rule)) return std.fmt.allocPrint(a, "{s}/{s}.roc", .{ o.dir, rule });
+        return std.fmt.allocPrint(a, "{s}/{s}.roc", .{ self.dir, rule });
+    }
 };
+
+pub const RuleListing = struct {
+    name: []const u8,
+    source: RuleSource,
+    file: []const u8,
+};
+
+pub fn listRules(io: Io, a: Allocator, ws_root: []const u8, root: Root) ![]RuleListing {
+    const base_abs = try Io.Dir.path.resolve(a, &.{ ws_root, root.dir });
+    const base = try ruleNamesIn(io, a, base_abs);
+    var names: std.ArrayList([]const u8) = .empty;
+    try names.appendSlice(a, base);
+    if (root.overlay) |o| for (o.rules) |r| if (!contains(base, r)) try names.append(a, r);
+    std.mem.sort([]const u8, names.items, {}, lessThan);
+    const out = try a.alloc(RuleListing, names.items.len);
+    for (out, names.items) |*l, n| l.* = .{ .name = n, .source = root.source(n), .file = try root.ruleFileShown(a, n) };
+    return out;
+}
+
+pub fn ruleNamesIn(io: Io, a: Allocator, dir_abs: []const u8) ![]const []const u8 {
+    var dir = try Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true });
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (std.mem.startsWith(u8, entry.name, ".") or !std.mem.endsWith(u8, entry.name, ".roc")) continue;
+        try names.append(a, try a.dupe(u8, entry.name[0 .. entry.name.len - ".roc".len]));
+    }
+    std.mem.sort([]const u8, names.items, {}, lessThan);
+    return names.items;
+}
+
+pub fn missingOverrides(io: Io, a: Allocator, base_abs: []const u8, overrides: []const []const u8) ![]const []const u8 {
+    const base = try ruleNamesIn(io, a, base_abs);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (overrides) |o| if (!contains(base, o)) try out.append(a, o);
+    return out.items;
+}
+
+fn contains(list: []const []const u8, name: []const u8) bool {
+    for (list) |n| if (std.mem.eql(u8, n, name)) return true;
+    return false;
+}
+
+fn lessThan(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.order(u8, x, y) == .lt;
+}
+
+fn within(path: []const u8, dir: []const u8) bool {
+    if (std.mem.eql(u8, path, dir)) return true;
+    if (std.mem.eql(u8, dir, "/")) return true;
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+fn isModuleFile(stem: []const u8) bool {
+    return stem.len > 0 and std.ascii.isUpper(stem[0]);
+}
+
+pub fn loadOverlay(
+    io: Io,
+    a: Allocator,
+    ws_root: []const u8,
+    base: Root,
+    spec: workspace_mod.RulesOverlay,
+    diag: ?*Diagnostic,
+) !Overlay {
+    const dir_abs = try Io.Dir.path.resolve(a, &.{ ws_root, spec.dir });
+    var dir = Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true }) catch |err| {
+        diagnostic.report(diag, "rules_overlay \"{s}\" from WORKSPACE.kdl is not a directory ({s})", .{ spec.dir, @errorName(err) });
+        return error.InvalidRulesOverlay;
+    };
+    defer dir.close(io);
+    const base_abs = try Io.Dir.path.resolve(a, &.{ ws_root, base.dir });
+    {
+        const real_ws = try Io.Dir.cwd().realPathFileAlloc(io, ws_root, a);
+        const real_overlay = try dir.realPathFileAlloc(io, ".", a);
+        const lexical = try Io.Dir.path.resolve(a, &.{ real_ws, spec.dir });
+        if (!std.mem.eql(u8, real_overlay, lexical)) {
+            diagnostic.report(diag, "rules_overlay \"{s}\" from WORKSPACE.kdl reaches {s} through a symlink; name the directory itself, so --affected sees its changes", .{ spec.dir, real_overlay });
+            return error.InvalidRulesOverlay;
+        }
+        if (within(dir_abs, base_abs) or within(base_abs, dir_abs)) {
+            diagnostic.report(diag, "rules_overlay \"{s}\" overlaps the base rules at {s} ({s}); keep the overlay in a directory of its own", .{ spec.dir, base.dir, base.origin });
+            return error.InvalidRulesOverlay;
+        }
+    }
+    var rules: std.ArrayList([]const u8) = .empty;
+    var modules: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        if (std.mem.eql(u8, entry.name, "platform")) {
+            diagnostic.report(diag, "rules_overlay \"{s}\" contains platform/: an overlay adds or replaces rules and always compiles against the base rules' platform ({s}); remove it", .{ spec.dir, base.origin });
+            return error.InvalidRulesOverlay;
+        }
+        if (!std.mem.endsWith(u8, entry.name, ".roc")) continue;
+        if (entry.kind == .sym_link) {
+            diagnostic.report(diag, "rules_overlay \"{s}\": {s} is a symlink; overlay rules and modules must be regular files, so --affected sees their changes", .{ spec.dir, entry.name });
+            return error.InvalidRulesOverlay;
+        }
+        if (entry.kind != .file) continue;
+        const stem = entry.name[0 .. entry.name.len - ".roc".len];
+        if (isModuleFile(stem)) {
+            try modules.append(a, try a.dupe(u8, entry.name));
+        } else if (stem.len > 0) {
+            try rules.append(a, try a.dupe(u8, stem));
+        }
+    }
+    std.mem.sort([]const u8, rules.items, {}, lessThan);
+    std.mem.sort([]const u8, modules.items, {}, lessThan);
+
+    const base_rules = ruleNamesIn(io, a, base_abs) catch |err| {
+        diagnostic.report(diag, "rules directory '{s}' ({s}) is not a directory ({s})", .{ base.dir, base.origin, @errorName(err) });
+        return error.MissingRulesDir;
+    };
+    for (rules.items) |r| {
+        if (contains(base_rules, r) and !contains(spec.overrides, r)) {
+            diagnostic.report(diag, "overlay rule '{s}' ({s}/{s}.roc) has the name of a base rule ({s}); add `override \"{s}\"` to the rules_overlay block in WORKSPACE.kdl to replace the base rule, or rename the file", .{ r, spec.dir, r, base.origin, r });
+            return error.InvalidRulesOverlay;
+        }
+    }
+    for (spec.overrides) |o| {
+        if (!contains(rules.items, o)) {
+            diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but {s}/{s}.roc does not exist", .{ o, spec.dir, o });
+            return error.InvalidRulesOverlay;
+        }
+        if (!contains(base_rules, o)) {
+            diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but the base rules ({s}) have no rule '{s}'; remove the override line to add {s}/{s}.roc as a new rule", .{ o, base.origin, o, spec.dir, o });
+            return error.InvalidRulesOverlay;
+        }
+    }
+    const overrides = try a.alloc([]const u8, spec.overrides.len);
+    for (overrides, spec.overrides) |*o, name| o.* = try a.dupe(u8, name);
+    return .{
+        .dir = try a.dupe(u8, spec.dir),
+        .dir_abs = dir_abs,
+        .rules = rules.items,
+        .modules = modules.items,
+        .overrides = overrides,
+    };
+}
+
+pub const overlay_tree_prefix = "overlay-";
+const overlay_tree_marker = ".composed";
+
+pub fn overlayContextDigest(io: Io, gpa: Allocator, overlay: Overlay, base_context: [32]u8) ![32]u8 {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("sindri-rules-overlay-v1\x00");
+    hasher.update(&base_context);
+    var dir = try Io.Dir.openDirAbsolute(io, overlay.dir_abs, .{});
+    defer dir.close(io);
+    for (overlay.modules) |m| {
+        const contents = try dir.readFileAlloc(io, m, gpa, .unlimited);
+        defer gpa.free(contents);
+        updateLenPrefixed(&hasher, m);
+        updateLenPrefixed(&hasher, contents);
+    }
+    var out: [32]u8 = undefined;
+    hasher.final(&out);
+    return out;
+}
+
+fn updateLenPrefixed(hasher: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, @intCast(bytes.len), .little);
+    hasher.update(&len_buf);
+    hasher.update(bytes);
+}
+
+pub fn composeOverlayTree(io: Io, gpa: Allocator, store_root: []const u8, base_abs: []const u8, overlay: Overlay) ![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var src = try Io.Dir.openDirAbsolute(io, overlay.dir_abs, .{});
+    defer src.close(io);
+
+    var files: std.ArrayList([]const u8) = .empty;
+    for (overlay.rules) |r| try files.append(a, try std.fmt.allocPrint(a, "{s}.roc", .{r}));
+    try files.appendSlice(a, overlay.modules);
+    std.mem.sort([]const u8, files.items, {}, lessThan);
+    const contents = try a.alloc([]const u8, files.items.len);
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("sindri-rules-overlay-tree-v1\x00");
+    updateLenPrefixed(&hasher, base_abs);
+    for (files.items, contents) |f, *c| {
+        c.* = try src.readFileAlloc(io, f, a, .unlimited);
+        updateLenPrefixed(&hasher, f);
+        updateLenPrefixed(&hasher, c.*);
+    }
+    var key: [32]u8 = undefined;
+    hasher.final(&key);
+    const name = try std.fmt.allocPrint(a, overlay_tree_prefix ++ "{s}", .{&std.fmt.bytesToHex(key, .lower)});
+    const parent_abs = try Io.Dir.path.join(a, &.{ store_root, store_subdir });
+    const final_abs = try Io.Dir.path.join(gpa, &.{ parent_abs, name });
+    errdefer gpa.free(final_abs);
+
+    try Io.Dir.cwd().createDirPath(io, parent_abs);
+    var parent = try Io.Dir.openDirAbsolute(io, parent_abs, .{});
+    defer parent.close(io);
+    const marker_rel = try Io.Dir.path.join(a, &.{ name, overlay_tree_marker });
+    if (parent.access(io, marker_rel, .{})) |_| {
+        parent.setTimestampsNow(io, name, .{}) catch {};
+        return final_abs;
+    } else |_| {}
+
+    var tmp_buf: [64]u8 = undefined;
+    const tmp_name = try std.fmt.allocPrint(a, ".tmp-{s}", .{local_cas.LocalCas.nextTempName("overlay", &tmp_buf)});
+    try parent.createDirPath(io, tmp_name);
+    errdefer externals.deleteTreeForce(io, parent, tmp_name);
+    var tmp = try parent.openDir(io, tmp_name, .{});
+    defer tmp.close(io);
+    for (files.items, contents) |f, c| try tmp.writeFile(io, .{ .sub_path = f, .data = c });
+    const platform_abs = try Io.Dir.path.join(a, &.{ base_abs, "platform" });
+    try tmp.symLink(io, platform_abs, "platform", .{ .is_directory = true });
+    try tmp.writeFile(io, .{ .sub_path = overlay_tree_marker, .data = "" });
+    Io.Dir.rename(parent, tmp_name, parent, name, io) catch {
+        externals.deleteTreeForce(io, parent, tmp_name);
+        parent.access(io, marker_rel, .{}) catch return error.OverlayTreeUnavailable;
+    };
+    return final_abs;
+}
 
 pub fn archiveDirRel(gpa: Allocator, sha256: []const u8) Allocator.Error![]u8 {
     return std.fmt.allocPrint(gpa, store_subdir ++ "/{s}", .{sha256});
@@ -71,7 +346,7 @@ pub const Resolver = struct {
             .unresolved => {},
         }
         const a = self.arena.allocator();
-        const resolved: ?Root = if (self.override) |o| blk: {
+        var resolved: ?Root = if (self.override) |o| blk: {
             if (o.path.len == 0) return error.InvalidRulesDir;
             const dir = try std.fs.path.resolvePosix(a, &.{o.path});
             self.announce(o, ws_config);
@@ -82,6 +357,13 @@ pub const Resolver = struct {
             .{ .dir = try self.ensureArchive(io, ar, diag), .origin = "the rules archive pinned in WORKSPACE.kdl" }
         else
             null;
+        if (ws_config.rules_overlay) |spec| {
+            const r = if (resolved) |*r| r else {
+                diagnostic.report(diag, "WORKSPACE.kdl names a `rules_overlay` but no base rules: add `rules_dir \"<path>\"` or a `rules {{ http_archive ... }}` block, or pass {s}=<dir>; overlay rules compile against the base rules' platform", .{override_flag});
+                return error.InvalidRulesOverlay;
+            };
+            r.overlay = try loadOverlay(io, a, self.ws_root, r.*, spec, diag);
+        }
         self.state = if (resolved) |r| .{ .some = r } else .none;
         return resolved;
     }

@@ -490,6 +490,48 @@ A field on a protocol record costs no measurable Wasm. The first `List.concat` o
 
 Compiled rules are cached under `.sindri/cache/rules`. The cache key covers the rule source, every file in this directory, and `roc version`. Sindri compiles each rule's Wasm to native code once per run and keeps the result under `.sindri/cache/modules`. Rule evaluations are memoized under `.sindri/cache/eval`, keyed on the rule and what it can observe in its input (labels, paths, attrs and provider values, not Sindri's internal ids), so a memoized evaluation is reused by any build that reaches the same target with the same inputs.
 
+## Overlay rules
+
+A consuming workspace can add rules of its own beside these, or replace one of them, from a `rules_overlay` directory ([decision 0235](../../../docs/decisions/0235-sindri-workspace-local-rule-overlay.md); [Sindri README, Rule overlay](../../../apps/sindri/README.md#rule-overlay)). Every rule it does not list still comes from these rules.
+
+- An overlay rule is written exactly like a rule here: the same header, `app [declared_providers, rule] { pf: platform "platform/main.roc" }`, and the same `pf.*` platform modules. The overlay has no `platform/` of its own; Sindri compiles its rules against this platform, so they speak its protocol.
+- File names: a rule is a top-level `<name>.roc` starting with a lowercase letter. A top-level `.roc` starting with an uppercase letter is a helper module the overlay's rules can `import` (`import Plan`); rules never import other rules.
+- A rule with a new name is added. A rule with the name of one here replaces it only when `WORKSPACE.kdl` lists `override "<name>"`; otherwise loading fails. Keeping the name keeps every `BUILD.kdl` and every `sindri sync` resolver working unchanged.
+- Scripts: the overlay's rules can request the `rule_scripts` mount like any rule. A script of the workspace's own reaches an action through a label attribute the target sets, as a declared input.
+
+For example, to send `plan` through a Terraform-compatible service CLI (`acme-tf` here, found on the caller's `PATH`) while keeping the rule's name, attributes and `init` step, put a `terraform_plan.roc` in the overlay directory and list it in `WORKSPACE.kdl`. It builds from the same `pf.Terraform` pieces as the stock rule ([Terraform / OpenTofu](#terraform--opentofu)); every `terraform_plan` target, generated or not, then runs it:
+
+```kdl
+rules_overlay "tools/sindri-rules" {
+    override "terraform_plan"
+}
+```
+
+```roc
+app [declared_providers, rule] { pf: platform "platform/main.roc" }
+
+import pf.Action
+import pf.Cmd
+import pf.Rule exposing [Input, Output]
+import pf.Target
+import pf.Terraform
+
+declared_providers = ["DefaultInfo"]
+
+rule : Input -> Try(Output, Str)
+rule = |input| {
+	dir = Terraform.module_dir(input)?
+	t = Terraform.tool(input)
+	steps = [
+		RunToStderr(Terraform.in_module(t, dir, "init")),
+		Run(Cmd.new("acme-tf").arg("plan").arg("--dir=${dir}").rest()),
+	]
+	Ok(Target.run_target(input, { entrypoint: Action.render(steps, Workspace), pass_through_env: ["*"], externals: [], toolchains: [t.toolchain] }))
+}
+```
+
+`sindri query --rules` then shows `terraform_plan` as `overlay (overrides base)`, and `sindri build --all-rules` compiles it. When a new base release changes the platform under it, the compile error names the overlay rule and says to update it or pin base rules it supports; `sindri pin rules` warns when the new base drops a rule the overlay overrides.
+
 ## Verification
 
 This package's `BUILD.kdl` checks the rules themselves; the local suite (`bun scripts/validate.ts`) and CI run the check targets:

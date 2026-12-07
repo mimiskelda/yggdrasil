@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const rule_decl = @import("../loader/rule_decl.zig");
 const rule_protocol = @import("../loader/rule_protocol.zig");
 const diagnostic = @import("diagnostic.zig");
+const rules_source = @import("rules_source.zig");
 const Diagnostic = diagnostic.Diagnostic;
 
 pub const Cache = struct {
@@ -11,6 +12,8 @@ pub const Cache = struct {
     rules_dir_abs: []const u8,
     rules_dir_shown: []const u8,
     origin: []const u8 = "rules_dir from WORKSPACE.kdl",
+    overlay: ?rules_source.Overlay = null,
+    protocol: ?u32 = null,
     map: std.StringHashMapUnmanaged(Loaded) = .empty,
     reads: usize = 0,
 
@@ -32,10 +35,11 @@ pub const Cache = struct {
         };
     }
 
-    pub fn openRoot(gpa: Allocator, io: Io, workspace_root: []const u8, root: @import("rules_source.zig").Root, diag: ?*Diagnostic) !Cache {
+    pub fn openRoot(gpa: Allocator, io: Io, workspace_root: []const u8, root: rules_source.Root, diag: ?*Diagnostic) !Cache {
         var cache = try init(gpa, workspace_root, root.dir);
         errdefer cache.deinit();
         cache.origin = root.origin;
+        cache.overlay = root.overlay;
         try cache.checkProtocol(io, rule_protocol.supported, diag);
         return cache;
     }
@@ -69,6 +73,7 @@ pub const Cache = struct {
                 return error.InvalidRuleProtocol;
             },
         };
+        self.protocol = version;
         if (speaks.contains(version)) return;
         if (version > speaks.max) {
             diagnostic.report(diag, "rules at {s} speak rule protocol {d}; this Sindri speaks {f}: update Sindri, or pin rules for protocol {d}", .{ shown, version, speaks, speaks.max });
@@ -94,6 +99,11 @@ pub const Cache = struct {
         return (try self.decl(io, rule, label, diag)).names;
     }
 
+    fn shownDir(self: *const Cache, rule: []const u8) []const u8 {
+        if (self.overlay) |o| if (o.has(rule)) return o.dir;
+        return self.rules_dir_shown;
+    }
+
     pub fn decl(self: *Cache, io: Io, rule: []const u8, label: []const u8, diag: ?*Diagnostic) !Decl {
         switch (try self.load(io, rule)) {
             .decl => |d| return d,
@@ -105,7 +115,7 @@ pub const Cache = struct {
                 diagnostic.report(
                     diag,
                     "rule '{s}' ({s}/{s}.roc) must declare its providers at the start of a line as a list of string literals: `" ++ rule_decl.declaration ++ " = [\"DefaultInfo\", ...]`",
-                    .{ rule, self.rules_dir_shown, rule },
+                    .{ rule, self.shownDir(rule), rule },
                 );
                 return error.InvalidRuleDeclaration;
             },
@@ -113,7 +123,7 @@ pub const Cache = struct {
                 diagnostic.report(
                     diag,
                     "rule '{s}' ({s}/{s}.roc) declares two built-in behaviours, {s} and {s}; a rule has at most one (TestInfo, CheckInfo, FixInfo, PublishInfo or ServeInfo)",
-                    .{ rule, self.rules_dir_shown, rule, c.first.provider(), c.second.provider() },
+                    .{ rule, self.shownDir(rule), rule, c.first.provider(), c.second.provider() },
                 );
                 return error.InvalidRuleDeclaration;
             },
@@ -144,7 +154,8 @@ pub const Cache = struct {
 
     fn read(self: *Cache, io: Io, rule: []const u8) !Loaded {
         const a = self.arena.allocator();
-        const path = try std.fmt.allocPrint(a, "{s}/{s}.roc", .{ self.rules_dir_abs, rule });
+        const dir = if (self.overlay) |o| (if (o.has(rule)) o.dir_abs else self.rules_dir_abs) else self.rules_dir_abs;
+        const path = try std.fmt.allocPrint(a, "{s}/{s}.roc", .{ dir, rule });
         self.reads += 1;
         const source = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024)) catch |err| {
             if (err == error.FileNotFound) return .missing;
@@ -295,4 +306,25 @@ test "open fails naming the file when the rules declare no protocol or a malform
         try std.testing.expectError(error.InvalidRuleProtocol, openWithRule(io, gpa, &tmp, "\tprotocol_version = \"2\"\n", &diag));
         try std.testing.expectEqualStrings("rules/platform/Rule.roc must declare the rule protocol on exactly one line as `protocol_version = <integer>`", diag.get().?);
     }
+}
+
+test "Cache reads an overlay rule's declaration instead of the base rule's" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "rules");
+    try tmp.dir.createDirPath(io, "overlay");
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/t.roc", .data = "declared_providers = [\"DefaultInfo\"]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/t.roc", .data = "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/added.roc", .data = "declared_providers = [\"DefaultInfo\", \"CheckInfo\"]\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const overlay_abs = try Io.Dir.path.join(gpa, &.{ root, "overlay" });
+    defer gpa.free(overlay_abs);
+    var cache = try Cache.init(gpa, root, "rules");
+    defer cache.deinit();
+    cache.overlay = .{ .dir = "overlay", .dir_abs = overlay_abs, .rules = &.{ "added", "t" }, .modules = &.{}, .overrides = &.{"t"} };
+    try std.testing.expectEqual(@as(?rule_decl.Behaviour, .@"test"), try cache.behaviourOrNull(io, "t"));
+    try std.testing.expectEqual(@as(?rule_decl.Behaviour, .check), try cache.behaviourOrNull(io, "added"));
 }

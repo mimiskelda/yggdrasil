@@ -221,6 +221,8 @@ pub const RuleEngine = struct {
     remote: ?RemoteRules = null,
     roc_bin: []const u8 = "roc",
     context_digest: [32]u8 = @splat(0),
+    overlay_root: ?[]const u8 = null,
+    overlay_context_digest: [32]u8 = @splat(0),
     stats: CacheStats = .{},
     remote_missed: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     failed: std.StringHashMapUnmanaged(Failure) = .empty,
@@ -277,12 +279,20 @@ pub const RuleEngine = struct {
         self.* = undefined;
     }
 
+    pub fn contextFor(self: *const RuleEngine, roc_source_path: []const u8) [32]u8 {
+        const root = self.overlay_root orelse return self.context_digest;
+        if (roc_source_path.len > root.len and std.mem.startsWith(u8, roc_source_path, root) and roc_source_path[root.len] == '/')
+            return self.overlay_context_digest;
+        return self.context_digest;
+    }
+
     pub fn compileRule(self: *RuleEngine, roc_source_path: []const u8, diag: ?*Diagnostic) !Digest {
+        const context = self.contextFor(roc_source_path);
         if (self.compiled.get(roc_source_path)) |entry| {
-            if (std.mem.eql(u8, &entry.context_digest, &self.context_digest)) return entry.wasm;
+            if (std.mem.eql(u8, &entry.context_digest, &context)) return entry.wasm;
         }
         if (self.failed.get(roc_source_path)) |f| {
-            if (std.mem.eql(u8, &f.context_digest, &self.context_digest)) {
+            if (std.mem.eql(u8, &f.context_digest, &context)) {
                 if (f.message) |m| diagnostic.report(diag, "{s}", .{m});
                 return f.err;
             }
@@ -300,7 +310,7 @@ pub const RuleEngine = struct {
                 return err;
             };
         }
-        gop.value_ptr.* = .{ .context_digest = self.context_digest, .wasm = wasm };
+        gop.value_ptr.* = .{ .context_digest = self.contextFor(roc_source_path), .wasm = wasm };
     }
 
     const Prefetch = struct {
@@ -315,15 +325,16 @@ pub const RuleEngine = struct {
         var wanted: std.ArrayList(Prefetch) = .empty;
         defer wanted.deinit(self.allocator);
         for (roc_source_paths) |path| {
+            const context = self.contextFor(path);
             if (self.compiled.get(path)) |entry| {
-                if (std.mem.eql(u8, &entry.context_digest, &self.context_digest)) continue;
+                if (std.mem.eql(u8, &entry.context_digest, &context)) continue;
             }
             const src = Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .unlimited) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
             defer self.allocator.free(src);
-            const key = computeCompileCacheKey(src, self.context_digest);
+            const key = computeCompileCacheKey(src, context);
             const key_hex = std.fmt.bytesToHex(key, .lower);
             if (self.readDigestIndex(self.rules_cache_dir, &key_hex)) |local| {
                 if (self.cas.contains(self.io, local)) continue;
@@ -397,11 +408,12 @@ pub const RuleEngine = struct {
             items.deinit(self.allocator);
         }
         for (roc_source_paths) |path| {
+            const context = self.contextFor(path);
             if (self.failed.get(path)) |f| {
-                if (std.mem.eql(u8, &f.context_digest, &self.context_digest)) continue;
+                if (std.mem.eql(u8, &f.context_digest, &context)) continue;
             }
             if (self.compiled.get(path)) |entry| {
-                if (std.mem.eql(u8, &entry.context_digest, &self.context_digest)) {
+                if (std.mem.eql(u8, &entry.context_digest, &context)) {
                     if (self.needsModule(entry.wasm)) try items.append(self.allocator, .{ .path = path, .key = @splat(0), .wasm = entry.wasm });
                     continue;
                 }
@@ -411,7 +423,7 @@ pub const RuleEngine = struct {
                 else => continue,
             };
             defer self.allocator.free(src);
-            const key = computeCompileCacheKey(src, self.context_digest);
+            const key = computeCompileCacheKey(src, context);
             const key_hex = std.fmt.bytesToHex(key, .lower);
             if (self.readDigestIndex(self.rules_cache_dir, &key_hex)) |local| {
                 if (self.cas.contains(self.io, local)) {
@@ -478,7 +490,7 @@ pub const RuleEngine = struct {
                 return e;
             };
         }
-        gop.value_ptr.* = .{ .context_digest = self.context_digest, .err = err, .message = b.message };
+        gop.value_ptr.* = .{ .context_digest = self.contextFor(b.path), .err = err, .message = b.message };
         b.message = null;
     }
 
@@ -535,7 +547,7 @@ pub const RuleEngine = struct {
     fn compileRuleUncached(self: *RuleEngine, roc_source_path: []const u8, diag: ?*Diagnostic) !Digest {
         const src_bytes = try Io.Dir.cwd().readFileAlloc(self.io, roc_source_path, self.allocator, .unlimited);
         defer self.allocator.free(src_bytes);
-        const key = computeCompileCacheKey(src_bytes, self.context_digest);
+        const key = computeCompileCacheKey(src_bytes, self.contextFor(roc_source_path));
         const key_hex = std.fmt.bytesToHex(key, .lower);
 
         if (self.readDigestIndex(self.rules_cache_dir, &key_hex)) |cached_wasm_digest| {

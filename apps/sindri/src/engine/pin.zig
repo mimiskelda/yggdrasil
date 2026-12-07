@@ -297,6 +297,12 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
         if (diag) |d| if (d.get() == null) d.set("{s}: {s}", .{ fs_mod.workspace_filename, @errorName(err) });
         return error.InvalidWorkspace;
     };
+    var overrides: []const []const u8 = &.{};
+    if (config.rules_overlay) |o| {
+        const copy = try a.alloc([]const u8, o.overrides.len);
+        for (copy, o.overrides) |*c, name| c.* = try a.dupe(u8, name);
+        overrides = copy;
+    }
     config.deinit();
     _ = try rewrite(a, src, opts.target, "", "", diag);
 
@@ -343,6 +349,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     }
 
     var protocol: ?Protocol = null;
+    var lost_overrides: []const []const u8 = &.{};
     switch (opts.target) {
         .rules => {
             const rel = try rules_source.archiveDirRel(a, checksum.sha256);
@@ -363,6 +370,10 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
                 else => return err,
             };
             protocol = protocolOf(rule_src);
+            if (overrides.len > 0) {
+                const tree = try Io.Dir.path.join(a, &.{ opts.store_root, rel });
+                lost_overrides = try rules_source.missingOverrides(io, a, tree, overrides);
+            }
         },
         .resolver => {
             const bytes = try cas.getBytesByHash(io, a, fetched.hash);
@@ -395,6 +406,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
         },
         .missing, .invalid => try warn.print("warning: the new rules declare no valid rule protocol in {s}; this Sindri will refuse to load them\n", .{rule_protocol.source_path}),
     };
+    for (lost_overrides) |name| try warn.print("warning: rules_overlay overrides '{s}', but the new rules have no rule '{s}'; loading fails until the override line is removed from {s}\n", .{ name, name, fs_mod.workspace_filename });
     return .{ .url = archive_url, .sha256 = checksum.sha256, .changed = changed, .protocol = protocol };
 }
 

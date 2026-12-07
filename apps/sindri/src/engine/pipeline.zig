@@ -1317,6 +1317,17 @@ fn executeHermeticPhase(
     engine.roc_bin = opts.roc_bin;
     engine.max_jobs = opts.max_jobs;
     engine.context_digest = try computeRuleContextDigest(io, gpa, opts, rules_root, rules_dir_abs);
+    var overlay_tree: ?[]u8 = null;
+    defer if (overlay_tree) |t| gpa.free(t);
+    if (rules_root.overlay) |overlay| {
+        overlay_tree = rules_source.composeOverlayTree(io, gpa, cas.store_path, rules_dir_abs, overlay) catch |err| {
+            diagnostic.report(opts.diagnostic, "cannot compose the rules overlay {s} over the base rules in the store ({s})", .{ overlay.dir, @errorName(err) });
+            return err;
+        };
+        engine.overlay_root = overlay_tree;
+        engine.overlay_context_digest = try rules_source.overlayContextDigest(io, gpa, overlay, engine.context_digest);
+    }
+    const rule_paths_of: RulePaths = .{ .ws_root = opts.workspace_root, .rules_dir = rules_dir, .overlay = rules_root.overlay, .overlay_tree = overlay_tree };
 
     const external_dirs = try externals_mod.buildExternalDirs(a, ws_config);
     const target_platform: toolchains_mod.Platform = .{ .os = opts.config.os, .arch = opts.config.arch };
@@ -1340,6 +1351,7 @@ fn executeHermeticPhase(
         ws_config: *const workspace_mod.WorkspaceConfig,
         rules_dir: []const u8,
         rules_origin: []const u8,
+        rule_paths: RulePaths,
         external_dirs: []const wasm_host.ExternalDir,
         cas: *LocalCas,
         sources: *source_cache.SourceCache,
@@ -1495,6 +1507,7 @@ fn executeHermeticPhase(
         .ws_config = ws_config,
         .rules_dir = rules_dir,
         .rules_origin = rules_root.origin,
+        .rule_paths = rule_paths_of,
         .external_dirs = external_dirs,
         .cas = cas,
         .sources = &sources,
@@ -1528,14 +1541,18 @@ fn executeHermeticPhase(
     var rules_compiled: usize = 0;
     {
         const t_prefetch = nowNs(io);
-        const used_paths = try usedRulePaths(a, &target_map, built_roots, opts.workspace_root, rules_dir);
-        const rule_paths = if (opts.all_rules) try withAllRules(io, a, used_paths, opts.workspace_root, rules_dir, rules_dir_abs, opts.diagnostic) else used_paths;
+        const used_paths = try usedRulePaths(a, &target_map, built_roots, rule_paths_of);
+        const rule_paths = if (opts.all_rules) try withAllRules(io, a, used_paths, rule_paths_of, rules_dir_abs, opts.diagnostic) else used_paths;
         try engine.prefetchRemote(rule_paths);
         const t_compile = nowNs(io);
         if (opts.trace) |t| if (engine.remote != null) t.span("rule_prefetch", .phase, t_prefetch, t_compile, .{});
         try engine.compileRules(rule_paths);
         if (opts.all_rules) {
-            for (rule_paths) |path| _ = try engine.compileRule(path, opts.diagnostic);
+            for (rule_paths) |path| _ = engine.compileRule(path, opts.diagnostic) catch |err| {
+                if (err == error.RocCompileFailed) if (rule_paths_of.overlayRuleOfPath(path)) |rule|
+                    try wrapOverlayCompileDiagnostic(gpa, opts.diagnostic, rule_paths_of, rules_root.origin, decls.protocol, rule, null);
+                return err;
+            };
             rules_compiled = rule_paths.len;
         }
         const t_done = nowNs(io);
@@ -1794,8 +1811,7 @@ fn usedRulePaths(
     a: Allocator,
     target_map: *const std.StringHashMapUnmanaged(*const Target),
     roots: []const []const u8,
-    ws_root: []const u8,
-    rules_dir: []const u8,
+    paths_of: RulePaths,
 ) Allocator.Error![]const []const u8 {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var rules: std.StringArrayHashMapUnmanaged(void) = .empty;
@@ -1809,7 +1825,7 @@ fn usedRulePaths(
     }
     const paths = try a.alloc([]const u8, rules.count());
     for (rules.keys(), paths) |rule, *path| {
-        path.* = try Io.Dir.path.resolve(a, &.{ ws_root, try ruleSourceRel(a, rules_dir, rule) });
+        path.* = try paths_of.abs(a, rule);
     }
     return paths;
 }
@@ -1818,8 +1834,7 @@ fn withAllRules(
     io: Io,
     a: Allocator,
     used: []const []const u8,
-    ws_root: []const u8,
-    rules_dir: []const u8,
+    paths_of: RulePaths,
     rules_dir_abs: []const u8,
     diag: ?*Diagnostic,
 ) ![]const []const u8 {
@@ -1830,9 +1845,8 @@ fn withAllRules(
     defer dir.close(io);
     var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (used) |path| try paths.put(a, path, {});
-    for (try listRuleNames(io, a, dir)) |rule| {
-        try paths.put(a, try Io.Dir.path.resolve(a, &.{ ws_root, try ruleSourceRel(a, rules_dir, rule) }), {});
-    }
+    for (try listRuleNames(io, a, dir)) |rule| try paths.put(a, try paths_of.abs(a, rule), {});
+    if (paths_of.overlay) |o| for (o.rules) |rule| try paths.put(a, try paths_of.abs(a, rule), {});
     const sorted = try a.dupe([]const u8, paths.keys());
     std.mem.sort([]const u8, sorted, {}, fs_mod.lessThanStr);
     return sorted;
@@ -1850,6 +1864,33 @@ pub fn listRuleNames(io: Io, a: Allocator, rules_dir: Io.Dir) ![]const []const u
     std.mem.sort([]const u8, names.items, {}, fs_mod.lessThanStr);
     return names.items;
 }
+
+const RulePaths = struct {
+    ws_root: []const u8,
+    rules_dir: []const u8,
+    overlay: ?rules_source.Overlay = null,
+    overlay_tree: ?[]const u8 = null,
+
+    fn overlayRule(self: RulePaths, rule: []const u8) bool {
+        const o = self.overlay orelse return false;
+        return self.overlay_tree != null and o.has(rule);
+    }
+
+    fn overlayRuleOfPath(self: RulePaths, path: []const u8) ?[]const u8 {
+        const tree = self.overlay_tree orelse return null;
+        if (path.len <= tree.len + 1 or !std.mem.startsWith(u8, path, tree) or path[tree.len] != '/') return null;
+        const name = path[tree.len + 1 ..];
+        if (!std.mem.endsWith(u8, name, ".roc")) return null;
+        return name[0 .. name.len - ".roc".len];
+    }
+
+    fn abs(self: RulePaths, a: Allocator, rule: []const u8) Allocator.Error![]u8 {
+        if (self.overlayRule(rule)) return std.fmt.allocPrint(a, "{s}/{s}.roc", .{ self.overlay_tree.?, rule });
+        const rel = try ruleSourceRel(a, self.rules_dir, rule);
+        defer a.free(rel);
+        return Io.Dir.path.resolve(a, &.{ self.ws_root, rel });
+    }
+};
 
 pub fn ruleSourceRel(allocator: Allocator, rules_dir: []const u8, rule: []const u8) Allocator.Error![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/{s}.roc", .{ rules_dir, rule });
@@ -1926,7 +1967,7 @@ fn evaluateTargetRule(
 ) !ir.RuleOutput {
     const roc_rel = try ruleSourceRel(ctx.gpa, ctx.rules_dir, target.rule);
     defer ctx.gpa.free(roc_rel);
-    const roc_abs = try Io.Dir.path.resolve(ctx.gpa, &.{ ctx.ws_root, roc_rel });
+    const roc_abs = try ctx.rule_paths.abs(ctx.gpa, target.rule);
     defer ctx.gpa.free(roc_abs);
     Io.Dir.accessAbsolute(ctx.io, roc_abs, .{}) catch {
         const shown = if (std.mem.startsWith(u8, ctx.rules_dir, "..")) roc_abs else roc_rel;
@@ -1947,7 +1988,9 @@ fn evaluateTargetRule(
     if (ctx.trace) |t| t.span("depset_files", .target, t_depsets, t_compile, .{ .target = target.label });
 
     const wasm_digest = ctx.engine.compileRule(roc_abs, ctx.diag) catch |err| {
-        if (err != error.RocNotFound) wrapRuleDiagnostic(ctx.diag, err, target);
+        if (err == error.RocCompileFailed and ctx.rule_paths.overlayRule(target.rule)) {
+            try wrapOverlayCompileDiagnostic(ctx.gpa, ctx.diag, ctx.rule_paths, ctx.rules_origin, ctx.decls.protocol, target.rule, target.label);
+        } else if (err != error.RocNotFound) wrapRuleDiagnostic(ctx.diag, err, target);
         return err;
     };
     const t_eval = nowNs(ctx.io);
@@ -1977,6 +2020,49 @@ fn checkDeclaredProviders(ctx: anytype, target: *const Target, out: *const ir.Ru
         .{ target.rule, target.label, if (diff.declared) "lacks" else "carries", diff.name, if (diff.declared) "lists" else "does not list" },
     );
     return error.InvalidRuleOutput;
+}
+
+fn wrapOverlayCompileDiagnostic(
+    gpa: Allocator,
+    diag: ?*Diagnostic,
+    paths_of: RulePaths,
+    origin: []const u8,
+    protocol: ?u32,
+    rule: []const u8,
+    label: ?[]const u8,
+) Allocator.Error!void {
+    const d = diag orelse return;
+    const overlay = paths_of.overlay.?;
+    const inner = try overlayPathsShown(gpa, d.get() orelse "roc failed", paths_of.overlay_tree.?, overlay.dir);
+    defer gpa.free(inner);
+    var protocol_buf: [32]u8 = undefined;
+    const speaks = if (protocol) |p| std.fmt.bufPrint(&protocol_buf, ", rule protocol {d}", .{p}) catch "" else "";
+    var for_buf: [512]u8 = undefined;
+    const for_label = if (label) |l| std.fmt.bufPrint(&for_buf, " for {s}", .{l}) catch "" else "";
+    d.set("overlay rule '{s}' ({s}/{s}.roc){s} does not compile against the platform of the base rules ({s}{s}): update the overlay rule for the base, or pin base rules it supports\n{s}", .{ rule, overlay.dir, rule, for_label, origin, speaks, inner });
+}
+
+fn overlayPathsShown(gpa: Allocator, message: []const u8, tree: []const u8, shown: []const u8) Allocator.Error![]u8 {
+    const tree_name = std.fs.path.basenamePosix(tree);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var rest = message;
+    while (std.mem.indexOf(u8, rest, tree_name)) |at| {
+        var start = at;
+        while (start > 0 and !std.ascii.isWhitespace(rest[start - 1])) start -= 1;
+        try out.appendSlice(gpa, rest[0..start]);
+        try out.appendSlice(gpa, shown);
+        rest = rest[at + tree_name.len ..];
+    }
+    try out.appendSlice(gpa, rest);
+    return out.toOwnedSlice(gpa);
+}
+
+test "overlayPathsShown rewrites absolute and relative paths into the composed tree to the overlay directory" {
+    const gpa = std.testing.allocator;
+    const got = try overlayPathsShown(gpa, "roc failed to compile /s/rules/overlay-ab/x.roc:\n── ✗ ─ ../../s/rules/overlay-ab/x.roc:2:3\nok", "/s/rules/overlay-ab", "tools/rules");
+    defer gpa.free(got);
+    try std.testing.expectEqualStrings("roc failed to compile tools/rules/x.roc:\n── ✗ ─ tools/rules/x.roc:2:3\nok", got);
 }
 
 fn wrapRuleDiagnostic(diag: ?*Diagnostic, err: anyerror, target: *const Target) void {

@@ -348,6 +348,16 @@ fn narrowToAffected(
         (if (rules.override) |o| o.origin else "rules_dir outside the workspace")
     else
         affected_mod.firstGlobalInput(changed, globals.items);
+    var overlay_rules: std.ArrayList([]const u8) = .empty;
+    if (global_input == null) if (ws_config.rules_overlay) |spec| {
+        for (changed) |cf| switch (overlayChange(spec.dir, cf.path)) {
+            .none => {},
+            .rule => |name| try overlay_rules.append(a, name),
+            .global => if (global_input == null) {
+                global_input = cf.path;
+            },
+        };
+    };
     if (global_input == null) {
         for (changed) |cf| {
             if (!std.mem.eql(u8, cf.path, fs_mod.workspace_filename)) continue;
@@ -425,6 +435,10 @@ fn narrowToAffected(
         var index_targets = try a.alloc(affected_mod.IndexTarget, g.targets.len);
         var direct: std.ArrayList([]const u8) = .empty;
         for (g.targets, 0..) |t, i| {
+            for (overlay_rules.items) |r| if (std.mem.eql(u8, r, t.rule)) {
+                try direct.append(a, t.label);
+                break;
+            };
             var all_packages = false;
             if (decls.*) |*d| {
                 all_packages = try d.declaresMarker(io, t.rule, .all_packages);
@@ -458,6 +472,19 @@ fn narrowToAffected(
         .bun_inputs = bun_inputs.items,
         .workspace_targets = workspace_targets.items,
     };
+}
+
+const OverlayChange = union(enum) { none, rule: []const u8, global };
+
+fn overlayChange(overlay_dir: []const u8, path: []const u8) OverlayChange {
+    if (path.len <= overlay_dir.len + 1 or !std.mem.startsWith(u8, path, overlay_dir) or path[overlay_dir.len] != '/') return .none;
+    const rest = path[overlay_dir.len + 1 ..];
+    if (!std.mem.endsWith(u8, rest, ".roc")) return .none;
+    if (std.mem.indexOfScalar(u8, rest, '/') != null) return .global;
+    const stem = rest[0 .. rest.len - ".roc".len];
+    if (stem.len == 0 or stem[0] == '.') return .none;
+    if (std.ascii.isUpper(stem[0])) return .global;
+    return .{ .rule = stem };
 }
 
 fn joinPath(a: Allocator, dir: []const u8, rel: []const u8) ![]const u8 {
@@ -1176,6 +1203,60 @@ test "--affected: source changes propagate to dependents; tag-only edits do not 
     defer sel.deinit();
     try std.testing.expectEqualStrings("mise.toml", sel.affected.?.global_input.?);
     try std.testing.expectEqual(@as(usize, 4), sel.labels.len);
+}
+
+test "--provides reads the overlay's declaration of an overridden or added rule" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nrules_overlay \"overlay\" {\n    override \"stack\"\n}\ntags {\n    tag \"slow\"\n    key \"owner\"\n    key \"env\" \"dev\" \"prod\"\n    key \"project\"\n    derive \"stacks/projects/{project}/aws/{env}\"\n}\n");
+    try fx.tmp.dir.createDirPath(std.testing.io, "overlay");
+    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n");
+    try fx.write("overlay/smoke.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n");
+    try fx.write("modules/net/BUILD.kdl", "module \"mod\" {\n    srcs \"main.tf\"\n}\nsmoke \"smoke\" {}\n");
+    try fx.expectLabels(.{ .patterns = &.{ "//stacks/projects/billing/...", "//modules/..." }, .providers = &.{"PublishInfo"} }, &.{
+        "//modules/net:smoke",
+        "//stacks/projects/billing/aws/prod:plan",
+    });
+}
+
+test "--affected: an overlay rule file affects only the targets of that rule; an overlay helper module affects everything" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.write("WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nrules_overlay \"overlay\" {\n    override \"stack\"\n}\ntags {\n    tag \"slow\"\n    key \"owner\"\n    key \"env\" \"dev\" \"prod\"\n    key \"project\"\n    derive \"stacks/projects/{project}/aws/{env}\"\n}\n");
+    try fx.tmp.dir.createDirPath(std.testing.io, "overlay");
+    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"StackInfo\"]\n");
+    try fx.write("overlay/extra.roc", "declared_providers = [\"DefaultInfo\"]\n");
+    try fx.write("overlay/Helper.roc", "Helper := {}\n");
+    try fx.write("overlay/README.md", "# overlay\n");
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const req: Request = .{ .patterns = &.{ "//stacks/...", "//modules/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
+
+    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"StackInfo\"]\n\nv = 2\n");
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try std.testing.expect(sel.affected.?.global_input == null);
+        try expectStrings(&.{
+            "//stacks/projects/billing/aws/prod:plan",
+            "//stacks/projects/ledger/aws/dev:plan",
+            "//stacks/projects/ledger/aws/prod:plan",
+        }, sel.labels);
+    }
+    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"StackInfo\"]\n");
+
+    try fx.write("overlay/extra.roc", "declared_providers = [\"DefaultInfo\"]\n\nv = 2\n");
+    try fx.write("overlay/README.md", "# overlay v2\n");
+    try fx.expectLabels(req, &.{});
+
+    try fx.write("overlay/Helper.roc", "Helper := {}.{ v = 2 }\n");
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try std.testing.expectEqualStrings("overlay/Helper.roc", sel.affected.?.global_input.?);
+        var all = try fx.run("", .{ .patterns = req.patterns, .allow_empty = true });
+        defer all.deinit();
+        try expectStrings(all.labels, sel.labels);
+    }
 }
 
 test "--affected: under rules_dir only .roc files, the platform host and scripts/ mark everything; other files there are package sources" {
