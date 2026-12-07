@@ -5,7 +5,7 @@ import path from 'node:path';
 
 export const KEY_VERSION = 1;
 
-export const PACKAGES = ['libs/zig/sync-typescript', 'libs/zig/sync-rust', 'libs/zig/kdl'];
+export const PACKAGES = ['libs/zig/plugin-typescript', 'libs/zig/plugin-rust', 'libs/zig/kdl'];
 
 export const EXTRA_KEY_FILES = [
   'apps/sindri/src/cas/action_cache.zig',

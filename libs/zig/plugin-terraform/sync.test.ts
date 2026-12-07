@@ -1,0 +1,131 @@
+import { afterAll, beforeAll, expect, test } from 'bun:test';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+const root = process.env.SINDRI_WORKSPACE_ROOT ?? join(import.meta.dir, '../../..');
+const wasm = join(root, 'sindri-out/libs/zig/plugin-terraform/plugin-terraform.wasm');
+const rules = join(root, 'libs/roc/build-rules');
+
+function pinnedToolchain(source: string, name: string): string {
+  const lines = source.split('\n');
+  const start = lines.findIndex((line) => line.startsWith(`toolchain "${name}"`));
+  if (start < 0) throw new Error(`WORKSPACE.kdl has no toolchain "${name}"`);
+  const end = lines.findIndex((line, i) => i > start && line === '}');
+  return lines.slice(start, end + 1).join('\n');
+}
+
+const opentofu = pinnedToolchain(readFileSync(join(root, 'WORKSPACE.kdl'), 'utf8'), 'opentofu');
+
+const files: Record<string, string> = {
+  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${opentofu}\nplugin "terraform" wasm="plugin-terraform.wasm" {\n    sync {\n        include "**"\n    }\n}\n`,
+  'live/main.tf': [
+    '# module "commented" { source = "../modules/unused" }',
+    'module "network" {',
+    '  source = "../modules/network"',
+    '  name   = "${var.prefix}-net } module \\"x\\" {"',
+    '}',
+    'module "remote" {',
+    '  source  = "example/thing/null"',
+    '  version = "1.0.0"',
+    '}',
+    '',
+  ].join('\n'),
+  'live/variables.tofu': 'variable "prefix" {\n  default = "t"\n}\n',
+  'live/BUILD.kdl': 'terraform_module "live" {\n    srcs {\n        glob "*.tf"\n    }\n}\n',
+  'modules/network/main.tf': 'resource "terraform_data" "net" {\n  input = var.name\n}\n',
+  'modules/network/variables.tf.json': '{"variable": {"name": {"type": "string"}}}',
+  'modules/unused/main.tf': '',
+};
+
+let dir = '';
+
+const env = { ...process.env, MISE_TRUSTED_CONFIG_PATHS: root };
+
+beforeAll(() => {
+  const build = Bun.spawnSync([join(root, 'sindri'), 'build', '//libs/zig/plugin-terraform:wasm'], { cwd: root, env, stderr: 'inherit' });
+  if (build.exitCode !== 0) throw new Error(`sindri build //libs/zig/plugin-terraform:wasm exited ${build.exitCode}`);
+  dir = mkdtempSync(join(tmpdir(), 'plugin-terraform-'));
+  for (const [path, contents] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), contents);
+  }
+  copyFileSync(wasm, join(dir, 'plugin-terraform.wasm'));
+  cpSync(rules, join(dir, 'rules'), { recursive: true, filter: (src) => !/\/(BUILD\.kdl|testdata)$/.test(src) });
+});
+
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+function sindri(...args: string[]) {
+  const result = Bun.spawnSync([join(root, 'sindri'), ...args, '--cwd', dir], { cwd: root, env });
+  return { code: result.exitCode, out: result.stdout.toString() + result.stderr.toString() };
+}
+
+test('sync --check reports drifted Terraform modules, and sync creates and fixes their targets', () => {
+  const drift = sindri('sync', '--check');
+  expect(drift.code).toBe(1);
+  expect(drift.out).toContain('//live:live: + dep //modules/network:network');
+  expect(drift.out).toContain('//modules/network:network: + terraform_module target');
+  expect(drift.out).toContain('//live:fmt-check: + terraform_fmt_check target');
+  expect(drift.out).toContain('//live:plan: + terraform_plan target');
+  expect(drift.out).toContain('//modules/network:validate: + terraform_validate target');
+  expect(drift.out).not.toContain('//live:validate');
+  expect(drift.out).not.toContain('//modules/network:plan');
+
+  expect(sindri('sync').code).toBe(0);
+  const live = readFileSync(join(dir, 'live/BUILD.kdl'), 'utf8');
+  expect(live).toStartWith('terraform_module "live" {\n    srcs {\n        glob "*.tf" "*.tofu"\n    }\n    deps "//modules/network:network"\n}\n');
+  expect(live).toContain('terraform_plan "plan" {\n    deps ":live"\n}\n');
+  expect(live).toContain('terraform_apply "apply" {\n    deps ":live"\n}\n');
+  expect(live).not.toContain('terraform_validate');
+  const network = readFileSync(join(dir, 'modules/network/BUILD.kdl'), 'utf8');
+  expect(network).toContain('terraform_module "network" {');
+  expect(network).toContain('glob "*.tf" "*.tf.json"');
+  expect(network).toContain('terraform_validate "validate" {\n    deps ":network"\n}\n');
+  expect(network).not.toContain('terraform_plan');
+  expect(readFileSync(join(dir, 'modules/unused/BUILD.kdl'), 'utf8')).toContain('terraform_module "unused" {');
+
+  const clean = sindri('sync', '--check');
+  expect(clean.out).not.toContain('out of date');
+  expect(clean.code).toBe(0);
+
+  writeFileSync(join(dir, 'live/BUILD.kdl'), live.replace('terraform_apply "apply" {\n    deps ":live"\n}\n', ''));
+  const deleted = sindri('sync', '--check');
+  expect(deleted.out).not.toContain('//live:apply');
+  expect(deleted.code).toBe(0);
+}, 120_000);
+
+test(
+  'the created checks pass offline',
+  () => {
+    const check = sindri('check', '//...');
+    expect(check.out).toContain('//live:fmt-check');
+    expect(check.out).toContain('//modules/network:validate');
+    expect(check.code).toBe(0);
+  },
+  15 * 60_000,
+);
+
+test(
+  'the created targets build offline, and a change in a module affects its dependants',
+  () => {
+    expect(sindri('build', '//...').code).toBe(0);
+
+    const git = (...args: string[]) => {
+      const result = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args], { cwd: dir });
+      if (result.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${result.stderr.toString()}`);
+    };
+    git('init', '-q', '-b', 'main');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'init');
+    writeFileSync(join(dir, 'modules/network/main.tf'), 'resource "terraform_data" "net" {}\n');
+
+    const affected = sindri('query', '--affected=HEAD', '//...');
+    expect(affected.code).toBe(0);
+    const labels = affected.out.split('\n').filter((line) => line.startsWith('//'));
+    expect(labels).toContain('//modules/network:network');
+    expect(labels).toContain('//live:live');
+    expect(labels).not.toContain('//modules/unused:unused');
+  },
+  15 * 60_000,
+);

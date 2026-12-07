@@ -23,15 +23,15 @@ tags {
 
 // Plugins (apps/sindri/README.md#plugins): `sync` derives BUILD.kdl deps from
 // the sources (`sindri sync`); `include` covers every directory an import can reach.
-plugin "typescript" wasm="//libs/zig/sync-typescript:wasm" {
+plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
     sync {
         include "apps/**" "scripts/**"
     }
 }
 // The root Cargo workspace's member crates and the root `cargo_lockfile`
-// (libs/zig/sync-rust/README.md). `**` covers the root package; the crate-store
+// (libs/zig/plugin-rust/README.md). `**` covers the root package; the crate-store
 // fixture under apps/sindri/testdata is a Cargo project outside the workspace.
-plugin "rust" wasm="//libs/zig/sync-rust:wasm" {
+plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
     sync {
         include "**"
         exclude "apps/sindri/testdata/**"

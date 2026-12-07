@@ -448,12 +448,12 @@ jobs:
           "$(mise which bun)" .github/actions/sindri-rules/sindri-rules.mjs
           publish --hash "$RULES_HASH" --download-dir "$RUNNER_TEMP/rules-publish"
 
-  resolvers-publish:
+  plugins-publish:
     needs: [release-please, verify]
     if: >-
       always() && needs.release-please.result == 'success' && needs.verify.result == 'success' &&
       needs.release-please.outputs.releases_created == 'true' &&
-      contains(needs.release-please.outputs.paths_released || '', '"libs/zig/sync-')
+      contains(needs.release-please.outputs.paths_released || '', '"libs/zig/plugin-')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -465,31 +465,31 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-sindri
-      - name: Build the resolver modules twice from fresh stores
+      - name: Build the plugin modules twice from fresh stores
         shell: bash
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          paths_out="$(bun .github/actions/sync-resolvers/sync-resolvers.mjs list)"
+          paths_out="$(bun .github/actions/plugins/plugins.mjs list)"
           mapfile -t paths <<<"$paths_out"
           targets=()
           for path in "${paths[@]}"; do
             targets+=("//$path:wasm")
           done
-          SINDRI_CACHE_DIR="$RUNNER_TEMP/resolvers-store" ./sindri build --ci "${targets[@]}"
+          SINDRI_CACHE_DIR="$RUNNER_TEMP/plugins-store" ./sindri build --ci "${targets[@]}"
           for path in "${paths[@]}"; do
             name="${path##*/}"
-            mkdir -p "$RUNNER_TEMP/resolvers-built/$path"
-            cp -L "sindri-out/$path/$name.wasm" "$RUNNER_TEMP/resolvers-built/$path/"
+            mkdir -p "$RUNNER_TEMP/plugins-built/$path"
+            cp -L "sindri-out/$path/$name.wasm" "$RUNNER_TEMP/plugins-built/$path/"
           done
-          SINDRI_CACHE_DIR="$RUNNER_TEMP/resolvers-store-check" ./sindri build --ci "${targets[@]}"
-      - name: Attach the resolver modules to their releases
+          SINDRI_CACHE_DIR="$RUNNER_TEMP/plugins-store-check" ./sindri build --ci "${targets[@]}"
+      - name: Attach the plugin modules to their releases
         shell: bash
         working-directory: ${{ github.workspace }}
         env:
           PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
         run: >-
-          bun .github/actions/sync-resolvers/sync-resolvers.mjs
-          publish --paths-released "$PATHS_RELEASED" --built-dir "$RUNNER_TEMP/resolvers-built"
-          --check-dir sindri-out --assets-dir "$RUNNER_TEMP/resolvers-assets"
-          --download-dir "$RUNNER_TEMP/resolvers-published"
+          bun .github/actions/plugins/plugins.mjs
+          publish --paths-released "$PATHS_RELEASED" --built-dir "$RUNNER_TEMP/plugins-built"
+          --check-dir sindri-out --assets-dir "$RUNNER_TEMP/plugins-assets"
+          --download-dir "$RUNNER_TEMP/plugins-published"

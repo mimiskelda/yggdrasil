@@ -1713,7 +1713,7 @@ test "parse WORKSPACE.kdl refuses the old sync block and shows the plugin node t
     defer diag.deinit();
     try std.testing.expectError(error.InvalidWorkspace, parseReporting(std.testing.allocator,
         \\sync {
-        \\    resolver "rust" url="https://x/sync-rust.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+        \\    resolver "rust" url="https://x/plugin-rust.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
         \\        include "**"
         \\        exclude "apps/old/**"
         \\    }
@@ -1721,7 +1721,7 @@ test "parse WORKSPACE.kdl refuses the old sync block and shows the plugin node t
     , &diag));
     try std.testing.expectEqualStrings(
         \\WORKSPACE.kdl: the `sync { resolver ... }` block was replaced by `plugin` nodes; write each resolver as
-        \\plugin "rust" url="https://x/sync-rust.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
+        \\plugin "rust" url="https://x/plugin-rust.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
         \\    sync {
         \\        include "**"
         \\        exclude "apps/old/**"
