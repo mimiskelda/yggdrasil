@@ -91,7 +91,8 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
             try fetchResolver(io, a, &cas, &engine, r.name, r.module.http, diag);
         const caps = try plugin.query(a, &host, module, r.name, diag);
         try plugin.require(caps, r.name, .sync, sync.protocol_version, diag);
-        const files_json = try callResolver(a, &host, module, r.name, try sync.filesRequestJson(a), diag);
+        const stores = try ownStores(a, ws.plugin_stores, r.name);
+        const files_json = try callResolver(a, &host, module, r.name, try sync.filesRequestJson(a, stores), diag);
         const globs = try sync.parseFilesResponse(a, r.name, files_json, diag);
 
         var inputs: std.ArrayList(sync.InputFile) = .empty;
@@ -104,7 +105,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
             }
             try inputs.append(a, .{ .path = path, .contents = contents });
         }
-        const out_json = try callResolver(a, &host, module, r.name, try sync.resolveRequestJson(a, inputs.items), diag);
+        const out_json = try callResolver(a, &host, module, r.name, try sync.resolveRequestJson(a, inputs.items, stores), diag);
         try resolved.appendSlice(a, try sync.parseResolveResponse(a, r.name, out_json, scope, diag));
     }
 
@@ -142,6 +143,14 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         if (!opts.check) try writeAtomically(io, a, root, p.dir, p.path, p.result.source);
     }
     return summary;
+}
+
+fn ownStores(a: Allocator, specs: []const workspace_mod.PluginStoreSpec, plugin_name: []const u8) ![]const sync.StoreInfo {
+    var out: std.ArrayList(sync.StoreInfo) = .empty;
+    for (specs) |s| {
+        if (std.mem.eql(u8, s.plugin, plugin_name)) try out.append(a, .{ .name = s.name, .lockfile = s.lockfile });
+    }
+    return out.items;
 }
 
 fn selects(includes: []const pattern_mod.Pattern, excludes: []const pattern_mod.Pattern, dir: []const u8, name: []const u8) bool {

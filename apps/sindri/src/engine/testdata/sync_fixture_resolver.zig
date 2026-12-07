@@ -71,9 +71,25 @@ fn respond(input: []const u8) ![]const u8 {
         try jws.objectField("name");
         try jws.write(name);
         try jws.objectField("srcs");
-        try jws.write(&[_][]const u8{base});
+        try jws.beginArray();
+        try jws.write(base);
+        if (request.object.get("stores")) |stores| for (stores.array.items) |store| {
+            try jws.write(try std.fmt.allocPrint(gpa, "store:{s}:{s}", .{ store.object.get("name").?.string, store.object.get("lockfile").?.string }));
+        };
+        try jws.endArray();
         try jws.objectField("provides");
         try jws.write(provides.items);
+        try jws.objectField("attrs");
+        try jws.beginObject();
+        lines = std.mem.splitScalar(u8, contents, '\n');
+        while (lines.next()) |line| {
+            if (value(line, "attr ")) |v| {
+                const space = std.mem.indexOfScalar(u8, v, ' ') orelse return error.BadAttrLine;
+                try jws.objectField(v[0..space]);
+                try jws.write(v[space + 1 ..]);
+            }
+        }
+        try jws.endObject();
         try jws.objectField("deps");
         try jws.beginArray();
         lines = std.mem.splitScalar(u8, contents, '\n');
