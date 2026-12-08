@@ -1016,7 +1016,7 @@ fn runOne(
     spool: bool,
 ) !process_group.CapturedResult {
     if (remote_ptr) |re| {
-        const run_ids = try state.depsets.flatten(gpa, run_spec.input_depset, .postorder);
+        const run_ids = try state.depsets.flatten(gpa, run_spec.input_depset);
         defer gpa.free(run_ids);
         for (run_ids) |aid| {
             if (state.artifacts.get(aid)) |entry| {
@@ -1982,7 +1982,7 @@ fn buildDepsetFiles(
     const ids = try collectDepDepsetIds(arena, deps);
     const out = try arena.alloc(wasm_host.DepsetFiles, ids.len);
     for (ids, 0..) |id, i| {
-        const flat = try depsets.flatten(arena, id, .postorder);
+        const flat = try depsets.flatten(arena, id);
         const paths = try arena.alloc([]const u8, flat.len);
         for (flat, 0..) |aid, j| {
             const entry = artifacts.get(aid) orelse return error.MissingArtifact;

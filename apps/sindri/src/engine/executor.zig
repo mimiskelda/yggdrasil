@@ -1107,7 +1107,7 @@ test "SandboxExecutor mounts a pinned toolchain read-only, ahead of the host PAT
     defer gpa.free(ws_src);
     var ws = try workspace_mod.parse(gpa, ws_src);
     defer ws.deinit();
-    var set = try toolchains_mod.Set.init(gpa, &ws, host);
+    var set = try toolchains_mod.Set.initWithLockfiles(gpa, &ws, host, .{});
     defer set.deinit();
     set.attach(root, &cas);
     const mounts = try set.ensure(io, gpa, &.{"probe"}, null);

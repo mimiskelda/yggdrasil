@@ -4,7 +4,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const sindri = @import("sindri");
 
-pub const Command = enum {
+const Command = enum {
     query,
     build,
     run,
@@ -13,14 +13,14 @@ pub const Command = enum {
     sync,
 };
 
-pub const OutputFormat = enum {
+const OutputFormat = enum {
     label,
     json,
     graph,
     dot,
 };
 
-pub const CliArgs = struct {
+const CliArgs = struct {
     command: Command,
     patterns: []const []const u8,
     excludes: []const []const u8 = &.{},
@@ -69,7 +69,7 @@ pub const CliArgs = struct {
     }
 };
 
-pub fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
+fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
     if (argv.len < 2) return error.MissingCommand;
     const cmd: Command = if (std.mem.eql(u8, argv[1], "query"))
         .query
@@ -344,7 +344,7 @@ fn parseWire(value: []const u8) ?sindri.remote.grpc.Wire {
     return null;
 }
 
-pub fn parseByteSize(value: []const u8) ?u64 {
+fn parseByteSize(value: []const u8) ?u64 {
     if (value.len == 0) return null;
     const shift: u6 = switch (value[value.len - 1]) {
         'K', 'k' => 10,
@@ -464,7 +464,7 @@ const Context = struct {
     }
 };
 
-pub fn runQuery(
+fn runQuery(
     io: Io,
     gpa: Allocator,
     args: CliArgs,
@@ -712,7 +712,7 @@ fn printAffectedNotes(sel: *const sindri.selection.Selection, writer: *Io.Writer
     try writer.flush();
 }
 
-pub fn resolveRocBin(env: *const std.process.Environ.Map) []const u8 {
+fn resolveRocBin(env: *const std.process.Environ.Map) []const u8 {
     if (env.get("SINDRI_ROC")) |v| {
         if (v.len > 0) return v;
     }
@@ -726,7 +726,7 @@ fn printError(io: Io, writer: *Io.Writer, err: anyerror, diag: *const sindri.Dia
     try writer.flush();
 }
 
-pub fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{InvalidRemoteCacheTransport}!sindri.pipeline.RemoteConfig {
+fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{InvalidRemoteCacheTransport}!sindri.pipeline.RemoteConfig {
     const from_env = args.remote_executor == null;
     const cache_endpoint: ?[]const u8 = args.remote_cache orelse if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE")) else null;
     const token = nonEmpty(env.get("SINDRI_REMOTE_CACHE_TOKEN"));
@@ -798,7 +798,7 @@ const ProfileJsonFile = struct {
     }
 };
 
-pub fn runBuild(
+fn runBuild(
     io: Io,
     gpa: Allocator,
     args: CliArgs,
@@ -883,7 +883,7 @@ fn writeBuildSummary(w: *Io.Writer, summary: *const sindri.BuildSummary) Io.Writ
     try w.writeAll(")\n");
 }
 
-pub fn runRun(
+fn runRun(
     io: Io,
     gpa: Allocator,
     args: CliArgs,
@@ -938,7 +938,7 @@ pub fn runRun(
     });
 }
 
-pub fn runTest(
+fn runTest(
     io: Io,
     gpa: Allocator,
     args: CliArgs,
@@ -987,7 +987,7 @@ pub fn runTest(
     return summary;
 }
 
-pub fn runSync(
+fn runSync(
     io: Io,
     gpa: Allocator,
     args: CliArgs,
@@ -1133,20 +1133,20 @@ const ResolverBuilder = struct {
     }
 };
 
-pub const kind_deprecation =
+const kind_deprecation =
     "warning: --kind is deprecated and will be removed; select by the providers a rule declares with --provides <Provider>" ++
     " (--kind npm_publish: --provides PublishInfo 'provides(NpmPackageInfo, <patterns>)'; --kind release_asset: --provides ReleaseAssetInfo;" ++
     " a test rule: --provides TestInfo, or sindri test)." ++
     " The kind() query function stays.\n";
 
-pub const CacheArgs = struct {
+const CacheArgs = struct {
     action: enum { info, gc },
     max_size: ?u64 = null,
     cwd: ?[]const u8 = null,
     ci_mode: bool = false,
 };
 
-pub fn parseCacheArgs(argv: []const []const u8) !CacheArgs {
+fn parseCacheArgs(argv: []const []const u8) !CacheArgs {
     if (argv.len == 0) return error.MissingCommand;
     var out: CacheArgs = .{ .action = if (std.mem.eql(u8, argv[0], "info"))
         .info
@@ -1224,7 +1224,7 @@ fn runCache(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.pr
     return 0;
 }
 
-pub const PinArgs = struct {
+const PinArgs = struct {
     target: sindri.pin.Target,
     source: []const u8,
     template: ?[]const u8 = null,
@@ -1232,7 +1232,7 @@ pub const PinArgs = struct {
     ci_mode: bool = false,
 };
 
-pub fn parsePinArgs(argv: []const []const u8) !PinArgs {
+fn parsePinArgs(argv: []const []const u8) !PinArgs {
     if (argv.len == 0) return error.MissingCommand;
     var i: usize = 1;
     const target: sindri.pin.Target = if (std.mem.eql(u8, argv[0], "rules"))

@@ -4,7 +4,6 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
-const merkle = @import("merkle.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const curl = @import("curl").c;
 const grpc = @import("../remote/grpc.zig");
@@ -13,8 +12,6 @@ const curl_pool = @import("../remote/curl_pool.zig");
 pub const Digest = digest_mod.Digest;
 pub const LocalCas = local_cas.LocalCas;
 pub const HttpArchiveSpec = workspace_mod.HttpArchiveSpec;
-pub const GitRepoSpec = workspace_mod.GitRepoSpec;
-pub const ExternalSpec = workspace_mod.ExternalSpec;
 
 pub const FetchResult = struct {
     digest: Digest,
@@ -23,7 +20,6 @@ pub const FetchResult = struct {
 
 pub const FetchStats = struct {
     http_requests: usize = 0,
-    git_invocations: usize = 0,
     cache_hits: usize = 0,
 };
 
@@ -72,13 +68,6 @@ pub const Fetcher = struct {
             .io = io,
             .allocator = allocator,
             .cas = cas,
-        };
-    }
-
-    pub fn fetchExternal(self: *Fetcher, spec: ExternalSpec) !FetchResult {
-        return switch (spec) {
-            .http_archive => |h| self.fetchHttpArchive(h),
-            .git_repo => |g| self.fetchGitRepo(g),
         };
     }
 
@@ -328,81 +317,6 @@ pub const Fetcher = struct {
         }
     };
 
-    pub fn fetchGitRepo(self: *Fetcher, spec: GitRepoSpec) !FetchResult {
-        const expected_hash = try Digest.parseHexHash(spec.tree_sha256);
-
-        if (self.cas.statHash(self.io, expected_hash)) |existing| {
-            self.stats.cache_hits += 1;
-            return .{ .digest = existing, .cache_hit = true };
-        }
-
-        var tmp_name_buf: [64]u8 = undefined;
-        const tmp_name = LocalCas.nextTempName("git", &tmp_name_buf);
-
-        try self.cas.tmp_dir.createDirPath(self.io, tmp_name);
-        defer self.cas.tmp_dir.deleteTree(self.io, tmp_name) catch {};
-
-        const checkout_abs = try Io.Dir.path.join(self.allocator, &.{
-            self.cas.store_path,
-            "cas",
-            "tmp",
-            tmp_name,
-        });
-        defer self.allocator.free(checkout_abs);
-
-        try self.runGitCheckout(spec.url, spec.rev, checkout_abs);
-
-        var checkout_dir = try self.cas.tmp_dir.openDir(self.io, tmp_name, .{ .iterate = true });
-        defer checkout_dir.close(self.io);
-
-        const actual = try merkle.hashDirectory(self.io, self.allocator, checkout_dir, .{
-            .exclude_git = true,
-        });
-
-        if (!Digest.hashEql(actual.hash, expected_hash)) {
-            self.reportHashMismatch(spec.name, expected_hash, actual.hash);
-            return error.HashMismatch;
-        }
-
-        const ingested = try merkle.ingestDirectory(self.io, self.allocator, self.cas, checkout_dir, .{
-            .exclude_git = true,
-        });
-        std.debug.assert(ingested.eql(actual));
-
-        return .{ .digest = ingested, .cache_hit = false };
-    }
-
-    fn runGitCheckout(self: *Fetcher, url: []const u8, rev: []const u8, dest_abs: []const u8) !void {
-        try self.runGit(&.{ "git", "-C", dest_abs, "init", "-q" });
-        try self.runGit(&.{ "git", "-C", dest_abs, "remote", "add", "origin", url });
-
-        const shallow_ok = self.tryRunGit(&.{
-            "git", "-C", dest_abs, "fetch", "--depth", "1", "origin", rev,
-        }) catch false;
-
-        if (shallow_ok) {
-            try self.runGit(&.{ "git", "-C", dest_abs, "checkout", "-q", "FETCH_HEAD" });
-        } else {
-            try self.runGit(&.{ "git", "-C", dest_abs, "fetch", "-q", "origin" });
-            try self.runGit(&.{ "git", "-C", dest_abs, "checkout", "-q", rev });
-        }
-    }
-
-    fn tryRunGit(self: *Fetcher, argv: []const []const u8) !bool {
-        self.stats.git_invocations += 1;
-        const result = try std.process.run(self.allocator, self.io, .{
-            .argv = argv,
-        });
-        defer self.allocator.free(result.stdout);
-        defer self.allocator.free(result.stderr);
-        return result.term.success();
-    }
-
-    fn runGit(self: *Fetcher, argv: []const []const u8) !void {
-        const ok = try self.tryRunGit(argv);
-        if (!ok) return error.GitCommandFailed;
-    }
-
     fn reportHashMismatch(self: *Fetcher, name: []const u8, expected: [32]u8, actual: [32]u8) void {
         const exp_hex = Digest.hashToHex(expected);
         const act_hex = Digest.hashToHex(actual);
@@ -425,191 +339,6 @@ pub const Fetcher = struct {
         ) catch {};
     }
 };
-
-fn runCmdChecked(gpa: Allocator, io: Io, argv: []const []const u8) ![]u8 {
-    const res = try std.process.run(gpa, io, .{ .argv = argv });
-    defer gpa.free(res.stderr);
-    if (!res.term.success()) {
-        gpa.free(res.stdout);
-        return error.GitCommandFailed;
-    }
-    return res.stdout;
-}
-
-const GitFixture = struct {
-    tmp: std.testing.TmpDir,
-    bare_url: []u8,
-    rev: []u8,
-    expected_tree_digest: Digest,
-    gpa: Allocator,
-
-    fn create(gpa: Allocator, io: Io) !GitFixture {
-        var tmp = std.testing.tmpDir(.{ .iterate = true });
-        errdefer tmp.cleanup();
-
-        try tmp.dir.createDirPath(io, "work/pkg");
-        try tmp.dir.createDirPath(io, "bare.git");
-
-        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-        defer gpa.free(root);
-
-        const work_dir = try Io.Dir.path.join(gpa, &.{ root, "work" });
-        defer gpa.free(work_dir);
-
-        const bare_dir = try Io.Dir.path.join(gpa, &.{ root, "bare.git" });
-        defer gpa.free(bare_dir);
-
-        try tmp.dir.writeFile(io, .{
-            .sub_path = "work/BUILD.kdl",
-            .data = "zig_library \"ext\" {\n    srcs \"pkg/ext.zig\"\n}\n",
-        });
-        try tmp.dir.writeFile(io, .{
-            .sub_path = "work/pkg/ext.zig",
-            .data = "pub fn answer() u32 { return 42; }\n",
-        });
-
-        var work_handle = try tmp.dir.openDir(io, "work", .{ .iterate = true });
-        defer work_handle.close(io);
-        const expected_digest = try merkle.hashDirectory(io, gpa, work_handle, .{
-            .exclude_git = true,
-        });
-
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", bare_dir, "init", "--bare", "-q" }));
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "init", "-q" }));
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "config", "user.email", "test@sindri.local" }));
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "config", "user.name", "Sindri Test" }));
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "config", "commit.gpgsign", "false" }));
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "add", "." }));
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "commit", "-q", "-m", "initial" }));
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "remote", "add", "origin", bare_dir }));
-        gpa.free(try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "push", "-q", "origin", "HEAD:refs/heads/main" }));
-
-        const rev_raw = try runCmdChecked(gpa, io, &.{ "git", "-C", work_dir, "rev-parse", "HEAD" });
-        defer gpa.free(rev_raw);
-        const rev = try gpa.dupe(u8, std.mem.trim(u8, rev_raw, " \t\r\n"));
-        errdefer gpa.free(rev);
-
-        const bare_url = try std.fmt.allocPrint(gpa, "file://{s}", .{bare_dir});
-        errdefer gpa.free(bare_url);
-
-        return .{
-            .tmp = tmp,
-            .bare_url = bare_url,
-            .rev = rev,
-            .expected_tree_digest = expected_digest,
-            .gpa = gpa,
-        };
-    }
-
-    fn deinit(self: *GitFixture) void {
-        self.gpa.free(self.bare_url);
-        self.gpa.free(self.rev);
-        self.tmp.cleanup();
-    }
-};
-
-test "Fetcher git_repo ingests into LocalCas and skips git on cache hit" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var fixture = try GitFixture.create(gpa, io);
-    defer fixture.deinit();
-
-    var ws_tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer ws_tmp.cleanup();
-    const ws_root = try ws_tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(ws_root);
-
-    var cas = try LocalCas.init(io, gpa, ws_root);
-    defer cas.deinit(io);
-
-    const expected_hex = fixture.expected_tree_digest.toHex();
-
-    const ws_kdl = try std.fmt.allocPrint(gpa,
-        \\workspace "fetch-test"
-        \\external {{
-        \\    git_repo "some_lib" {{
-        \\        url "{s}"
-        \\        rev "{s}"
-        \\        tree_sha256 "{s}"
-        \\    }}
-        \\}}
-    , .{ fixture.bare_url, fixture.rev, expected_hex[0..] });
-    defer gpa.free(ws_kdl);
-
-    var ws = try workspace_mod.parse(gpa, ws_kdl);
-    defer ws.deinit();
-
-    const spec = ws.findExternal("some_lib").?;
-
-    var fetcher = Fetcher.init(io, gpa, &cas);
-
-    const first = try fetcher.fetchExternal(spec);
-    try std.testing.expect(!first.cache_hit);
-    try std.testing.expect(first.digest.eql(fixture.expected_tree_digest));
-    try std.testing.expect(cas.contains(io, first.digest));
-    try std.testing.expect(fetcher.stats.git_invocations > 0);
-    try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
-
-    const root_bytes = try cas.getBytes(io, gpa, first.digest);
-    defer gpa.free(root_bytes);
-    const root_node = try merkle.deserializeDirectoryNode(gpa, root_bytes);
-    defer gpa.free(root_node.files);
-    defer gpa.free(root_node.directories);
-
-    try std.testing.expectEqual(@as(usize, 1), root_node.files.len);
-    try std.testing.expectEqualStrings("BUILD.kdl", root_node.files[0].name);
-    try std.testing.expectEqual(@as(usize, 1), root_node.directories.len);
-    try std.testing.expectEqualStrings("pkg", root_node.directories[0].name);
-
-    const git_before = fetcher.stats.git_invocations;
-    const second = try fetcher.fetchExternal(spec);
-    try std.testing.expect(second.cache_hit);
-    try std.testing.expect(second.digest.eql(first.digest));
-    try std.testing.expectEqual(git_before, fetcher.stats.git_invocations);
-    try std.testing.expectEqual(@as(usize, 1), fetcher.stats.cache_hits);
-}
-
-test "Fetcher git_repo fails with HashMismatch on tampered tree_sha256 and leaves CAS untouched" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var fixture = try GitFixture.create(gpa, io);
-    defer fixture.deinit();
-
-    var ws_tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer ws_tmp.cleanup();
-    const ws_root = try ws_tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(ws_root);
-
-    var cas = try LocalCas.init(io, gpa, ws_root);
-    defer cas.deinit(io);
-
-    var diag_out: Io.Writer.Allocating = .init(gpa);
-    defer diag_out.deinit();
-
-    var fetcher = Fetcher.init(io, gpa, &cas);
-    fetcher.diag_writer = &diag_out.writer;
-
-    const tampered_hex = "0000000000000000000000000000000000000000000000000000000000000000";
-    try std.testing.expectError(
-        error.HashMismatch,
-        fetcher.fetchGitRepo(.{
-            .name = "some_lib",
-            .url = fixture.bare_url,
-            .rev = fixture.rev,
-            .tree_sha256 = tampered_hex,
-        }),
-    );
-
-    try std.testing.expectEqual(@as(usize, 0), try cas.blobCount(io));
-    try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
-
-    const diag = diag_out.written();
-    const actual_hex = fixture.expected_tree_digest.toHex();
-    try std.testing.expect(std.mem.indexOf(u8, diag, tampered_hex) != null);
-    try std.testing.expect(std.mem.indexOf(u8, diag, &actual_hex) != null);
-}
 
 const LocalHttpFixture = struct {
     server: Io.net.Server,

@@ -894,7 +894,7 @@ test "RuleEngine recompiles when the context digest changes and memoizes evaluat
     try std.testing.expectEqual(@as(usize, 1), engine.stats.eval_misses);
     try std.testing.expectEqual(@as(usize, 1), engine.stats.eval_hits);
     try std.testing.expectEqual(@as(usize, 1), depsets.count());
-    const flat = try depsets.flatten(gpa, out2.actions[0].input_depset, .postorder);
+    const flat = try depsets.flatten(gpa, out2.actions[0].input_depset);
     defer gpa.free(flat);
     try std.testing.expectEqual(@as(usize, 2), flat.len);
     try std.testing.expectEqualStrings("demo/out.txt", artifacts.get(flat[1]).?.exec_path);
@@ -1209,7 +1209,7 @@ test "RuleEngine memo hits when process-local artifact and depset ids differ (an
             defer out.deinit();
 
             const files = out.providers[0].getField("files").?.depset;
-            const flat = try depsets.flatten(a, files, .postorder);
+            const flat = try depsets.flatten(a, files);
             defer a.free(flat);
             try std.testing.expectEqual(@as(usize, 2), flat.len);
             try std.testing.expectEqualStrings("q/b.txt", artifacts.get(flat[0]).?.exec_path);
