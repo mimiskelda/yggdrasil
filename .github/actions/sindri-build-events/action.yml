@@ -1,0 +1,22 @@
+name: Sindri build event annotations
+description: >-
+  Read the build event files Sindri wrote with `--build-event-file` (one file,
+  or every `*.ndjson` in a directory, in name order) and report failed and
+  timed-out actions, failed and timed-out tests, failed run steps, flaky
+  tests, and commands that did not finish (no `invocation_finished`: a crash
+  or a cancelled job) as GitHub annotations with the tail of each failure log,
+  plus a job summary. Run it with `if: always()` after the Sindri steps. It
+  needs Bun on PATH (setup-sindri installs it) and fails on an event schema
+  version it does not read. The schema is apps/sindri/docs/build-events.md.
+inputs:
+  path:
+    description: An event file, or a directory of `*.ndjson` event files.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Annotate Sindri failures
+      shell: bash
+      env:
+        EVENTS: ${{ inputs.path }}
+      run: bun "$GITHUB_ACTION_PATH/build-events.ts" "$EVENTS"

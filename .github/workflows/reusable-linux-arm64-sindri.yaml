@@ -35,7 +35,13 @@ jobs:
         run: |
           set -euo pipefail
           test "${SINDRI_REQUIRE_SANDBOX:-}" = 1
-          ./sindri test //apps/sindri:test
+          mkdir -p "$RUNNER_TEMP/sindri-events"
+          ./sindri test --build-event-file "$RUNNER_TEMP/sindri-events/test.ndjson" //apps/sindri:test
+      - name: Sindri failures
+        if: always()
+        uses: ./.github/actions/sindri-build-events
+        with:
+          path: ${{ runner.temp }}/sindri-events
       - uses: ./.github/actions/sindri-compile-cache
         if: ${{ !cancelled() }}
         with:

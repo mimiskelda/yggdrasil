@@ -949,7 +949,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
             if (result) |r| {
                 r.status = own.status(deps).?;
                 r.failed_attempts = try dupeAttempts(a, own.failed_attempts);
-                try emitTestResult(opts.build_events, a, r);
+                try emitTestResult(opts.build_events, a, r, null);
             }
             continue;
         }
@@ -961,6 +961,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         var tries: std.ArrayList(test_report.Attempt) = .empty;
         try tries.appendSlice(a, try dupeAttempts(a, own.failed_attempts));
         var number: u32 = 1;
+        var last_log: ?[]const u8 = null;
         const outcome: test_report.Result = while (true) : (number += 1) {
             const t_run = if (opts.trace != null or opts.build_events != null) trace_mod.now(io) else 0;
             if (opts.build_events) |e| e.runStepStarted(step.label, number);
@@ -990,8 +991,14 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
                 .output = .{ .captured = .{ res.stdout, res.stderr } },
             };
             if (number >= attempts) {
+                const captured = failed;
                 failed.output = try keepRunOutput(io, a, opts.workspace_root, failed.label, res.stdout, res.stderr);
-                if (failed.output == .saved) step_event.log = failed.output.saved.path;
+                if (failed.output == .saved) {
+                    step_event.log = failed.output.saved.path;
+                } else if (opts.build_events != null) {
+                    step_event.log = try writeRunAttemptLog(io, a, opts.workspace_root, captured, number);
+                    last_log = step_event.log;
+                }
                 break failed;
             }
             const attempt_log = try writeRunAttemptLog(io, a, opts.workspace_root, failed, number);
@@ -1006,7 +1013,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
             r.exit_code = outcome.exit_code;
             r.output = outcome.output;
             r.failed_attempts = tries.items;
-            try emitTestResult(opts.build_events, a, r);
+            try emitTestResult(opts.build_events, a, r, last_log);
         } else if (!outcome.ok()) try dependency_failures.append(a, outcome);
     }
     for (state.root_labels, results) |label, *r| {
@@ -1020,7 +1027,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         } else {
             r.cached = own.allCached();
         }
-        try emitTestResult(opts.build_events, a, r);
+        try emitTestResult(opts.build_events, a, r, null);
     }
 
     return .{
@@ -1031,7 +1038,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
     };
 }
 
-fn emitTestResult(log: ?*build_events.Log, arena: Allocator, r: *const test_report.Result) Allocator.Error!void {
+fn emitTestResult(log: ?*build_events.Log, arena: Allocator, r: *const test_report.Result, last_log: ?[]const u8) Allocator.Error!void {
     const e = log orelse return;
     const attempt_logs = try arena.alloc(?[]const u8, r.failed_attempts.len);
     for (r.failed_attempts, attempt_logs) |t, *dst| dst.* = t.log_path;
@@ -1040,7 +1047,7 @@ fn emitTestResult(log: ?*build_events.Log, arena: Allocator, r: *const test_repo
         .status = @tagName(r.status),
         .cached = r.cached,
         .exit_code = r.exit_code,
-        .log = if (r.output == .saved) r.output.saved.path else null,
+        .log = if (r.output == .saved) r.output.saved.path else last_log,
         .attempt_logs = attempt_logs,
     });
 }

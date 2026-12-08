@@ -2,7 +2,7 @@
 
 `--build-event-file=<path>` makes Sindri write a machine-readable, ordered record of a command while it runs: one JSON object per line ([NDJSON](https://github.com/ndjson/ndjson-spec)), in `<path>` (created or truncated, relative to the current directory). `build`, `run`, `check`, `test` and `sync` take the flag and write the events below; `query` takes it and writes only `invocation_started` and `invocation_finished`. The design is [decision 2026-12-07-sindri-build-event-stream](../../../docs/decisions/2026-12-07-sindri-build-event-stream.md).
 
-**The stream is experimental** until a first consumer exists: events and fields may still change between releases. Every change that removes or renames a field or event, or changes what a field means, raises the schema version `v`; a new event or field does not, so a consumer ignores what it does not know.
+**The stream is experimental**: events and fields may still change between releases. Every change that removes or renames a field or event, or changes what a field means, raises the schema version `v`; a new event or field does not, so a consumer ignores what it does not know. Its first consumer is the [`sindri-build-events`](../../../.github/actions/sindri-build-events/action.yml) action, which turns the files into CI annotations and a job summary and fails on a version it does not read; when the schema leaves experimental is [decision 2026-12-07-sindri-build-event-ci-annotations](../../../docs/decisions/2026-12-07-sindri-build-event-ci-annotations.md).
 
 ```sh
 ./sindri test //libs/... --build-event-file=events.ndjson
@@ -132,7 +132,7 @@ The run step has ended.
 | `exit_code` | `integer?` | Its exit status (negative: killed by that signal); null when it timed out. |
 | `timed_out` | `boolean` | Whether it was killed for exceeding its timeout. |
 | `duration_ms` | `integer` | Wall time. |
-| `log` | `string?` | Absolute path of the log Sindri saved its output to (a failed test attempt, or a large failed output), or null. |
+| `log` | `string?` | Absolute path of the log Sindri saved its output to, or null: every failed attempt of a test's run step, and a large failed output of another run step. |
 
 ### `run_step_skipped`
 
@@ -153,7 +153,7 @@ A run step will not run.
 | `status` | `enum(passed, flaky, failed, timed_out, skipped, incompatible)` | Its status, as in the summary. |
 | `cached` | `boolean` | Whether every action came from a cache and no run step ran again. |
 | `exit_code` | `integer?` | Exit status of the failing run step, or null. |
-| `log` | `string?` | Absolute path of the saved output of a failed run step, or null. |
+| `log` | `string?` | Absolute path of the saved output of its failed last run step, or null when the run step did not run or passed. |
 | `attempt_logs` | `string?[]` | Logs of the failed attempts before the last, in order. |
 
 ### `sync_result`
