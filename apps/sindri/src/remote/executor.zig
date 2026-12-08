@@ -65,7 +65,10 @@ pub const RemoteExecutorConfig = struct {
     batch_request_bytes: usize = cache_client.default_batch_request_bytes,
     bytestream_chunk_size: usize = default_bytestream_chunk_size,
     skip_cache_lookup: bool = false,
+    directory_memo_bytes: usize = default_directory_memo_bytes,
 };
+
+pub const default_directory_memo_bytes: usize = 128 * 1024 * 1024;
 
 const InMemoryBlob = cache_client.InMemoryBlob;
 
@@ -75,6 +78,7 @@ pub const PreparedReapiAction = struct {
     command_digest: CasDigest,
     reapi_input_root_digest: CasDigest,
     mem_blobs: std.ArrayList(InMemoryBlob),
+    owned_bytes: std.ArrayList([]u8),
     input_file_digests: std.ArrayList(CasDigest),
 
     pub fn blobDigests(self: *const PreparedReapiAction, allocator: Allocator) Allocator.Error![]CasDigest {
@@ -85,7 +89,8 @@ pub const PreparedReapiAction = struct {
     }
 
     pub fn deinit(self: *PreparedReapiAction) void {
-        for (self.mem_blobs.items) |b| self.allocator.free(b.bytes);
+        for (self.owned_bytes.items) |b| self.allocator.free(b);
+        self.owned_bytes.deinit(self.allocator);
         self.mem_blobs.deinit(self.allocator);
         self.input_file_digests.deinit(self.allocator);
         self.* = undefined;
@@ -136,6 +141,7 @@ pub const RemoteExecutor = struct {
     stats: RemoteStats = .{},
     uploads: UploadTracker,
     platform_properties: []proto.Platform.Property = &.{},
+    directories: DirectoryMemo = .{},
 
     pub fn init(
         allocator: Allocator,
@@ -154,10 +160,12 @@ pub const RemoteExecutor = struct {
             .cas = cas,
             .skip_cache_lookup = config.skip_cache_lookup,
             .uploads = .init(allocator),
+            .directories = .init(allocator, config.directory_memo_bytes),
         };
     }
 
     pub fn deinit(self: *RemoteExecutor) void {
+        self.directories.deinit();
         self.freePlatformProperties();
         self.uploads.deinit();
         self.client.deinit();
@@ -340,36 +348,23 @@ pub const RemoteExecutor = struct {
     }
 
     pub fn prepareReapiAction(
-        self: *const RemoteExecutor,
+        self: *RemoteExecutor,
         io: Io,
         allocator: Allocator,
         action: ir.Action,
         local_input_root_digest: CasDigest,
         timeout_s: ?u64,
     ) !PreparedReapiAction {
-        var mem_blobs: std.ArrayList(InMemoryBlob) = .empty;
-        errdefer {
-            for (mem_blobs.items) |b| allocator.free(b.bytes);
-            mem_blobs.deinit(allocator);
-        }
-        var input_files: std.ArrayList(CasDigest) = .empty;
-        errdefer input_files.deinit(allocator);
+        var conversion: Conversion = .{
+            .io = io,
+            .allocator = allocator,
+            .cas = self.cas,
+            .memo = &self.directories,
+        };
+        errdefer conversion.deinitOutput();
+        defer conversion.deinitScratch();
 
-        var seen_mem = std.AutoHashMapUnmanaged([32]u8, void).empty;
-        defer seen_mem.deinit(allocator);
-        var seen_files = std.AutoHashMapUnmanaged([32]u8, void).empty;
-        defer seen_files.deinit(allocator);
-
-        const reapi_root_digest = try convertMerkleNodeToReapi(
-            io,
-            allocator,
-            self.cas,
-            local_input_root_digest,
-            &mem_blobs,
-            &seen_mem,
-            &input_files,
-            &seen_files,
-        );
+        const reapi_root_digest = try conversion.visit(local_input_root_digest);
 
         const env_sorted = try allocator.alloc(proto.Command.EnvironmentVariable, action.env.len);
         defer allocator.free(env_sorted);
@@ -407,7 +402,7 @@ pub const RemoteExecutor = struct {
         };
         const cmd_bytes = try reapi_cmd.encode(allocator);
         const cmd_digest = CasDigest.fromBytes(cmd_bytes);
-        try appendUniqueMemBlob(allocator, &mem_blobs, &seen_mem, cmd_digest, cmd_bytes);
+        try conversion.addOwnedBlob(cmd_digest, cmd_bytes);
 
         var cmd_hex: [64]u8 = undefined;
         var root_hex: [64]u8 = undefined;
@@ -420,15 +415,16 @@ pub const RemoteExecutor = struct {
         };
         const act_bytes = try reapi_action.encode(allocator);
         const act_digest = CasDigest.fromBytes(act_bytes);
-        try appendUniqueMemBlob(allocator, &mem_blobs, &seen_mem, act_digest, act_bytes);
+        try conversion.addOwnedBlob(act_digest, act_bytes);
 
         return .{
             .allocator = allocator,
             .action_digest = act_digest,
             .command_digest = cmd_digest,
             .reapi_input_root_digest = reapi_root_digest,
-            .mem_blobs = mem_blobs,
-            .input_file_digests = input_files,
+            .mem_blobs = conversion.mem_blobs,
+            .owned_bytes = conversion.owned_bytes,
+            .input_file_digests = conversion.input_files,
         };
     }
 
@@ -689,22 +685,6 @@ const Printable = struct {
     }
 };
 
-fn appendUniqueMemBlob(
-    allocator: Allocator,
-    list: *std.ArrayList(InMemoryBlob),
-    seen: *std.AutoHashMapUnmanaged([32]u8, void),
-    digest: CasDigest,
-    owned_bytes: []u8,
-) Allocator.Error!void {
-    errdefer allocator.free(owned_bytes);
-    const gop = try seen.getOrPut(allocator, digest.hash);
-    if (gop.found_existing) {
-        allocator.free(owned_bytes);
-        return;
-    }
-    try list.append(allocator, .{ .digest = digest, .bytes = owned_bytes });
-}
-
 fn graftToolchains(io: Io, a: Allocator, cas: *LocalCas, root: CasDigest, mounts: []const toolchains_mod.Mount) !CasDigest {
     const root_bytes = try cas.getBytes(io, a, root);
     const node = try merkle.deserializeDirectoryNode(a, root_bytes);
@@ -729,72 +709,187 @@ fn dirEntryLess(_: void, x: merkle.DirectoryEntry, y: merkle.DirectoryEntry) boo
     return std.mem.order(u8, x.name, y.name) == .lt;
 }
 
-fn convertMerkleNodeToReapi(
+const ConvertedDirectory = struct {
+    reapi_digest: CasDigest,
+    bytes: []const u8,
+    files: []const CasDigest,
+    children: []const CasDigest,
+};
+
+const DirectoryMemo = struct {
+    mutex: Io.Mutex = .init,
+    arena: ?std.heap.ArenaAllocator = null,
+    entries: std.AutoHashMapUnmanaged([32]u8, *const ConvertedDirectory) = .empty,
+    used_bytes: usize = 0,
+    limit_bytes: usize = 0,
+
+    const entry_overhead = @sizeOf(ConvertedDirectory) + @sizeOf([32]u8) + @sizeOf(*const ConvertedDirectory);
+
+    fn init(gpa: Allocator, limit_bytes: usize) DirectoryMemo {
+        return .{ .arena = .init(gpa), .limit_bytes = limit_bytes };
+    }
+
+    fn deinit(self: *DirectoryMemo) void {
+        if (self.arena) |*arena| {
+            self.entries.deinit(arena.child_allocator);
+            arena.deinit();
+        }
+        self.* = undefined;
+    }
+
+    fn get(self: *DirectoryMemo, io: Io, local: CasDigest) ?*const ConvertedDirectory {
+        if (self.arena == null) return null;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.entries.get(local.hash);
+    }
+
+    fn put(
+        self: *DirectoryMemo,
+        io: Io,
+        local: CasDigest,
+        reapi_digest: CasDigest,
+        bytes: []const u8,
+        files: []const CasDigest,
+        children: []const CasDigest,
+    ) ?*const ConvertedDirectory {
+        const arena = if (self.arena) |*a| a else return null;
+        const cost = entry_overhead + bytes.len + (files.len + children.len) * @sizeOf(CasDigest);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.entries.get(local.hash)) |existing| return existing;
+        if (cost > self.limit_bytes - self.used_bytes) return null;
+        self.entries.ensureUnusedCapacity(arena.child_allocator, 1) catch return null;
+        const a = arena.allocator();
+        const entry = a.create(ConvertedDirectory) catch return null;
+        entry.* = .{
+            .reapi_digest = reapi_digest,
+            .bytes = a.dupe(u8, bytes) catch return null,
+            .files = a.dupe(CasDigest, files) catch return null,
+            .children = a.dupe(CasDigest, children) catch return null,
+        };
+        self.entries.putAssumeCapacityNoClobber(local.hash, entry);
+        self.used_bytes += cost;
+        return entry;
+    }
+};
+
+const Conversion = struct {
     io: Io,
     allocator: Allocator,
     cas: *const LocalCas,
-    local_dir_digest: CasDigest,
-    mem_blobs: *std.ArrayList(InMemoryBlob),
-    seen_mem: *std.AutoHashMapUnmanaged([32]u8, void),
-    input_files: *std.ArrayList(CasDigest),
-    seen_files: *std.AutoHashMapUnmanaged([32]u8, void),
-) anyerror!CasDigest {
-    const raw_node = try cas.getBytes(io, allocator, local_dir_digest);
-    defer allocator.free(raw_node);
+    memo: *DirectoryMemo,
+    mem_blobs: std.ArrayList(InMemoryBlob) = .empty,
+    owned_bytes: std.ArrayList([]u8) = .empty,
+    input_files: std.ArrayList(CasDigest) = .empty,
+    seen_mem: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    seen_files: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
+    seen_dirs: std.AutoHashMapUnmanaged([32]u8, CasDigest) = .empty,
 
-    const node = try merkle.deserializeDirectoryNode(allocator, raw_node);
-    defer {
-        allocator.free(node.files);
-        allocator.free(node.directories);
+    fn deinitOutput(self: *Conversion) void {
+        for (self.owned_bytes.items) |b| self.allocator.free(b);
+        self.owned_bytes.deinit(self.allocator);
+        self.mem_blobs.deinit(self.allocator);
+        self.input_files.deinit(self.allocator);
     }
 
-    const file_hexes = try allocator.alloc([64]u8, node.files.len);
-    defer allocator.free(file_hexes);
-    const proto_files = try allocator.alloc(proto.FileNode, node.files.len);
-    defer allocator.free(proto_files);
+    fn deinitScratch(self: *Conversion) void {
+        self.seen_mem.deinit(self.allocator);
+        self.seen_files.deinit(self.allocator);
+        self.seen_dirs.deinit(self.allocator);
+    }
 
-    for (node.files, 0..) |f, i| {
-        proto_files[i] = .{
-            .name = f.name,
-            .digest = proto.Digest.fromCas(f.digest, &file_hexes[i]),
-            .is_executable = f.is_executable,
-        };
-        if (!(try seen_files.getOrPut(allocator, f.digest.hash)).found_existing) {
-            try input_files.append(allocator, f.digest);
+    fn addOwnedBlob(self: *Conversion, digest: CasDigest, bytes: []u8) Allocator.Error!void {
+        errdefer self.allocator.free(bytes);
+        if ((try self.seen_mem.getOrPut(self.allocator, digest.hash)).found_existing) {
+            self.allocator.free(bytes);
+            return;
+        }
+        try self.owned_bytes.ensureUnusedCapacity(self.allocator, 1);
+        try self.mem_blobs.append(self.allocator, .{ .digest = digest, .bytes = bytes });
+        self.owned_bytes.appendAssumeCapacity(bytes);
+    }
+
+    fn addBorrowedBlob(self: *Conversion, digest: CasDigest, bytes: []const u8) Allocator.Error!void {
+        if ((try self.seen_mem.getOrPut(self.allocator, digest.hash)).found_existing) return;
+        try self.mem_blobs.append(self.allocator, .{ .digest = digest, .bytes = bytes });
+    }
+
+    fn addFile(self: *Conversion, digest: CasDigest) Allocator.Error!void {
+        if (!(try self.seen_files.getOrPut(self.allocator, digest.hash)).found_existing) {
+            try self.input_files.append(self.allocator, digest);
         }
     }
 
-    const dir_hexes = try allocator.alloc([64]u8, node.directories.len);
-    defer allocator.free(dir_hexes);
-    const proto_dirs = try allocator.alloc(proto.DirectoryNode, node.directories.len);
-    defer allocator.free(proto_dirs);
-
-    for (node.directories, 0..) |sub, i| {
-        const sub_reapi_digest = try convertMerkleNodeToReapi(
-            io,
-            allocator,
-            cas,
-            sub.digest,
-            mem_blobs,
-            seen_mem,
-            input_files,
-            seen_files,
-        );
-        proto_dirs[i] = .{
-            .name = sub.name,
-            .digest = proto.Digest.fromCas(sub_reapi_digest, &dir_hexes[i]),
-        };
+    fn visit(self: *Conversion, local: CasDigest) anyerror!CasDigest {
+        if (self.seen_dirs.get(local.hash)) |reapi_digest| return reapi_digest;
+        const reapi_digest = if (self.memo.get(self.io, local)) |entry| blk: {
+            for (entry.files) |f| try self.addFile(f);
+            for (entry.children) |c| _ = try self.visit(c);
+            try self.addBorrowedBlob(entry.reapi_digest, entry.bytes);
+            break :blk entry.reapi_digest;
+        } else try self.convert(local);
+        try self.seen_dirs.put(self.allocator, local.hash, reapi_digest);
+        return reapi_digest;
     }
 
-    const proto_dir = proto.Directory{
-        .files = proto_files,
-        .directories = proto_dirs,
-    };
-    const dir_bytes = try proto_dir.encode(allocator);
-    const dir_digest = CasDigest.fromBytes(dir_bytes);
-    try appendUniqueMemBlob(allocator, mem_blobs, seen_mem, dir_digest, dir_bytes);
-    return dir_digest;
-}
+    fn convert(self: *Conversion, local: CasDigest) anyerror!CasDigest {
+        const allocator = self.allocator;
+        const raw_node = try self.cas.getBytes(self.io, allocator, local);
+        defer allocator.free(raw_node);
+
+        const node = try merkle.deserializeDirectoryNode(allocator, raw_node);
+        defer {
+            allocator.free(node.files);
+            allocator.free(node.directories);
+        }
+
+        const file_hexes = try allocator.alloc([64]u8, node.files.len);
+        defer allocator.free(file_hexes);
+        const proto_files = try allocator.alloc(proto.FileNode, node.files.len);
+        defer allocator.free(proto_files);
+        const file_digests = try allocator.alloc(CasDigest, node.files.len);
+        defer allocator.free(file_digests);
+
+        for (node.files, proto_files, file_hexes, file_digests) |f, *pf, *hex, *fd| {
+            pf.* = .{
+                .name = f.name,
+                .digest = proto.Digest.fromCas(f.digest, hex),
+                .is_executable = f.is_executable,
+            };
+            fd.* = f.digest;
+            try self.addFile(f.digest);
+        }
+
+        const dir_hexes = try allocator.alloc([64]u8, node.directories.len);
+        defer allocator.free(dir_hexes);
+        const proto_dirs = try allocator.alloc(proto.DirectoryNode, node.directories.len);
+        defer allocator.free(proto_dirs);
+        const children = try allocator.alloc(CasDigest, node.directories.len);
+        defer allocator.free(children);
+
+        for (node.directories, proto_dirs, dir_hexes, children) |sub, *pd, *hex, *child| {
+            const sub_reapi_digest = try self.visit(sub.digest);
+            pd.* = .{
+                .name = sub.name,
+                .digest = proto.Digest.fromCas(sub_reapi_digest, hex),
+            };
+            child.* = sub.digest;
+        }
+
+        const proto_dir = proto.Directory{
+            .files = proto_files,
+            .directories = proto_dirs,
+        };
+        const dir_bytes = try proto_dir.encode(allocator);
+        const dir_digest = CasDigest.fromBytes(dir_bytes);
+        if (self.memo.put(self.io, local, dir_digest, dir_bytes, file_digests, children)) |entry| {
+            allocator.free(dir_bytes);
+            try self.addBorrowedBlob(entry.reapi_digest, entry.bytes);
+        } else try self.addOwnedBlob(dir_digest, dir_bytes);
+        return dir_digest;
+    }
+};
 
 const convertProtoActionResult = cache_client.convertProtoActionResult;
 
@@ -842,7 +937,7 @@ fn mergePlatformProperties(
     return allocator.realloc(out, n);
 }
 
-fn prepareAndFree(allocator: Allocator, executor: *const RemoteExecutor, action: ir.Action, root: CasDigest) !void {
+fn prepareAndFree(allocator: Allocator, executor: *RemoteExecutor, action: ir.Action, root: CasDigest) !void {
     var prepared = try executor.prepareReapiAction(std.testing.io, allocator, action, root, 60);
     prepared.deinit();
 }
@@ -863,7 +958,7 @@ test "prepareReapiAction frees each blob once when an allocation fails" {
     defer tree.deinit();
     const root_d = try tree.storeInto(io, &cas);
 
-    const executor: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
+    var executor: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
     const action: ir.Action = .{
         .argv = &.{ "/bin/sh", "-c", "true" },
         .env = &.{.{ .key = "LANG", .value = "C" }},
@@ -888,7 +983,7 @@ test "the execution constraint is not part of the REAPI Command or Action" {
     defer tree.deinit();
     const root_d = try tree.storeInto(io, &cas);
 
-    const executor: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
+    var executor: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
     const anywhere: ir.Action = .{
         .argv = &.{ "/bin/sh", "-c", "true" },
         .env = &.{},
@@ -1876,4 +1971,149 @@ test "live REAPI cluster (gated): an action for the worker's platform runs; one 
     try std.testing.expect(seen.queued.load(.monotonic));
     try std.testing.expect(!seen.executing.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), remote.stats.remote_executions.load(.monotonic));
+}
+
+fn sharedSubtreeRoot(gpa: Allocator, io: Io, cas: *LocalCas, top: []const u8) !CasDigest {
+    const x = CasDigest.fromBytes("x");
+    const y = CasDigest.fromBytes("y");
+    const z = CasDigest.fromBytes("z");
+    var tree = try merkle.buildTree(gpa, &.{
+        .{ .path = "a/x.txt", .digest = x },
+        .{ .path = "a/y.sh", .digest = y, .is_executable = true },
+        .{ .path = "a/deep/z", .digest = z },
+        .{ .path = "b/x.txt", .digest = x },
+        .{ .path = "b/y.sh", .digest = y, .is_executable = true },
+        .{ .path = "b/deep/z", .digest = z },
+        .{ .path = "c/d/e/f.txt", .digest = x },
+        .{ .path = "c/deep/z", .digest = z },
+        .{ .path = "top.txt", .digest = CasDigest.fromBytes(top) },
+        .{ .path = "_toolchains/zig/bin/zig", .digest = z, .is_executable = true },
+        .{ .path = "_toolchains/zig/lib/std.zig", .digest = x },
+    });
+    defer tree.deinit();
+    return tree.storeInto(io, cas);
+}
+
+fn preparedFingerprint(prepared: *const PreparedReapiAction) [64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(&prepared.action_digest.hash);
+    h.update(&prepared.reapi_input_root_digest.hash);
+    for (prepared.mem_blobs.items) |b| {
+        h.update(&b.digest.hash);
+        h.update(b.bytes);
+    }
+    for (prepared.input_file_digests.items) |d| h.update(&d.hash);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return std.fmt.bytesToHex(out, .lower);
+}
+
+const memo_test_action: ir.Action = .{ .argv = &.{ "/bin/sh", "-c", "true" }, .env = &.{}, .input_depset = 0, .outputs = &.{"out.txt"}, .platform_properties = &.{} };
+
+fn expectPreparedFingerprint(executor: *RemoteExecutor, root: CasDigest, expected_root: []const u8, expected: []const u8) !void {
+    var prepared = try executor.prepareReapiAction(std.testing.io, std.testing.allocator, memo_test_action, root, 60);
+    defer prepared.deinit();
+    try std.testing.expectEqualStrings(expected_root, &prepared.reapi_input_root_digest.toHex());
+    try std.testing.expectEqualStrings(expected, &preparedFingerprint(&prepared));
+}
+
+test "the REAPI digests and blobs are the same with the directory memo off, cold, warm or full" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const root_d = try sharedSubtreeRoot(gpa, io, &cas, "y");
+
+    const golden_root = "a4531d50678ed3e98cab8ab290e7c7bf4cdad99f4f3b63778e09c4e726617d32";
+    const golden = "83f9e600d3897069eda077ae7db9aee6a9f4f654f2c63413b242e9d9dfefac8e";
+
+    var off: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
+    try expectPreparedFingerprint(&off, root_d, golden_root, golden);
+
+    var on: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined, .directories = .init(gpa, default_directory_memo_bytes) };
+    defer on.directories.deinit();
+    try expectPreparedFingerprint(&on, root_d, golden_root, golden);
+    const converted = on.directories.entries.count();
+    try expectPreparedFingerprint(&on, root_d, golden_root, golden);
+    try std.testing.expectEqual(converted, on.directories.entries.count());
+
+    var full: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined, .directories = .init(gpa, 400) };
+    defer full.directories.deinit();
+    try expectPreparedFingerprint(&full, root_d, golden_root, golden);
+    try std.testing.expect(full.directories.entries.count() > 0);
+    try std.testing.expect(full.directories.entries.count() < converted);
+    try std.testing.expect(full.directories.used_bytes <= 400);
+    try expectPreparedFingerprint(&full, root_d, golden_root, golden);
+}
+
+test "actions whose input roots share subtrees convert each directory once" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const first = try sharedSubtreeRoot(gpa, io, &cas, "first");
+    const second = try sharedSubtreeRoot(gpa, io, &cas, "second");
+
+    var executor: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined, .directories = .init(gpa, default_directory_memo_bytes) };
+    defer executor.directories.deinit();
+    var a = try executor.prepareReapiAction(io, gpa, memo_test_action, first, 60);
+    defer a.deinit();
+    const after_first = executor.directories.entries.count();
+    var b = try executor.prepareReapiAction(io, gpa, memo_test_action, second, 60);
+    defer b.deinit();
+    try std.testing.expectEqual(after_first + 1, executor.directories.entries.count());
+    try std.testing.expect(!a.reapi_input_root_digest.eql(b.reapi_input_root_digest));
+    try std.testing.expectEqual(a.mem_blobs.items.len, b.mem_blobs.items.len);
+}
+
+test "concurrent actions sharing the directory memo prepare the same blobs as without it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+
+    const tops = [_][]const u8{ "one", "two", "three", "four", "five", "six", "seven", "eight" };
+    var roots: [tops.len]CasDigest = undefined;
+    var want: [tops.len][64]u8 = undefined;
+    var off: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
+    for (tops, &roots, &want) |top, *r, *w| {
+        r.* = try sharedSubtreeRoot(gpa, io, &cas, top);
+        var p = try off.prepareReapiAction(io, gpa, memo_test_action, r.*, 60);
+        defer p.deinit();
+        w.* = preparedFingerprint(&p);
+    }
+
+    var shared: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined, .directories = .init(gpa, default_directory_memo_bytes) };
+    defer shared.directories.deinit();
+    const Run = struct {
+        fn run(e: *RemoteExecutor, r: CasDigest, out: *[64]u8, err: *?anyerror) void {
+            var p = e.prepareReapiAction(std.testing.io, std.testing.allocator, memo_test_action, r, 60) catch |e2| {
+                err.* = e2;
+                return;
+            };
+            defer p.deinit();
+            out.* = preparedFingerprint(&p);
+        }
+    };
+    var got: [tops.len][64]u8 = undefined;
+    var errs: [tops.len]?anyerror = @splat(null);
+    var threads: [tops.len]std.Thread = undefined;
+    for (&threads, roots, &got, &errs) |*t, r, *g, *e| t.* = try std.Thread.spawn(.{}, Run.run, .{ &shared, r, g, e });
+    for (threads) |t| t.join();
+    for (errs, want, got) |e, w, g| {
+        try std.testing.expectEqual(null, e);
+        try std.testing.expectEqualStrings(&w, &g);
+    }
 }

@@ -69,7 +69,7 @@ pub const Config = struct {
 
 pub const InMemoryBlob = struct {
     digest: CasDigest,
-    bytes: []u8,
+    bytes: []const u8,
 };
 
 pub fn statusError(resp: *const grpc.RpcResponse) ClientError {
