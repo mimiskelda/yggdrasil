@@ -1,0 +1,1 @@
+{"label":"//:x","package":"","name":"x","rule":"roc_format_check","srcs":["a.roc","sub/b.roc"],"src_artifact_ids":[1,2],"deps":[],"attrs":{},"externals":{},"depset_files":{}}
