@@ -826,7 +826,7 @@ test "SandboxExecutor warns once, with the reason, when it runs actions without 
         gpa.free(sb.fallback_reason);
         sb.fallback_reason = try gpa.dupe(u8, "`/usr/bin/bwrap` cannot create a sandbox (exit code 1: denied)");
     }
-    try std.testing.expect(std.mem.indexOf(u8, sb.fallback_warning, sb.unsandboxedReason().?) != null);
+    try std.testing.expect(std.mem.find(u8, sb.fallback_warning, sb.unsandboxedReason().?) != null);
 
     var tree = try merkle.buildTree(gpa, &.{});
     defer tree.deinit();
@@ -1245,7 +1245,7 @@ test "SandboxExecutor fails when action tries to read undeclared repo file or om
     }));
     try std.testing.expect(failure.isRecorded());
     try std.testing.expect(failure.term == .exited and failure.term.exited != 0);
-    try std.testing.expect(std.mem.indexOf(u8, failure.stderr.bytes, "undeclared.txt") != null);
+    try std.testing.expect(std.mem.find(u8, failure.stderr.bytes, "undeclared.txt") != null);
 
     const missing_out: Action = .{
         .argv = &.{ "/bin/sh", "-c", "true" },
@@ -1316,8 +1316,8 @@ test "SandboxExecutor rejects a declared output that is a symlink out of the san
             .diag = &diag,
         }));
         const msg = diag.get().?;
-        try std.testing.expect(std.mem.indexOf(u8, msg, e.output) != null);
-        try std.testing.expect(std.mem.indexOf(u8, msg, "outside the action's sandbox") != null);
+        try std.testing.expect(std.mem.find(u8, msg, e.output) != null);
+        try std.testing.expect(std.mem.find(u8, msg, "outside the action's sandbox") != null);
         try std.testing.expect(try ac.get(io, gpa, &cas, d) == null);
     }
 
@@ -1432,7 +1432,7 @@ test "SandboxExecutor rejects a FIFO declared output without blocking on it" {
         .input_root_digest = empty_root,
         .diag = &diag,
     }));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "not a regular file") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "not a regular file") != null);
 }
 
 test "SandboxExecutor fails a timed-out action with its output so far and never caches it" {
@@ -1556,13 +1556,13 @@ test "SandboxExecutor spools a failing action's large output and reports all of 
     if (failure_report.persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:noisy#0", noisy.argv, &failure)) |p| gpa.free(p);
     const msg = diag.get().?;
     try std.testing.expect(msg.len < 64 * 1024);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "bytes truncated") != null);
-    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, msg[0..std.mem.indexOf(u8, msg, "  stdout:").?], "\n"), "    err"));
+    try std.testing.expect(std.mem.find(u8, msg, "bytes truncated") != null);
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, msg[0..std.mem.find(u8, msg, "  stdout:").?], "\n"), "    err"));
 
     const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/p+noisy=0.log", gpa, .unlimited);
     defer gpa.free(log);
-    const err_at = std.mem.indexOf(u8, log, "  stderr:\n").? + "  stderr:\n".len;
-    const out_at = std.mem.indexOf(u8, log, "  stdout:\n").? + "  stdout:\n".len;
+    const err_at = std.mem.find(u8, log, "  stderr:\n").? + "  stderr:\n".len;
+    const out_at = std.mem.find(u8, log, "  stdout:\n").? + "  stdout:\n".len;
     try std.testing.expectEqual(@as(usize, 2 * size), out_at - "  stdout:\n".len - err_at);
     try std.testing.expectEqual(@as(usize, 2 * size), log.len - out_at);
     try std.testing.expectEqualStrings("    err\n    err\n", log[err_at..][0..16]);

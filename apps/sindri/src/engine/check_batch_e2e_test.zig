@@ -113,8 +113,8 @@ test "check run steps run at the same time and each prints its output whole when
     try std.testing.expectEqualStrings("//c:a", sum.results[0].label);
     try std.testing.expectEqualStrings("//c:b", sum.results[1].label);
     const out = fx.out.written();
-    try std.testing.expect(std.mem.indexOf(u8, out, "From //c:a:\na-start\na-err\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "From //c:b:\nb-start\nb-err\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "From //c:a:\na-start\na-err\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "From //c:b:\nb-start\nb-err\n") != null);
 }
 
 test "checks whose rule declares WorkspaceInfo run one at a time, alongside the other checks" {
@@ -183,8 +183,8 @@ test "with --keep-going every check runs and the summary names the failed ones" 
     defer fx.gpa.free(log);
     try std.testing.expectEqualStrings("fail\nnext\n", log);
     const msg = fx.diag.get().?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "run failed:    //c:fail (exit code 5)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "run failed:    //c:slow") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "run failed:    //c:fail (exit code 5)") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "run failed:    //c:slow") != null);
 }
 
 test "without --keep-going a timed-out check fails the run after the checks running beside it finish" {

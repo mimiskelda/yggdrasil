@@ -1435,7 +1435,7 @@ test "parse WORKSPACE.kdl rejects unsafe toolchain paths, lockfiles and external
             std.debug.print("no message for: {s}\n", .{c.src});
             return error.TestUnexpectedResult;
         };
-        if (std.mem.indexOf(u8, msg, c.message) == null) {
+        if (std.mem.find(u8, msg, c.message) == null) {
             std.debug.print("message {s} does not name {s}\n", .{ msg, c.message });
             return error.TestUnexpectedResult;
         }
@@ -1522,7 +1522,7 @@ test "parse WORKSPACE.kdl rejects malformed execution blocks, naming the fault" 
             std.debug.print("no message for: {s}\n", .{c.src});
             return error.TestUnexpectedResult;
         };
-        if (std.mem.indexOf(u8, msg, c.message) == null) {
+        if (std.mem.find(u8, msg, c.message) == null) {
             std.debug.print("message {s} does not name {s}\n", .{ msg, c.message });
             return error.TestUnexpectedResult;
         }
@@ -1818,7 +1818,7 @@ test "parse WORKSPACE.kdl rules_overlay over either base" {
         defer diag.deinit();
         try std.testing.expectError(error.InvalidWorkspace, parseReporting(gpa, c.src, &diag));
         const got = diag.get() orelse "";
-        if (std.mem.indexOf(u8, got, c.message) == null) {
+        if (std.mem.find(u8, got, c.message) == null) {
             std.debug.print("source: {s}\nmessage: {s}\n", .{ c.src, got });
             return error.TestUnexpectedResult;
         }

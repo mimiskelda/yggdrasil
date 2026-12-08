@@ -293,7 +293,7 @@ pub const ParsedTrailer = union(enum) {
 
 pub fn parseHeaderLine(line: []const u8) ParsedTrailer {
     const trimmed = std.mem.trimEnd(u8, line, "\r\n");
-    const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return .none;
+    const colon = std.mem.findScalar(u8, trimmed, ':') orelse return .none;
     const name = std.mem.trim(u8, trimmed[0..colon], " \t");
     const value = std.mem.trim(u8, trimmed[colon + 1 ..], " \t");
 
@@ -1460,7 +1460,7 @@ test "a refused connection keeps the CURLcode and libcurl's text, never the bear
     const f = last_curl_failure;
     try std.testing.expectEqual(@as(c_int, curl.CURLE_COULDNT_CONNECT), f.code);
     try std.testing.expect(f.text().len > 0);
-    try std.testing.expect(std.mem.indexOf(u8, f.text(), token) == null);
+    try std.testing.expect(std.mem.find(u8, f.text(), token) == null);
     try std.testing.expect(std.ascii.findIgnoreCase(f.text(), "authorization") == null);
 }
 

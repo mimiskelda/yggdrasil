@@ -189,7 +189,7 @@ test "sync writes one profile with its own phases and the resolver build's count
         try testing.expect(phases.contains(name));
     }
     try testing.expect(std.mem.startsWith(u8, line.written(), "sindri-profile: targets=0 actions=3 "));
-    try testing.expect(std.mem.indexOf(u8, line.written(), " plugins=1 source_files=3 packages=") != null);
+    try testing.expect(std.mem.find(u8, line.written(), " plugins=1 source_files=3 packages=") != null);
 
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(testing.allocator);

@@ -438,11 +438,11 @@ test "remote cache: an unreachable cache warns with the CURLcode and libcurl's t
 
     const prefix = "warning: remote cache lookup failed (CurlPerformFailed: curl 7, ";
     const out = f.warnings.written();
-    const start = std.mem.indexOf(u8, out, prefix) orelse return error.TestUnexpectedResult;
-    const line = out[start..][0 .. std.mem.indexOfScalar(u8, out[start..], '\n') orelse return error.TestUnexpectedResult];
+    const start = std.mem.find(u8, out, prefix) orelse return error.TestUnexpectedResult;
+    const line = out[start..][0 .. std.mem.findScalar(u8, out[start..], '\n') orelse return error.TestUnexpectedResult];
     try std.testing.expect(std.mem.endsWith(u8, line, "); building locally"));
     try std.testing.expect(line.len > prefix.len + "); building locally".len);
-    try std.testing.expect(std.mem.indexOf(u8, out, token) == null);
+    try std.testing.expect(std.mem.find(u8, out, token) == null);
     try std.testing.expect(std.ascii.findIgnoreCase(out, "authorization") == null);
     try std.testing.expect(std.ascii.findIgnoreCase(out, "bearer") == null);
 }
@@ -504,7 +504,7 @@ test "remote cache: an action killed at its target's timeout fails with its labe
     } else |_| {}
     const msg = diag.get().?;
     try std.testing.expect(std.mem.startsWith(u8, msg, "action //apps/c:out#0 failed (timed out after 1s; killed with its process group)"));
-    try std.testing.expect(std.mem.indexOf(u8, msg, "before-hang") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "before-hang") != null);
     try std.testing.expectEqual(@as(usize, 2 + fixture_rules), server.result_updates);
 }
 

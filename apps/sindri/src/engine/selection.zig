@@ -470,7 +470,7 @@ fn overlayChange(overlay_dir: []const u8, path: []const u8) OverlayChange {
     if (path.len <= overlay_dir.len + 1 or !std.mem.startsWith(u8, path, overlay_dir) or path[overlay_dir.len] != '/') return .none;
     const rest = path[overlay_dir.len + 1 ..];
     if (!std.mem.endsWith(u8, rest, ".roc")) return .none;
-    if (std.mem.indexOfScalar(u8, rest, '/') != null) return .global;
+    if (std.mem.findScalar(u8, rest, '/') != null) return .global;
     const stem = rest[0 .. rest.len - ".roc".len];
     if (stem.len == 0 or stem[0] == '.') return .none;
     if (std.ascii.isUpper(stem[0])) return .global;
@@ -760,7 +760,7 @@ pub fn ownerPackage(io: Io, a: Allocator, ws_root: []const u8, path: []const u8)
     defer root_dir.close(io);
     var dir: []const u8 = path;
     while (true) {
-        dir = if (std.mem.lastIndexOfScalar(u8, dir, '/')) |i| dir[0..i] else "";
+        dir = if (std.mem.findScalarLast(u8, dir, '/')) |i| dir[0..i] else "";
         if (try hasBuildFile(io, a, root_dir, dir)) return dir;
         if (dir.len == 0) return null;
     }
@@ -1363,7 +1363,7 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
         defer sel.deinit();
         try std.testing.expectEqual(@as(usize, 7), sel.labels.len);
         try std.testing.expectEqualStrings("bun.lock", sel.affected.?.global_input.?);
-        try std.testing.expect(std.mem.indexOf(u8, sel.affected.?.bun_inputs[0].fallback.?, "not valid JSON") != null);
+        try std.testing.expect(std.mem.find(u8, sel.affected.?.bun_inputs[0].fallback.?, "not valid JSON") != null);
     }
 
     try fx.write("bun.lock", lock);
@@ -1447,7 +1447,7 @@ test "a retired behavioural tag fails with the provider that replaced it" {
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.UndeclaredTag, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."} }, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "tag 'manual', which Sindri no longer gives a meaning: wildcards skip publish and serve targets") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "tag 'manual', which Sindri no longer gives a meaning: wildcards skip publish and serve targets") != null);
 }
 
 test "--affected: a change of the rules pin marks everything, and an override marks everything" {

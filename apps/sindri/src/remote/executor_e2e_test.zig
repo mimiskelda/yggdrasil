@@ -162,9 +162,9 @@ const InProcessReapiServer = struct {
         if (std.mem.eql(u8, method_path, Methods.bytestream_read)) {
             const req = try proto.ReadRequest.decode(request_frames[0]);
             const marker = "blobs/";
-            const idx = std.mem.indexOf(u8, req.resource_name, marker) orelse return notFoundResponse(alloc);
+            const idx = std.mem.find(u8, req.resource_name, marker) orelse return notFoundResponse(alloc);
             const after = req.resource_name[idx + marker.len ..];
-            const slash = std.mem.indexOfScalar(u8, after, '/') orelse return notFoundResponse(alloc);
+            const slash = std.mem.findScalar(u8, after, '/') orelse return notFoundResponse(alloc);
             const hash = after[0..slash];
             const data = self.blobs.get(hash) orelse return notFoundResponse(alloc);
             try self.downloaded_hashes.append(self.allocator, try self.allocator.dupe(u8, hash));
@@ -211,7 +211,7 @@ const InProcessReapiServer = struct {
 
             const out_list = if (cmd.output_paths.len > 0) cmd.output_paths else cmd.output_files;
             for (out_list) |out_path| {
-                if (std.mem.lastIndexOfScalar(u8, out_path, '/')) |slash| {
+                if (std.mem.findScalarLast(u8, out_path, '/')) |slash| {
                     try exec_dir.createDirPath(self.io, out_path[0..slash]);
                 }
             }
@@ -619,8 +619,8 @@ test "a failed remote action reports its command, exit code and output fetched f
     try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
     const report = printed.written();
     try std.testing.expect(std.mem.startsWith(u8, report, "action //apps/bad:broken#0 failed (exit code 4)\n"));
-    try std.testing.expect(std.mem.indexOf(u8, report, "  stderr:\n    syntax error at line 7\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, report, "  stdout:\n    compiling\n") != null);
+    try std.testing.expect(std.mem.find(u8, report, "  stderr:\n    syntax error at line 7\n") != null);
+    try std.testing.expect(std.mem.find(u8, report, "  stdout:\n    compiling\n") != null);
     try std.testing.expectEqual(@as(usize, 2), server.downloaded_hashes.items.len);
 }
 
@@ -688,7 +688,7 @@ test "the worker enforces the action's timeout and the report names the limit an
     try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
     const report = printed.written();
     try std.testing.expect(std.mem.startsWith(u8, report, "action //apps/slow:hang#0 failed (timed out after 1s on the remote worker)\n"));
-    try std.testing.expect(std.mem.indexOf(u8, report, "  stdout:\n    started\n") != null);
+    try std.testing.expect(std.mem.find(u8, report, "  stdout:\n    started\n") != null);
     try std.testing.expectEqual(@as(usize, 0), server.action_cache.count());
 }
 
@@ -917,8 +917,8 @@ test "a remote action that changes directory still finds its toolchain on PATH" 
 
     var it = fx.server.blobs.valueIterator();
     while (it.next()) |blob| {
-        try std.testing.expect(std.mem.indexOf(u8, blob.*, fx.root) == null);
-        try std.testing.expect(std.mem.indexOf(u8, blob.*, fx.server_root) == null);
+        try std.testing.expect(std.mem.find(u8, blob.*, fx.root) == null);
+        try std.testing.expect(std.mem.find(u8, blob.*, fx.server_root) == null);
     }
 }
 
@@ -934,9 +934,9 @@ test "a remote toolchain request without --remote-platform fails at analysis" {
     defer diag.deinit();
     try std.testing.expectError(error.ToolchainUnavailableForPlatform, fx.build(io, gpa, null, &diag));
     const msg = diag.get().?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "--remote-platform") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "'probe'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//pkg:x") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "--remote-platform") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "'probe'") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//pkg:x") != null);
     try std.testing.expectEqual(@as(usize, 0), fx.server.remote_exec_count);
     try std.testing.expectError(error.FileNotFound, fx.repo.dir.statFile(io, ".sindri/" ++ toolchains_mod.store_dir, .{}));
 }
@@ -993,7 +993,7 @@ test "a remote platform other than the host uses its own toolchain pin and actio
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.ToolchainUnavailableForPlatform, fx.build(io, gpa, other_platform, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, other_name) != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, other_name) != null);
     try std.testing.expectEqual(@as(usize, 0), fx.server.remote_exec_count);
 
     const other_hex = try fx.seed(io, gpa, "other-tool");
@@ -1060,7 +1060,7 @@ test "toolchains resolve for the execution platform chosen from the execution bl
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.RemotePlatformNotOffered, fx.buildFor(io, gpa, host, .{ .os = "linux", .arch = "riscv64" }, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform=linux-riscv64") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "--remote-platform=linux-riscv64") != null);
     try std.testing.expectEqual(@as(usize, 2), fx.server.remote_exec_count);
 }
 
@@ -1096,10 +1096,10 @@ test "a remote action is sent the chosen platform's properties, and a conflictin
     var carrying: usize = 0;
     var it = fx.server.blobs.valueIterator();
     while (it.next()) |blob| {
-        if (std.mem.indexOf(u8, blob.*, "isa-probe") == null) continue;
+        if (std.mem.find(u8, blob.*, "isa-probe") == null) continue;
         carrying += 1;
-        try std.testing.expect(std.mem.indexOf(u8, blob.*, "OSFamily") != null);
-        try std.testing.expect(std.mem.indexOf(u8, blob.*, "requires-network") != null);
+        try std.testing.expect(std.mem.find(u8, blob.*, "OSFamily") != null);
+        try std.testing.expect(std.mem.find(u8, blob.*, "requires-network") != null);
     }
     try std.testing.expectEqual(@as(usize, 2), carrying);
 
@@ -1108,8 +1108,8 @@ test "a remote action is sent the chosen platform's properties, and a conflictin
     defer diag.deinit();
     try std.testing.expectError(error.PlatformPropertyConflict, fx.build(io, gpa, null, &diag));
     const msg = diag.get().?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//pkg:x") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "\"ISA\"") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//pkg:x") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "\"ISA\"") != null);
     try std.testing.expectEqual(@as(usize, 1), fx.server.remote_exec_count);
 }
 
@@ -1128,6 +1128,6 @@ test "a toolchain not pinned for the chosen platform fails, never falling throug
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.ToolchainUnavailableForPlatform, fx.buildFor(io, gpa, .{ .os = "plan9", .arch = "mips" }, null, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, other_name) != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, other_name) != null);
     try std.testing.expectEqual(@as(usize, 0), fx.server.remote_exec_count);
 }

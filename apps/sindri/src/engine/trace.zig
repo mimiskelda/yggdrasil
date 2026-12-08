@@ -78,7 +78,7 @@ pub const Trace = struct {
         defer tids.deinit(gpa);
         try tids.append(gpa, self.main_tid);
         for (self.events.items) |e| {
-            if (std.mem.indexOfScalar(std.Thread.Id, tids.items, e.tid) == null) try tids.append(gpa, e.tid);
+            if (std.mem.findScalar(std.Thread.Id, tids.items, e.tid) == null) try tids.append(gpa, e.tid);
         }
 
         var s: std.json.Stringify = .{ .writer = w };
@@ -106,7 +106,7 @@ pub const Trace = struct {
         }
 
         for (self.events.items) |e| {
-            const small_tid = std.mem.indexOfScalar(std.Thread.Id, tids.items, e.tid).? + 1;
+            const small_tid = std.mem.findScalar(std.Thread.Id, tids.items, e.tid).? + 1;
             try s.beginObject();
             try s.objectField("name");
             try s.write(e.name);

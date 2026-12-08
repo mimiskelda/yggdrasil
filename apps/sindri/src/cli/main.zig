@@ -2278,7 +2278,7 @@ test "runQuery --affected writes the same graph and dot as querying the affected
         const direct = try runQueryForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, output, "//apps/b:b", "//libs/a:a" });
         defer gpa.free(direct);
         try std.testing.expectEqualStrings(direct, affected);
-        try std.testing.expect(std.mem.indexOf(u8, affected, "//apps/c:c") == null);
+        try std.testing.expect(std.mem.find(u8, affected, "//apps/c:c") == null);
     }
 
     try tmp.dir.writeFile(io, .{ .sub_path = "libs/a/a.zig", .data = "" });
@@ -2541,7 +2541,7 @@ test "runCli returns a failing exit code to main instead of exiting the process"
 
     const err_out = try tmp.dir.readFileAlloc(io, "stderr", gpa, .limited(1 << 16));
     defer gpa.free(err_out);
-    try std.testing.expect(std.mem.indexOf(u8, err_out, "cannot write --trace file") != null);
+    try std.testing.expect(std.mem.find(u8, err_out, "cannot write --trace file") != null);
     const profile = try tmp.dir.readFileAlloc(io, "profile.json", gpa, .limited(1 << 16));
     defer gpa.free(profile);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, profile, .{});
@@ -2711,5 +2711,5 @@ test "runCli writes the invocation's start and end to --build-event-file, also w
     try std.testing.expectEqual(@as(u8, 1), try runCli(io, gpa, &.{ "sindri", "query", "//...", "--cwd", root, "--build-event-file", missing }, &env, stdout, stderr));
     const err_out = try tmp.dir.readFileAlloc(io, "stderr", gpa, .limited(1 << 16));
     defer gpa.free(err_out);
-    try std.testing.expect(std.mem.indexOf(u8, err_out, "cannot create --build-event-file") != null);
+    try std.testing.expect(std.mem.find(u8, err_out, "cannot create --build-event-file") != null);
 }

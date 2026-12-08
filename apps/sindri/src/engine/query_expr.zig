@@ -70,7 +70,7 @@ fn tokenize(a: Allocator, src: []const u8, failure: *Failure) ParseError![]const
             }, .pos = i });
             i += 1;
         } else if (c == '"' or c == '\'') {
-            const end = std.mem.indexOfScalarPos(u8, src, i + 1, c) orelse {
+            const end = std.mem.findScalarPos(u8, src, i + 1, c) orelse {
                 failure.* = .{ .pos = i, .message = "unterminated quoted string" };
                 return error.InvalidQuery;
             };

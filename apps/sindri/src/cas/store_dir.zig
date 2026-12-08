@@ -123,7 +123,7 @@ pub fn collect(io: Io, arena: Allocator, store: Io.Dir) ![]Entry {
 
 fn isLeftover(name: []const u8) bool {
     return std.mem.startsWith(u8, name, ".tmp") or std.mem.startsWith(u8, name, ".lock-") or
-        std.mem.indexOf(u8, name, ".tmp-") != null;
+        std.mem.find(u8, name, ".tmp-") != null;
 }
 
 fn collectFiles(io: Io, arena: Allocator, store: Io.Dir, sub: []const u8, area: Area, out: *std.ArrayList(Entry)) !void {

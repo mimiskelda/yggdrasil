@@ -160,13 +160,13 @@ test "3-step build pipeline (libs/ts/a -> infra/b -> apps/c), cache hit, partial
     }));
     const report = diag.get().?;
     try std.testing.expect(std.mem.startsWith(u8, report, "action //apps/c:sneaky#0 failed (exit code 1)\n"));
-    try std.testing.expect(std.mem.indexOf(u8, report, "cat undeclared_secret.txt > apps/c/leaked.txt") != null);
-    try std.testing.expect(std.mem.indexOf(u8, report, "  stderr:\n    cat: undeclared_secret.txt:") != null);
+    try std.testing.expect(std.mem.find(u8, report, "cat undeclared_secret.txt > apps/c/leaked.txt") != null);
+    try std.testing.expect(std.mem.find(u8, report, "  stderr:\n    cat: undeclared_secret.txt:") != null);
 
-    try std.testing.expect(std.mem.indexOf(u8, report, ".sindri/logs/apps_c+sneaky=0.log") != null);
+    try std.testing.expect(std.mem.find(u8, report, ".sindri/logs/apps_c+sneaky=0.log") != null);
     const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/apps_c+sneaky=0.log", gpa, .limited(64 * 1024));
     defer gpa.free(log);
-    try std.testing.expect(std.mem.indexOf(u8, log, "cat: undeclared_secret.txt:") != null);
+    try std.testing.expect(std.mem.find(u8, log, "cat: undeclared_secret.txt:") != null);
 }
 
 test "sindri run kills a run target at its rule's WORKSPACE.kdl timeout and names it" {
@@ -581,8 +581,8 @@ test "evaluating a target without rules_dir in WORKSPACE.kdl tells the user to a
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try fx.expectBuildError(io, gpa, "//pkg:x", error.MissingRulesDir, &diag);
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "rules_dir") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "WORKSPACE.kdl") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "rules_dir") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "WORKSPACE.kdl") != null);
 }
 
 test "a rule's error output and a rule crash fail the build with the rule's message" {
@@ -640,8 +640,8 @@ test "a rule requesting an undeclared external fails with a diagnostic naming it
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try fx.expectBuildError(io, gpa, "//pkg:x", error.UnknownExternal, &diag);
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "'missing_tool'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "//pkg:x") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "'missing_tool'") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "//pkg:x") != null);
 }
 
 test "sindri run: rule sees the externals table and its requested http_archive is extracted before running" {
@@ -910,9 +910,9 @@ test "a non-runnable root among several fails before anything runs and lists eve
         .diagnostic = &diag,
     }));
     const msg = diag.get().?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//apps/x:out") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//libs/shared:lib") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//stacks/m:run") == null);
+    try std.testing.expect(std.mem.find(u8, msg, "//apps/x:out") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//libs/shared:lib") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//stacks/m:run") == null);
     try std.testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "marker", .{}));
 }
 
@@ -1377,8 +1377,8 @@ test "an unknown toolchain fails at analysis, naming the toolchain and the targe
     defer diag.deinit();
     try fx.expectBuildError(io, gpa, "//pkg:x", error.UnknownToolchain, &diag);
     const msg = diag.get().?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "'nope'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//pkg:x") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "'nope'") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//pkg:x") != null);
     try std.testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, ".sindri/sandbox", .{}));
     try std.testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, ".sindri/" ++ toolchains_mod.store_dir, .{}));
 }
@@ -1399,9 +1399,9 @@ test "a toolchain pinned only for another platform fails at analysis, naming the
     const msg = diag.get().?;
     var plat_buf: [64]u8 = undefined;
     const plat = try std.fmt.bufPrint(&plat_buf, "{s}-{s}", .{ host.os, host.arch });
-    try std.testing.expect(std.mem.indexOf(u8, msg, plat) != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "'probe'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//pkg:x") != null);
+    try std.testing.expect(std.mem.find(u8, msg, plat) != null);
+    try std.testing.expect(std.mem.find(u8, msg, "'probe'") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//pkg:x") != null);
 }
 
 test "a run target requesting a toolchain finds it first on PATH and sees SINDRI_TOOLCHAIN_PROBE" {
@@ -1459,7 +1459,7 @@ test "a run target requesting a toolchain finds it first on PATH and sees SINDRI
 
 const scripts_gen_template = blk: {
     const from = "\"platform_properties\":[]}]";
-    const at = std.mem.indexOf(u8, wat_fixture.genrule_template, from).?;
+    const at = std.mem.find(u8, wat_fixture.genrule_template, from).?;
     break :blk wat_fixture.genrule_template[0..at] ++ "\"platform_properties\":[],\"toolchains\":[\"rule_scripts\"]}]" ++ wat_fixture.genrule_template[at + from.len ..];
 };
 
@@ -1575,8 +1575,8 @@ test "rule_scripts: requesting it without a scripts/ dir fails at analysis, nami
     const msg = diag.get().?;
     const dir = try std.fmt.allocPrint(gpa, "{s}/rules/scripts", .{fx.root});
     defer gpa.free(dir);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//pkg:uses") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, dir) != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//pkg:uses") != null);
+    try std.testing.expect(std.mem.find(u8, msg, dir) != null);
     try std.testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, ".sindri/sandbox", .{}));
 }
 

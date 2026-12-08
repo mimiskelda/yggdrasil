@@ -54,7 +54,7 @@ test "Sandbox required (SINDRI_REQUIRE_SANDBOX): a build that would run actions 
         fallback_opts.remote = .{};
         var sum = try pipeline.buildTarget(io, gpa, fallback_opts);
         sum.deinit();
-        try std.testing.expect(std.mem.indexOf(u8, warn.written(), reason) != null);
+        try std.testing.expect(std.mem.find(u8, warn.written(), reason) != null);
     } else {
         var sum = try pipeline.buildTarget(io, gpa, opts);
         sum.deinit();

@@ -2516,7 +2516,7 @@ fn overlayPathsShown(gpa: Allocator, message: []const u8, tree: []const u8, show
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var rest = message;
-    while (std.mem.indexOf(u8, rest, tree_name)) |at| {
+    while (std.mem.find(u8, rest, tree_name)) |at| {
         var start = at;
         while (start > 0 and !std.ascii.isWhitespace(rest[start - 1])) start -= 1;
         try out.appendSlice(gpa, rest[0..start]);
@@ -2632,8 +2632,8 @@ test "target tags and runs_on never reach the rule input JSON nor the eval memoi
     try std.testing.expectEqualStrings(jsons[0], jsons[1]);
     try std.testing.expectEqualStrings(jsons[0], jsons[2]);
     try std.testing.expectEqualStrings(jsons[0], jsons[3]);
-    try std.testing.expect(std.mem.indexOf(u8, jsons[0], "fast") == null);
-    try std.testing.expect(std.mem.indexOf(u8, jsons[0], "echo hi") != null);
+    try std.testing.expect(std.mem.find(u8, jsons[0], "fast") == null);
+    try std.testing.expect(std.mem.find(u8, jsons[0], "echo hi") != null);
     const wasm_digest = digest_mod.Digest.fromBytes("rule.wasm");
     try std.testing.expectEqualSlices(
         u8,

@@ -68,7 +68,7 @@ pub fn serialize(gpa: Allocator, entries: *const EntryMap) Allocator.Error![]u8 
     var it = entries.iterator();
     while (it.next()) |row| {
         const path = row.key_ptr.*;
-        if (path.len == 0 or std.mem.indexOfScalar(u8, path, '\n') != null) continue;
+        if (path.len == 0 or std.mem.findScalar(u8, path, '\n') != null) continue;
         rows.appendAssumeCapacity(row);
     }
     std.mem.sort(EntryMap.Entry, rows.items, {}, struct {
@@ -100,7 +100,7 @@ pub fn parse(gpa: Allocator, arena: Allocator, bytes: []const u8) ParseError!Ent
     if (!std.mem.startsWith(u8, bytes, header)) return error.InvalidCacheFile;
     if (bytes.len == 0 or bytes[bytes.len - 1] != '\n') return error.InvalidCacheFile;
 
-    const body_end = if (std.mem.lastIndexOfScalar(u8, bytes[0 .. bytes.len - 1], '\n')) |i| i + 1 else return error.InvalidCacheFile;
+    const body_end = if (std.mem.findScalarLast(u8, bytes[0 .. bytes.len - 1], '\n')) |i| i + 1 else return error.InvalidCacheFile;
     if (body_end < header.len) return error.InvalidCacheFile;
     const footer = bytes[body_end .. bytes.len - 1];
     var footer_it = std.mem.splitScalar(u8, footer, ' ');
@@ -148,7 +148,7 @@ fn parseLine(line: []const u8) ?struct { path: []const u8, entry: Entry } {
     var rest = line;
     var fields: [6][]const u8 = undefined;
     for (&fields) |*f| {
-        const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse return null;
+        const sp = std.mem.findScalar(u8, rest, ' ') orelse return null;
         f.* = rest[0..sp];
         rest = rest[sp + 1 ..];
     }

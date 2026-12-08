@@ -171,7 +171,7 @@ fn expectOnlyReplaced(gpa: Allocator, before: []const u8, after: []const u8, pai
     var expected = try gpa.dupe(u8, before);
     defer gpa.free(expected);
     for (pairs) |pair| {
-        const at = std.mem.indexOf(u8, expected, pair[0]).?;
+        const at = std.mem.find(u8, expected, pair[0]).?;
         const next = try std.mem.concat(gpa, u8, &.{ expected[0..at], pair[1], expected[at + pair[0].len ..] });
         gpa.free(expected);
         expected = next;
@@ -216,7 +216,7 @@ test "pin rules to a version rewrites only the rules url and sha256, verified ag
     try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_rules_sha, &sha }, .{ old_rules_url, new_url } });
 
     const report = run.out.written();
-    try testing.expect(std.mem.indexOf(u8, report, "rule protocol " ++ std.fmt.comptimePrint("{d}", .{@import("../loader/rule_protocol.zig").supported.max})) != null);
+    try testing.expect(std.mem.find(u8, report, "rule protocol " ++ std.fmt.comptimePrint("{d}", .{@import("../loader/rule_protocol.zig").supported.max})) != null);
     try testing.expectEqualStrings("", run.warn.written());
 
     var again: Run = undefined;
@@ -255,8 +255,8 @@ test "pin rules to a per-hash digest through the archive's sidecar, warning when
     const outcome = try run.result;
     try testing.expect(outcome.changed);
     try testing.expectEqual(pin.Protocol{ .speaks = 99 }, outcome.protocol.?);
-    try testing.expect(std.mem.indexOf(u8, run.warn.written(), "rule protocol 99") != null);
-    try testing.expect(std.mem.indexOf(u8, run.warn.written(), "update Sindri") != null);
+    try testing.expect(std.mem.find(u8, run.warn.written(), "rule protocol 99") != null);
+    try testing.expect(std.mem.find(u8, run.warn.written(), "update Sindri") != null);
 
     const after = try fx.workspace(gpa);
     defer gpa.free(after);
@@ -277,7 +277,7 @@ test "pin rules to an unknown version fails naming the checksum URL and leaves W
     runPin(gpa, &fx, .rules, "9.9.9", template, &run);
     defer run.deinit();
     try testing.expectError(error.HttpFailed, run.result);
-    try testing.expect(std.mem.indexOf(u8, run.diag.get().?, "/build-rules-v9.9.9/sindri-rules.sha256") != null);
+    try testing.expect(std.mem.find(u8, run.diag.get().?, "/build-rules-v9.9.9/sindri-rules.sha256") != null);
     const after = try fx.workspace(gpa);
     defer gpa.free(after);
     try testing.expectEqualStrings(workspace_src, after);
@@ -337,8 +337,8 @@ test "pin plugin rewrites only that plugin's url and sha256 and reads a module w
     defer run.deinit();
     const outcome = try run.result;
     try testing.expectEqual(null, outcome.protocol);
-    try testing.expect(std.mem.indexOf(u8, run.out.written(), "plugin \"typescript\": http://") != null);
-    try testing.expect(std.mem.indexOf(u8, run.out.written(), "\n  capabilities: sync protocol 1\n") != null);
+    try testing.expect(std.mem.find(u8, run.out.written(), "plugin \"typescript\": http://") != null);
+    try testing.expect(std.mem.find(u8, run.out.written(), "\n  capabilities: sync protocol 1\n") != null);
     try testing.expectEqualStrings("", run.warn.written());
     const after = try fx.workspace(gpa);
     defer gpa.free(after);
@@ -417,7 +417,7 @@ test "pin plugin prints each capability's protocol, warns about each one this Si
             return err;
         };
         try testing.expect(outcome.changed);
-        try testing.expect(std.mem.indexOf(u8, run.out.written(), case.printed) != null);
+        try testing.expect(std.mem.find(u8, run.out.written(), case.printed) != null);
         try testing.expectEqualStrings(case.warned, run.warn.written());
         const after = try fx.workspace(gpa);
         defer gpa.free(after);
@@ -457,7 +457,7 @@ test "pin rules keeps the overlay and warns about each override the new rules no
     try testing.expect(outcome.changed);
     const after = try fx.workspace(gpa);
     defer gpa.free(after);
-    try testing.expect(std.mem.indexOf(u8, after, "rules_overlay \"overlay\" {\n    override \"genrule\"\n    override \"stack_run\"\n}\n") != null);
+    try testing.expect(std.mem.find(u8, after, "rules_overlay \"overlay\" {\n    override \"genrule\"\n    override \"stack_run\"\n}\n") != null);
     try testing.expectEqualStrings(
         "warning: rules_overlay overrides 'stack_run', but the new rules have no rule 'stack_run'; loading fails until the override line is removed from WORKSPACE.kdl\n",
         run.warn.written(),

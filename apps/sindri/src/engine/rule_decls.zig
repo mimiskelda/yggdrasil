@@ -189,7 +189,7 @@ test "Cache reads each rule source once and reports a missing or malformed decla
     try std.testing.expect(rule_decl.declares(try cache.get(io, "t", "//a:y", &diag), "DefaultInfo"));
     try std.testing.expectEqual(@as(usize, 1), cache.reads);
     try std.testing.expectError(error.InvalidRuleDeclaration, cache.get(io, "bad", "//a:z", &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "rule 'bad' (rules/bad.roc) must declare its providers") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "rule 'bad' (rules/bad.roc) must declare its providers") != null);
     try std.testing.expectError(error.UnknownRule, cache.get(io, "nope", "//a:w", &diag));
     try std.testing.expectEqualStrings("no rule 'nope' for target //a:w: rules/nope.roc not found (rules_dir from WORKSPACE.kdl)", diag.get().?);
 }

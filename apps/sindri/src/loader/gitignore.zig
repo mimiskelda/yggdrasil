@@ -25,7 +25,7 @@ pub fn parse(a: Allocator, base: []const u8, source: []const u8) ![]const Rule {
             rule.dir_only = true;
             rule.pattern = rule.pattern[0 .. rule.pattern.len - 1];
         }
-        if (std.mem.indexOfScalar(u8, rule.pattern, '/')) |_| rule.anchored = true;
+        if (std.mem.findScalar(u8, rule.pattern, '/')) |_| rule.anchored = true;
         if (rule.pattern.len > 0 and rule.pattern[0] == '/') rule.pattern = rule.pattern[1..];
         if (rule.pattern.len == 0) continue;
         try rules.append(a, rule);
@@ -68,7 +68,7 @@ fn matches(rule: Rule, path: []const u8, is_dir: bool) bool {
         break :blk path[rule.base.len + 1 ..];
     };
     if (!rule.anchored) {
-        const base_name = if (std.mem.lastIndexOfScalar(u8, rel, '/')) |s| rel[s + 1 ..] else rel;
+        const base_name = if (std.mem.findScalarLast(u8, rel, '/')) |s| rel[s + 1 ..] else rel;
         return matchSegment(rule.pattern, base_name);
     }
     return matchSegments(rule.pattern, rel);
@@ -77,7 +77,7 @@ fn matches(rule: Rule, path: []const u8, is_dir: bool) bool {
 const Split = struct { head: []const u8, rest: ?[]const u8 };
 
 fn splitFirst(s: []const u8) Split {
-    if (std.mem.indexOfScalar(u8, s, '/')) |i| return .{ .head = s[0..i], .rest = s[i + 1 ..] };
+    if (std.mem.findScalar(u8, s, '/')) |i| return .{ .head = s[0..i], .rest = s[i + 1 ..] };
     return .{ .head = s, .rest = null };
 }
 

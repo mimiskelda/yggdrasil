@@ -629,7 +629,7 @@ pub const RemoteExecutor = struct {
         rel_path: []const u8,
         is_executable: bool,
     ) !void {
-        const slash = std.mem.lastIndexOfScalar(u8, rel_path, '/');
+        const slash = std.mem.findScalarLast(u8, rel_path, '/');
         if (slash) |i| try dest_dir.createDirPath(io, rel_path[0..i]);
 
         var name_buf: [64]u8 = undefined;

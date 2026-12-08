@@ -290,7 +290,7 @@ test "an action may repeat a platform property with the same value, but not set 
     try testing.expectError(error.PlatformPropertyConflict, checkProperties(linux_x64, &.{.{ .key = "ISA", .value = "aarch64" }}, "//a:b", &diag));
     const msg = diag.get().?;
     for ([_][]const u8{ "//a:b", "\"ISA\"", "\"aarch64\"", "\"x86-64\"", "linux-x86_64" }) |part| {
-        try testing.expect(std.mem.indexOf(u8, msg, part) != null);
+        try testing.expect(std.mem.find(u8, msg, part) != null);
     }
 }
 

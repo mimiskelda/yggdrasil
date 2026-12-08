@@ -44,7 +44,7 @@ fn run(comptime rule: []const u8, comptime name: []const u8, comptime extra: []c
 }
 
 fn contains(haystack: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, haystack, needle) != null;
+    return std.mem.find(u8, haystack, needle) != null;
 }
 
 test "test runs only the tests, reports each outcome and serves unchanged passes from the cache" {

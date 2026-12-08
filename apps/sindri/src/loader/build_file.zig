@@ -320,7 +320,7 @@ fn targetNameOf(node: kdl.Node) BuildFileError![]const u8 {
     if (node.name.len == 0) return error.InvalidTarget;
     if (node.args.len != 1) return error.InvalidTarget;
     const name = node.args[0].asString() orelse return error.InvalidTarget;
-    if (name.len == 0 or std.mem.indexOfAny(u8, name, ":/\\") != null) return error.InvalidTarget;
+    if (name.len == 0 or std.mem.findAny(u8, name, ":/\\") != null) return error.InvalidTarget;
     return name;
 }
 

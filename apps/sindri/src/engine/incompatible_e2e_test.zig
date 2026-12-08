@@ -77,7 +77,7 @@ fn genrule(comptime rule: []const u8, comptime name: []const u8, comptime extra:
 }
 
 fn contains(haystack: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, haystack, needle) != null;
+    return std.mem.find(u8, haystack, needle) != null;
 }
 
 const Fixture = struct {

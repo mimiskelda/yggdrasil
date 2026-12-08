@@ -55,7 +55,7 @@ pub fn expandGlob(
     while (segs.next()) |seg| if (glob_match.isSkippedDirName(seg)) return &.{};
     var end: usize = 0;
     while (end < scope.prefix.len) {
-        end = std.mem.indexOfScalarPos(u8, scope.prefix, end + 1, '/') orelse scope.prefix.len;
+        end = std.mem.findScalarPos(u8, scope.prefix, end + 1, '/') orelse scope.prefix.len;
         const st = pkg_dir.statFile(io, scope.prefix[0..end], .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return &.{},
             else => return err,
@@ -134,7 +134,7 @@ fn walkScope(pattern: []const u8) WalkScope {
     var rest_start: usize = 0;
     while (it.next()) |seg| {
         if (it.index == null) break;
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or std.mem.indexOfAny(u8, seg, "*?[]{}\\") != null) break;
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or std.mem.findAny(u8, seg, "*?[]{}\\") != null) break;
         prefix_end = rest_start + seg.len;
         rest_start = it.index.?;
     }

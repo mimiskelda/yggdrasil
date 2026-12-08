@@ -9,7 +9,7 @@ pub const retired_tags = [_]struct { tag: []const u8, hint: []const u8 }{
 };
 
 pub fn retiredHint(tag: []const u8) ?[]const u8 {
-    const key = tag[0 .. std.mem.indexOfScalar(u8, tag, '=') orelse tag.len];
+    const key = tag[0 .. std.mem.findScalar(u8, tag, '=') orelse tag.len];
     for (retired_tags) |r| if (std.mem.eql(u8, r.tag, key)) return r.hint;
     return null;
 }
@@ -42,7 +42,7 @@ pub const ParsedTag = struct {
 };
 
 pub fn parseTag(tag: []const u8) error{InvalidTag}!ParsedTag {
-    const eq = std.mem.indexOfScalar(u8, tag, '=') orelse {
+    const eq = std.mem.findScalar(u8, tag, '=') orelse {
         if (!isValidName(tag)) return error.InvalidTag;
         return .{ .key = tag };
     };
@@ -135,7 +135,7 @@ pub fn validateTemplate(template: []const u8) TemplateError!void {
             if (fs_mod.containsStr(names[0..name_count], name)) return error.InvalidTemplate;
             names[name_count] = name;
             name_count += 1;
-        } else if (std.mem.indexOfAny(u8, seg, "{}") != null) {
+        } else if (std.mem.findAny(u8, seg, "{}") != null) {
             return error.InvalidTemplate;
         }
     }

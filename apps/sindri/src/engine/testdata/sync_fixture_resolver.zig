@@ -37,7 +37,7 @@ fn respond(input: []const u8) ![]const u8 {
     for (request.object.get("files").?.array.items) |file| {
         const path = file.object.get("path").?.string;
         const contents = file.object.get("contents").?.string;
-        const slash = std.mem.lastIndexOfScalar(u8, path, '/');
+        const slash = std.mem.findScalarLast(u8, path, '/');
         const dir = if (slash) |s| path[0..s] else "";
         const base = if (slash) |s| path[s + 1 ..] else path;
         const name = base[0 .. base.len - ".fixture".len];
@@ -84,7 +84,7 @@ fn respond(input: []const u8) ![]const u8 {
         lines = std.mem.splitScalar(u8, contents, '\n');
         while (lines.next()) |line| {
             if (value(line, "attr ")) |v| {
-                const space = std.mem.indexOfScalar(u8, v, ' ') orelse return error.BadAttrLine;
+                const space = std.mem.findScalar(u8, v, ' ') orelse return error.BadAttrLine;
                 try jws.objectField(v[0..space]);
                 try jws.write(v[space + 1 ..]);
             }
@@ -96,7 +96,7 @@ fn respond(input: []const u8) ![]const u8 {
         while (lines.next()) |line| {
             if (value(line, "import ")) |v| try jws.write(.{ .import = v });
             if (value(line, "target ")) |v| {
-                const colon = std.mem.indexOfScalar(u8, v, ':') orelse return error.BadTargetLine;
+                const colon = std.mem.findScalar(u8, v, ':') orelse return error.BadTargetLine;
                 try jws.write(.{ .dir = v[0..colon], .name = v[colon + 1 ..] });
             }
         }

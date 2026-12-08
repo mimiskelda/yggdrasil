@@ -710,7 +710,7 @@ fn addChildrenInner(a: Allocator, src: []const u8, node: kdl.Node, children: []c
             }
             return .{ .start = close, .end = close, .text = out.written() };
         };
-        const line_end = std.mem.indexOfScalarPos(u8, src, last.span.end, '\n') orelse src.len;
+        const line_end = std.mem.findScalarPos(u8, src, last.span.end, '\n') orelse src.len;
         if (line_end >= block.end) {
             for (children) |c| {
                 try w.writeAll("; ");
@@ -905,7 +905,7 @@ fn validDir(dir: []const u8) bool {
     var it = std.mem.splitScalar(u8, dir, '/');
     while (it.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
-        if (std.mem.indexOfAny(u8, seg, ":\\") != null) return false;
+        if (std.mem.findAny(u8, seg, ":\\") != null) return false;
     }
     return true;
 }

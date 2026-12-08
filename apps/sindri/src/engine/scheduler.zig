@@ -1133,12 +1133,12 @@ test "keep_going runs every action not downstream of a failure and reports each 
     try std.testing.expect(artifacts.getByPath("out/ok.txt").?.digest != null);
 
     const msg = diag.get().?;
-    const a_at = std.mem.indexOf(u8, msg, "action //a:bad#0 failed (exit code 3)").?;
-    const b_at = std.mem.indexOf(u8, msg, "\n\nerror: action //b:bad#0 failed (exit code 4)").?;
+    const a_at = std.mem.find(u8, msg, "action //a:bad#0 failed (exit code 3)").?;
+    const b_at = std.mem.find(u8, msg, "\n\nerror: action //b:bad#0 failed (exit code 4)").?;
     try std.testing.expect(a_at == 0 and a_at < b_at);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-a") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-b") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//c:mid") == null);
+    try std.testing.expect(std.mem.find(u8, msg, "broken-a") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "broken-b") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//c:mid") == null);
     try tmp.dir.access(io, ".sindri/logs/a+bad=0.log", .{});
     try tmp.dir.access(io, ".sindri/logs/b+bad=0.log", .{});
 
@@ -1408,9 +1408,9 @@ test "Scheduler prints each action's output in one block when executed and repla
             for ([_][]const u8{ "out", "err" }) |stream| {
                 for (1..4) |line| try block.writer.print("{s} {s} {d}\n", .{ id, stream, line });
             }
-            try std.testing.expect(std.mem.indexOf(u8, out.written(), block.written()) != null);
+            try std.testing.expect(std.mem.find(u8, out.written(), block.written()) != null);
         }
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), "quiet") == null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "quiet") == null);
         try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), "From "));
     }
 }
@@ -1473,9 +1473,9 @@ test "Scheduler replays a stream past the in-memory limit whole, executed and on
         defer gpa.free(header);
         const small = try std.fmt.allocPrint(gpa, "From //p:small#0{s}:\nsmall\n", .{suffix});
         defer gpa.free(small);
-        const at = std.mem.indexOf(u8, out.written(), header).?;
+        const at = std.mem.find(u8, out.written(), header).?;
         try std.testing.expectEqualStrings(expected.written(), out.written()[at + header.len ..][0..expected.written().len]);
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), small) != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), small) != null);
         try std.testing.expectEqual(header.len + expected.written().len + small.len, out.written().len);
     }
 }
@@ -1564,7 +1564,7 @@ test "an action with attempts is tried again past the caches until it passes, ke
     try tmp.dir.access(io, ".sindri/logs/p+flaky=0.attempt-1.log", .{});
 
     try std.testing.expectEqual(@as(usize, 1), rep.failed_attempts[1].len);
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, ".sindri/logs/p+broken=0.attempt-2.log") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, ".sindri/logs/p+broken=0.attempt-2.log") != null);
     try std.testing.expectEqual(@as(usize, 0), rep.failed_attempts[2].len);
     try tmp.dir.access(io, ".sindri/logs/p+once=0.log", .{});
 }

@@ -239,9 +239,9 @@ test "worktrees build from a pinned rules archive extracted once, then offline f
     defer diag.deinit();
     try testing.expectError(error.FetchFailed, build(io, gpa, roots[0], store, null, &diag));
     const msg = diag.get().?;
-    try testing.expect(std.mem.indexOf(u8, msg, url) != null);
-    try testing.expect(std.mem.indexOf(u8, msg, rules_source.override_env) != null);
-    try testing.expect(std.mem.indexOf(u8, msg, rules_source.override_flag) != null);
+    try testing.expect(std.mem.find(u8, msg, url) != null);
+    try testing.expect(std.mem.find(u8, msg, rules_source.override_env) != null);
+    try testing.expect(std.mem.find(u8, msg, rules_source.override_flag) != null);
 }
 
 test "a rules archive that does not match its pin fails before anything is extracted" {
@@ -268,7 +268,7 @@ test "a rules archive that does not match its pin fails before anything is extra
     var diag = diagnostic.Diagnostic.init(gpa);
     defer diag.deinit();
     try testing.expectError(error.HashMismatch, build(io, gpa, root, store, null, &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, rules_source.override_env) != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, rules_source.override_env) != null);
     try testing.expectEqual(@as(usize, 0), try rulesTrees(io, store_dir));
     var blobs = try store_dir.openDir(io, "cas/blobs", .{ .iterate = true });
     defer blobs.close(io);
@@ -302,6 +302,6 @@ test "the override builds with a local rules checkout instead of the pinned arch
     try expectOutput(io, gpa, root);
     try testing.expectEqual(@as(usize, 0), try rulesTrees(io, store_dir));
     const line = notice.written();
-    try testing.expect(std.mem.indexOf(u8, line, "SINDRI_RULES_DIR ../checkout/rules") != null);
-    try testing.expect(std.mem.indexOf(u8, line, url) != null);
+    try testing.expect(std.mem.find(u8, line, "SINDRI_RULES_DIR ../checkout/rules") != null);
+    try testing.expect(std.mem.find(u8, line, url) != null);
 }
