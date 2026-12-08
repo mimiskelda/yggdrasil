@@ -1,0 +1,1 @@
+{"error":"attribute 'out_dir' must be a workspace-relative path without '..'"}

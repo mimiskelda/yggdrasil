@@ -9,7 +9,7 @@ import { renderWorkspaceSteps, ruleLines } from './rule-script.mjs';
 
 const ARCH_CODES = { x64: ['003e', '01000007'], arm64: ['00b7', '0100000c'] };
 
-const [CHECK, VERSION, STAGE] = ['check_lines', 'version_lines', 'stage_lines'].map((name) => ruleLines('release_asset.roc', name));
+const [CHECK, VERSION, STAGE] = ['check_lines', 'version_lines', 'stage_lines'].map((name) => ruleLines('release_asset.zig', name));
 
 function u16(value, le) {
   const b = Buffer.alloc(2);

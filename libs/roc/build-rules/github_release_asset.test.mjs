@@ -5,9 +5,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ruleScript } from './rule-script.mjs';
+import { ruleLines } from './rule-script.mjs';
 
-const SCRIPT = ruleScript('github_release_asset.roc');
+const SCRIPT = ruleLines('github_release_asset.zig', 'script_lines').join('\n');
 const ASSET = 'dist/release-assets/tool-linux-x64';
 
 const FAKE_GH = `#!/bin/sh

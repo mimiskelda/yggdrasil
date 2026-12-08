@@ -1,0 +1,1 @@
+{"label":"//apps/regent:publish","package":"apps/regent","name":"publish","rule":"npm_publish","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//a:bad","providers":[{"name":"NpmPackageInfo","fields":[{"key":"tarball","value":{"type":"string","value":"x.tgz"}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

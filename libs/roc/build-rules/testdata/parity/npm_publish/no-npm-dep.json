@@ -1,0 +1,1 @@
+{"label":"//apps/regent:publish","package":"apps/regent","name":"publish","rule":"npm_publish","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//a:lib","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":2}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

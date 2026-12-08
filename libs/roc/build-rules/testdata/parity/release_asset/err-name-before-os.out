@@ -1,0 +1,1 @@
+{"error":"attribute 'asset_name' must be letters, digits, '.', '_' or '-', got '.x'"}

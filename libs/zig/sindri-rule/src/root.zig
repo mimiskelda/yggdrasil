@@ -13,6 +13,8 @@ pub const rust = @import("rust.zig");
 pub const bun = @import("bun.zig");
 pub const buf = @import("buf.zig");
 pub const zig = @import("zig.zig");
+pub const npm = @import("npm.zig");
+pub const release = @import("release.zig");
 
 pub const protocol_version = protocol.protocol_version;
 pub const Input = protocol.Input;

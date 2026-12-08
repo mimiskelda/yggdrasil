@@ -1,0 +1,1 @@
+{"label":"//apps/regent:release-asset","package":"apps/regent","name":"release-asset","rule":"release_asset","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"asset_name":"bad name","os":"windows"},"externals":{},"depset_files":{}}

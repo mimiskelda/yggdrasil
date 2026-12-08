@@ -1,19 +1,5 @@
 import fs from 'node:fs';
 
-export function ruleScript(file) {
-  const source = fs.readFileSync(new URL(file, import.meta.url), 'utf8');
-  const start = source.indexOf('\nscript =\n');
-  const end = source.indexOf('\n\t\t],\n\t\t"\\n",\n\t)', start);
-  if (start < 0 || end < start) throw new Error(`${file} does not define \`script\` as a joined list of string literals`);
-  return source
-    .slice(start, end)
-    .split('\n')
-    .map((line) => /^\t{3}"(.*)",$/.exec(line))
-    .filter(Boolean)
-    .map(([, literal]) => literal.replace(/\\(["\\$])/g, '$1'))
-    .join('\n');
-}
-
 export function ruleLines(file, name) {
   const source = fs.readFileSync(new URL(file, import.meta.url), 'utf8');
   if (file.endsWith('.zig')) return zigScriptLines(file, source, name);

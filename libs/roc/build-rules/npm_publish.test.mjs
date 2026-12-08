@@ -4,20 +4,9 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ruleLines } from './rule-script.mjs';
 
-function npmPublishScript() {
-  const source = fs.readFileSync(new URL('npm_publish.roc', import.meta.url), 'utf8');
-  const start = source.indexOf('\nscript = [\n');
-  const end = source.indexOf('\n]\n', start);
-  if (start < 0 || end < start) throw new Error('npm_publish.roc does not define `script` as a list of string literals');
-  return source
-    .slice(start, end)
-    .split('\n')
-    .map((line) => /^\t"(.*)",$/.exec(line))
-    .filter(Boolean)
-    .map(([, literal]) => literal.replace(/\\(["\\$])/g, '$1'))
-    .join('\n');
-}
+const script = ruleLines('npm_publish.zig', 'script_lines').join('\n');
 
 const FAKE_BUN = `#!/bin/sh
 printf '%s\\n' "$*" >>"$FAKE_BUN_LOG"
@@ -30,7 +19,7 @@ function publish(t, env, args = []) {
   fs.writeFileSync(path.join(root, 'bin', 'bun'), FAKE_BUN, { mode: 0o755 });
   fs.writeFileSync(path.join(root, 'pkg.tgz'), 'archive');
   const log = path.join(root, 'bun.log');
-  const res = spawnSync('/bin/sh', ['-c', npmPublishScript(), '--', 'pkg.tgz', '@mimiskelda/result', 'policy/npm.ts', ...args], {
+  const res = spawnSync('/bin/sh', ['-c', script, '--', 'pkg.tgz', '@mimiskelda/result', 'policy/npm.ts', ...args], {
     cwd: root,
     env: {
       PATH: `${path.join(root, 'bin')}:${process.env.PATH}`,
