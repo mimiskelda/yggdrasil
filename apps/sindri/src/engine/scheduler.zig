@@ -1203,11 +1203,11 @@ test "without keep_going an action that fails after the first failure still save
     try std.testing.expectError(error.ActionFailed, sched.run(io, &nodes, &depsets, &artifacts));
 
     const msg = diag.get().?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-first") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-second") == null);
+    try std.testing.expect(std.mem.find(u8, msg, "broken-first") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "broken-second") == null);
     const second = try tmp.dir.readFileAlloc(io, ".sindri/logs/b+second=0.log", gpa, .limited(1 << 16));
     defer gpa.free(second);
-    try std.testing.expect(std.mem.indexOf(u8, second, "broken-second") != null);
+    try std.testing.expect(std.mem.find(u8, second, "broken-second") != null);
 }
 
 test "incompatible actions and their dependents end incompatible without running, and a failure skips nothing twice" {

@@ -210,7 +210,7 @@ test "build event streams of a cache miss, a failing action, a cache hit, a fail
     try expectGolden("test.ndjson", tests);
     const last_log = try fx.tmp.dir.readFileAlloc(fx.io, ".sindri/logs/t+smoke=run.attempt-2.log", gpa, .limited(1 << 16));
     defer gpa.free(last_log);
-    try std.testing.expect(std.mem.indexOf(u8, last_log, "smoke-out") != null);
+    try std.testing.expect(std.mem.find(u8, last_log, "smoke-out") != null);
 
     const runs = try fx.stream(.run, &.{ "run", "-k", "//r/..." }, &.{ "//r:after", "//r:fail", "//r:ok" }, true);
     defer gpa.free(runs);
