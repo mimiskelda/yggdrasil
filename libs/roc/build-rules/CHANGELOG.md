@@ -1,5 +1,35 @@
 # Changelog
 
+## [5.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v4.0.0...build-rules-v5.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* the plugin modules are released under new tags and asset names. Releases are tagged plugin-<lang>-v<version> (from 2.0.0) instead of sync-<lang>-v<version>, and carry plugin-<lang>.wasm and plugin-<lang>.wasm.sha256 instead of sync-<lang>.wasm and sync-<lang>.wasm.sha256. A workspace that pins a module by URL must change it to https://github.com/mimiskelda/yggdrasil/releases/download/plugin-<lang>-v<version>/plugin-<lang>.wasm and the --from template of sindri pin plugin to .../plugin-<lang>-v{}/plugin-<lang>.wasm. Existing sync-<lang> releases and their assets stay where they are. In this repository the build labels are now //libs/zig/plugin-<lang>:wasm.
+* **build-rules:** npm_publish requires the npm policy module to export packageNames and no longer reads release-please-config.json; the script drops --release-config.
+
+### Features
+
+* **build-rules:** build and publish the Sindri rules archive ([#5](https://github.com/mimiskelda/yggdrasil/issues/5)) ([8ebec1a](https://github.com/mimiskelda/yggdrasil/commit/8ebec1a3fb32673f81f4763399c282abc6083463))
+* **build-rules:** check npm privacy once per release ([#9](https://github.com/mimiskelda/yggdrasil/issues/9)) ([a6a7d3c](https://github.com/mimiskelda/yggdrasil/commit/a6a7d3cab6a8b386ccf1770bb5e9d296b71546b1))
+* **build-rules:** take npm_publish privacy-check names from the policy ([#16](https://github.com/mimiskelda/yggdrasil/issues/16)) ([5939608](https://github.com/mimiskelda/yggdrasil/commit/5939608aaee1ad1864e4a535f1dd949199e06259))
+* **build-rules:** Terraform / OpenTofu fmt, validate, plan, apply and destroy rules ([#35](https://github.com/mimiskelda/yggdrasil/issues/35)) ([d200443](https://github.com/mimiskelda/yggdrasil/commit/d200443ee242769282e009b11ded26396aefa24d))
+* **plugin-terraform:** offline Terraform / OpenTofu providers from .terraform.lock.hcl through a plugin store ([#59](https://github.com/mimiskelda/yggdrasil/issues/59)) ([7f29f6c](https://github.com/mimiskelda/yggdrasil/commit/7f29f6c29b4b7ee795441b7b3eb75392d60add74))
+* **sindri:** bump rules and resolver pins with sindri pin ([#19](https://github.com/mimiskelda/yggdrasil/issues/19)) ([db3652a](https://github.com/mimiskelda/yggdrasil/commit/db3652afe0448742677a2c956542cc75be329a75))
+* **sindri:** workspace-local rule overlay over the pinned rules ([#36](https://github.com/mimiskelda/yggdrasil/issues/36)) ([b531d64](https://github.com/mimiskelda/yggdrasil/commit/b531d64d95dc643e4f0b41ff202b18b2645d4754))
+* **sync-terraform:** create fmt-check, fmt, validate, plan and apply targets per module ([#39](https://github.com/mimiskelda/yggdrasil/issues/39)) ([2e9c746](https://github.com/mimiskelda/yggdrasil/commit/2e9c746ebfe9d7bc2d40e734a6d78beb8a304549))
+* **sync-terraform:** derive Terraform / OpenTofu module targets and deps with sindri sync ([#29](https://github.com/mimiskelda/yggdrasil/issues/29)) ([4cedc60](https://github.com/mimiskelda/yggdrasil/commit/4cedc6094d3fd58147709d5817476104e21e59bd))
+
+
+### Performance Improvements
+
+* **build-rules:** build Zig's build runner and translate-c tool in Debug in Zig actions ([#47](https://github.com/mimiskelda/yggdrasil/issues/47)) ([a2bcbb1](https://github.com/mimiskelda/yggdrasil/commit/a2bcbb12ad66cf3256bcafe86b9b62e87a891ceb))
+
+
+### Miscellaneous Chores
+
+* rename sync-&lt;lang&gt; libraries to plugin-&lt;lang&gt; ([#54](https://github.com/mimiskelda/yggdrasil/issues/54)) ([8638236](https://github.com/mimiskelda/yggdrasil/commit/8638236d939f66f8763a52954c70a8458d8cd70f))
+
 ## [4.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v3.1.0...build-rules-v4.0.0) (2026-12-08)
 
 
