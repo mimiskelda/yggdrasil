@@ -36,8 +36,13 @@ pub const Failure = struct {
     attempts: usize = 0,
     limits: Limits = .{},
     curl_code: c_int = 0,
+    http_status: u16 = 0,
 
-    pub const Kind = enum { none, connect_timeout, stalled, transport };
+    pub const Kind = enum { none, connect_timeout, stalled, transport, http_status };
+
+    pub fn isClientError(self: Failure) bool {
+        return self.kind == .http_status and self.http_status >= 400 and self.http_status < 500;
+    }
 
     pub fn format(self: Failure, w: *Io.Writer) Io.Writer.Error!void {
         switch (self.kind) {
@@ -45,6 +50,7 @@ pub const Failure = struct {
             .connect_timeout => try w.print(" (no connection: the TCP connect and TLS handshake did not finish within {d} ms", .{self.limits.connect_timeout_ms}),
             .stalled => try w.print(" (the server stalled: under {d} bytes/s for {d} s after {d} bytes received", .{ self.limits.low_speed_bytes_per_s, self.limits.low_speed_time_s, self.bytes }),
             .transport => try w.print(" (curl {d}: {s}; {d} bytes received", .{ self.curl_code, std.mem.span(curl.curl_easy_strerror(@intCast(self.curl_code))), self.bytes }),
+            .http_status => try w.print(" (HTTP {d}", .{self.http_status}),
         }
         if (self.attempts > 0) try w.print("; {d} attempt{s}", .{ self.attempts, if (self.attempts == 1) "" else "s" });
         try w.writeByte(')');
@@ -149,12 +155,16 @@ pub const Fetcher = struct {
                 error.FetchStalled, error.FetchFailed => {
                     self.last_failure.attempts = attempt;
                     if (attempt == download_attempts) return err;
-                    try self.io.sleep(.{ .nanoseconds = self.retry_delay.nanoseconds * @as(i96, @intCast(attempt)) }, .awake);
+                    try self.backoff(attempt);
                 },
                 error.WriteFailed => return error.OutOfMemory,
                 else => return err,
             }
         }
+    }
+
+    pub fn backoff(self: *Fetcher, attempt: usize) !void {
+        try self.io.sleep(.{ .nanoseconds = self.retry_delay.nanoseconds * @as(i96, @intCast(attempt)) }, .awake);
     }
 
     fn downloadRetrying(self: *Fetcher, url: []const u8, tmp_name: []const u8) !Digest {
@@ -164,7 +174,7 @@ pub const Fetcher = struct {
             if (self.download(url, tmp_file, Sha256)) |got| return got.digest else |err| {
                 self.last_failure.attempts = attempt;
                 if (attempt == download_attempts) return err;
-                try self.io.sleep(.{ .nanoseconds = self.retry_delay.nanoseconds * @as(i96, @intCast(attempt)) }, .awake);
+                try self.backoff(attempt);
             }
         }
     }
@@ -183,7 +193,11 @@ pub const Fetcher = struct {
             return err;
         };
         try file_writer.interface.flush();
-        if (status < 200 or status >= 300) return error.HttpFailed;
+        if (status < 200 or status >= 300) {
+            self.last_failure.kind = .http_status;
+            self.last_failure.http_status = std.math.cast(u16, status) orelse 0;
+            return error.HttpFailed;
+        }
         return hashers.finish();
     }
 

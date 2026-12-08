@@ -77,10 +77,28 @@ pub const Who = struct {
 
 pub const Archive = struct {
     url: []const u8,
-    sha256: []const u8,
+    sha256: ?[]const u8 = null,
+    integrity: ?[]const u8 = null,
     format: archive.Format,
     strip_components: u32 = 0,
     dest: []const u8,
+    normalize: bool = false,
+
+    fn pinName(ar: Archive) []const u8 {
+        return if (ar.sha256 != null) "sha256" else "integrity";
+    }
+
+    fn pinText(ar: Archive) []const u8 {
+        return ar.sha256 orelse ar.integrity orelse "";
+    }
+
+    fn pin(ar: Archive) ?package_store.Pin {
+        if (ar.sha256) |hex| {
+            if (ar.integrity != null or !isLowerHex64(hex)) return null;
+            return .{ .sha256 = Digest.parseHexHash(hex) catch return null };
+        }
+        return .{ .sha512 = parseIntegrity(ar.integrity orelse return null) orelse return null };
+    }
 };
 
 pub const File = struct {
@@ -93,6 +111,7 @@ pub const Plan = struct {
     archives: []const Archive = &.{},
     files: []const File = &.{},
     check: bool = false,
+    read_only: bool = true,
 };
 
 pub const Reply = union(enum) {
@@ -202,34 +221,55 @@ fn parsePlan(a: Allocator, who: Who, obj: std.json.ObjectMap, diag: ?*Diagnostic
     for (archives_v, archives) |v, *out| {
         if (v != .object) return who.broke(diag, "an \"archives\" entry is not an object", .{});
         const o = v.object;
-        const format_name = try requiredString(who, o, "archive", "format", diag);
+        const format_name = try requiredString(who, o, "an archive", "format", diag);
         const strip = o.get("strip_components") orelse std.json.Value{ .integer = 0 };
         if (strip != .integer or strip.integer < 0 or strip.integer > max_strip_components)
             return who.broke(diag, "an archive's \"strip_components\" is not an integer from 0 to {d}", .{max_strip_components});
+        const sha256 = try optionalString(who, o, "an archive", "sha256", diag);
+        const integrity = try optionalString(who, o, "an archive", "integrity", diag);
+        if ((sha256 == null) == (integrity == null))
+            return who.broke(diag, "an archive has {s} \"sha256\" {s} \"integrity\"; it needs exactly one", .{ if (sha256 == null) "neither" else "both", if (sha256 == null) "nor" else "and" });
+        if (integrity) |sri| if (parseIntegrity(sri) == null)
+            return who.broke(diag, "archive integrity \"{s}\" is not \"sha512-\" and the base64 of 64 bytes", .{sri});
         out.* = .{
-            .url = try requiredString(who, o, "archive", "url", diag),
-            .sha256 = try requiredString(who, o, "archive", "sha256", diag),
+            .url = try requiredString(who, o, "an archive", "url", diag),
+            .sha256 = sha256,
+            .integrity = integrity,
             .format = std.meta.stringToEnum(archive.Format, format_name) orelse
                 return who.broke(diag, "archive format \"{s}\" is not zip, tar, tar_gz, tar_xz or tar_zst", .{format_name}),
             .strip_components = @intCast(strip.integer),
-            .dest = try requiredString(who, o, "archive", "dest", diag),
+            .dest = try requiredString(who, o, "an archive", "dest", diag),
+            .normalize = try optionalBool(who, o, "an archive's", "normalize", false, diag),
         };
     }
     const files = try a.alloc(File, files_v.len);
     for (files_v, files) |v, *out| {
         if (v != .object) return who.broke(diag, "a \"files\" entry is not an object", .{});
         const o = v.object;
-        const exec = o.get("executable") orelse std.json.Value{ .bool = false };
-        if (exec != .bool) return who.broke(diag, "a file's \"executable\" is not a boolean", .{});
         out.* = .{
-            .path = try requiredString(who, o, "file", "path", diag),
-            .contents = try requiredString(who, o, "file", "contents", diag),
-            .executable = exec.bool,
+            .path = try requiredString(who, o, "a file", "path", diag),
+            .contents = try requiredString(who, o, "a file", "contents", diag),
+            .executable = try optionalBool(who, o, "a file's", "executable", false, diag),
         };
     }
-    const check = obj.get("check") orelse std.json.Value{ .bool = false };
-    if (check != .bool) return who.broke(diag, "\"check\" is not a boolean", .{});
-    return .{ .archives = archives, .files = files, .check = check.bool };
+    return .{
+        .archives = archives,
+        .files = files,
+        .check = try optionalBool(who, obj, "the store's", "check", false, diag),
+        .read_only = try optionalBool(who, obj, "the store's", "read_only", true, diag),
+    };
+}
+
+fn optionalBool(who: Who, obj: std.json.ObjectMap, whose: []const u8, key: []const u8, default: bool, diag: ?*Diagnostic) StoreError!bool {
+    const v = obj.get(key) orelse return default;
+    if (v != .bool) return who.broke(diag, "{s} \"{s}\" is not a boolean", .{ whose, key });
+    return v.bool;
+}
+
+fn optionalString(who: Who, obj: std.json.ObjectMap, what: []const u8, key: []const u8, diag: ?*Diagnostic) StoreError!?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    if (v != .string) return who.broke(diag, "{s}'s \"{s}\" is not a string", .{ what, key });
+    return v.string;
 }
 
 fn optionalArray(who: Who, obj: std.json.ObjectMap, key: []const u8, diag: ?*Diagnostic) StoreError![]const std.json.Value {
@@ -239,8 +279,8 @@ fn optionalArray(who: Who, obj: std.json.ObjectMap, key: []const u8, diag: ?*Dia
 }
 
 fn requiredString(who: Who, obj: std.json.ObjectMap, what: []const u8, key: []const u8, diag: ?*Diagnostic) StoreError![]const u8 {
-    const v = obj.get(key) orelse return who.broke(diag, "a {s} has no \"{s}\"", .{ what, key });
-    if (v != .string) return who.broke(diag, "a {s}'s \"{s}\" is not a string", .{ what, key });
+    const v = obj.get(key) orelse return who.broke(diag, "{s} has no \"{s}\"", .{ what, key });
+    if (v != .string) return who.broke(diag, "{s}'s \"{s}\" is not a string", .{ what, key });
     return v.string;
 }
 
@@ -257,6 +297,18 @@ pub fn isSafePath(path: []const u8) bool {
         if (comp.len == 0 or std.mem.eql(u8, comp, ".") or std.mem.eql(u8, comp, "..")) return false;
     }
     return true;
+}
+
+pub fn parseIntegrity(sri: []const u8) ?[64]u8 {
+    const prefix = "sha512-";
+    if (!std.mem.startsWith(u8, sri, prefix)) return null;
+    const b64 = sri[prefix.len..];
+    const decoder = std.base64.standard.Decoder;
+    if (b64.len != comptime std.base64.standard.Encoder.calcSize(64)) return null;
+    if ((decoder.calcSizeForSlice(b64) catch return null) != 64) return null;
+    var out: [64]u8 = undefined;
+    decoder.decode(&out, b64) catch return null;
+    return out;
 }
 
 fn isLowerHex64(s: []const u8) bool {
@@ -279,12 +331,17 @@ pub fn checkPlan(a: Allocator, who: Who, plan: Plan, lockfile: []const u8, diag:
             who.report(diag, "archive url {s} is not http or https", .{ar.url});
             return error.PluginProtocol;
         }
-        if (!isLowerHex64(ar.sha256)) {
-            who.report(diag, "archive {s} has sha256 \"{s}\", which is not 64 lowercase hex digits", .{ ar.url, ar.sha256 });
+        if (ar.pin() == null) {
+            if ((ar.sha256 == null) == (ar.integrity == null))
+                who.report(diag, "archive {s} needs exactly one of sha256 and integrity", .{ar.url})
+            else if (ar.sha256) |hex|
+                who.report(diag, "archive {s} has sha256 \"{s}\", which is not 64 lowercase hex digits", .{ ar.url, hex })
+            else
+                who.report(diag, "archive {s} has integrity \"{s}\", which is not \"sha512-\" and the base64 of 64 bytes", .{ ar.url, ar.pinText() });
             return error.PluginProtocol;
         }
-        if (std.mem.indexOf(u8, lockfile, ar.sha256) == null) {
-            who.report(diag, "the plugin returned archive {s} with sha256 {s}, which the lock file does not pin; refusing to download it", .{ ar.url, ar.sha256 });
+        if (std.mem.find(u8, lockfile, ar.pinText()) == null) {
+            who.report(diag, "the plugin returned archive {s} with {s} {s}, which the lock file does not pin; refusing to download it", .{ ar.url, ar.pinName(), ar.pinText() });
             return error.HashNotInLockfile;
         }
         if (!isSafePath(ar.dest)) {
@@ -316,6 +373,7 @@ pub fn checkPlan(a: Allocator, who: Who, plan: Plan, lockfile: []const u8, diag:
         var i: usize = 0;
         while (std.mem.findScalarPos(u8, path, i, '/')) |slash| : (i = slash + 1) {
             const kind = paths.get(path[0..slash]) orelse continue;
+            if (kind == .dest and kv.value_ptr.* == .file) continue;
             who.report(diag, "\"{s}\" lies inside {s} \"{s}\"", .{ path, if (kind == .dest) "archive dest" else "file", path[0..slash] });
             return error.StorePathConflict;
         }
@@ -357,13 +415,15 @@ pub fn listStore(io: Io, gpa: Allocator, a: Allocator, dir: Io.Dir) ![]const Lis
 }
 
 pub fn install(io: Io, gpa: Allocator, ws_root: []const u8, cas: *local_cas.LocalCas, spec: InstallSpec, diag: ?*Diagnostic) !void {
-    const ctx: Fill = .{ .io = io, .gpa = gpa, .cas = cas, .spec = spec, .diag = diag };
+    var tree_read_only = true;
+    const ctx: Fill = .{ .io = io, .gpa = gpa, .cas = cas, .spec = spec, .diag = diag, .tree_read_only = &tree_read_only };
     try package_store.install(io, gpa, ws_root, cas.store_path, .{
         .what = "store",
         .name = spec.name,
         .dest_rel = spec.dest_rel,
         .marker = spec.marker,
         .read_only = true,
+        .tree_read_only = &tree_read_only,
     }, &ctx, Fill.run, diag);
 }
 
@@ -373,6 +433,7 @@ const Fill = struct {
     cas: *local_cas.LocalCas,
     spec: InstallSpec,
     diag: ?*Diagnostic,
+    tree_read_only: *bool,
 
     fn who(f: *const Fill) Who {
         return .{ .store = f.spec.name, .plugin = f.spec.plugin };
@@ -426,9 +487,14 @@ const Fill = struct {
             }
         };
         try checkPlan(a, f.who(), plan, lock, f.diag);
+        f.tree_read_only.* = plan.read_only;
         try f.unpack(plan.archives, store);
         for (plan.files) |file| {
             if (Io.Dir.path.dirname(file.path)) |parent| try store.createDirPath(f.io, parent);
+            store.deleteFile(f.io, file.path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
             try store.writeFile(f.io, .{
                 .sub_path = file.path,
                 .data = file.contents,
@@ -530,7 +596,7 @@ const Fill = struct {
         for (jobs) |j| {
             const err = j.err orelse continue;
             if (err == error.HashMismatch)
-                f.who().report(f.diag, "{s} does not match sha256 {s} from the lock file", .{ j.archive.url, j.archive.sha256 })
+                f.who().report(f.diag, "{s} does not match {s} {s} from the lock file", .{ j.archive.url, j.archive.pinName(), j.archive.pinText() })
             else
                 f.who().report(f.diag, "failed to {s} {s} into {s}: {s}{f}", .{ j.step, j.archive.url, j.archive.dest, @errorName(err), j.failure });
             return err;
@@ -541,10 +607,9 @@ const Fill = struct {
         const f = u.fill;
         const io = f.io;
         const ar = job.archive;
-        const hash = try Digest.parseHexHash(ar.sha256);
-
-        job.step = "fetch";
-        var file = try package_store.openCachedOrFetch(io, f.gpa, f.cas, ar.url, hash, &job.step, &job.failure);
+        const pin = ar.pin() orelse return error.PluginProtocol;
+        var fetcher = fetch_mod.Fetcher.init(io, f.gpa, f.cas);
+        var file = try package_store.openPinned(&fetcher, ar.url, pin, &job.step, &job.failure);
         defer file.close(io);
 
         job.step = "unpack";
@@ -553,7 +618,7 @@ const Fill = struct {
         defer dest.close(io);
         var read_buf: [64 * 1024]u8 = undefined;
         var reader = file.reader(io, &read_buf);
-        try archive.extractWith(io, f.gpa, &reader, ar.format, dest, null, .{ .strip_components = ar.strip_components });
+        try archive.extractWith(io, f.gpa, &reader, ar.format, dest, null, .{ .strip_components = ar.strip_components, .normalize = ar.normalize });
     }
 };
 
@@ -562,6 +627,7 @@ const store_fixture = @import("store_fixture_plugin");
 const sync_fixture = @import("sync_fixture_resolver");
 const TestRegistry = package_store.TestRegistry;
 const TestWorkspace = package_store.TestWorkspace;
+const wat_fixture = @import("../roc_host/wat_fixture.zig");
 
 fn sha256Of(bytes: []const u8) [32]u8 {
     var h: [32]u8 = undefined;
@@ -575,6 +641,7 @@ const Registry = struct {
     base: []u8,
     alpha: []u8,
     beta: []u8,
+    gamma: []u8,
     index: []u8,
 
     fn init(gpa: Allocator) !Registry {
@@ -591,24 +658,37 @@ const Registry = struct {
         errdefer gpa.free(alpha);
         const beta = try archive.buildArchive(gpa, .zip, &.{.{ .name = "beta-2.0/lib/beta.txt", .data = "beta" }});
         errdefer gpa.free(beta);
-        const index = try std.fmt.allocPrint(gpa, "{{\"alpha\":\"{s}/alpha.zip\",\"beta\":\"{s}/beta.zip\"}}", .{ base, base });
-        return .{ .gpa = gpa, .server = server, .base = base, .alpha = alpha, .beta = beta, .index = index };
+        const gamma = try archive.buildArchive(gpa, .zip, &.{
+            .{ .name = "gamma-3.0/package.json", .data = "old", .mode = 0o600 },
+            .{ .name = "gamma-3.0/lib/link.js", .data = "../package.json", .kind = .symlink },
+            .{ .name = "gamma-3.0/package.json", .data = "new", .mode = 0o640 },
+        });
+        errdefer gpa.free(gamma);
+        const index = try std.fmt.allocPrint(gpa, "{{\"alpha\":\"{s}/alpha.zip\",\"beta\":\"{s}/beta.zip\",\"gamma\":\"{s}/gamma.zip\"}}", .{ base, base, base });
+        return .{ .gpa = gpa, .server = server, .base = base, .alpha = alpha, .beta = beta, .gamma = gamma, .index = index };
     }
 
     fn deinit(r: *Registry) void {
         r.server.deinit(testing.io);
-        for ([_][]u8{ r.base, r.alpha, r.beta, r.index }) |b| r.gpa.free(b);
+        for ([_][]u8{ r.base, r.alpha, r.beta, r.gamma, r.index }) |b| r.gpa.free(b);
     }
 
     fn lock(r: *const Registry, pkgs: []const []const u8, mode: []const u8) ![]u8 {
+        return r.lockWith(pkgs, .sha256, if (mode.len > 0) &.{mode} else &.{});
+    }
+
+    fn lockWith(r: *const Registry, pkgs: []const []const u8, pin: enum { sha256, sha512 }, modes: []const []const u8) ![]u8 {
         var out: Io.Writer.Allocating = .init(r.gpa);
         defer out.deinit();
         try out.writer.print("base {s}\n", .{r.base});
         for (pkgs) |p| {
-            const bytes = if (std.mem.eql(u8, p, "alpha")) r.alpha else r.beta;
-            try out.writer.print("pkg {s} {s}\n", .{ p, &std.fmt.bytesToHex(sha256Of(bytes), .lower) });
+            const bytes = if (std.mem.eql(u8, p, "alpha")) r.alpha else if (std.mem.eql(u8, p, "gamma")) r.gamma else r.beta;
+            switch (pin) {
+                .sha256 => try out.writer.print("pkg {s} {s}\n", .{ p, &std.fmt.bytesToHex(sha256Of(bytes), .lower) }),
+                .sha512 => try out.writer.print("pkg {s} {s}\n", .{ p, &sriOf(bytes) }),
+            }
         }
-        if (mode.len > 0) try out.writer.print("mode {s}\n", .{mode});
+        for (modes) |m| try out.writer.print("mode {s}\n", .{m});
         return out.toOwnedSlice();
     }
 
@@ -842,7 +922,7 @@ test "install refuses a module without the store capability, a module changed si
         var w = try Workspace.init(gpa, "base http://127.0.0.1:1\n", sync_fixture.wasm);
         defer w.deinit();
         try testing.expectError(error.PluginCapabilityMissing, w.installStore(&diag));
-        try testing.expectEqualStrings("plugin \"fixture\" has no `store` capability, which this Sindri needs at protocol 1", diag.get().?);
+        try testing.expectEqualStrings("plugin \"fixture\" has no `store` capability, which this Sindri needs at protocol 2", diag.get().?);
     }
     {
         var w = try Workspace.init(gpa, "base http://127.0.0.1:1\n", store_fixture.wasm);
@@ -894,13 +974,180 @@ test "install fails naming a workspace plugin module it cannot read" {
     try testing.expect(!w.published());
 }
 
-test "checkPlan refuses unsafe, nested and clashing paths and too many file bytes" {
+fn sha512Of(bytes: []const u8) [64]u8 {
+    var h: [64]u8 = undefined;
+    std.crypto.hash.sha2.Sha512.hash(bytes, &h, .{});
+    return h;
+}
+
+fn sriOf(bytes: []const u8) [7 + std.base64.standard.Encoder.calcSize(64)]u8 {
+    var out: [7 + std.base64.standard.Encoder.calcSize(64)]u8 = undefined;
+    @memcpy(out[0..7], "sha512-");
+    _ = std.base64.standard.Encoder.encode(out[7..], &sha512Of(bytes));
+    return out;
+}
+
+fn expectMode(dir: Io.Dir, path: []const u8, mode: u32) !void {
+    if (!Io.File.Permissions.has_executable_bit) return;
+    try testing.expectEqual(mode, (try dir.statFile(testing.io, path, .{})).permissions.toMode() & 0o777);
+}
+
+fn expectContents(dir: Io.Dir, path: []const u8, expected: []const u8) !void {
+    const got = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(256));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(expected, got);
+}
+
+test "install fetches an integrity-pinned archive, indexes its sha512 under cache/pins and reuses the CAS" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const lock = try reg.lockWith(&.{"alpha"}, .sha512, &.{});
+    defer gpa.free(lock);
+    var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+    defer w.deinit();
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha } };
+    try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
+
+    try expectContents(w.ws.store, "toolchains/store/pkgs/alpha/README", "alpha");
+    const index_rel = package_store.pinIndexPath("sha512", std.crypto.hash.sha2.Sha512, sha512Of(reg.alpha));
+    var line_buf: [Digest.line_max_len]u8 = undefined;
+    try expectContents(w.ws.store, &index_rel, Digest.fromBytes(reg.alpha).formatLine(&line_buf));
+
+    externals.deleteTreeForce(io, w.ws.store, w.spec.dest_rel);
+    try testing.expectEqual(@as(usize, 1), try reg.serve(1, &routes, .{ .w = &w }));
+    try expectContents(w.ws.store, "toolchains/store/pkgs/alpha/README", "alpha");
+}
+
+test "install downloads an integrity-pinned archive again when its cached blob fails the sha512 check, and repairs the blob" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const lock = try reg.lockWith(&.{"alpha"}, .sha512, &.{});
+    defer gpa.free(lock);
+    var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+    defer w.deinit();
+
+    const digest = Digest.fromBytes(reg.alpha);
+    const corrupt = try gpa.dupe(u8, reg.alpha);
+    defer gpa.free(corrupt);
+    corrupt[corrupt.len - 1] ^= 0xff;
+    try w.ws.cas.blobs_dir.writeFile(io, .{ .sub_path = &digest.toHex(), .data = corrupt });
+    const index_rel = package_store.pinIndexPath("sha512", std.crypto.hash.sha2.Sha512, sha512Of(reg.alpha));
+    var line_buf: [Digest.line_max_len]u8 = undefined;
+    try w.ws.store.createDirPath(io, Io.Dir.path.dirname(&index_rel).?);
+    try w.ws.store.writeFile(io, .{ .sub_path = &index_rel, .data = digest.formatLine(&line_buf) });
+
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha } };
+    try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
+    try expectContents(w.ws.store, "toolchains/store/pkgs/alpha/README", "alpha");
+    const repaired = try w.ws.cas.getBytes(io, gpa, digest);
+    defer gpa.free(repaired);
+    try testing.expectEqualSlices(u8, reg.alpha, repaired);
+    try expectContents(w.ws.store, &index_rel, digest.formatLine(&line_buf));
+}
+
+test "install refuses an integrity the lock file does not pin and a download that does not match its integrity" {
+    const gpa = testing.allocator;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const tampered = try archive.buildArchive(gpa, .zip, &.{.{ .name = "alpha-1.0/README", .data = "evil" }});
+    defer gpa.free(tampered);
+    const sri = sriOf(reg.alpha);
+    const Case = struct { modes: []const []const u8, routes: []const TestRegistry.Route, requests: usize, err: anyerror, msg: []const u8 };
+    var other = sri;
+    other[7] = if (other[7] == 'A') 'B' else 'A';
+    const unpinned = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): the plugin returned archive {s}/alpha.zip with integrity {s}, which the lock file does not pin; refusing to download it", .{ reg.base, &other });
+    defer gpa.free(unpinned);
+    const mismatch = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): {s}/alpha.zip does not match integrity {s} from the lock file", .{ reg.base, &sri });
+    defer gpa.free(mismatch);
+    for ([_]Case{
+        .{ .modes = &.{"unpinned-hash"}, .routes = &.{.{ .path = "/index.json", .body = reg.index }}, .requests = 1, .err = error.HashNotInLockfile, .msg = unpinned },
+        .{ .modes = &.{}, .routes = &.{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = tampered } }, .requests = 2, .err = error.HashMismatch, .msg = mismatch },
+    }) |c| {
+        const lock = try reg.lockWith(&.{"alpha"}, .sha512, c.modes);
+        defer gpa.free(lock);
+        var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+        defer w.deinit();
+        var diag = Diagnostic.init(gpa);
+        defer diag.deinit();
+        try testing.expectEqual(c.requests, try reg.serve(c.requests, c.routes, .{ .w = &w, .diag = &diag, .expect = c.err }));
+        try testing.expectEqualStrings(c.msg, diag.get().?);
+        try testing.expect(w.ws.cas.statHash(testing.io, sha256Of(tampered)) == null);
+        try testing.expect(!w.published());
+    }
+}
+
+test "install keeps normalized modes and writable directories when the plan asks for read_only false, drops symlinks, lets a later duplicate win, and is ready on the next call" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const lock = try reg.lockWith(&.{ "alpha", "gamma" }, .sha256, &.{ "normalize", "writable" });
+    defer gpa.free(lock);
+    var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+    defer w.deinit();
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha }, .{ .path = "/gamma.zip", .body = reg.gamma } };
+    try testing.expectEqual(@as(usize, 3), try reg.serve(3, &routes, .{ .w = &w }));
+
+    var store = try w.ws.store.openDir(io, w.spec.dest_rel, .{});
+    defer store.close(io);
+    try expectMode(store, "pkgs/alpha/bin/alpha", 0o755);
+    try expectMode(store, "pkgs/alpha/README", 0o644);
+    try expectMode(store, "pkgs/alpha", 0o755);
+    try expectMode(store, "pkgs/alpha/bin", 0o755);
+    try expectMode(store, "manifest.txt", 0o644);
+    try expectMode(store, "bin/list", 0o755);
+    try expectContents(store, "pkgs/gamma/package.json", "new");
+    try expectMode(store, "pkgs/gamma/package.json", 0o644);
+    try testing.expectError(error.FileNotFound, store.statFile(io, "pkgs/gamma/lib/link.js", .{}));
+    try testing.expectEqual(@as(usize, 0), try reg.serve(0, &routes, .{ .w = &w }));
+    try expectMode(store, "pkgs/alpha/README", 0o644);
+}
+
+test "a plan's file replaces an unpacked file at the same path inside an archive dest" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const lock = try reg.lockWith(&.{"alpha"}, .sha256, &.{"override"});
+    defer gpa.free(lock);
+    var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+    defer w.deinit();
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha } };
+    try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
+
+    var store = try w.ws.store.openDir(io, w.spec.dest_rel, .{});
+    defer store.close(io);
+    try expectContents(store, "pkgs/alpha/README", "overridden");
+    try expectContents(store, "pkgs/alpha/bin/alpha", "#!/bin/sh\necho alpha\n");
+    try expectMode(store, "pkgs/alpha/README", 0o444);
+}
+
+test "install refuses a plugin that offers store protocol 1, naming both protocol numbers" {
+    const gpa = testing.allocator;
+    const module = try wat_fixture.pluginReplyWasm(gpa, "{\"protocol\":1,\"capabilities\":{\"store\":1}}");
+    defer gpa.free(module);
+    var w = try Workspace.init(gpa, "base http://127.0.0.1:1\n", module);
+    defer w.deinit();
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.PluginCapabilityMissing, w.installStore(&diag));
+    try testing.expectEqualStrings("plugin \"fixture\" offers `store` protocol 1, but this Sindri speaks store protocol 2; update the plugin", diag.get().?);
+    try testing.expect(!w.published());
+}
+
+test "checkPlan accepts files inside an archive dest and refuses unsafe, nested and clashing paths, hashes the lock file does not pin and too many file bytes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const who: Who = .{ .store = "s", .plugin = "p" };
     const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const lock = "pinned " ++ sha ++ "\n";
+    const sri = "sha512-" ++ @as([86]u8, @splat('A')) ++ "==";
+    const lock = "pinned " ++ sha ++ "\nintegrity " ++ sri ++ "\n";
     const ar = struct {
         fn of(dest: []const u8) Archive {
             return .{ .url = "https://x/a.zip", .sha256 = sha, .format = .zip, .dest = dest };
@@ -913,6 +1160,7 @@ test "checkPlan refuses unsafe, nested and clashing paths and too many file byte
     }.of;
 
     try checkPlan(a, who, .{ .archives = &.{ ar("a/b"), ar("a/c"), ar("127.0.0.1:8443/acme/fake/1.0.0/linux_amd64") }, .files = &.{ file("a/d"), file("e") } }, lock, null);
+    try checkPlan(a, who, .{ .archives = &.{ ar("a"), .{ .url = "https://x/b.tgz", .integrity = sri, .format = .tar_gz, .dest = "b" } }, .files = &.{ file("a/x"), file("a/y/z"), file("b/package.json") } }, lock, null);
 
     const Case = struct { plan: Plan, err: anyerror };
     const cases = [_]Case{
@@ -931,12 +1179,18 @@ test "checkPlan refuses unsafe, nested and clashing paths and too many file byte
         .{ .plan = .{ .archives = &.{ ar("a"), ar("a/b") } }, .err = error.StorePathConflict },
         .{ .plan = .{ .archives = &.{ ar("a/b/c"), ar("a/b") } }, .err = error.StorePathConflict },
         .{ .plan = .{ .archives = &.{ar("a")}, .files = &.{file("a")} }, .err = error.StorePathConflict },
-        .{ .plan = .{ .archives = &.{ar("a")}, .files = &.{file("a/x")} }, .err = error.StorePathConflict },
+        .{ .plan = .{ .archives = &.{ar("a")}, .files = &.{ file("a/x"), file("a/x/y") } }, .err = error.StorePathConflict },
+        .{ .plan = .{ .archives = &.{ar("a")}, .files = &.{ file("a/x"), file("a/x") } }, .err = error.StorePathConflict },
         .{ .plan = .{ .archives = &.{ar("a/b")}, .files = &.{file("a")} }, .err = error.StorePathConflict },
         .{ .plan = .{ .files = &.{ file("x"), file("x") } }, .err = error.StorePathConflict },
         .{ .plan = .{ .files = &.{ file("x"), file("x/y") } }, .err = error.StorePathConflict },
         .{ .plan = .{ .archives = &.{.{ .url = "file:///etc/a.zip", .sha256 = sha, .format = .zip, .dest = "a" }} }, .err = error.PluginProtocol },
         .{ .plan = .{ .archives = &.{.{ .url = "https://x/a.zip", .sha256 = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef", .format = .zip, .dest = "a" }} }, .err = error.PluginProtocol },
+        .{ .plan = .{ .archives = &.{.{ .url = "https://x/a.zip", .format = .zip, .dest = "a" }} }, .err = error.PluginProtocol },
+        .{ .plan = .{ .archives = &.{.{ .url = "https://x/a.zip", .sha256 = sha, .integrity = sri, .format = .zip, .dest = "a" }} }, .err = error.PluginProtocol },
+        .{ .plan = .{ .archives = &.{.{ .url = "https://x/a.zip", .integrity = "sha512-AAAA", .format = .zip, .dest = "a" }} }, .err = error.PluginProtocol },
+        .{ .plan = .{ .archives = &.{.{ .url = "https://x/a.zip", .integrity = "sha512-" ++ @as([85]u8, @splat('B')) ++ "A==", .format = .zip, .dest = "a" }} }, .err = error.HashNotInLockfile },
+        .{ .plan = .{ .archives = &.{.{ .url = "https://x/a.zip", .integrity = "sha512-" ++ @as([85]u8, @splat('A')) ++ "Q==", .format = .zip, .dest = "a" }} }, .err = error.HashNotInLockfile },
     };
     for (cases) |c| try testing.expectError(c.err, checkPlan(a, who, c.plan, lock, null));
 
@@ -953,39 +1207,72 @@ test "parseReply reads each reply kind and names what breaks the protocol" {
     defer arena.deinit();
     const a = arena.allocator();
     const who: Who = .{ .store = "s", .plugin = "p" };
+    const sri = "sha512-" ++ @as([86]u8, @splat('A')) ++ "==";
 
-    const fetch = try parseReply(a, who, "{\"protocol\":1,\"fetch\":[\"https://a\",\"http://b\"]}", null);
+    const fetch = try parseReply(a, who, "{\"protocol\":2,\"fetch\":[\"https://a\",\"http://b\"]}", null);
     try testing.expectEqualStrings("http://b", fetch.fetch[1]);
-    try testing.expectEqualStrings("down", (try parseReply(a, who, "{\"protocol\":1,\"error\":\"down\"}", null)).failed);
-    try testing.expect((try parseReply(a, who, "{\"protocol\":1,\"ok\":true}", null)) == .ok);
+    try testing.expectEqualStrings("down", (try parseReply(a, who, "{\"protocol\":2,\"error\":\"down\"}", null)).failed);
+    try testing.expect((try parseReply(a, who, "{\"protocol\":2,\"ok\":true}", null)) == .ok);
     const store = (try parseReply(a, who,
-        \\{"protocol":1,"store":{"archives":[{"url":"https://x/a.tgz","sha256":"aa","format":"tar_gz","strip_components":2,"dest":"a"}],
-        \\ "files":[{"path":"f","contents":"c","executable":true}],"check":true}}
+        \\{"protocol":2,"store":{"archives":[{"url":"https://x/a.tgz","sha256":"aa","format":"tar_gz","strip_components":2,"dest":"a"},
+        \\ {"url":"https://x/b.tgz","integrity":"
+    ++ sri ++
+        \\","format":"tar_gz","dest":"b","normalize":true}],
+        \\ "files":[{"path":"f","contents":"c","executable":true}],"check":true,"read_only":false}}
     , null)).store;
     try testing.expectEqual(archive.Format.tar_gz, store.archives[0].format);
     try testing.expectEqual(@as(u32, 2), store.archives[0].strip_components);
+    try testing.expectEqualStrings("aa", store.archives[0].sha256.?);
+    try testing.expect(store.archives[0].integrity == null);
+    try testing.expect(!store.archives[0].normalize);
+    try testing.expect(store.archives[1].sha256 == null);
+    try testing.expectEqualStrings(sri, store.archives[1].integrity.?);
+    try testing.expect(store.archives[1].normalize);
     try testing.expect(store.files[0].executable);
     try testing.expect(store.check);
-    const bare = (try parseReply(a, who, "{\"protocol\":1,\"store\":{}}", null)).store;
+    try testing.expect(!store.read_only);
+    const bare = (try parseReply(a, who, "{\"protocol\":2,\"store\":{}}", null)).store;
     try testing.expectEqual(@as(usize, 0), bare.archives.len);
     try testing.expect(!bare.check);
+    try testing.expect(bare.read_only);
 
     var diag = Diagnostic.init(testing.allocator);
     defer diag.deinit();
-    for ([_][]const u8{
-        "nope",
-        "[]",
-        "{\"protocol\":2,\"ok\":true}",
-        "{\"protocol\":1}",
-        "{\"protocol\":1,\"ok\":false}",
-        "{\"protocol\":1,\"fetch\":[1]}",
-        "{\"protocol\":1,\"store\":{\"archives\":[{\"url\":\"u\",\"sha256\":\"s\",\"format\":\"rar\",\"dest\":\"d\"}]}}",
-        "{\"protocol\":1,\"store\":{\"archives\":[{\"url\":\"u\",\"sha256\":\"s\",\"format\":\"zip\",\"dest\":\"d\",\"strip_components\":17}]}}",
-        "{\"protocol\":1,\"fetch\":[],\"store\":{}}",
-        "{\"protocol\":1,\"ok\":true,\"error\":\"x\"}",
-        "{\"protocol\":1,\"store\":{\"files\":[{\"path\":\"p\"}]}}",
-    }) |json| try testing.expectError(error.PluginProtocol, parseReply(a, who, json, &diag));
-    try testing.expectEqualStrings("store \"s\" (plugin \"p\"): broke store protocol 1: a file has no \"contents\"", diag.get().?);
+    const archive_with = struct {
+        fn of(comptime fields: []const u8) []const u8 {
+            return "{\"protocol\":2,\"store\":{\"archives\":[{\"url\":\"u\",\"format\":\"zip\",\"dest\":\"d\"" ++ fields ++ "}]}}";
+        }
+    }.of;
+    const Case = struct { json: []const u8, msg: []const u8 };
+    for ([_]Case{
+        .{ .json = "nope", .msg = "the reply is not JSON" },
+        .{ .json = "[]", .msg = "the reply is not a JSON object" },
+        .{ .json = "{\"protocol\":1,\"ok\":true}", .msg = "the reply's protocol is not 2" },
+        .{ .json = "{\"protocol\":2}", .msg = "the reply has none of \"fetch\", \"store\", \"ok\" or \"error\"" },
+        .{ .json = "{\"protocol\":2,\"ok\":false}", .msg = "\"ok\" is not true" },
+        .{ .json = "{\"protocol\":2,\"fetch\":[1]}", .msg = "a \"fetch\" entry is not a string" },
+        .{ .json = "{\"protocol\":2,\"fetch\":[],\"store\":{}}", .msg = "the reply has more than one of \"fetch\", \"store\", \"ok\" and \"error\"" },
+        .{ .json = "{\"protocol\":2,\"ok\":true,\"error\":\"x\"}", .msg = "the reply has more than one of \"fetch\", \"store\", \"ok\" and \"error\"" },
+        .{ .json = "{\"protocol\":2,\"store\":{\"archives\":[{\"url\":\"u\",\"sha256\":\"s\",\"format\":\"rar\",\"dest\":\"d\"}]}}", .msg = "archive format \"rar\" is not zip, tar, tar_gz, tar_xz or tar_zst" },
+        .{ .json = archive_with(",\"sha256\":\"s\",\"strip_components\":17"), .msg = "an archive's \"strip_components\" is not an integer from 0 to 16" },
+        .{ .json = archive_with(""), .msg = "an archive has neither \"sha256\" nor \"integrity\"; it needs exactly one" },
+        .{ .json = archive_with(",\"sha256\":\"s\",\"integrity\":\"" ++ sri ++ "\""), .msg = "an archive has both \"sha256\" and \"integrity\"; it needs exactly one" },
+        .{ .json = archive_with(",\"integrity\":\"sha256-AAAA\""), .msg = "archive integrity \"sha256-AAAA\" is not \"sha512-\" and the base64 of 64 bytes" },
+        .{ .json = archive_with(",\"integrity\":\"sha512-AAAA\""), .msg = "archive integrity \"sha512-AAAA\" is not \"sha512-\" and the base64 of 64 bytes" },
+        .{ .json = archive_with(",\"integrity\":\"sha512-" ++ @as([86]u8, @splat('!')) ++ "==\""), .msg = "archive integrity \"sha512-" ++ @as([86]u8, @splat('!')) ++ "==\" is not \"sha512-\" and the base64 of 64 bytes" },
+        .{ .json = archive_with(",\"integrity\":7"), .msg = "an archive's \"integrity\" is not a string" },
+        .{ .json = archive_with(",\"sha256\":\"s\",\"normalize\":\"yes\""), .msg = "an archive's \"normalize\" is not a boolean" },
+        .{ .json = "{\"protocol\":2,\"store\":{\"read_only\":0}}", .msg = "the store's \"read_only\" is not a boolean" },
+        .{ .json = "{\"protocol\":2,\"store\":{\"check\":null}}", .msg = "the store's \"check\" is not a boolean" },
+        .{ .json = "{\"protocol\":2,\"store\":{\"files\":[{\"path\":\"p\",\"contents\":\"\",\"executable\":1}]}}", .msg = "a file's \"executable\" is not a boolean" },
+        .{ .json = "{\"protocol\":2,\"store\":{\"files\":[{\"path\":\"p\"}]}}", .msg = "a file has no \"contents\"" },
+    }) |c| {
+        try testing.expectError(error.PluginProtocol, parseReply(a, who, c.json, &diag));
+        const prefix = "store \"s\" (plugin \"p\"): broke store protocol 2: ";
+        const got = diag.get().?;
+        try testing.expect(std.mem.startsWith(u8, got, prefix));
+        try testing.expectEqualStrings(c.msg, got[prefix.len..]);
+    }
 }
 
 test "store and check requests carry the lock file, the platform, the round and the responses or listing" {
@@ -994,13 +1281,13 @@ test "store and check requests carry the lock file, the platform, the round and 
     const a = arena.allocator();
     const req: Request = .{ .store = "tf", .lockfile_path = "infra/.terraform.lock.hcl", .lockfile = "provider \"x\" {}\n", .os = "linux", .arch = "aarch64" };
     try testing.expectEqualStrings(
-        \\{"protocol":1,"request":"store","store":"tf","lockfile":{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},"platform":{"os":"linux","arch":"aarch64"},"round":0,"responses":[]}
+        \\{"protocol":2,"request":"store","store":"tf","lockfile":{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},"platform":{"os":"linux","arch":"aarch64"},"round":0,"responses":[]}
     , try req.storeJson(a, 0, &.{}));
     try testing.expectEqualStrings(
-        \\{"protocol":1,"request":"store","store":"tf","lockfile":{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},"platform":{"os":"linux","arch":"aarch64"},"round":1,"responses":[{"url":"https://r/i","status":404,"body":"gone"}]}
+        \\{"protocol":2,"request":"store","store":"tf","lockfile":{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},"platform":{"os":"linux","arch":"aarch64"},"round":1,"responses":[{"url":"https://r/i","status":404,"body":"gone"}]}
     , try req.storeJson(a, 1, &.{.{ .url = "https://r/i", .status = 404, .body = "gone" }}));
     try testing.expectEqualStrings(
-        \\{"protocol":1,"request":"check","store":"tf","lockfile":{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},"platform":{"os":"linux","arch":"aarch64"},"round":2,"listing":[{"path":"a/b","sha256":"00","executable":true}]}
+        \\{"protocol":2,"request":"check","store":"tf","lockfile":{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},"platform":{"os":"linux","arch":"aarch64"},"round":2,"listing":[{"path":"a/b","sha256":"00","executable":true}]}
     , try req.checkJson(a, 2, &.{.{ .path = "a/b", .sha256 = "00", .executable = true }}));
 }
 

@@ -359,7 +359,8 @@ fn narrowToAffected(
 
     var bun_inputs: std.ArrayList(BunInput) = .empty;
     if (global_input == null) {
-        for (ws_config.bun_packages) |spec| {
+        for (ws_config.plugin_stores) |spec| {
+            if (!std.mem.eql(u8, Io.Dir.path.basenamePosix(spec.lockfile), "bun.lock")) continue;
             const lockfile = try a.dupe(u8, spec.lockfile);
             const dir = Io.Dir.path.dirnamePosix(lockfile) orelse "";
             const manifest = try joinPath(a, dir, "package.json");
@@ -1309,7 +1310,7 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
         \\
     ;
     const files = [_][2][]const u8{
-        .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nbun_packages \"bun_packages\" lockfile=\"bun.lock\"\n" },
+        .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\" {\n    store \"bun_packages\" lockfile=\"bun.lock\"\n}\n" },
         .{ "rules/platform/Rule.roc", wat_fixture.rule_protocol_source },
         .{ "rules/bun_install.roc", "declared_providers = [\"DefaultInfo\", \"AllPackagesInfo\"]\n" },
         .{ "rules/bun_check.roc", "declared_providers = [\"DefaultInfo\", \"CheckInfo\"]\n" },

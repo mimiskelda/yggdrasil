@@ -3,7 +3,7 @@ const Allocator = std.mem.Allocator;
 const lock = @import("lock.zig");
 const Provider = lock.Provider;
 
-pub const protocol_version = 1;
+pub const protocol_version = 2;
 const max_urls = 64;
 
 pub const Response = struct {

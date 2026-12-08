@@ -100,8 +100,8 @@ fn installCrate(s: *const Shared, job: *Job) !void {
     var url_buf: [512]u8 = undefined;
     const url = try crateUrl(&url_buf, s.download_base, c);
 
-    job.step = "fetch";
-    var file = try package_store.openCachedOrFetch(s.io, s.gpa, s.cas, url, c.checksum, &job.step, &job.failure);
+    var fetcher = fetch_mod.Fetcher.init(s.io, s.gpa, s.cas);
+    var file = try package_store.openPinned(&fetcher, url, .{ .sha256 = c.checksum }, &job.step, &job.failure);
     defer file.close(s.io);
 
     job.step = "unpack";
@@ -112,7 +112,7 @@ fn installCrate(s: *const Shared, job: *Job) !void {
     defer dest.close(s.io);
     var read_buf: [64 * 1024]u8 = undefined;
     var reader = file.reader(s.io, &read_buf);
-    try archive.extractWith(s.io, s.gpa, &reader, .tar_gz, dest, null, .{ .strip_components = 1, .npm = true });
+    try archive.extractWith(s.io, s.gpa, &reader, .tar_gz, dest, null, .{ .strip_components = 1, .normalize = true });
 
     var json_buf: [128]u8 = undefined;
     const json = try std.fmt.bufPrint(&json_buf, "{{\"files\":{{}},\"package\":\"{s}\"}}", .{&std.fmt.bytesToHex(c.checksum, .lower)});

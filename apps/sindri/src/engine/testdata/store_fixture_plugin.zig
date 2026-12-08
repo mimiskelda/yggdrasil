@@ -8,7 +8,7 @@ export fn sindri_alloc(len: i32) i32 {
 }
 
 export fn sindri_plugin(_: i32, _: i32) i64 {
-    return pack("{\"protocol\":1,\"capabilities\":{\"store\":1}}");
+    return pack("{\"protocol\":1,\"capabilities\":{\"store\":2}}");
 }
 
 export fn sindri_store(ptr: i32, len: i32) i64 {
@@ -23,14 +23,14 @@ fn pack(out: []const u8) i64 {
 
 fn failure(comptime fmt: []const u8, args: anytype) []const u8 {
     const msg = std.fmt.allocPrint(gpa, fmt, args) catch unreachable;
-    return std.json.Stringify.valueAlloc(gpa, .{ .protocol = 1, .@"error" = msg }, .{}) catch unreachable;
+    return std.json.Stringify.valueAlloc(gpa, .{ .protocol = 2, .@"error" = msg }, .{}) catch unreachable;
 }
 
 const Pkg = struct { name: []const u8, sha256: []const u8 };
 
 const Lock = struct {
     base: []const u8 = "",
-    mode: []const u8 = "",
+    modes: std.ArrayList([]const u8) = .empty,
     pkgs: std.ArrayList(Pkg) = .empty,
 
     fn parse(text: []const u8) !Lock {
@@ -43,7 +43,7 @@ const Lock = struct {
             if (std.mem.eql(u8, kind, "base")) {
                 lock.base = first;
             } else if (std.mem.eql(u8, kind, "mode")) {
-                lock.mode = first;
+                try lock.modes.append(gpa, first);
             } else if (std.mem.eql(u8, kind, "pkg")) {
                 try lock.pkgs.append(gpa, .{ .name = first, .sha256 = words.next() orelse return error.BadLockLine });
             } else return error.BadLockLine;
@@ -52,9 +52,22 @@ const Lock = struct {
     }
 
     fn is(lock: Lock, mode: []const u8) bool {
-        return std.mem.eql(u8, lock.mode, mode);
+        for (lock.modes.items) |m| if (std.mem.eql(u8, m, mode)) return true;
+        return false;
     }
 };
+
+const ArchiveOut = struct {
+    url: []const u8,
+    sha256: ?[]const u8,
+    integrity: ?[]const u8,
+    format: []const u8 = "zip",
+    strip_components: u32 = 1,
+    dest: []const u8,
+    normalize: ?bool,
+};
+
+const FileOut = struct { path: []const u8, contents: []const u8, executable: bool = false };
 
 fn respond(input: []const u8) ![]const u8 {
     const request = (try std.json.parseFromSliceLeaky(std.json.Value, gpa, input, .{})).object;
@@ -70,21 +83,21 @@ fn respond(input: []const u8) ![]const u8 {
                 if (std.mem.startsWith(u8, e.object.get("path").?.string, prefix)) break;
             } else return failure("nothing unpacked for {s}", .{p.name});
         }
-        return "{\"protocol\":1,\"ok\":true}";
+        return "{\"protocol\":2,\"ok\":true}";
     }
 
     if (lock.is("error")) return failure("registry is down", .{});
-    if (lock.is("endless")) return "{\"protocol\":1,\"fetch\":[]}";
-    if (lock.is("file-url")) return "{\"protocol\":1,\"fetch\":[\"file:///etc/passwd\"]}";
+    if (lock.is("endless")) return "{\"protocol\":2,\"fetch\":[]}";
+    if (lock.is("file-url")) return "{\"protocol\":2,\"fetch\":[\"file:///etc/passwd\"]}";
     const round = request.get("round").?.integer;
     if (lock.is("too-many-urls")) {
         var urls: std.ArrayList([]const u8) = .empty;
         for (0..65) |i| try urls.append(gpa, try std.fmt.allocPrint(gpa, "{s}/u{d}", .{ lock.base, i }));
-        return std.json.Stringify.valueAlloc(gpa, .{ .protocol = 1, .fetch = urls.items }, .{});
+        return std.json.Stringify.valueAlloc(gpa, .{ .protocol = 2, .fetch = urls.items }, .{});
     }
     if (round == 0) {
         const index = try std.fmt.allocPrint(gpa, "{s}/index.json", .{lock.base});
-        return std.json.Stringify.valueAlloc(gpa, .{ .protocol = 1, .fetch = &[_][]const u8{index} }, .{});
+        return std.json.Stringify.valueAlloc(gpa, .{ .protocol = 2, .fetch = &[_][]const u8{index} }, .{});
     }
 
     const response = request.get("responses").?.array.items[0].object;
@@ -93,10 +106,10 @@ fn respond(input: []const u8) ![]const u8 {
     const index = (try std.json.parseFromSliceLeaky(std.json.Value, gpa, response.get("body").?.string, .{})).object;
 
     var out: std.Io.Writer.Allocating = .init(gpa);
-    var jws: std.json.Stringify = .{ .writer = &out.writer };
+    var jws: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
     try jws.beginObject();
     try jws.objectField("protocol");
-    try jws.write(1);
+    try jws.write(2);
     try jws.objectField("store");
     try jws.beginObject();
     try jws.objectField("archives");
@@ -104,31 +117,44 @@ fn respond(input: []const u8) ![]const u8 {
     var names: std.ArrayList(u8) = .empty;
     for (lock.pkgs.items) |p| {
         try names.print(gpa, "{s}\n", .{p.name});
-        const sha = if (lock.is("unpinned-hash")) blk: {
+        const sri_prefix = "sha512-";
+        const sha = if (!lock.is("unpinned-hash"))
+            p.sha256
+        else if (std.mem.startsWith(u8, p.sha256, sri_prefix)) blk: {
+            const other = try gpa.dupe(u8, p.sha256);
+            other[sri_prefix.len] = if (other[sri_prefix.len] == 'A') 'B' else 'A';
+            break :blk other;
+        } else blk: {
             const flipped = try gpa.dupe(u8, p.sha256);
             std.mem.reverse(u8, flipped);
             break :blk flipped;
-        } else p.sha256;
+        };
         const dest = if (lock.is("escape-dest"))
             "../escape"
         else
             try std.fmt.allocPrint(gpa, "pkgs/{s}", .{p.name});
-        try jws.write(.{
+        const integrity = std.mem.startsWith(u8, sha, sri_prefix);
+        try jws.write(ArchiveOut{
             .url = index.get(p.name).?.string,
-            .sha256 = sha,
-            .format = "zip",
-            .strip_components = 1,
+            .sha256 = if (integrity) null else sha,
+            .integrity = if (integrity) sha else null,
             .dest = dest,
+            .normalize = if (lock.is("normalize")) true else null,
         });
     }
     try jws.endArray();
     try jws.objectField("files");
-    try jws.write(.{
-        .{ .path = if (lock.is("escape-file")) "pkgs/../manifest.txt" else "manifest.txt", .contents = names.items, .executable = false },
-        .{ .path = "bin/list", .contents = "#!/bin/sh\ncat manifest.txt\n", .executable = true },
-    });
+    try jws.beginArray();
+    try jws.write(FileOut{ .path = if (lock.is("escape-file")) "pkgs/../manifest.txt" else "manifest.txt", .contents = names.items, .executable = false });
+    try jws.write(FileOut{ .path = "bin/list", .contents = "#!/bin/sh\ncat manifest.txt\n", .executable = true });
+    if (lock.is("override")) try jws.write(FileOut{ .path = "pkgs/alpha/README", .contents = "overridden" });
+    try jws.endArray();
     try jws.objectField("check");
     try jws.write(true);
+    if (lock.is("writable")) {
+        try jws.objectField("read_only");
+        try jws.write(false);
+    }
     try jws.endObject();
     try jws.endObject();
     return out.written();

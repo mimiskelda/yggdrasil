@@ -5,9 +5,10 @@ rules_dir "libs/roc/build-rules"
 // `--affected`: changes here mark every target affected (Sindri itself is built from these).
 // mise.toml, rules_dir's .roc, platform/host.zig and scripts/ and WORKSPACE.kdl are global, so changing a
 // toolchain pin below marks every target affected.
-// The root package.json and the bun_packages lockfile are not listed: a change
-// to them affects only the Bun targets of the packages whose resolved
-// dependencies changed (docs/decisions/0031-sindri-affected-bun-lockfile.md).
+// The root package.json and bun.lock (the typescript plugin's `bun_packages`
+// store) are not listed: a change to them affects only the Bun targets of the
+// packages whose resolved dependencies changed
+// (docs/decisions/0031-sindri-affected-bun-lockfile.md).
 affected {
     global_inputs "sindri" "apps/sindri/**" "libs/zig/kdl/**" "libs/zig/curl/**"
 }
@@ -23,10 +24,17 @@ tags {
 
 // Plugins (apps/sindri/README.md#plugins): `sync` derives BUILD.kdl deps from
 // the sources (`sindri sync`); `include` covers every directory an import can reach.
+// `store "bun_packages"` is every npm package bun.lock pins, for the execution
+// platform: Sindri fetches each tarball the plugin names (checked against the
+// lockfile's sha512 integrity) and unpacks it the way Bun's install cache holds
+// it. Bun actions request it like a toolchain and install with
+// `bun install --offline`, so they need no network
+// (libs/zig/plugin-typescript/README.md).
 plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
     sync {
         include "apps/**" "scripts/**"
     }
+    store "bun_packages" lockfile="bun.lock"
 }
 // The root Cargo workspace's member crates and the root `cargo_lockfile`
 // (libs/zig/plugin-rust/README.md). `**` covers the root package; the crate-store
@@ -91,13 +99,6 @@ execution {
 //
 // Other pinned tools can be declared as
 // `external { http_archive "<name>" url="..." sha256="..." }`.
-// Every npm package bun.lock pins, for the execution platform: Sindri fetches
-// each tarball (checked against the lockfile's sha512 integrity) into its CAS
-// and unpacks it the way Bun's install cache holds it. Bun actions request it
-// like a toolchain and install with `bun install --offline`, so they need no
-// network (apps/sindri/README.md#bun-packages).
-bun_packages "bun_packages" lockfile="bun.lock"
-
 toolchain "bun" version="1.4.5-canary.20261128.1" strip_components=1 {
     path "bin"
     platform os="macos" arch="aarch64" url="https://registry.npmjs.org/@oven/bun-darwin-aarch64/-/bun-darwin-aarch64-1.4.5-canary.20261128.1.tgz" sha256="5eca5b9e5b52b5a5fc94e5d5653c92978a06cea4e4ac9acb261fc2534d49a75b"

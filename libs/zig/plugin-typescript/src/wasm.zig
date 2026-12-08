@@ -16,8 +16,20 @@ export fn sindri_alloc(len: i32) i32 {
     return @intCast(@intFromPtr(buf.ptr));
 }
 
-export fn sindri_resolve(ptr: i32, len: i32) i64 {
+fn call(comptime f: fn (std.mem.Allocator, []const u8) std.mem.Allocator.Error![]const u8, ptr: i32, len: i32) i64 {
     const input = @as([*]const u8, @ptrFromInt(@as(usize, @intCast(ptr))))[0..@intCast(len)];
-    const out = resolver.respond(gpa, input) catch outOfMemory();
+    const out = f(gpa, input) catch outOfMemory();
     return (@as(i64, @intCast(@intFromPtr(out.ptr))) << 32) | @as(i64, @intCast(out.len));
+}
+
+export fn sindri_resolve(ptr: i32, len: i32) i64 {
+    return call(resolver.respond, ptr, len);
+}
+
+export fn sindri_plugin(ptr: i32, len: i32) i64 {
+    return call(resolver.plugin, ptr, len);
+}
+
+export fn sindri_store(ptr: i32, len: i32) i64 {
+    return call(resolver.store.respond, ptr, len);
 }

@@ -2,8 +2,21 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 pub const scan = @import("scan.zig");
 pub const resolve = @import("resolve.zig");
+pub const bun_lock = @import("bun_lock.zig");
+pub const store = @import("store.zig");
 
 pub const protocol_version = 1;
+
+pub fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
+    const request = std.json.parseFromSliceLeaky(struct { protocol: i64, request: []const u8 }, a, input, .{ .ignore_unknown_fields = true }) catch
+        return failure(a, "malformed plugin request");
+    if (request.protocol != protocol_version) return failure(a, "unsupported protocol");
+    if (!std.mem.eql(u8, request.request, "plugin")) return failure(a, "unknown request");
+    var out: std.Io.Writer.Allocating = .init(a);
+    var jws: std.json.Stringify = .{ .writer = &out.writer };
+    jws.write(.{ .protocol = protocol_version, .capabilities = .{ .sync = 1, .store = store.protocol_version } }) catch return error.OutOfMemory;
+    return out.written();
+}
 
 const Request = struct {
     protocol: i64,
@@ -91,4 +104,6 @@ test {
     _ = scan;
     _ = resolve;
     _ = @import("resolve_test.zig");
+    _ = @import("bun_lock_test.zig");
+    _ = @import("store_test.zig");
 }
