@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
+const le_codec = @import("le_codec.zig");
 const ir = @import("../engine/ir.zig");
 const fs_mod = @import("../loader/fs.zig");
 
@@ -160,15 +161,11 @@ fn hashUpdate(hasher: *Sha256, total: *u64, bytes: []const u8) void {
 }
 
 fn hashUpdateU32(hasher: *Sha256, total: *u64, v: u32) void {
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, v, .little);
-    hashUpdate(hasher, total, &buf);
+    hashUpdate(hasher, total, &le_codec.intBytes(u32, v));
 }
 
 fn hashUpdateU64(hasher: *Sha256, total: *u64, v: u64) void {
-    var buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &buf, v, .little);
-    hashUpdate(hasher, total, &buf);
+    hashUpdate(hasher, total, &le_codec.intBytes(u64, v));
 }
 
 fn hashUpdateBytes(hasher: *Sha256, total: *u64, bytes: []const u8) void {
@@ -181,18 +178,15 @@ pub fn serializeActionResult(allocator: Allocator, result: *const ActionResult) 
     errdefer out.deinit(allocator);
 
     try out.appendSlice(allocator, result_magic);
-    try appendI32Le(&out, allocator, result.exit_code);
-    try out.appendSlice(allocator, &result.stdout_digest.hash);
-    try appendU64Le(&out, allocator, result.stdout_digest.size_bytes);
-    try out.appendSlice(allocator, &result.stderr_digest.hash);
-    try appendU64Le(&out, allocator, result.stderr_digest.size_bytes);
+    try le_codec.appendInt(i32, &out, allocator, result.exit_code);
+    try le_codec.appendDigest(&out, allocator, result.stdout_digest);
+    try le_codec.appendDigest(&out, allocator, result.stderr_digest);
 
-    try appendU32Le(&out, allocator, @intCast(result.output_files.len));
+    try le_codec.appendInt(u32, &out, allocator, @intCast(result.output_files.len));
     for (result.output_files) |f| {
-        try appendU32Le(&out, allocator, @intCast(f.path.len));
+        try le_codec.appendInt(u32, &out, allocator, @intCast(f.path.len));
         try out.appendSlice(allocator, f.path);
-        try out.appendSlice(allocator, &f.digest.hash);
-        try appendU64Le(&out, allocator, f.digest.size_bytes);
+        try le_codec.appendDigest(&out, allocator, f.digest);
         try out.append(allocator, if (f.is_executable) 1 else 0);
     }
 
@@ -202,6 +196,13 @@ pub fn serializeActionResult(allocator: Allocator, result: *const ActionResult) 
 const min_output_file_len = 4 + 32 + 8 + 1;
 
 pub fn deserializeActionResult(allocator: Allocator, bytes: []const u8) ActionCacheError!ActionResult {
+    return decodeActionResult(allocator, bytes) catch |err| switch (err) {
+        error.Truncated => error.CorruptActionResult,
+        else => |e| e,
+    };
+}
+
+fn decodeActionResult(allocator: Allocator, bytes: []const u8) (ActionCacheError || le_codec.Error)!ActionResult {
     if (bytes.len < result_magic.len or !std.mem.eql(u8, bytes[0..result_magic.len], result_magic)) {
         return error.CorruptActionResult;
     }
@@ -210,19 +211,18 @@ pub fn deserializeActionResult(allocator: Allocator, bytes: []const u8) ActionCa
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    var pos: usize = result_magic.len;
-    const exit_code = try readI32Le(bytes, &pos);
-    const stdout_digest = try readDigest(bytes, &pos);
-    const stderr_digest = try readDigest(bytes, &pos);
+    var r: le_codec.Reader = .{ .bytes = bytes, .pos = result_magic.len };
+    const exit_code = try r.int(i32);
+    const stdout_digest = try r.digest();
+    const stderr_digest = try r.digest();
 
-    const file_count = try readU32Le(bytes, &pos);
-    if (file_count > (bytes.len - pos) / min_output_file_len) return error.CorruptActionResult;
+    const file_count = try r.int(u32);
+    if (file_count > r.remaining() / min_output_file_len) return error.CorruptActionResult;
     const files = try a.alloc(OutputFile, file_count);
     for (files) |*f| {
-        const path_len = try readU32Le(bytes, &pos);
-        const path_raw = try readSlice(bytes, &pos, path_len);
-        const digest = try readDigest(bytes, &pos);
-        const exec_byte = (try readSlice(bytes, &pos, 1))[0];
+        const path_raw = try r.slice(try r.int(u32));
+        const digest = try r.digest();
+        const exec_byte = (try r.slice(1))[0];
         if (exec_byte > 1) return error.CorruptActionResult;
         f.* = .{
             .path = try a.dupe(u8, path_raw),
@@ -231,7 +231,7 @@ pub fn deserializeActionResult(allocator: Allocator, bytes: []const u8) ActionCa
         };
     }
 
-    if (pos != bytes.len) return error.CorruptActionResult;
+    if (r.pos != bytes.len) return error.CorruptActionResult;
 
     return .{
         .arena = arena,
@@ -240,54 +240,6 @@ pub fn deserializeActionResult(allocator: Allocator, bytes: []const u8) ActionCa
         .stdout_digest = stdout_digest,
         .stderr_digest = stderr_digest,
     };
-}
-
-fn appendU32Le(list: *std.ArrayList(u8), allocator: Allocator, v: u32) Allocator.Error!void {
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, v, .little);
-    try list.appendSlice(allocator, &buf);
-}
-
-fn appendI32Le(list: *std.ArrayList(u8), allocator: Allocator, v: i32) Allocator.Error!void {
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(i32, &buf, v, .little);
-    try list.appendSlice(allocator, &buf);
-}
-
-fn appendU64Le(list: *std.ArrayList(u8), allocator: Allocator, v: u64) Allocator.Error!void {
-    var buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &buf, v, .little);
-    try list.appendSlice(allocator, &buf);
-}
-
-fn readSlice(bytes: []const u8, pos: *usize, len: usize) ActionCacheError![]const u8 {
-    if (len > bytes.len - pos.*) return error.CorruptActionResult;
-    const s = bytes[pos.* .. pos.* + len];
-    pos.* += len;
-    return s;
-}
-
-fn readU32Le(bytes: []const u8, pos: *usize) ActionCacheError!u32 {
-    const s = try readSlice(bytes, pos, 4);
-    return std.mem.readInt(u32, s[0..4], .little);
-}
-
-fn readI32Le(bytes: []const u8, pos: *usize) ActionCacheError!i32 {
-    const s = try readSlice(bytes, pos, 4);
-    return std.mem.readInt(i32, s[0..4], .little);
-}
-
-fn readU64Le(bytes: []const u8, pos: *usize) ActionCacheError!u64 {
-    const s = try readSlice(bytes, pos, 8);
-    return std.mem.readInt(u64, s[0..8], .little);
-}
-
-fn readDigest(bytes: []const u8, pos: *usize) ActionCacheError!Digest {
-    const hash_slice = try readSlice(bytes, pos, 32);
-    var hash: [32]u8 = undefined;
-    @memcpy(&hash, hash_slice);
-    const size_bytes = try readU64Le(bytes, pos);
-    return .{ .hash = hash, .size_bytes = size_bytes };
 }
 
 pub const ActionCache = struct {
