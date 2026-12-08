@@ -2295,7 +2295,7 @@ test "query succeeds on a graph with a visibility violation for every output and
         &.{"deps(//libs/a:a)"},
         &.{"affected(HEAD)"},
     };
-    for (queries) |q| for ([_][]const u8{ "--output=label", "--output=graph", "--output=dot" }) |output| {
+    for (queries) |q| for ([_][]const u8{ "--output=label", "--output=json", "--output=graph", "--output=dot" }) |output| {
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(gpa);
         try argv.appendSlice(gpa, &.{ "sindri", "query", "--cwd", root, output });
