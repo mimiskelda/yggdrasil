@@ -1,0 +1,1 @@
+{"label":"//proto:breaking","package":"proto","name":"breaking","rule":"buf_breaking","srcs":["acme/v1/a.proto","shop/v1/b.proto"],"src_artifact_ids":[1,2],"deps":[],"attrs":{"paths":["a",1]},"externals":{},"depset_files":{}}

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { renderWorkspaceScript, ruleLines } from './rule-script.mjs';
 
-const LINES = ruleLines('buf_breaking.roc', 'script_lines');
+const LINES = ruleLines('buf_breaking.zig', 'script_lines');
 
 const FAKE_BUF = `#!/bin/sh
 {

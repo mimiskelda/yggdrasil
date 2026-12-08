@@ -1,0 +1,1 @@
+{"label":"//proto:lint","package":"proto","name":"lint","rule":"buf_lint","srcs":["acme/v1/a.proto","shop/v1/b.proto"],"src_artifact_ids":[1,2],"deps":[],"attrs":{"visibility":["//..."],"paths":["x"]},"externals":{},"depset_files":{}}

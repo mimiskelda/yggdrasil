@@ -1,0 +1,1 @@
+{"label":"//proto:gen","package":"proto","name":"gen","rule":"buf_generate","srcs":["acme/v1/a.proto","shop/v1/b.proto"],"src_artifact_ids":[1,2],"deps":[],"attrs":{"scope":"acme","header":"Generated. DO NOT EDIT.","gen_root":"../gen"},"externals":{},"depset_files":{}}

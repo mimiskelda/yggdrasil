@@ -1,0 +1,1 @@
+{"label":"//schema:generate","package":"schema","name":"generate","rule":"buf_generate","srcs":["acme/v1/a.proto","shop/v1/b.proto"],"src_artifact_ids":[1,2],"deps":[],"attrs":{"scope":"acme","header":"Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT.","gen_root":"gen/acme"},"externals":{},"depset_files":{}}
