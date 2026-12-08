@@ -2326,7 +2326,7 @@ test "pattern and expression queries print the same --affected notes on stderr" 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const root = try gitWorkspaceForTest(io, gpa, &tmp, &.{
-        .{ "WORKSPACE.kdl", "bun_packages \"bun_packages\" lockfile=\"bun.lock\"\n" },
+        .{ "WORKSPACE.kdl", "plugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\" {\n    store \"bun_packages\" lockfile=\"bun.lock\"\n}\n" },
         .{ "bun.lock", "{\n  \"lockfileVersion\": 1,\n  \"workspaces\": {\n    \"\": { \"name\": \"root\" }\n  },\n  \"packages\": {}\n}\n" },
         .{ "libs/a/BUILD.kdl", "lib \"a\" {\n}\n" },
     });
