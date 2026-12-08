@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.0](https://github.com/mimiskelda/yggdrasil/compare/plugin-terraform-v2.0.0...plugin-terraform-v2.1.0) (2026-12-08)
+
+
+### Features
+
+* **terraform:** validate modules that call remote sources from a vendored tree ([#75](https://github.com/mimiskelda/yggdrasil/issues/75)) ([cdd4683](https://github.com/mimiskelda/yggdrasil/commit/cdd4683e9a7695d1c4e3e5c04ef99e1d0978e6b3))
+
 ## 2.0.0 (2026-12-08)
 
 
