@@ -405,7 +405,7 @@ fn narrowToAffected(
         var build_changes: std.ArrayList(affected_mod.BuildFileChange) = .empty;
         for (changed) |cf| {
             var c = cf;
-            if (isBuildFile(cf.path)) {
+            if (fs_mod.isBuildFile(cf.path)) {
                 try owned.append(s, c);
                 const pkg = buildFilePackage(cf.path);
                 if (!loaded_pkgs.contains(pkg)) continue;
@@ -572,8 +572,6 @@ fn collectGitChangesInner(io: Io, out: *GitChanges, ws_root: []const u8, base_re
     out.changed = kept.items;
 }
 
-const skipped_dir_names = [_][]const u8{ "node_modules", "sindri-out" };
-
 fn discoverPackages(
     io: Io,
     gpa: Allocator,
@@ -705,7 +703,7 @@ fn visitDirInner(
             },
             .directory => {
                 if (entry.name.len == 0 or entry.name[0] == '.') continue;
-                if (isSkippedDir(entry.name)) continue;
+                if (glob_match.isSkippedDirName(entry.name)) continue;
                 const child = if (rel.len == 0)
                     try a.dupe(u8, entry.name)
                 else
@@ -730,13 +728,6 @@ fn subtreeExcluded(excludes: []const pattern_mod.Pattern, dir: []const u8) bool 
     return false;
 }
 
-fn isSkippedDir(name: []const u8) bool {
-    for (skipped_dir_names) |s| {
-        if (std.mem.eql(u8, s, name)) return true;
-    }
-    return false;
-}
-
 fn hasBuildFile(io: Io, a: Allocator, root_dir: Io.Dir, pkg: []const u8) !bool {
     const rel = if (pkg.len == 0) try a.dupe(u8, fs_mod.build_filename) else try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg, fs_mod.build_filename });
     root_dir.access(io, rel, .{}) catch |err| switch (err) {
@@ -757,10 +748,6 @@ fn readBuildFile(io: Io, a: Allocator, ws_root: []const u8, pkg: []const u8) ![]
     else
         try Io.Dir.path.join(a, &.{ ws_root, pkg, fs_mod.build_filename });
     return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
-}
-
-fn isBuildFile(path: []const u8) bool {
-    return std.mem.eql(u8, path, fs_mod.build_filename) or std.mem.endsWith(u8, path, "/" ++ fs_mod.build_filename);
 }
 
 fn buildFilePackage(path: []const u8) []const u8 {

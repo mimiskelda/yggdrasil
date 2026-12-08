@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const workspace_mod = @import("../loader/workspace.zig");
+const fs_mod = @import("../loader/fs.zig");
 const ir = @import("ir.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const merkle = @import("../cas/merkle.zig");
@@ -194,7 +195,7 @@ pub const RuleScripts = struct {
                 try entries.append(gpa, .{
                     .path = path,
                     .digest = src.digest,
-                    .is_executable = Io.File.Permissions.has_executable_bit and src.permissions.toMode() & 0o111 != 0,
+                    .is_executable = fs_mod.isExecutableMode(src.permissions),
                 });
             },
             else => {
@@ -727,7 +728,7 @@ fn ingestTree(io: Io, gpa: Allocator, cas: *local_cas.LocalCas, dir: Io.Dir, nam
             try entries.append(gpa, .{
                 .path = path,
                 .digest = try cas.putFile(io, dir, entry.path),
-                .is_executable = Io.File.Permissions.has_executable_bit and st.permissions.toMode() & 0o111 != 0,
+                .is_executable = fs_mod.isExecutableMode(st.permissions),
             });
         },
         else => {

@@ -5,6 +5,7 @@ const local_cas = @import("../cas/local_cas.zig");
 const fetch_mod = @import("../cas/fetch.zig");
 const digest_mod = @import("../cas/digest.zig");
 const workspace_mod = @import("../loader/workspace.zig");
+const fs_mod = @import("../loader/fs.zig");
 const wasm_host = @import("../roc_host/wasm_host.zig");
 const rule_cache = @import("../roc_host/rule_cache.zig");
 const diagnostic = @import("diagnostic.zig");
@@ -345,7 +346,7 @@ pub fn listStore(io: Io, gpa: Allocator, a: Allocator, dir: Io.Dir) ![]const Lis
         try out.append(a, .{
             .path = path,
             .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(h.finalResult(), .lower)),
-            .executable = Io.File.Permissions.has_executable_bit and st.permissions.toMode() & 0o111 != 0,
+            .executable = fs_mod.isExecutableMode(st.permissions),
         });
     }
     std.mem.sort(ListingEntry, out.items, {}, struct {

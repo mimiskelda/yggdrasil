@@ -843,7 +843,7 @@ const StreamHost = struct {
     }
 
     fn request() executor_mod.ExecuteRequest {
-        return .{ .action = action, .action_digest = localDigest(), .input_root_digest = CasDigest.fromBytes("") };
+        return .{ .action = action, .action_digest = localDigest(), .input_root_digest = CasDigest.empty };
     }
 
     fn init(gpa: Allocator, io: Io, server: *InProcessCache, config: caching_executor.Config) !*StreamHost {
@@ -964,7 +964,7 @@ test "remote cache: empty stdout and stderr are neither uploaded nor fetched, an
     defer reader.deinit(gpa, io);
     var hit = (try reader.lookup(io, gpa)).?;
     defer hit.deinit();
-    const empty = CasDigest.fromBytes("");
+    const empty = CasDigest.empty;
     try std.testing.expect(hit.stdout_digest.eql(empty) and hit.stderr_digest.eql(empty));
     try std.testing.expectEqual(@as(usize, 1), reader.client.stats.blobs_downloaded.load(.monotonic));
     var local = (try reader.localEntry(io, gpa)).?;
@@ -1004,7 +1004,7 @@ test "remote cache: a result without stdout and stderr is a hit with empty ones"
     defer reader.deinit(gpa, io);
     var hit = (try reader.lookup(io, gpa)).?;
     defer hit.deinit();
-    const empty = CasDigest.fromBytes("");
+    const empty = CasDigest.empty;
     try std.testing.expect(hit.stdout_digest.eql(empty) and hit.stderr_digest.eql(empty));
     var local = (try reader.localEntry(io, gpa)).?;
     defer local.deinit();

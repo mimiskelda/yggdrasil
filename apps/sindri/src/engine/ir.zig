@@ -355,8 +355,8 @@ fn parseActionJson(a: Allocator, val: std.json.Value) IrError!Action {
     const outputs = try parseStringArray(a, obj.get("outputs") orelse return error.InvalidRuleOutput);
     const input_depset = try parseU64(obj.get("input_depset") orelse return error.InvalidRuleOutput);
 
-    const env = if (obj.get("env")) |ev| try parseEnvArray(a, ev) else &[_]EnvVar{};
-    const props = if (obj.get("platform_properties")) |pv| try parsePropertyArray(a, pv) else &[_]Property{};
+    const env = if (obj.get("env")) |ev| try parseKeyValueArray(EnvVar, a, ev) else &[_]EnvVar{};
+    const props = if (obj.get("platform_properties")) |pv| try parseKeyValueArray(Property, a, pv) else &[_]Property{};
     const toolchains = if (obj.get("toolchains")) |tv| dedupStrings(@constCast(try parseStringArray(a, tv))) else &[_][]const u8{};
 
     return .{
@@ -486,12 +486,12 @@ fn parseStringArray(a: Allocator, val: std.json.Value) IrError![]const []const u
     return out;
 }
 
-fn parseEnvArray(a: Allocator, val: std.json.Value) IrError![]const EnvVar {
+fn parseKeyValueArray(comptime T: type, a: Allocator, val: std.json.Value) IrError![]const T {
     const arr = switch (val) {
         .array => |x| x.items,
         else => return error.InvalidRuleOutput,
     };
-    const out = try a.alloc(EnvVar, arr.len);
+    const out = try a.alloc(T, arr.len);
     for (arr, 0..) |item, i| {
         const obj = switch (item) {
             .object => |o| o,
@@ -510,35 +510,7 @@ fn parseEnvArray(a: Allocator, val: std.json.Value) IrError![]const EnvVar {
             },
         };
     }
-    std.mem.sort(EnvVar, out, {}, EnvVar.lessThan);
-    return out;
-}
-
-fn parsePropertyArray(a: Allocator, val: std.json.Value) IrError![]const Property {
-    const arr = switch (val) {
-        .array => |x| x.items,
-        else => return error.InvalidRuleOutput,
-    };
-    const out = try a.alloc(Property, arr.len);
-    for (arr, 0..) |item, i| {
-        const obj = switch (item) {
-            .object => |o| o,
-            else => return error.InvalidRuleOutput,
-        };
-        const k = obj.get("key") orelse return error.InvalidRuleOutput;
-        const v = obj.get("value") orelse return error.InvalidRuleOutput;
-        out[i] = .{
-            .key = switch (k) {
-                .string => |s| try a.dupe(u8, s),
-                else => return error.InvalidRuleOutput,
-            },
-            .value = switch (v) {
-                .string => |s| try a.dupe(u8, s),
-                else => return error.InvalidRuleOutput,
-            },
-        };
-    }
-    std.mem.sort(Property, out, {}, Property.lessThan);
+    std.mem.sort(T, out, {}, T.lessThan);
     return out;
 }
 

@@ -11,6 +11,11 @@ pub const Digest = struct {
 
     pub const hex_len = 64;
 
+    pub const empty: Digest = .{
+        .hash = parseHexHash("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") catch unreachable,
+        .size_bytes = 0,
+    };
+
     pub fn fromBytes(bytes: []const u8) Digest {
         var hasher = Sha256.init(.{});
         hasher.update(bytes);
@@ -46,6 +51,10 @@ pub const Digest = struct {
         return std.mem.eql(u8, &a, &b);
     }
 };
+
+test "Digest.empty is the digest of no bytes" {
+    try std.testing.expect(Digest.empty.eql(Digest.fromBytes("")));
+}
 
 test "Digest computes known SHA-256 vectors and round-trips hex" {
     const empty = Digest.fromBytes("");

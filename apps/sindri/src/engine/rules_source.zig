@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const workspace_mod = @import("../loader/workspace.zig");
+const fs_mod = @import("../loader/fs.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const store_dir = @import("../cas/store_dir.zig");
 const externals = @import("externals.zig");
@@ -46,12 +47,12 @@ pub const Overlay = struct {
     overrides: []const []const u8,
 
     pub fn has(self: Overlay, rule: []const u8) bool {
-        return contains(self.rules, rule);
+        return fs_mod.containsStr(self.rules, rule);
     }
 
     pub fn source(self: Overlay, rule: []const u8) ?RuleSource {
         if (!self.has(rule)) return null;
-        return if (contains(self.overrides, rule)) .override else .overlay;
+        return if (fs_mod.containsStr(self.overrides, rule)) .override else .overlay;
     }
 };
 
@@ -97,8 +98,8 @@ pub fn listRules(io: Io, a: Allocator, ws_root: []const u8, root: Root) ![]RuleL
     const base = try ruleNamesIn(io, a, base_abs);
     var names: std.ArrayList([]const u8) = .empty;
     try names.appendSlice(a, base);
-    if (root.overlay) |o| for (o.rules) |r| if (!contains(base, r)) try names.append(a, r);
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    if (root.overlay) |o| for (o.rules) |r| if (!fs_mod.containsStr(base, r)) try names.append(a, r);
+    std.mem.sort([]const u8, names.items, {}, fs_mod.lessThanStr);
     const out = try a.alloc(RuleListing, names.items.len);
     for (out, names.items) |*l, n| l.* = .{ .name = n, .source = root.source(n), .file = try root.ruleFileShown(a, n) };
     return out;
@@ -114,24 +115,15 @@ pub fn ruleNamesIn(io: Io, a: Allocator, dir_abs: []const u8) ![]const []const u
         if (std.mem.startsWith(u8, entry.name, ".") or !std.mem.endsWith(u8, entry.name, ".roc")) continue;
         try names.append(a, try a.dupe(u8, entry.name[0 .. entry.name.len - ".roc".len]));
     }
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    std.mem.sort([]const u8, names.items, {}, fs_mod.lessThanStr);
     return names.items;
 }
 
 pub fn missingOverrides(io: Io, a: Allocator, base_abs: []const u8, overrides: []const []const u8) ![]const []const u8 {
     const base = try ruleNamesIn(io, a, base_abs);
     var out: std.ArrayList([]const u8) = .empty;
-    for (overrides) |o| if (!contains(base, o)) try out.append(a, o);
+    for (overrides) |o| if (!fs_mod.containsStr(base, o)) try out.append(a, o);
     return out.items;
-}
-
-fn contains(list: []const []const u8, name: []const u8) bool {
-    for (list) |n| if (std.mem.eql(u8, n, name)) return true;
-    return false;
-}
-
-fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.order(u8, x, y) == .lt;
 }
 
 fn within(path: []const u8, dir: []const u8) bool {
@@ -194,25 +186,25 @@ pub fn loadOverlay(
             try rules.append(a, try a.dupe(u8, stem));
         }
     }
-    std.mem.sort([]const u8, rules.items, {}, lessThan);
-    std.mem.sort([]const u8, modules.items, {}, lessThan);
+    std.mem.sort([]const u8, rules.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, modules.items, {}, fs_mod.lessThanStr);
 
     const base_rules = ruleNamesIn(io, a, base_abs) catch |err| {
         diagnostic.report(diag, "rules directory '{s}' ({s}) is not a directory ({s})", .{ base.dir, base.origin, @errorName(err) });
         return error.MissingRulesDir;
     };
     for (rules.items) |r| {
-        if (contains(base_rules, r) and !contains(spec.overrides, r)) {
+        if (fs_mod.containsStr(base_rules, r) and !fs_mod.containsStr(spec.overrides, r)) {
             diagnostic.report(diag, "overlay rule '{s}' ({s}/{s}.roc) has the name of a base rule ({s}); add `override \"{s}\"` to the rules_overlay block in WORKSPACE.kdl to replace the base rule, or rename the file", .{ r, spec.dir, r, base.origin, r });
             return error.InvalidRulesOverlay;
         }
     }
     for (spec.overrides) |o| {
-        if (!contains(rules.items, o)) {
+        if (!fs_mod.containsStr(rules.items, o)) {
             diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but {s}/{s}.roc does not exist", .{ o, spec.dir, o });
             return error.InvalidRulesOverlay;
         }
-        if (!contains(base_rules, o)) {
+        if (!fs_mod.containsStr(base_rules, o)) {
             diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but the base rules ({s}) have no rule '{s}'; remove the override line to add {s}/{s}.roc as a new rule", .{ o, base.origin, o, spec.dir, o });
             return error.InvalidRulesOverlay;
         }
@@ -265,7 +257,7 @@ pub fn composeOverlayTree(io: Io, gpa: Allocator, store_root: []const u8, base_a
     var files: std.ArrayList([]const u8) = .empty;
     for (overlay.rules) |r| try files.append(a, try std.fmt.allocPrint(a, "{s}.roc", .{r}));
     try files.appendSlice(a, overlay.modules);
-    std.mem.sort([]const u8, files.items, {}, lessThan);
+    std.mem.sort([]const u8, files.items, {}, fs_mod.lessThanStr);
     const contents = try a.alloc([]const u8, files.items.len);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("sindri-rules-overlay-tree-v1\x00");

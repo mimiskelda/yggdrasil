@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
+const fs_mod = @import("../loader/fs.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const LocalCas = local_cas.LocalCas;
@@ -238,11 +239,7 @@ fn finalizeDir(
     while (dit.next()) |k| {
         try subdir_names.append(s, k.*);
     }
-    std.mem.sort([]const u8, subdir_names.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    std.mem.sort([]const u8, subdir_names.items, {}, fs_mod.lessThanStr);
 
     var dirs: std.ArrayList(DirectoryEntry) = .empty;
     for (subdir_names.items) |sub_name| {

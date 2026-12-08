@@ -22,6 +22,7 @@ const UploadTracker = @import("upload_tracker.zig").UploadTracker;
 
 const toolchains_mod = @import("../engine/toolchains.zig");
 const workspace_mod = @import("../loader/workspace.zig");
+const fs_mod = @import("../loader/fs.zig");
 const execution_platform = @import("../engine/execution_platform.zig");
 
 pub const CasDigest = digest_mod.Digest;
@@ -322,7 +323,7 @@ pub const RemoteExecutor = struct {
         self.client.fetchIntoCas(io, allocator, self.cas, wanted[0..n]) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => for (streams) |d| {
-                if (d.size_bytes > 0 and !self.cas.contains(io, d.*)) d.* = CasDigest.fromBytes("");
+                if (d.size_bytes > 0 and !self.cas.contains(io, d.*)) d.* = CasDigest.empty;
             },
         };
     }
@@ -379,11 +380,7 @@ pub const RemoteExecutor = struct {
 
         const outs_sorted = try allocator.dupe([]const u8, action.outputs);
         defer allocator.free(outs_sorted);
-        std.mem.sort([]const u8, outs_sorted, {}, struct {
-            fn lt(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lt);
+        std.mem.sort([]const u8, outs_sorted, {}, fs_mod.lessThanStr);
 
         const props_sorted = try mergePlatformProperties(allocator, self.platform_properties, action.platform_properties);
         defer allocator.free(props_sorted);
@@ -1578,13 +1575,13 @@ test "RemoteExecutor cache hit fetches its stdout into LocalCas, and an unfetcha
     defer hit.deinit();
     try std.testing.expect(hit.stdout_digest.eql(CasDigest.fromBytes(stdout)));
     try std.testing.expect(fx.cas.contains(io, hit.stdout_digest));
-    try std.testing.expect(hit.stderr_digest.eql(CasDigest.fromBytes("")));
+    try std.testing.expect(hit.stderr_digest.eql(CasDigest.empty));
     try std.testing.expect(!fx.cas.contains(io, hit.output_files[0].digest));
 
     var exec_hit = try remote.execute(io, gpa, fx.request());
     defer exec_hit.deinit();
     try std.testing.expect(exec_hit.stdout_digest.eql(CasDigest.fromBytes(stdout)));
-    try std.testing.expect(exec_hit.stderr_digest.eql(CasDigest.fromBytes("")));
+    try std.testing.expect(exec_hit.stderr_digest.eql(CasDigest.empty));
 }
 
 const StageRecorder = struct {

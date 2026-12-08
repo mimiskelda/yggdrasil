@@ -6,6 +6,7 @@ const workspace_mod = @import("../loader/workspace.zig");
 const select_mod = @import("../loader/select.zig");
 const build_file = @import("../loader/build_file.zig");
 const fs_mod = @import("../loader/fs.zig");
+const glob_match = @import("../loader/glob_match.zig");
 const graph_mod = @import("graph.zig");
 const ir = @import("ir.zig");
 const executor_mod = @import("executor.zig");
@@ -288,36 +289,9 @@ pub fn filterPassThroughEnv(
 
 pub fn matchesAnyEnvPattern(key: []const u8, patterns: []const []const u8) bool {
     for (patterns) |pat| {
-        if (matchEnvPattern(pat, key)) return true;
+        if (glob_match.matchSegment(pat, key)) return true;
     }
     return false;
-}
-
-pub fn matchEnvPattern(pattern: []const u8, text: []const u8) bool {
-    var pi: usize = 0;
-    var ti: usize = 0;
-    var star_pi: ?usize = null;
-    var star_ti: usize = 0;
-
-    while (ti < text.len) {
-        if (pi < pattern.len and (pattern[pi] == '?' or pattern[pi] == text[ti])) {
-            pi += 1;
-            ti += 1;
-        } else if (pi < pattern.len and pattern[pi] == '*') {
-            star_pi = pi;
-            star_ti = ti;
-            pi += 1;
-        } else if (star_pi) |sp| {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-
-    while (pi < pattern.len and pattern[pi] == '*') : (pi += 1) {}
-    return pi == pattern.len;
 }
 
 pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
@@ -352,9 +326,9 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
         }
     }
 
-    const t_materialize = if (opts.trace != null) nowNs(io) else 0;
+    const t_materialize = if (opts.trace != null) trace_mod.now(io) else 0;
     var materialize_traced = false;
-    errdefer if (!materialize_traced) if (opts.trace) |t| t.span("materialize", .phase, t_materialize, nowNs(io), .{});
+    errdefer if (!materialize_traced) if (opts.trace) |t| t.span("materialize", .phase, t_materialize, trace_mod.now(io), .{});
     var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
     defer ws_dir.close(io);
     try ws_dir.createDirPath(io, "sindri-out");
@@ -400,7 +374,7 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
         }
     }
 
-    if (opts.trace) |t| t.span("materialize", .phase, t_materialize, nowNs(io), .{});
+    if (opts.trace) |t| t.span("materialize", .phase, t_materialize, trace_mod.now(io), .{});
     materialize_traced = true;
 
     if (state.summary.failed()) {
@@ -545,10 +519,10 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         var step_opts = opts;
         if (!step.is_root) step_opts.extra_args = &.{};
         step_opts.dry_run = opts.dry_run and behaviourOfOutput(state.rule_outputs.getPtr(step.label).?) == .publish;
-        const t_run = if (opts.trace != null) nowNs(io) else 0;
+        const t_run = if (opts.trace != null) trace_mod.now(io) else 0;
         const timeout_s = state.target_timeouts.get(step.label).?;
         var res = try runTargetStep(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, timeout_s);
-        if (opts.trace) |t| t.span(step.label, .run, t_run, nowNs(io), .{ .target = step.label });
+        if (opts.trace) |t| t.span(step.label, .run, t_run, trace_mod.now(io), .{ .target = step.label });
         if (res.timed_out) {
             if (opts.keep_going) {
                 results.appendAssumeCapacity(res);
@@ -732,10 +706,10 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         try tries.appendSlice(a, try dupeAttempts(a, own.failed_attempts));
         var number: u32 = 1;
         const outcome: test_report.Result = while (true) : (number += 1) {
-            const t_run = if (opts.trace != null) nowNs(io) else 0;
+            const t_run = if (opts.trace != null) trace_mod.now(io) else 0;
             var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, run_spec, state.target_timeouts.get(step.label).?, true);
             defer res.deinit(gpa, io);
-            if (opts.trace) |t| t.span(step.label, .run, t_run, nowNs(io), .{ .target = step.label });
+            if (opts.trace) |t| t.span(step.label, .run, t_run, trace_mod.now(io), .{ .target = step.label });
             const exit_code = exitCodeOf(res.term);
             if (!res.timed_out and exit_code == 0) break .{
                 .label = step.label,
@@ -1098,10 +1072,6 @@ fn profileSink(sink: profile_mod.Sink, execution: execution_platform.Selection) 
     return out;
 }
 
-fn nowNs(io: Io) i96 {
-    return Io.Timestamp.now(io, .awake).nanoseconds;
-}
-
 const ToolchainSets = struct {
     gpa: Allocator,
     ws_config: *workspace_mod.WorkspaceConfig,
@@ -1275,7 +1245,7 @@ fn executeHermeticPhase(
 
     var prof: PhaseProfile = .{};
     if (opts.progress) |p| p.setPhase(.load, 0);
-    const t_load = nowNs(io);
+    const t_load = trace_mod.now(io);
     var loaded: ?graph_mod.ResolvedGraph = null;
     defer if (loaded) |*g| g.deinit();
     const resolved: *const graph_mod.ResolvedGraph = if (opts.preloaded_graph) |g| g else if (opts.target_labels.len == 0) blk: {
@@ -1283,17 +1253,17 @@ fn executeHermeticPhase(
         break :blk &loaded.?;
     } else blk: {
         loaded = graph_mod.loadTargetGraphRootsWith(io, gpa, opts.workspace_root, opts.target_labels, opts.config, .{ .diagnostic = opts.diagnostic }) catch |err| {
-            if (opts.trace) |t| t.span("load_graph", .phase, t_load, nowNs(io), .{});
+            if (opts.trace) |t| t.span("load_graph", .phase, t_load, trace_mod.now(io), .{});
             return err;
         };
         break :blk &loaded.?;
     };
-    prof.load_graph = nowNs(io) - t_load;
-    const t_analysis = nowNs(io);
+    prof.load_graph = trace_mod.now(io) - t_load;
+    const t_analysis = trace_mod.now(io);
     if (opts.trace) |t| t.span("load_graph", .phase, t_load, t_analysis, .{});
     if (opts.progress) |p| p.setPhase(.analysis, 0);
     var analysis_traced = false;
-    errdefer if (!analysis_traced) if (opts.trace) |t| t.span("analysis", .phase, t_analysis, nowNs(io), .{});
+    errdefer if (!analysis_traced) if (opts.trace) |t| t.span("analysis", .phase, t_analysis, trace_mod.now(io), .{});
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -1448,7 +1418,7 @@ fn executeHermeticPhase(
                 });
             }
 
-            const t_ingest = nowNs(ctx.io);
+            const t_ingest = trace_mod.now(ctx.io);
             const src_ids = try ctx.gpa.alloc(ArtifactId, target.srcs.len);
             defer ctx.gpa.free(src_ids);
             for (target.srcs, 0..) |src, i| {
@@ -1465,20 +1435,20 @@ fn executeHermeticPhase(
                     },
                     else => return err,
                 };
-                const is_exec = executor_mod.isExecutableMode(src_file.permissions);
+                const is_exec = fs_mod.isExecutableMode(src_file.permissions);
                 src_ids[i] = try ctx.artifacts.registerSource(rel_path, src_file.digest, is_exec);
             }
-            const t_ingested = nowNs(ctx.io);
+            const t_ingested = trace_mod.now(ctx.io);
             ctx.prof.ingest_srcs += t_ingested - t_ingest;
             if (ctx.trace) |t| t.span("ingest_srcs", .target, t_ingest, t_ingested, .{ .target = target.label });
-            defer if (ctx.trace) |t| t.span(target.label, .target, t_ingest, nowNs(ctx.io), .{ .target = target.label });
+            defer if (ctx.trace) |t| t.span(target.label, .target, t_ingest, trace_mod.now(ctx.io), .{ .target = target.label });
 
             var rule_out = try evaluateTargetRule(ctx, target, src_ids, dep_providers.items);
             errdefer rule_out.deinit();
             if (target.runs_on) |runs_on| rule_out.overrideExec(runs_on);
-            const t_ext = nowNs(ctx.io);
+            const t_ext = trace_mod.now(ctx.io);
             defer {
-                const t_ext_end = nowNs(ctx.io);
+                const t_ext_end = trace_mod.now(ctx.io);
                 ctx.prof.externals += t_ext_end - t_ext;
                 if (ctx.trace) |t| t.span("externals", .target, t_ext, t_ext_end, .{ .target = target.label });
             }
@@ -1594,11 +1564,11 @@ fn executeHermeticPhase(
     }
     var rules_compiled: usize = 0;
     {
-        const t_prefetch = nowNs(io);
+        const t_prefetch = trace_mod.now(io);
         const used_paths = try usedRulePaths(a, &target_map, built_roots, rule_paths_of);
         const rule_paths = if (opts.all_rules) try withAllRules(io, a, used_paths, rule_paths_of, rules_dir_abs, opts.diagnostic) else used_paths;
         try engine.prefetchRemote(rule_paths);
-        const t_compile = nowNs(io);
+        const t_compile = trace_mod.now(io);
         if (opts.trace) |t| if (engine.remote != null) t.span("rule_prefetch", .phase, t_prefetch, t_compile, .{});
         try engine.compileRules(rule_paths);
         if (opts.all_rules) {
@@ -1609,7 +1579,7 @@ fn executeHermeticPhase(
             };
             rules_compiled = rule_paths.len;
         }
-        const t_done = nowNs(io);
+        const t_done = trace_mod.now(io);
         if (opts.trace) |t| t.span("rule_compile_all", .phase, t_compile, t_done, .{});
         prof.rule_compile += t_done - t_prefetch;
     }
@@ -1625,7 +1595,7 @@ fn executeHermeticPhase(
     }
     engine.persist() catch {};
     sources.save(io, ws_dir) catch {};
-    prof.analysis = nowNs(io) - t_analysis;
+    prof.analysis = trace_mod.now(io) - t_analysis;
     if (opts.trace) |t| t.span("analysis", .phase, t_analysis, t_analysis + prof.analysis, .{});
     analysis_traced = true;
 
@@ -1692,13 +1662,13 @@ fn executeHermeticPhase(
         .incompatible = incompatible_nodes,
     });
     if (opts.progress) |p| p.setPhase(.execute, 0);
-    const t_exec = nowNs(io);
+    const t_exec = trace_mod.now(io);
     var report = sched.run(io, nodes, &depsets, &artifacts) catch |err| {
-        if (opts.trace) |t| t.span("execute", .phase, t_exec, nowNs(io), .{});
+        if (opts.trace) |t| t.span("execute", .phase, t_exec, trace_mod.now(io), .{});
         return err;
     };
     defer report.deinit();
-    prof.execute = nowNs(io) - t_exec;
+    prof.execute = trace_mod.now(io) - t_exec;
     const remote_cache: RemoteCacheCounters = if (maybe_caching) |*c| .{
         .hits = c.stats.remote_hits.load(.monotonic),
         .uploads = c.stats.uploads.load(.monotonic),
@@ -2036,9 +2006,9 @@ fn evaluateTargetRule(
 
     var input_arena = std.heap.ArenaAllocator.init(ctx.gpa);
     defer input_arena.deinit();
-    const t_depsets = nowNs(ctx.io);
+    const t_depsets = trace_mod.now(ctx.io);
     const depset_files = try buildDepsetFiles(input_arena.allocator(), ctx.depsets, ctx.artifacts, dep_providers);
-    const t_compile = nowNs(ctx.io);
+    const t_compile = trace_mod.now(ctx.io);
     ctx.prof.depset_files += t_compile - t_depsets;
     if (ctx.trace) |t| t.span("depset_files", .target, t_depsets, t_compile, .{ .target = target.label });
 
@@ -2048,11 +2018,11 @@ fn evaluateTargetRule(
         } else if (err != error.RocNotFound) wrapRuleDiagnostic(ctx.diag, err, target);
         return err;
     };
-    const t_eval = nowNs(ctx.io);
+    const t_eval = trace_mod.now(ctx.io);
     ctx.prof.rule_compile += t_eval - t_compile;
     if (ctx.trace) |t| t.span("rule_compile", .target, t_compile, t_eval, .{ .target = target.label });
     defer {
-        const t_evaluated = nowNs(ctx.io);
+        const t_evaluated = trace_mod.now(ctx.io);
         ctx.prof.rule_eval += t_evaluated - t_eval;
         if (ctx.trace) |t| t.span("rule_eval", .target, t_eval, t_evaluated, .{ .target = target.label });
     }
@@ -2179,6 +2149,12 @@ test "filterPassThroughEnv allows exact names and AWS_* wildcards while blocking
     try std.testing.expectEqualStrings("us-east-1", filtered.get("AWS_REGION").?);
     try std.testing.expect(filtered.get("UNRELATED_SECRET") == null);
     try std.testing.expect(filtered.get("HOME") == null);
+}
+
+test "pass_through_env patterns match names containing * the way build globs do" {
+    try std.testing.expect(matchesAnyEnvPattern("*ax", &.{"*x"}));
+    try std.testing.expect(matchesAnyEnvPattern("A*B", &.{"A?B"}));
+    try std.testing.expect(!matchesAnyEnvPattern("*ay", &.{"*x"}));
 }
 
 test "target tags and runs_on never reach the rule input JSON nor the eval memoization key" {

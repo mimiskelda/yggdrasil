@@ -235,7 +235,7 @@ const Sink = struct {
 
 var spool_counter: std.atomic.Value(u64) = .init(0);
 
-fn closeFd(fd: posix.fd_t) void {
+pub fn closeFd(fd: posix.fd_t) void {
     if (supported) _ = posix.system.close(fd);
 }
 

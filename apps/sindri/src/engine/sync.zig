@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
 const label_mod = @import("../loader/label.zig");
 const glob_match = @import("../loader/glob_match.zig");
+const fs_mod = @import("../loader/fs.zig");
 const diagnostic = @import("diagnostic.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
@@ -195,7 +196,7 @@ fn parseAttrs(a: Allocator, resolver: []const u8, val: ?std.json.Value, diag: ?*
     while (it.next()) |entry| : (i += 1) {
         const key = entry.key_ptr.*;
         if (!validRule(key)) return invalid(diag, resolver, "attr key \"{s}\" is not a bare KDL identifier", .{key});
-        if (containsStr(&reserved_attr_keys, key)) return invalid(diag, resolver, "attr key \"{s}\" is reserved", .{key});
+        if (fs_mod.containsStr(&reserved_attr_keys, key)) return invalid(diag, resolver, "attr key \"{s}\" is reserved", .{key});
         const what = try std.fmt.allocPrint(a, "attr \"{s}\"", .{key});
         out[i] = .{ .key = key, .value = try string(entry.value_ptr.*, resolver, what, diag) };
     }
@@ -262,9 +263,9 @@ pub fn plan(a: Allocator, resolved: []const Resolved, diag: ?*Diagnostic) SyncEr
                     .target => |t| try labelOf(a, t.dir, t.name),
                 };
                 if (std.mem.eql(u8, dep_label, self_label)) continue;
-                if (!containsStr(deps.items, dep_label)) try deps.append(a, dep_label);
+                if (!fs_mod.containsStr(deps.items, dep_label)) try deps.append(a, dep_label);
             }
-            std.mem.sort([]const u8, deps.items, {}, lessStr);
+            std.mem.sort([]const u8, deps.items, {}, fs_mod.lessThanStr);
             try targets.append(a, .{ .rule = r.rule, .name = r.name, .srcs = r.srcs, .globs = r.globs, .files = if (r.files) |f| try sortedUnique(a, f) else null, .attrs = r.attrs, .deps = deps.items });
         }
         try packages.append(a, .{ .dir = dir, .targets = targets.items });
@@ -400,7 +401,7 @@ fn depsEdits(
         k.* = false;
         for (dn.typed_args) |arg| {
             const canonical = try canonicalDep(a, dir, label, arg.value, diag);
-            if (isKeep(arg.type_annotation) or containsStr(derived, canonical)) {
+            if (isKeep(arg.type_annotation) or fs_mod.containsStr(derived, canonical)) {
                 try present.append(a, canonical);
                 last_kept = arg.span;
                 k.* = true;
@@ -413,7 +414,7 @@ fn depsEdits(
 
     var added: std.Io.Writer.Allocating = .init(a);
     for (derived) |d| {
-        if (containsStr(present.items, d)) continue;
+        if (fs_mod.containsStr(present.items, d)) continue;
         added.writer.writeByte(' ') catch return error.OutOfMemory;
         writeString(&added.writer, shortLabel(dir, d)) catch return error.OutOfMemory;
         try changes.append(a, .{ .kind = .add_dep, .target = label, .detail = d });
@@ -564,7 +565,7 @@ fn srcsEdits(
             c.* = true;
         }
     }
-    std.mem.sort([]const u8, new_globs.items, {}, lessStr);
+    std.mem.sort([]const u8, new_globs.items, {}, fs_mod.lessThanStr);
     const literal_args = try argsText(a, new_literals.items);
     const glob_args = try argsText(a, new_globs.items);
     for (new_literals.items) |f| try changes.append(a, .{ .kind = .add_src, .target = label, .detail = f });
@@ -933,7 +934,7 @@ fn isHorizontalSpace(ch: u8) bool {
 
 fn sortedUnique(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
     const sorted = try a.dupe([]const u8, items);
-    std.mem.sort([]const u8, sorted, {}, lessStr);
+    std.mem.sort([]const u8, sorted, {}, fs_mod.lessThanStr);
     var n: usize = 0;
     for (sorted) |x| {
         if (n > 0 and std.mem.eql(u8, sorted[n - 1], x)) continue;
@@ -946,15 +947,6 @@ fn sortedUnique(a: Allocator, items: []const []const u8) Allocator.Error![]const
 fn indexOfStr(list: []const []const u8, s: []const u8) ?usize {
     for (list, 0..) |x, i| if (std.mem.eql(u8, x, s)) return i;
     return null;
-}
-
-fn containsStr(list: []const []const u8, s: []const u8) bool {
-    for (list) |x| if (std.mem.eql(u8, x, s)) return true;
-    return false;
-}
-
-fn lessStr(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.order(u8, x, y) == .lt;
 }
 
 fn parseResponse(a: Allocator, resolver: []const u8, json: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {

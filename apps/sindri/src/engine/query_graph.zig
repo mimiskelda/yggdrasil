@@ -212,17 +212,15 @@ pub fn owner(a: Allocator, g: *const Graph, files: []const []const u8) Allocator
 }
 
 fn containsPath(files: []const []const u8, package: []const u8, src: []const u8) bool {
-    for (files) |f| {
-        if (package.len == 0) {
-            if (std.mem.eql(u8, f, src)) return true;
-        } else if (f.len == package.len + 1 + src.len and
-            std.mem.startsWith(u8, f, package) and f[package.len] == '/' and
-            std.mem.endsWith(u8, f, src))
-        {
-            return true;
-        }
-    }
+    for (files) |f| if (isPackageSrc(f, package, src)) return true;
     return false;
+}
+
+pub fn isPackageSrc(path: []const u8, package: []const u8, src: []const u8) bool {
+    if (package.len == 0) return std.mem.eql(u8, path, src);
+    return path.len == package.len + 1 + src.len and
+        std.mem.startsWith(u8, path, package) and path[package.len] == '/' and
+        std.mem.endsWith(u8, path, src);
 }
 
 pub fn filter(a: Allocator, g: *const Graph, s: Set, ctx: anytype, comptime keep: fn (@TypeOf(ctx), Node) bool) Allocator.Error!Set {

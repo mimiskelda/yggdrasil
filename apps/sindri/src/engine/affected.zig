@@ -1,6 +1,8 @@
 const std = @import("std");
 const kdl = @import("kdl");
 const glob_match = @import("../loader/glob_match.zig");
+const fs_mod = @import("../loader/fs.zig");
+const query_graph = @import("query_graph.zig");
 const bun_lock = @import("bun_lock.zig");
 const diagnostic = @import("diagnostic.zig");
 const Allocator = std.mem.Allocator;
@@ -349,15 +351,7 @@ pub const BuildFileChange = struct {
 };
 
 fn sortStrings(items: [][]const u8) void {
-    std.mem.sort([]const u8, items, {}, struct {
-        fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.order(u8, x, y) == .lt;
-        }
-    }.lessThan);
-}
-
-fn isBuildFile(path: []const u8) bool {
-    return std.mem.eql(u8, path, "BUILD.kdl") or std.mem.endsWith(u8, path, "/BUILD.kdl");
+    std.mem.sort([]const u8, items, {}, fs_mod.lessThanStr);
 }
 
 fn targetNameOf(label: []const u8) []const u8 {
@@ -409,7 +403,7 @@ pub fn directlyAffected(
 
     for (changed, listed) |cf, is_listed| {
         if (cf.kind == .deleted) markGlobMatches(targets, cf.path, hit);
-        if (isBuildFile(cf.path) or is_listed or cf.kind != .deleted) continue;
+        if (fs_mod.isBuildFile(cf.path) or is_listed or cf.kind != .deleted) continue;
         if (cf.owner_package) |pkg| {
             for (targets, 0..) |t, ti| {
                 if (std.mem.eql(u8, t.package, pkg)) hit[ti] = true;
@@ -883,15 +877,7 @@ fn isAtOrBelow(pkg: []const u8, dir: []const u8) bool {
 }
 
 fn listsSrc(t: IndexTarget, path: []const u8) bool {
-    for (t.srcs) |src| {
-        if (t.package.len == 0) {
-            if (std.mem.eql(u8, src, path)) return true;
-        } else if (path.len == t.package.len + 1 + src.len and std.mem.startsWith(u8, path, t.package) and
-            path[t.package.len] == '/' and std.mem.endsWith(u8, path, src))
-        {
-            return true;
-        }
-    }
+    for (t.srcs) |src| if (query_graph.isPackageSrc(path, t.package, src)) return true;
     return false;
 }
 

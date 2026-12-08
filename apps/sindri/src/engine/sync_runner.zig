@@ -37,7 +37,6 @@ pub const Summary = struct {
     changes: usize = 0,
 };
 
-const skipped_dir_names = [_][]const u8{ "node_modules", "sindri-out" };
 const max_file_bytes = 16 * 1024 * 1024;
 
 pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
@@ -176,7 +175,7 @@ fn listFiles(io: Io, a: Allocator, root: Io.Dir, scopes: []const sync.Scope) ![]
             .file => false,
             else => continue,
         };
-        if (is_dir and (entry.basename[0] == '.' or isSkippedDirName(entry.basename))) continue;
+        if (is_dir and (entry.basename[0] == '.' or glob_match.isSkippedDirName(entry.basename))) continue;
         const rel = try a.dupe(u8, entry.path);
         if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, rel, Io.Dir.path.sep, '/');
         const parent = rel[0..rel.len - entry.basename.len -| 1];
@@ -196,11 +195,6 @@ fn listFiles(io: Io, a: Allocator, root: Io.Dir, scopes: []const sync.Scope) ![]
     }
     std.mem.sort([]const u8, out.items, {}, fs_mod.lessThanStr);
     return out.items;
-}
-
-fn isSkippedDirName(name: []const u8) bool {
-    for (skipped_dir_names) |n| if (std.mem.eql(u8, name, n)) return true;
-    return false;
 }
 
 fn ignoreRules(io: Io, a: Allocator, root: Io.Dir, dir: []const u8, inherited: []const gitignore.Rule) ![]const gitignore.Rule {

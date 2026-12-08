@@ -743,7 +743,7 @@ pub fn convertStoringInlineStreams(io: Io, allocator: Allocator, cas: *LocalCas,
 fn storeInlineStream(io: Io, cas: *LocalCas, raw: []const u8, raw_only: bool, digest: *CasDigest) void {
     if (raw.len == 0 or !CasDigest.fromBytes(raw).eql(digest.*)) return;
     _ = cas.putBytes(io, raw) catch {
-        if (raw_only) digest.* = CasDigest.fromBytes("");
+        if (raw_only) digest.* = CasDigest.empty;
     };
 }
 
@@ -796,11 +796,11 @@ test "exceedsActionResultBlobs counts distinct non-empty output blobs against th
         const path = try std.fmt.bufPrint(name, "out/{d}", .{i});
         f.* = .{ .path = path, .digest = CasDigest.fromBytes(path) };
     }
-    const empty = CasDigest.fromBytes("");
+    const empty = CasDigest.empty;
 
     const check = struct {
         fn run(out: []const OutputFile) !bool {
-            const none = CasDigest.fromBytes("");
+            const none = CasDigest.empty;
             var r = try ActionResult.create(std.testing.allocator, out, 0, none, none);
             defer r.deinit();
             return exceedsActionResultBlobs(std.testing.allocator, &r);
