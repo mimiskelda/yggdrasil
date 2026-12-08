@@ -9,7 +9,6 @@ const merkle = @import("../cas/merkle.zig");
 const digest_mod = @import("../cas/digest.zig");
 const diagnostic = @import("diagnostic.zig");
 const externals = @import("externals.zig");
-const cargo_store = @import("cargo_store.zig");
 const plugin_store = @import("plugin_store.zig");
 const source_cache = @import("../cas/source_cache.zig");
 
@@ -79,16 +78,6 @@ fn hashStr(h: *Sha256, s: []const u8) void {
     hashLen(h, s.len);
     h.update(s);
 }
-
-pub fn cargoCratesDigest(spec: workspace_mod.CargoCratesSpec, lockfile_sha256: [32]u8) [32]u8 {
-    var h = Sha256.init(.{});
-    h.update(cargo_key_domain);
-    const parts = [_][]const u8{ cargo_store.layout_version, spec.name, &lockfile_sha256 };
-    for (parts) |p| hashStr(&h, p);
-    return h.finalResult();
-}
-
-const cargo_key_domain = "sindri-cargo-crates-v1\x00";
 
 pub fn pluginStoreDigest(module_sha256: [32]u8, store_name: []const u8, lockfile_sha256: [32]u8, os: []const u8, arch: []const u8) [32]u8 {
     var h = Sha256.init(.{});
@@ -197,7 +186,6 @@ pub const RuleScripts = struct {
 };
 
 pub const Lockfiles = struct {
-    cargo: []const ?[32]u8 = &.{},
     plugin_stores: []const ?[32]u8 = &.{},
     plugin_modules: []const ?[32]u8 = &.{},
     plugin_module_paths: []const ?[]const u8 = &.{},
@@ -210,17 +198,11 @@ pub const PluginStoreResolved = struct {
     module_sha256: [32]u8,
 };
 
-pub const CargoResolved = struct {
-    spec: workspace_mod.CargoCratesSpec,
-    lockfile_sha256: [32]u8,
-};
-
 pub const Resolved = struct {
     spec: workspace_mod.ToolchainSpec,
     platform: workspace_mod.ToolchainPlatform,
     digest: [32]u8,
     dir_rel: []const u8,
-    cargo: ?CargoResolved = null,
     plugin_store: ?PluginStoreResolved = null,
 
     pub fn digestHex(self: *const Resolved) [64]u8 {
@@ -387,19 +369,6 @@ pub const Set = struct {
                 .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
             });
         };
-        for (ws_config.cargo_crates, 0..) |c, i| {
-            const lock = (if (i < lockfiles.cargo.len) lockfiles.cargo[i] else null) orelse continue;
-            const digest = cargoCratesDigest(c, lock);
-            const hex = std.fmt.bytesToHex(digest, .lower);
-            const pl = platform orelse Platform{ .os = "", .arch = "" };
-            try list.append(a, .{
-                .spec = .{ .name = c.name, .version = "", .paths = &.{}, .platforms = &.{} },
-                .platform = .{ .os = pl.os, .arch = pl.arch, .archives = &.{} },
-                .digest = digest,
-                .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
-                .cargo = .{ .spec = c, .lockfile_sha256 = lock },
-            });
-        }
         if (platform) |pl| for (ws_config.plugin_stores, 0..) |ps, i| {
             const lock = (if (i < lockfiles.plugin_stores.len) lockfiles.plugin_stores[i] else null) orelse continue;
             const module_file = if (i < lockfiles.plugin_modules.len) lockfiles.plugin_modules[i] else null;
@@ -487,10 +456,6 @@ pub const Set = struct {
                     return error.ToolchainUnavailableForPlatform;
                 };
                 diagnostic.report(diag, "rule for {s} requested toolchain '{s}', which WORKSPACE.kdl does not pin for execution platform {s}-{s}", .{ requested_by, name, pl.os, pl.arch });
-                return error.ToolchainUnavailableForPlatform;
-            }
-            if (self.ws_config.findCargoCrates(name)) |c| {
-                diagnostic.report(diag, "rule for {s} requested cargo_crates '{s}', but its lockfile {s} cannot be read", .{ requested_by, name, c.lockfile });
                 return error.ToolchainUnavailableForPlatform;
             }
             if (self.ws_config.findPluginStore(name)) |ps| {
@@ -588,15 +553,6 @@ pub const Set = struct {
                 .lockfile_sha256 = p.lockfile_sha256,
                 .os = r.platform.os,
                 .arch = r.platform.arch,
-                .dest_rel = r.dir_rel,
-                .marker = &hex,
-            }, diag);
-        } else if (r.cargo) |c| {
-            const hex = r.digestHex();
-            try cargo_store.install(io, self.gpa, self.ws_root, cas, .{
-                .name = c.spec.name,
-                .lockfile = c.spec.lockfile,
-                .lockfile_sha256 = c.lockfile_sha256,
                 .dest_rel = r.dir_rel,
                 .marker = &hex,
             }, diag);
@@ -784,39 +740,6 @@ test "Set.check rejects unknown toolchains and toolchains without a host platfor
     try testing.expectError(error.ToolchainUnavailableForPlatform, unknown.check(&.{"bun"}, "//a:b", &diag));
     try testing.expect(std.mem.find(u8, diag.get().?, "--remote-platform") != null);
     try testing.expectError(error.UnknownToolchain, unknown.check(&.{"node"}, "//a:b", &diag));
-}
-
-test "cargo_crates resolve per lockfile only, on every platform, with no PATH dirs" {
-    const gpa = testing.allocator;
-    var ws = try workspace_mod.parse(gpa, "cargo_crates \"crates\" lockfile=\"Cargo.lock\"");
-    defer ws.deinit();
-    const lock_a: [32]u8 = @splat(1);
-    const lock_b: [32]u8 = @splat(2);
-    var diag = Diagnostic.init(gpa);
-    defer diag.deinit();
-
-    var mac = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .cargo = &.{lock_a} });
-    defer mac.deinit();
-    try mac.check(&.{"crates"}, "//a:b", &diag);
-    const r = mac.resolved[mac.indexOf("crates").?];
-    try testing.expectEqual(@as(usize, 0), r.spec.paths.len);
-    try testing.expectEqualStrings("Cargo.lock", r.cargo.?.spec.lockfile);
-
-    var linux = try Set.initWithLockfiles(gpa, &ws, .{ .os = "linux", .arch = "x86_64" }, .{ .cargo = &.{lock_a} });
-    defer linux.deinit();
-    try testing.expectEqualSlices(u8, &r.digest, &linux.resolved[0].digest);
-    var remote = try Set.initWithLockfiles(gpa, &ws, null, .{ .cargo = &.{lock_a} });
-    defer remote.deinit();
-    try remote.check(&.{"crates"}, "//a:b", &diag);
-    try testing.expectEqualSlices(u8, &r.digest, &remote.resolved[0].digest);
-    var changed = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .cargo = &.{lock_b} });
-    defer changed.deinit();
-    try testing.expect(!std.mem.eql(u8, &r.digest, &changed.resolved[0].digest));
-
-    var unreadable = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .cargo = &.{null} });
-    defer unreadable.deinit();
-    try testing.expectError(error.ToolchainUnavailableForPlatform, unreadable.check(&.{"crates"}, "//a:b", &diag));
-    try testing.expect(std.mem.find(u8, diag.get().?, "cargo_crates 'crates', but its lockfile Cargo.lock cannot be read") != null);
 }
 
 test "plugin stores key on the plugin module's sha256, the lockfile and the platform, and a label plugin needs its built module" {
