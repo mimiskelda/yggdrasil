@@ -83,7 +83,6 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    linkWasmtime(exe.root_module, wasmtime_lib, wasmtime_link);
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the sindri CLI");
