@@ -319,6 +319,9 @@ fn narrowToAffected(
     diag: ?*Diagnostic,
 ) !void {
     const a = sel.arena.allocator();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const s = scratch.allocator();
 
     const base_ref = try a.dupe(u8, git_changes.base_ref);
     const merge_base = try a.dupe(u8, git_changes.merge_base);
@@ -326,10 +329,10 @@ fn narrowToAffected(
     for (changed, git_changes.changed) |*dst, src| dst.* = .{ .path = try a.dupe(u8, src.path), .kind = src.kind };
 
     var globals: std.ArrayList([]const u8) = .empty;
-    try globals.append(a, "mise.toml");
+    try globals.append(s, "mise.toml");
     const untracked_rules = rules.untracked(ws_config);
-    if (!untracked_rules) if (ws_config.rules_dir) |rd| try globals.appendSlice(a, &try rulesGlobalInputs(a, rd));
-    try globals.appendSlice(a, ws_config.global_inputs);
+    if (!untracked_rules) if (ws_config.rules_dir) |rd| try globals.appendSlice(s, &try rulesGlobalInputs(s, rd));
+    try globals.appendSlice(s, ws_config.global_inputs);
 
     var global_input: ?[]const u8 = if (untracked_rules)
         (if (rules.override) |o| o.origin else "rules_dir outside the workspace")
@@ -339,7 +342,7 @@ fn narrowToAffected(
     if (global_input == null) if (ws_config.rules_overlay) |spec| {
         for (changed) |cf| switch (overlayChange(spec.dir, cf.path)) {
             .none => {},
-            .rule => |name| try overlay_rules.append(a, name),
+            .rule => |name| try overlay_rules.append(s, name),
             .global => if (global_input == null) {
                 global_input = cf.path;
             },
@@ -348,9 +351,9 @@ fn narrowToAffected(
     if (global_input == null) {
         for (changed) |cf| {
             if (!std.mem.eql(u8, cf.path, fs_mod.workspace_filename)) continue;
-            const old = try gitShowOptional(io, a, workspace_root, merge_base, fs_mod.workspace_filename);
-            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, a, workspace_root, fs_mod.workspace_filename);
-            if (try affected_mod.workspaceChangedIgnoringTags(a, old, new)) global_input = cf.path;
+            const old = try gitShowOptional(io, s, workspace_root, merge_base, fs_mod.workspace_filename);
+            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, s, workspace_root, fs_mod.workspace_filename);
+            if (try affected_mod.workspaceChangedIgnoringTags(s, old, new)) global_input = cf.path;
         }
     }
 
@@ -364,20 +367,20 @@ fn narrowToAffected(
                 if (global_input != null) break;
                 const cf = findChange(changed, path) orelse continue;
                 if (containsBunInput(bun_inputs.items, path)) continue;
-                const old = try gitShowOptional(io, a, workspace_root, merge_base, path);
-                const new: ?[]const u8 = if (cf.kind == .deleted) null else try readWorkspaceFile(io, a, workspace_root, path);
+                const old = try gitShowOptional(io, s, workspace_root, merge_base, path);
+                const new: ?[]const u8 = if (cf.kind == .deleted) null else try readWorkspaceFile(io, s, workspace_root, path);
                 const change = if (i == 0)
-                    try affected_mod.diffBunLockfile(a, old, new)
+                    try affected_mod.diffBunLockfile(s, old, new)
                 else
-                    try affected_mod.diffRootManifest(a, old, new);
+                    try affected_mod.diffRootManifest(s, old, new);
                 switch (change) {
                     .global => |why| {
-                        try bun_inputs.append(a, .{ .path = path, .fallback = why });
+                        try bun_inputs.append(a, .{ .path = path, .fallback = try a.dupe(u8, why) });
                         global_input = path;
                     },
                     .packages => |pkgs| {
                         const full = try a.alloc([]const u8, pkgs.len);
-                        for (full, pkgs) |*f, p| f.* = if (dir.len == 0) p else if (p.len == 0) dir else try joinPath(a, dir, p);
+                        for (full, pkgs) |*f, p| f.* = if (dir.len == 0) try a.dupe(u8, p) else if (p.len == 0) dir else try joinPath(a, dir, p);
                         try bun_inputs.append(a, .{ .path = path, .changed_packages = full });
                     },
                 }
@@ -396,34 +399,34 @@ fn narrowToAffected(
         sel.stats.packages_loaded = g.parsed_packages.len;
 
         var loaded_pkgs = std.StringHashMapUnmanaged(void).empty;
-        for (g.parsed_packages) |p| try loaded_pkgs.put(a, p, {});
+        for (g.parsed_packages) |p| try loaded_pkgs.put(s, p, {});
 
         var owned: std.ArrayList(affected_mod.ChangedFile) = .empty;
         var build_changes: std.ArrayList(affected_mod.BuildFileChange) = .empty;
         for (changed) |cf| {
             var c = cf;
             if (isBuildFile(cf.path)) {
-                try owned.append(a, c);
+                try owned.append(s, c);
                 const pkg = buildFilePackage(cf.path);
                 if (!loaded_pkgs.contains(pkg)) continue;
-                const old = try gitShowOptional(io, a, workspace_root, merge_base, cf.path);
-                const new = try readBuildFile(io, a, workspace_root, pkg);
-                try build_changes.append(a, .{ .package = pkg, .diff = try affected_mod.diffBuildFile(a, old, new) });
+                const old = try gitShowOptional(io, s, workspace_root, merge_base, cf.path);
+                const new = try readBuildFile(io, s, workspace_root, pkg);
+                try build_changes.append(s, .{ .package = pkg, .diff = try affected_mod.diffBuildFile(s, old, new) });
                 continue;
             }
             if (containsBunInput(bun_inputs.items, cf.path)) continue;
-            if (cf.kind == .deleted) c.owner_package = try ownerPackage(io, a, workspace_root, cf.path);
-            try owned.append(a, c);
+            if (cf.kind == .deleted) c.owner_package = try ownerPackage(io, s, workspace_root, cf.path);
+            try owned.append(s, c);
         }
 
         if (decls.* == null) if (try rules.root(io, ws_config, diag)) |root| {
             decls.* = try rule_decls.Cache.openRoot(gpa, io, workspace_root, root, diag);
         };
-        var index_targets = try a.alloc(affected_mod.IndexTarget, g.targets.len);
+        var index_targets = try s.alloc(affected_mod.IndexTarget, g.targets.len);
         var direct: std.ArrayList([]const u8) = .empty;
         for (g.targets, 0..) |t, i| {
             for (overlay_rules.items) |r| if (std.mem.eql(u8, r, t.rule)) {
-                try direct.append(a, t.label);
+                try direct.append(s, t.label);
                 break;
             };
             var all_packages = false;
@@ -441,13 +444,13 @@ fn narrowToAffected(
             };
         }
         std.mem.sort([]const u8, workspace_targets.items, {}, fs_mod.lessThanStr);
-        try direct.appendSlice(a, workspace_targets.items);
-        try direct.appendSlice(a, try affected_mod.directlyAffected(a, index_targets, owned.items, build_changes.items));
+        try direct.appendSlice(s, workspace_targets.items);
+        try direct.appendSlice(s, try affected_mod.directlyAffected(s, index_targets, owned.items, build_changes.items));
         for (bun_inputs.items) |*bi| {
-            bi.targets = try affected_mod.bunAffected(a, index_targets, bi.path, bi.changed_packages);
-            try direct.appendSlice(a, bi.targets);
+            bi.targets = try a.dupe([]const u8, try affected_mod.bunAffected(s, index_targets, bi.path, bi.changed_packages));
+            try direct.appendSlice(s, bi.targets);
         }
-        sel.labels = try affected_mod.affectedAmong(a, index_targets, direct.items, sel.labels);
+        sel.labels = try a.dupe([]const u8, try affected_mod.affectedAmong(s, index_targets, direct.items, sel.labels));
         sel.graph = g;
     }
 
@@ -1373,7 +1376,7 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
         defer sel.deinit();
         try std.testing.expectEqual(@as(usize, 7), sel.labels.len);
         try std.testing.expectEqualStrings("bun.lock", sel.affected.?.global_input.?);
-        try std.testing.expect(sel.affected.?.bun_inputs[0].fallback != null);
+        try std.testing.expect(std.mem.indexOf(u8, sel.affected.?.bun_inputs[0].fallback.?, "not valid JSON") != null);
     }
 
     try fx.write("bun.lock", lock);

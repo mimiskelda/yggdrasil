@@ -50,6 +50,9 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostic) ParseError!L
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const s = scratch.allocator();
 
     var version: ?i64 = null;
     var entries: std.ArrayList(Entry) = .empty;
@@ -64,15 +67,15 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostic) ParseError!L
             const header = try r.tableHeader();
             if (header.array and std.mem.eql(u8, header.name, "package")) {
                 section = .package;
-                try entries.append(a, .{ .line = r.line });
+                try entries.append(s, .{ .line = r.line });
             } else section = .other;
             continue;
         }
-        const key = try r.key(a);
+        const key = try r.key(s);
         r.skipSpaces();
         if (!r.consume('=')) return r.fail("expected '=' after key '{s}'", .{key});
         r.skipSpaces();
-        const value = try r.value(a);
+        const value = try r.value(s);
         try r.endOfLine();
         switch (section) {
             .root => if (std.mem.eql(u8, key, "version")) {
@@ -93,7 +96,7 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostic) ParseError!L
                     &e.checksum
                 else
                     null;
-                if (slot) |s| s.* = switch (value) {
+                if (slot) |field| field.* = switch (value) {
                     .string => |str| str,
                     else => return r.fail("[[package]] '{s}' must be a string", .{key}),
                 };
@@ -144,14 +147,15 @@ pub fn parse(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostic) ParseError!L
             diagnostic.report(diag, "Cargo.lock: crate {s} {s} has an invalid checksum '{s}'", .{ name, ver, hex });
             return error.InvalidLockfile;
         }
-        const id = try std.fmt.allocPrint(a, "{s} {s}", .{ name, ver });
-        if ((try seen.getOrPut(a, id)).found_existing) {
+        const id = try std.fmt.allocPrint(s, "{s} {s}", .{ name, ver });
+        if ((try seen.getOrPut(s, id)).found_existing) {
             diagnostic.report(diag, "Cargo.lock: crate {s} {s} is listed more than once", .{ name, ver });
             return error.InvalidLockfile;
         }
-        try crates.append(a, .{ .name = name, .version = ver, .checksum = checksum });
+        try crates.append(s, .{ .name = try a.dupe(u8, name), .version = try a.dupe(u8, ver), .checksum = checksum });
     }
-    return .{ .arena = arena, .version = @intCast(v), .crates = try crates.toOwnedSlice(a) };
+    const owned = try a.dupe(Crate, crates.items);
+    return .{ .arena = arena, .version = @intCast(v), .crates = owned };
 }
 
 pub fn isCratesIo(source: []const u8) bool {

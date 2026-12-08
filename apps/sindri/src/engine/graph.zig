@@ -37,6 +37,70 @@ pub const ResolvedGraph = struct {
         return null;
     }
 
+    pub fn subgraph(self: *const ResolvedGraph, gpa: Allocator, root_labels_raw: []const []const u8) !ResolvedGraph {
+        if (root_labels_raw.len == 0) return error.TargetNotFound;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena.deinit();
+        const a = arena.allocator();
+
+        var roots: std.ArrayList([]const u8) = .empty;
+        for (root_labels_raw) |raw| try roots.append(a, try (try Label.parseCanonical(raw)).formatAlloc(a));
+        std.mem.sort([]const u8, roots.items, {}, fs_mod.lessThanStr);
+        var unique: usize = 0;
+        for (roots.items) |r| {
+            if (unique > 0 and std.mem.eql(u8, roots.items[unique - 1], r)) continue;
+            roots.items[unique] = r;
+            unique += 1;
+        }
+        roots.shrinkRetainingCapacity(unique);
+
+        var by_label: std.StringHashMapUnmanaged(usize) = .empty;
+        defer by_label.deinit(gpa);
+        try by_label.ensureTotalCapacity(gpa, @intCast(self.targets.len));
+        for (self.targets, 0..) |t, i| by_label.putAssumeCapacity(t.label, i);
+
+        const reached = try gpa.alloc(bool, self.targets.len);
+        defer gpa.free(reached);
+        @memset(reached, false);
+        var stack: std.ArrayList(usize) = .empty;
+        defer stack.deinit(gpa);
+        for (roots.items) |r| try stack.append(gpa, by_label.get(r) orelse return error.TargetNotFound);
+        while (stack.pop()) |i| {
+            if (reached[i]) continue;
+            reached[i] = true;
+            for (self.targets[i].deps) |d| try stack.append(gpa, by_label.get(d) orelse return error.TargetNotFound);
+        }
+
+        var targets: std.ArrayList(Target) = .empty;
+        var packages: std.ArrayList([]const u8) = .empty;
+        for (self.targets, reached) |t, r| {
+            if (!r) continue;
+            try targets.append(a, try cloneTarget(a, t));
+            try packages.append(a, try a.dupe(u8, t.package));
+        }
+        std.mem.sort([]const u8, packages.items, {}, fs_mod.lessThanStr);
+        unique = 0;
+        for (packages.items) |p| {
+            if (unique > 0 and std.mem.eql(u8, packages.items[unique - 1], p)) continue;
+            packages.items[unique] = p;
+            unique += 1;
+        }
+        packages.shrinkRetainingCapacity(unique);
+
+        const roots_slice = try roots.toOwnedSlice(a);
+        const ws_root = try a.dupe(u8, self.workspace_root);
+        const targets_slice = try targets.toOwnedSlice(a);
+        const packages_slice = try packages.toOwnedSlice(a);
+        return .{
+            .arena = arena,
+            .root = roots_slice[0],
+            .roots = roots_slice,
+            .workspace_root = ws_root,
+            .targets = targets_slice,
+            .parsed_packages = packages_slice,
+        };
+    }
+
     pub fn writeJson(self: *const ResolvedGraph, writer: *Io.Writer, options: std.json.Stringify.Options) !void {
         var jws: std.json.Stringify = .{
             .writer = writer,
@@ -683,6 +747,45 @@ test "integration: lazy parallel loader parses only reachable packages and emits
     defer small.deinit();
     try std.testing.expectEqual(@as(usize, 1), small.parsed_packages.len);
     try std.testing.expectEqualStrings("libs/zig/kdl", small.parsed_packages[0]);
+}
+
+test "subgraph of a loaded graph equals loading its roots" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var fixture = try FixtureRepo.create(gpa);
+    defer fixture.deinit();
+
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+
+    var full = try loadTargetGraph(io, gpa, fixture.root, "//stacks/prod:infra", &cfg);
+    defer full.deinit();
+
+    const cases = [_][]const []const u8{
+        &.{"//libs/zig/net:net"},
+        &.{ "//libs/zig/kdl:lib", "//apps/api:server", "//libs/zig/kdl:lib" },
+        &.{"//stacks/prod:infra"},
+    };
+    for (cases) |roots| {
+        var sub = try full.subgraph(gpa, roots);
+        defer sub.deinit();
+        var loaded = try loadTargetGraphRoots(io, gpa, fixture.root, roots, &cfg);
+        defer loaded.deinit();
+
+        var sub_json: Io.Writer.Allocating = .init(gpa);
+        defer sub_json.deinit();
+        try sub.writeJson(&sub_json.writer, .{ .whitespace = .indent_2 });
+        var loaded_json: Io.Writer.Allocating = .init(gpa);
+        defer loaded_json.deinit();
+        try loaded.writeJson(&loaded_json.writer, .{ .whitespace = .indent_2 });
+        try std.testing.expectEqualStrings(loaded_json.written(), sub_json.written());
+
+        try std.testing.expectEqual(loaded.parsed_packages.len, sub.parsed_packages.len);
+        for (loaded.parsed_packages, sub.parsed_packages) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+
+    try std.testing.expectError(error.TargetNotFound, full.subgraph(gpa, &.{"//nowhere:x"}));
 }
 
 test "visibility violation names the target, the dep and the patterns its package may depend on" {
