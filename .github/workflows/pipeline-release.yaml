@@ -328,6 +328,26 @@ jobs:
           gh workflow run on-pull-request.yaml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f affected=false
           echo "Dispatched the checks on $BRANCH ($head)."
 
+  release-tags:
+    needs: release-please
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Require a tag for every version in the manifest
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: >-
+          "$(mise which bun)" .github/actions/release-guard/release-guard.mjs tags
+
   rules-plan:
     needs: release-please
     if: always() && needs.release-please.result == 'success'
