@@ -2146,6 +2146,79 @@ test "resolveRocBin prefers a non-empty SINDRI_ROC over PATH roc" {
     try std.testing.expectEqualStrings("/opt/roc/bin/roc", resolveRocBin(&env));
 }
 
+fn runQueryForTest(io: Io, gpa: Allocator, argv: []const []const u8) ![]u8 {
+    var args = try parseArgs(gpa, argv);
+    defer args.deinit(gpa);
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+    var notes: Io.Writer.Allocating = .init(gpa);
+    defer notes.deinit();
+    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+    return out.toOwnedSlice();
+}
+
+test "runQuery --affected writes the same graph and dot as querying the affected targets" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const files = [_][2][]const u8{
+        .{ "WORKSPACE.kdl", "" },
+        .{ "libs/a/BUILD.kdl", "zig_library \"a\" {\n    srcs \"a.zig\"\n}\n" },
+        .{ "libs/a/a.zig", "" },
+        .{ "apps/b/BUILD.kdl", "zig_binary \"b\" {\n    srcs \"b.zig\"\n    deps \"//libs/a:a\"\n}\n" },
+        .{ "apps/b/b.zig", "" },
+        .{ "apps/c/BUILD.kdl", "zig_binary \"c\" {\n    srcs \"c.zig\"\n}\n" },
+        .{ "apps/c/c.zig", "" },
+        .{ "notes.txt", "" },
+    };
+    for (files) |f| {
+        if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const git = [_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "main" },
+        &.{ "git", "add", "-A" },
+        &.{ "git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "init" },
+    };
+    for (git) |argv| {
+        const res = std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = root } }) catch return error.SkipZigTest;
+        gpa.free(res.stdout);
+        gpa.free(res.stderr);
+        if (!res.term.success()) return error.SkipZigTest;
+    }
+
+    const universe = [_][]const u8{ "//libs/a:a", "//apps/b:b", "//apps/c:c" };
+    try tmp.dir.writeFile(io, .{ .sub_path = "libs/a/a.zig", .data = "pub const x = 1;\n" });
+    for ([_][]const u8{ "--output=graph", "--output=dot" }) |output| {
+        const affected = try runQueryForTest(io, gpa, &(.{ "sindri", "query", "--cwd", root, "--affected=HEAD", output } ++ universe));
+        defer gpa.free(affected);
+        const direct = try runQueryForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, output, "//apps/b:b", "//libs/a:a" });
+        defer gpa.free(direct);
+        try std.testing.expectEqualStrings(direct, affected);
+        try std.testing.expect(std.mem.indexOf(u8, affected, "//apps/c:c") == null);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "libs/a/a.zig", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "changed\n" });
+    const empty = [_][2][]const u8{
+        .{ "--output=graph", "{\"root\":null,\"roots\":[],\"targets\":[]}\n" },
+        .{ "--output=dot", "digraph sindri {\n}\n" },
+    };
+    for (empty) |e| {
+        const out = try runQueryForTest(io, gpa, &(.{ "sindri", "query", "--cwd", root, "--affected=HEAD", "--allow-empty", e[0] } ++ universe));
+        defer gpa.free(out);
+        try std.testing.expectEqualStrings(e[1], out);
+    }
+}
+
 test "runQuery discovers workspace root from nested subdir and writes deterministic JSON" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

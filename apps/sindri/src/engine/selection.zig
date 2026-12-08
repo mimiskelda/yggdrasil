@@ -1376,7 +1376,7 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
         defer sel.deinit();
         try std.testing.expectEqual(@as(usize, 7), sel.labels.len);
         try std.testing.expectEqualStrings("bun.lock", sel.affected.?.global_input.?);
-        try std.testing.expect(sel.affected.?.bun_inputs[0].fallback != null);
+        try std.testing.expect(std.mem.indexOf(u8, sel.affected.?.bun_inputs[0].fallback.?, "not valid JSON") != null);
     }
 
     try fx.write("bun.lock", lock);
