@@ -1,0 +1,1 @@
+{"label":"//libs/rust/greet:test","package":"libs/rust/greet","name":"test","rule":"rust_test","srcs":["Cargo.toml"],"src_artifact_ids":[4],"deps":[{"label":"//:bad","providers":[{"name":"ZigCcRuntimeInfo","fields":[]}]}],"attrs":{},"externals":{},"depset_files":{}}

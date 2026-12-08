@@ -157,16 +157,16 @@ Run targets (`bun_install`, `bun_run`, `bun_fmt`, the `bun_*_workspace` checks, 
 - `release_config.roc`: Regenerates `release-please-config.json` with `bun <script>`, or checks it for drift with `-- --check`. `script` is required and has no default: the generator encodes the consuming workspace's layout and release types, so the workspace supplies it (here `scripts/release-config.ts`).
 - `release_config_check.roc`: Checks `release-please-config.json` for drift (`bun <script> --check`, `script` as for `release_config`). It reads every project's manifest, so it declares `WorkspaceInfo`.
 
-- `rust_library.roc`: Groups a Cargo library crate's sources (no actions, no run spec), like `zig_library`; the actions of the Rust targets that depend on it build the crate. See [Rust](#rust).
-- `rust_binary.roc`: Builds one binary of a Cargo package (`cargo build -p <package> --bin <bin>`) in a cached action whose run step copies it to `output_path`. It exposes `ExecutableInfo` for `smoke_test` and `release_asset`. See [Rust](#rust).
-- `rust_test.roc`: Runs a Cargo package's tests (`cargo test`) on the host in a cached action. Exposes `TestInfo`. See [Rust](#rust).
-- `rust_clippy.roc`: Lints a Cargo package and all its targets with clippy (`cargo clippy --all-targets -- -D warnings`) on the host in a cached action. See [Rust](#rust).
-- `rust_fmt.roc`: Formats `.rs` files with `rustfmt` and the root `rustfmt.toml`. See [Rust](#rust).
-- `rust_fmt_check.roc`: Checks that `.rs` files are formatted, in a cached action. See [Rust](#rust).
-- `rust_static_library.roc`: Builds a Cargo package's library as a C-ABI `staticlib` for a Zig program, in a cached action whose run step copies the archive to `output_path`. See [Rust](#rust).
+- `rust_library.zig`: Groups a Cargo library crate's sources (no actions, no run spec), like `zig_library`; the actions of the Rust targets that depend on it build the crate. See [Rust](#rust).
+- `rust_binary.zig`: Builds one binary of a Cargo package (`cargo build -p <package> --bin <bin>`) in a cached action whose run step copies it to `output_path`. It exposes `ExecutableInfo` for `smoke_test` and `release_asset`. See [Rust](#rust).
+- `rust_test.zig`: Runs a Cargo package's tests (`cargo test`) on the host in a cached action. Exposes `TestInfo`. See [Rust](#rust).
+- `rust_clippy.zig`: Lints a Cargo package and all its targets with clippy (`cargo clippy --all-targets -- -D warnings`) on the host in a cached action. See [Rust](#rust).
+- `rust_fmt.zig`: Formats `.rs` files with `rustfmt` and the root `rustfmt.toml`. See [Rust](#rust).
+- `rust_fmt_check.zig`: Checks that `.rs` files are formatted, in a cached action. See [Rust](#rust).
+- `rust_static_library.zig`: Builds a Cargo package's library as a C-ABI `staticlib` for a Zig program, in a cached action whose run step copies the archive to `output_path`. See [Rust](#rust).
 - `zig_cc_runtime.roc`: Prebuilds the runtime `zig cc` links into Rust programs (compiler_rt; on Linux also the glibc stubs and libunwind) for every Cargo target, one cached action and archive per target, which Rust actions unpack. See [Rust](#rust).
-- `rust_deps.roc`: Prebuilds the crates.io dependencies of every workspace crate for one kind of Rust action (`cargo test`, `cargo clippy` or `cargo build --profile`) in one cached action, archived for the Rust actions of that kind to unpack. See [Rust](#rust).
-- `cargo_lockfile.roc`: Checks that `Cargo.lock` matches every workspace crate's manifest (`cargo metadata --offline --locked`) in a cached action. See [Rust](#rust).
+- `rust_deps.zig`: Prebuilds the crates.io dependencies of every workspace crate for one kind of Rust action (`cargo test`, `cargo clippy` or `cargo build --profile`) in one cached action, archived for the Rust actions of that kind to unpack. See [Rust](#rust).
+- `cargo_lockfile.zig`: Checks that `Cargo.lock` matches every workspace crate's manifest (`cargo metadata --offline --locked`) in a cached action. See [Rust](#rust).
 
 The Buf rules request the pinned `buf` toolchain and call `buf` by name (`buf_generate` also requests `bun`).
 
@@ -624,7 +624,7 @@ The unit tests (`expect`s) and a Wasm build still run by hand, with the mise-pin
 ```sh
 cd libs/roc/build-rules
 for f in platform/JsonValue.roc platform/Rule.roc platform/Attr.roc platform/Target.roc platform/Cmd.roc platform/Action.roc platform/Bun.roc platform/Toolchain.roc platform/Exec.roc platform/Npm.roc platform/Release.roc platform/Buf.roc platform/Rust.roc platform/Zig.roc platform/Terraform.roc; do roc test "$f"; done
-for f in bun_install bun_test bun_fmt bun_fmt_check bun_lint bun_check bun_fmt_check_workspace bun_lint_workspace bun_check_workspace bun_run bun_deploy bun_serve bun_build bun_compile release_asset github_release_asset npm_package npm_publish zig_test zig_cache zig_install zig_compile zig_fmt zig_fmt_check rust_library rust_binary rust_test rust_clippy rust_fmt rust_fmt_check rust_static_library rust_deps cargo_lockfile zig_cc_runtime release_config release_config_check buf_lint buf_generate buf_generate_check buf_breaking terraform_module terraform_fmt terraform_fmt_check terraform_validate terraform_plan terraform_apply terraform_destroy terraform_modules_vendor; do roc test "$f.roc"; done
+for f in bun_install bun_test bun_fmt bun_fmt_check bun_lint bun_check bun_fmt_check_workspace bun_lint_workspace bun_check_workspace bun_run bun_deploy bun_serve bun_build bun_compile release_asset github_release_asset npm_package npm_publish zig_test zig_cache zig_install zig_compile zig_fmt zig_fmt_check zig_cc_runtime release_config release_config_check buf_lint buf_generate buf_generate_check buf_breaking terraform_module terraform_fmt terraform_fmt_check terraform_validate terraform_plan terraform_apply terraform_destroy terraform_modules_vendor; do roc test "$f.roc"; done
 # Tests that run rule scripts (from the repo root): ./sindri run //:test-build-rules
 # Build one rule to Wasm, as Sindri does (needs platform/targets/wasm32/host.wasm; any ./sindri run builds it)
 roc build --target=wasm32 --output=/tmp/bun_lint.wasm bun_lint.roc

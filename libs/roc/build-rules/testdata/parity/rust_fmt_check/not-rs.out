@@ -1,0 +1,1 @@
+{"error":"attribute 'srcs' must name only .rs files, got 'libs/rust/greet/build.zig'"}

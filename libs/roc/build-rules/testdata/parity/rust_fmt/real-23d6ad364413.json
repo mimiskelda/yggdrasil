@@ -1,0 +1,1 @@
+{"label":"//libs/roc/build-rules/testdata/rust-member-fixture:fmt","package":"libs/roc/build-rules/testdata/rust-member-fixture","name":"fmt","rule":"rust_fmt","srcs":["src/lib.rs"],"src_artifact_ids":[0],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

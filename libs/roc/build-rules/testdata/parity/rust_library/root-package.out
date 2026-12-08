@@ -1,0 +1,1 @@
+{"depsets":[{"direct":[1],"generated":[],"transitive":[3]}],"actions":[],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]}],"externals":[]}

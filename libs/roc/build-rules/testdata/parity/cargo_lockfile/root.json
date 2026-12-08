@@ -1,0 +1,1 @@
+{"label":"//:cargo-lock","package":"","name":"cargo-lock","rule":"cargo_lockfile","srcs":["Cargo.toml","Cargo.lock"],"src_artifact_ids":[4,5],"deps":[{"label":"//:cargo-workspace","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":3}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

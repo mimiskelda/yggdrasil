@@ -1,0 +1,1 @@
+{"label":"//libs/rust/greet:fmt","package":"libs/rust/greet","name":"fmt","rule":"rust_fmt","srcs":["src/lib.rs","src/a.rs"],"src_artifact_ids":[1,2],"deps":[],"attrs":{"check":true},"externals":{},"depset_files":{}}

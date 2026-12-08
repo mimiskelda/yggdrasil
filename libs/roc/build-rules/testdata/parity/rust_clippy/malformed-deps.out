@@ -1,0 +1,1 @@
+{"error":"dep //:bad-deps has a malformed RustDepsInfo provider"}

@@ -1,0 +1,1 @@
+{"error":"rust_test runs on the host only: remove attribute 'target'"}
