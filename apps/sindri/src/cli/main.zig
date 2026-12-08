@@ -407,6 +407,7 @@ const Context = struct {
         only: ?sindri.rule_decl.Behaviour = null,
         notice: ?*Io.Writer = null,
         select: bool = true,
+        check_visibility: bool = true,
     };
 
     fn initWith(
@@ -451,6 +452,7 @@ const Context = struct {
             .only = opts.only,
             .affected = args.affected,
             .allow_empty = args.allow_empty or args.all_rules,
+            .check_visibility = opts.check_visibility,
             .rules = &ctx.rules,
         }, diag);
         return ctx;
@@ -494,11 +496,11 @@ fn runQuery(
         return runQueryExpression(io, gpa, args, env, diag, stdout_writer, stderr_writer, profile, trace);
     }
     const t_select = Io.Timestamp.now(io, .awake).nanoseconds;
-    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer });
+    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .check_visibility = false });
     defer ctx.deinit();
     const sel = &ctx.selection;
     if (progress) |p| if (args.output == .label or args.output == .json) p.stop();
-    try printAffectedNotes(sel, stderr_writer);
+    try printAffectedNotes(selectionBunInputs(sel), stderr_writer);
     const select_ns = Io.Timestamp.now(io, .awake).nanoseconds - t_select;
 
     switch (args.output) {
@@ -516,7 +518,7 @@ fn runQuery(
                 var resolved = (if (ctx.preloaded()) |g|
                     g.subgraph(gpa, sel.labels)
                 else
-                    sindri.graph.loadTargetGraphRootsWith(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg, .{ .diagnostic = diag })) catch |err| {
+                    sindri.graph.loadTargetGraphRootsWith(io, gpa, ctx.workspace_root, sel.labels, &ctx.cfg, .{ .diagnostic = diag, .check_visibility = false })) catch |err| {
                     if (trace) |t| t.span("load_graph", .phase, t_load, sindri.trace.now(io), .{});
                     return err;
                 };
@@ -635,6 +637,7 @@ fn runQueryExpression(
     };
     defer result.deinit();
     if (trace) |t| t.span("select", .phase, t_trace, sindri.trace.now(io), .{});
+    try printAffectedNotes(result.bun_inputs, stderr_writer);
     const select_ns = Io.Timestamp.now(io, .awake).nanoseconds - t_select;
 
     switch (args.output) {
@@ -703,9 +706,12 @@ fn writeSelectionJson(sel: *const sindri.selection.Selection, writer: *Io.Writer
     try jws.endObject();
 }
 
-fn printAffectedNotes(sel: *const sindri.selection.Selection, writer: *Io.Writer) !void {
-    const aff = sel.affected orelse return;
-    for (aff.bun_inputs) |bi| {
+fn selectionBunInputs(sel: *const sindri.selection.Selection) []const sindri.selection.BunInput {
+    return if (sel.affected) |aff| aff.bun_inputs else &.{};
+}
+
+fn printAffectedNotes(bun_inputs: []const sindri.selection.BunInput, writer: *Io.Writer) !void {
+    for (bun_inputs) |bi| {
         if (bi.fallback) |why| {
             try writer.print("note: --affected: {s}: {s}; treating it as a global input, so every target is affected\n", .{ bi.path, why });
         } else if (bi.changed_packages.len == 0) {
@@ -824,10 +830,10 @@ fn runBuild(
     if (progress) |p| p.setPhase(.load, 0);
     var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .select = !args.all_rules or selectsTargets(args) });
     defer ctx.deinit();
-    try printAffectedNotes(&ctx.selection, stderr_writer);
+    try printAffectedNotes(selectionBunInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0 and !args.all_rules) {
-        try stdout_writer.writeAll("no targets selected; nothing to build\n");
-        try stdout_writer.flush();
+        try stderr_writer.writeAll("no targets selected; nothing to build\n");
+        try stderr_writer.flush();
         if (profile.enabled()) try sindri.profile.emit(profile, sindri.profile.BuildCounters{}, sindri.profile.BuildPhases{});
         return null;
     }
@@ -911,7 +917,7 @@ fn runRun(
     if (progress) |p| p.setPhase(.load, 0);
     var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = if (args.command == .check) .check else null, .notice = stderr_writer });
     defer ctx.deinit();
-    try printAffectedNotes(&ctx.selection, stderr_writer);
+    try printAffectedNotes(selectionBunInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0 and args.dry_run) {
         diag.set("--dry-run applies to publish targets (their rule declares PublishInfo), and the selection is empty", .{});
         return error.NothingToDryRun;
@@ -968,7 +974,7 @@ fn runTest(
     if (progress) |p| p.setPhase(.load, 0);
     var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = .@"test", .notice = stderr_writer });
     defer ctx.deinit();
-    try printAffectedNotes(&ctx.selection, stderr_writer);
+    try printAffectedNotes(selectionBunInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0) {
         try stderr_writer.writeAll("no test targets selected; nothing to test\n");
         try stderr_writer.flush();
@@ -1700,7 +1706,7 @@ test "the --affected lockfile attribution appears in the JSON output and the std
 
     var notes: Io.Writer.Allocating = .init(gpa);
     defer notes.deinit();
-    try printAffectedNotes(&sel, &notes.writer);
+    try printAffectedNotes(selectionBunInputs(&sel), &notes.writer);
     try std.testing.expectEqualStrings(
         \\note: --affected: bun.lock: dependencies changed for <root> apps/a (1 target directly affected)
         \\note: --affected: tools/bun.lock: no package's dependencies changed
@@ -2222,10 +2228,18 @@ test "resolveRocBin prefers a non-empty SINDRI_ROC over PATH roc" {
 }
 
 fn runQueryForTest(io: Io, gpa: Allocator, argv: []const []const u8) ![]u8 {
+    const streams = try runQueryStreamsForTest(io, gpa, argv);
+    gpa.free(streams.stderr);
+    return streams.stdout;
+}
+
+const QueryStreams = struct { stdout: []u8, stderr: []u8 };
+
+fn runQueryStreamsForTest(io: Io, gpa: Allocator, argv: []const []const u8) !QueryStreams {
     var args = try parseArgs(gpa, argv);
     defer args.deinit(gpa);
     var out: Io.Writer.Allocating = .init(gpa);
-    errdefer out.deinit();
+    defer out.deinit();
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
     var diag = sindri.Diagnostic.init(gpa);
@@ -2233,7 +2247,102 @@ fn runQueryForTest(io: Io, gpa: Allocator, argv: []const []const u8) ![]u8 {
     var notes: Io.Writer.Allocating = .init(gpa);
     defer notes.deinit();
     try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
-    return out.toOwnedSlice();
+    const stdout = try out.toOwnedSlice();
+    errdefer gpa.free(stdout);
+    return .{ .stdout = stdout, .stderr = try notes.toOwnedSlice() };
+}
+
+fn gitWorkspaceForTest(io: Io, gpa: Allocator, tmp: *std.testing.TmpDir, files: []const [2][]const u8) ![:0]u8 {
+    for (files) |f| {
+        if (Io.Dir.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    errdefer gpa.free(root);
+    const git = [_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "main" },
+        &.{ "git", "add", "-A" },
+        &.{ "git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "init" },
+    };
+    for (git) |argv| {
+        const res = std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = root } }) catch return error.SkipZigTest;
+        gpa.free(res.stdout);
+        gpa.free(res.stderr);
+        if (!res.term.success()) return error.SkipZigTest;
+    }
+    return root;
+}
+
+test "query succeeds on a graph with a visibility violation for every output and query form, while build still fails" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try gitWorkspaceForTest(io, gpa, &tmp, &.{
+        .{ "WORKSPACE.kdl", "visibility {\n    allow_deps from=\"apps/**\" to=\"libs/**\"\n}\n" },
+        .{ "libs/a/BUILD.kdl", "zig_library \"a\" {\n    srcs \"a.zig\"\n    deps \"//apps/b:b\"\n}\n" },
+        .{ "libs/a/a.zig", "" },
+        .{ "apps/b/BUILD.kdl", "zig_library \"b\" {\n    srcs \"b.zig\"\n}\n" },
+        .{ "apps/b/b.zig", "" },
+    });
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "libs/a/a.zig", .data = "pub const x = 1;\n" });
+
+    const queries = [_][]const []const u8{
+        &.{"//libs/a:a"},
+        &.{ "--affected=HEAD", "//libs/..." },
+        &.{"deps(//libs/a:a)"},
+        &.{"affected(HEAD)"},
+    };
+    for (queries) |q| for ([_][]const u8{ "--output=label", "--output=json", "--output=graph", "--output=dot" }) |output| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "sindri", "query", "--cwd", root, output });
+        try argv.appendSlice(gpa, q);
+        const out = runQueryForTest(io, gpa, argv.items) catch |err| {
+            std.debug.print("query {s} {s} failed\n", .{ q[q.len - 1], output });
+            return err;
+        };
+        defer gpa.free(out);
+        try std.testing.expect(std.mem.find(u8, out, "//libs/a:a") != null);
+    };
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var args = try parseArgs(gpa, &.{ "sindri", "build", "--cwd", root, "--affected=HEAD", "//libs/..." });
+    defer args.deinit(gpa);
+    try std.testing.expectError(error.VisibilityViolation, runBuild(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, &out.writer, .{}, null, null, null));
+}
+
+test "pattern and expression queries print the same --affected notes on stderr" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try gitWorkspaceForTest(io, gpa, &tmp, &.{
+        .{ "WORKSPACE.kdl", "plugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\" {\n    store \"bun_packages\" lockfile=\"bun.lock\"\n}\n" },
+        .{ "bun.lock", "{\n  \"lockfileVersion\": 1,\n  \"workspaces\": {\n    \"\": { \"name\": \"root\" }\n  },\n  \"packages\": {}\n}\n" },
+        .{ "libs/a/BUILD.kdl", "lib \"a\" {\n}\n" },
+    });
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bun.lock", .data = "<<<<<<< HEAD\n" });
+
+    const pattern = try runQueryStreamsForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, "--affected=HEAD", "//..." });
+    defer gpa.free(pattern.stdout);
+    defer gpa.free(pattern.stderr);
+    const expression = try runQueryStreamsForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, "affected(HEAD)" });
+    defer gpa.free(expression.stdout);
+    defer gpa.free(expression.stderr);
+
+    try std.testing.expect(std.mem.startsWith(u8, pattern.stderr, "note: --affected: bun.lock: cannot read it: not valid JSON"));
+    try std.testing.expectEqualStrings(pattern.stderr, expression.stderr);
+    try std.testing.expectEqualStrings(pattern.stdout, expression.stdout);
 }
 
 test "runQuery --affected writes the same graph and dot as querying the affected targets" {
@@ -2292,6 +2401,31 @@ test "runQuery --affected writes the same graph and dot as querying the affected
         defer gpa.free(out);
         try std.testing.expectEqualStrings(e[1], out);
     }
+}
+
+test "build writes the empty-selection message to stderr and nothing to stdout" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var args = try parseArgs(gpa, &.{ "sindri", "build", "//...", "--allow-empty", "--cwd", root });
+    defer args.deinit(gpa);
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+    var stdout: Io.Writer.Allocating = .init(gpa);
+    defer stdout.deinit();
+    var stderr: Io.Writer.Allocating = .init(gpa);
+    defer stderr.deinit();
+    try std.testing.expectEqual(null, try runBuild(io, gpa, args, &env, "roc", &diag, &stdout.writer, &stderr.writer, &stderr.writer, .{}, null, null, null));
+    try std.testing.expectEqualStrings("", stdout.written());
+    try std.testing.expectEqualStrings("no targets selected; nothing to build\n", stderr.written());
 }
 
 test "runQuery discovers workspace root from nested subdir and writes deterministic JSON" {

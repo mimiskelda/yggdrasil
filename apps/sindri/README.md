@@ -449,7 +449,7 @@ A change to the lock file of a [plugin store](#store-capability) named `bun.lock
 - **Directly affected targets.** A target is directly affected when it reads the file (lists it in `srcs`, or a transitive dependency does, as Bun targets do through `//:bun-workspace`) and it or a transitive dependency belongs to a package at or below a changed package or has a rule that declares `AllPackagesInfo` ([decisions 0057](../../docs/decisions/0057-sindri-affected-all-packages-tag.md) and [0121](../../docs/decisions/0121-sindri-retire-behavioural-tags.md); in this repository `//:install`). Sindri reads the marker from the rule's `declared_providers`, parse-only, as for `--provides`. A root package change therefore reaches every Bun target. Zig and Roc targets never read the lockfile, so they are never affected this way.
 - **Fallback.** These are global inputs, with a note on stderr: a lockfile or manifest that was added or deleted, cannot be parsed or has an unknown `lockfileVersion`, and a change to any lockfile field besides `workspaces` and `packages` (`overrides`, `patchedDependencies`, `configVersion`, ...).
 
-`sindri query`, `build` and `run` print a note on stderr naming the changed packages (`note: --affected: bun.lock: dependencies changed for apps/draupnir`). `--output=json` lists them under `affected.bun_inputs`, with the directly affected targets and any fallback reason.
+`sindri query` (selectors and expressions alike), `build` and `run` print a note on stderr naming the changed packages (`note: --affected: bun.lock: dependencies changed for apps/draupnir`). `--output=json` lists them under `affected.bun_inputs`, with the directly affected targets and any fallback reason.
 
 A target whose rule declares **`WorkspaceInfo`** reads workspace files no `srcs` can list (a whole-tree lint, format or type check, `release_config_check`), so it is directly affected whatever changed ([decision 0121](../../docs/decisions/0121-sindri-retire-behavioural-tags.md)). In this repository these are `//:lint`, `//:fmt-check`, `//:check` and `//:release-config-check`. `--output=json` lists them under `affected.workspace_targets`.
 
@@ -474,7 +474,9 @@ Filters select **roots**. A selected target's dependencies are always built, eve
 - `--output=graph`: the resolved graph JSON of the roots and their dependencies.
 - `--output=dot`: [Graphviz DOT](https://graphviz.org/doc/info/lang.html) of the roots and the dependency edges between them (`| dot -Tsvg > graph.svg`).
 
-An empty selection is an error unless `--allow-empty` is passed. With it, `query` prints nothing and `build`/`run` do nothing and exit 0.
+An empty selection is an error unless `--allow-empty` is passed. With it, `query` prints nothing and `build`/`run` do nothing and exit 0, saying so on stderr (`no targets selected; nothing to build`).
+
+`sindri query` never enforces the `visibility` block, for any output, for selectors and expressions, and with `--affected`: it describes the declared graph, so it stays usable on a graph with a violation, which is when one needs it. `build`, `run`, `check` and `test` enforce it ([decision 2026-12-07-sindri-query-never-enforces-visibility](../../docs/decisions/2026-12-07-sindri-query-never-enforces-visibility.md)).
 
 `sindri build` builds every root in one scheduler invocation and materializes each root's outputs to `sindri-out/`. `sindri run` builds every root in one scheduler invocation, checks that every root is runnable (otherwise it lists the ones that aren't and runs nothing), then runs entrypoints sequentially:
 
