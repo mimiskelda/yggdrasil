@@ -9,11 +9,6 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 
 const testing = sr.testing;
 
-fn contains(haystack: []const []const u8, needle: []const u8) bool {
-    for (haystack) |h| if (std.mem.eql(u8, h, needle)) return true;
-    return false;
-}
-
 test "serves the entry point with the extra environment and the ServeInfo marker" {
     var t = testing.Fixture.init();
     defer t.deinit();
@@ -21,7 +16,7 @@ test "serves the entry point with the extra environment and the ServeInfo marker
     const spec = out.run_spec.?;
     try std.testing.expectEqual(@as(usize, 4), spec.entrypoint.len);
     try std.testing.expectEqualStrings("/bin/sh", spec.entrypoint[0]);
-    try std.testing.expect(contains(spec.pass_through_env, "PORT"));
+    try std.testing.expect(sr.contains(spec.pass_through_env, "PORT"));
     try std.testing.expect(std.mem.endsWith(u8, spec.entrypoint[2], "\nexec 'bun' 'apps/draupnir/tools/dev.ts' \"$@\""));
     try std.testing.expectEqual(@as(usize, 2), out.providers.len);
     try std.testing.expectEqualStrings("ServeInfo", out.providers[1].name);
