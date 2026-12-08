@@ -32,6 +32,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 - `cmd`, `action`, `exec`, `toolchain`: typed commands, action steps rendered to an argv, the `ExecutableInfo` provider, and the shared toolchain run targets, as in the Roc platform's modules of the same names.
 - `rust`: the Rust and Cargo family's helpers (the Roc platform's `Rust`): Cargo targets, the cached Cargo action and its prelude, the `RustDepsInfo`, `ZigCcRuntimeInfo` and `RustStaticLibInfo` providers.
 - `bun`: the Bun family's helpers (`runTarget`, `cachedTarget`, `cachedOrRun`, `scriptOrEntryTarget`, `scriptTarget`, `typeCheck`, `workspaceCheck`, `commandsOf`, ...), a port of `platform/Bun.roc`.
+- `buf`: the Buf family's helpers (`generator`, `generatorToolchains`, `cachedTarget`, `require_workspace`), a port of `platform/Buf.roc`.
 - `entry.zig`: the Wasm root module. It exports `sindri_alloc` and `sindri_eval`, imports only `sindri.rule_error`, runs the rule under `run`, and turns a panic into `rule_error`.
 
 Each module mirrors the Roc platform module of the same name, so a rule ports line by line. A family that needs helpers of its own (Bun, Rust, Terraform, ...) adds them as a module here, `src/<family>.zig`, exported from `root.zig`.

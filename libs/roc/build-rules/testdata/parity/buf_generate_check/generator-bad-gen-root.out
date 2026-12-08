@@ -1,0 +1,1 @@
+{"error":"attribute 'gen_root' must be a workspace-relative directory such as \"gen\", without '.' or '..' segments: ../x"}

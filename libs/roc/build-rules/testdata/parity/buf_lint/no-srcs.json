@@ -1,0 +1,1 @@
+{"label":"//proto:lint","package":"proto","name":"lint","rule":"buf_lint","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{},"externals":{},"depset_files":{}}
