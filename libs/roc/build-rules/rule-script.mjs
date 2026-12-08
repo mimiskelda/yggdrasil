@@ -29,7 +29,8 @@ export function ruleLines(file, name) {
 }
 
 function zigScriptLines(file, source, name) {
-  const start = source.indexOf(`\npub const ${name} = sr.action.scriptLines(\n`);
+  const match = new RegExp(`\\n(?:pub )?const ${name} = (?:sr\\.)?action\\.scriptLines\\(\\n`).exec(source);
+  const start = match ? match.index : -1;
   const end = source.indexOf('\n);\n', start);
   if (start < 0 || end < start) throw new Error(`${file} does not define \`${name}\` as sr.action.scriptLines of a multiline string literal`);
   return source

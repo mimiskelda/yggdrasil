@@ -6,8 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { renderWorkspaceScript, ruleLines } from './rule-script.mjs';
 
-const LINES = ruleLines('platform/Rust.roc', 'sandbox_members');
-const CHECK_LINES = ruleLines('platform/Rust.roc', 'all_members_present_lines');
+const LINES = ruleLines('../../zig/sindri-rule/src/rust.zig', 'sandbox_members');
+const CHECK_LINES = ruleLines('../../zig/sindri-rule/src/rust.zig', 'all_members_present_lines');
 
 function sandbox(t, manifest, crates, dirs = []) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rust-members-test-')));
@@ -99,7 +99,7 @@ function zigCcArgs(t, zigTarget, xcrun) {
   const bin = path.join(root, 'bin');
   fs.mkdirSync(bin);
   const lines = [
-    ...ruleLines('platform/Rust.roc', 'wrappers'),
+    ...ruleLines('../../zig/sindri-rule/src/rust.zig', 'wrappers'),
     `ln -sf zig-cc "$BIN/zig-cc-${zigTarget}"`,
     `"$BIN/zig-cc-${zigTarget}" -lfoo -Wl,-O1 --target=x`,
   ];
