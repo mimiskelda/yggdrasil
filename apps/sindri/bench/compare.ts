@@ -1,4 +1,4 @@
-import { median, quantile, type BenchResult, type Scenario } from './scenarios.ts';
+import { mad, median, quantile, sameCounters, type BenchResult, type Scenario } from './scenarios.ts';
 
 interface PooledScenario {
   wallMs: number[];
@@ -11,12 +11,6 @@ interface PooledScenario {
 export type Pooled = Record<string, PooledScenario>;
 
 export class RoundMismatchError extends Error {}
-
-function sameCounters(a: Record<string, number>, b: Record<string, number>): boolean {
-  const ka = Object.keys(a).toSorted();
-  const kb = Object.keys(b).toSorted();
-  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k] === b[k]);
-}
 
 export function poolRounds(rounds: readonly BenchResult[]): Pooled {
   if (rounds.length === 0) throw new Error('no benchmark results');
@@ -149,11 +143,6 @@ interface CompareOptions {
 interface Comparison {
   rows: Row[];
   regressions: Row[];
-}
-
-function mad(values: readonly number[]): number {
-  const m = median(values);
-  return median(values.map((v) => Math.abs(v - m)));
 }
 
 function relativeStatus(base: number, head: number, threshold: number, floor: number): Status {

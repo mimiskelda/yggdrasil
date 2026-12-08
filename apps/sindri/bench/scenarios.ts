@@ -167,13 +167,18 @@ export function quantile(values: readonly number[], p: number): number {
 
 const round3 = (x: number) => Math.round(x * 1000) / 1000;
 
+export function mad(values: readonly number[]): number {
+  const m = median(values);
+  return median(values.map((v) => Math.abs(v - m)));
+}
+
 export function summarize(values: readonly number[]): SampleSummary {
   const m = median(values);
   return {
     median: round3(m),
     min: round3(Math.min(...values)),
     max: round3(Math.max(...values)),
-    mad: round3(median(values.map((v) => Math.abs(v - m)))),
+    mad: round3(mad(values)),
     samples: values.map(round3),
   };
 }
@@ -202,7 +207,7 @@ export interface ScenarioResult {
 
 export class CounterMismatchError extends Error {}
 
-function sameCounters(a: Record<string, number>, b: Record<string, number>): boolean {
+export function sameCounters(a: Record<string, number>, b: Record<string, number>): boolean {
   const ka = Object.keys(a).toSorted();
   const kb = Object.keys(b).toSorted();
   return ka.length === kb.length && ka.every((k, i) => k === kb[i] && a[k] === b[k]);
