@@ -95,6 +95,29 @@ jobs:
       base-sha: ${{ needs.plan.outputs.base }}
       pr: ${{ needs.plan.outputs.pr }}
 
+  release-pr:
+    if: ${{ !github.event.deleted && github.ref == 'refs/heads/release-please--branches--main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Require a release PR body that tags every release
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          "$(mise which bun)" .github/actions/release-guard/release-guard.mjs release-pr
+
   # Native builds and the macOS toolchain tests are checked locally on darwin
   # before pushing (AGENTS.md); releases build the native binaries and main
   # runs the macOS toolchain job (decision 0231).
@@ -104,7 +127,7 @@ jobs:
   # and the checks passed and the benchmark passed or was not needed.
   required:
     name: Required checks
-    needs: [plan, checks, sindri-bench]
+    needs: [plan, checks, sindri-bench, release-pr]
     if: ${{ always() && !github.event.deleted }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -122,6 +145,7 @@ jobs:
           jq -e '
             (.plan.result == "success") and (.checks.result == "success") and
             (."sindri-bench".result == "success" or ."sindri-bench".result == "skipped") and
+            (."release-pr".result == "success" or ."release-pr".result == "skipped") and
             (.plan.outputs.sindri != "true" or ."sindri-bench".result == "success")
           ' <<<"$NEEDS" >/dev/null || {
             echo "::error::A required job failed, was cancelled or did not run."
