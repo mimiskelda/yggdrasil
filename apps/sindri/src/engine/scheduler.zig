@@ -197,6 +197,7 @@ pub const SchedulerOptions = struct {
     keep_going: bool = false,
     action_output: ?*Io.Writer = null,
     events: ?events.Listener = null,
+    remote_execution: bool = false,
     child_progress: ?*progress.Tree = null,
     incompatible: []const usize = &.{},
 };
@@ -401,7 +402,7 @@ pub const Scheduler = struct {
         for (self.options.incompatible) |idx| {
             if (outcomes[idx] == .incompatible) continue;
             outcomes[idx] = .incompatible;
-            events.emit(self.options.events, .{ .finished = .{ .slot = null, .outcome = .incompatible } });
+            events.emit(self.options.events, .{ .finished = .{ .slot = null, .outcome = .incompatible, .label = nodes[idx].id } });
             state.stats.incompatible += 1;
             state.completed += 1;
             markDependents(&state, idx, .incompatible);
@@ -497,9 +498,33 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
     var local_diag = diagnostic.Diagnostic.init(alloc);
     defer local_diag.deinit();
     const tracing = state.ready_at.len > 0;
-    const t_start = if (tracing) trace_mod.now(state.io) else 0;
+    const listening = state.scheduler.options.events != null;
+    const t_start = if (tracing or listening) trace_mod.now(state.io) else 0;
     const run_result = executeAttempts(state, alloc, idx, slot, &failure, &local_diag);
-    const t_end = if (tracing) trace_mod.now(state.io) else 0;
+    const t_end = if (tracing or listening) trace_mod.now(state.io) else 0;
+    var finish: events.Finished = .{ .slot = slot, .outcome = .failed };
+    if (listening) {
+        finish.label = node.id;
+        finish.duration_ns = @intCast(@max(t_end - t_start, 0));
+        if (run_result) |outcome| {
+            finish.cache = outcome.cache;
+            if (outcome.cache == null) finish.executed = if (state.scheduler.options.remote_execution) .remote else .local;
+            finish.exit_code = outcome.result.exit_code;
+            finish.stdout = outcome.result.stdout_digest;
+            finish.stderr = outcome.result.stderr_digest;
+        } else |_| if (failure.isRecorded()) {
+            finish.executed = if (state.scheduler.options.remote_execution) .remote else .local;
+            switch (failure.term) {
+                .exited => |code| finish.exit_code = code,
+                .signal => |sig| finish.signal = sig,
+                else => {},
+            }
+            finish.stdout = streamDigest(failure.stdout);
+            finish.stderr = streamDigest(failure.stderr);
+        }
+    }
+    var log_path: ?[]u8 = null;
+    defer if (log_path) |p| alloc.free(p);
 
     var block: Io.Writer.Allocating = .init(alloc);
     defer block.deinit();
@@ -517,14 +542,15 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
     } else |_| {};
 
     var finished: events.Outcome = .failed;
+    var skip_dependents = false;
     state.mutex.lockUncancelable(state.pool_io);
     defer {
         state.free_slots.appendAssumeCapacity(slot);
-        events.emit(state.scheduler.options.events, .{ .finished = .{
-            .slot = slot,
-            .outcome = finished,
-            .attempt = @intCast(state.failed_attempts[idx].len + 1),
-        } });
+        finish.outcome = finished;
+        finish.attempt = @intCast(state.failed_attempts[idx].len + 1);
+        finish.log = log_path;
+        events.emit(state.scheduler.options.events, .{ .finished = finish });
+        if (skip_dependents) markDependents(state, idx, .skipped);
         state.in_flight -= 1;
         state.cond.broadcast(state.pool_io);
         state.mutex.unlock(state.pool_io);
@@ -569,7 +595,8 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
         });
         finished = if (timedOut(&failure)) .timed_out else .failed;
         if (state.scheduler.options.keep_going) {
-            recordFailure(state, idx, err, &failure, &local_diag);
+            log_path = recordFailure(state, idx, err, &failure, &local_diag);
+            skip_dependents = true;
             return;
         }
         if (state.first_error == null) {
@@ -578,7 +605,7 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
                 diagnostic.report(state.scheduler.options.diagnostic, "{s}", .{msg});
             } else if (err == error.ActionFailed and failure.isRecorded()) {
                 const opts = state.scheduler.options;
-                failure_report.persist(state.io, alloc, opts.diagnostic, .{
+                log_path = failure_report.persist(state.io, alloc, opts.diagnostic, .{
                     .workspace_root = opts.log_root,
                     .truncate = opts.truncate_failure_output,
                     .attempt = lastAttempt(state, idx),
@@ -611,14 +638,15 @@ fn recordFailure(
     err: anyerror,
     failure: *const failure_report.ActionFailure,
     local_diag: *diagnostic.Diagnostic,
-) void {
+) ?[]u8 {
     const alloc = state.scheduler.allocator;
     const node = state.nodes[idx];
+    var log_path: ?[]u8 = null;
     if (local_diag.get()) |msg| {
         local_diag.set("action {s} failed: {s}", .{ node.id, msg });
     } else if (err == error.ActionFailed and failure.isRecorded()) {
         const opts = state.scheduler.options;
-        failure_report.persist(state.io, alloc, local_diag, .{
+        log_path = failure_report.persist(state.io, alloc, local_diag, .{
             .workspace_root = opts.log_root,
             .truncate = opts.truncate_failure_output,
             .attempt = lastAttempt(state, idx),
@@ -631,7 +659,14 @@ fn recordFailure(
     state.outcomes[idx] = if (timedOut(failure)) .timed_out else .failed;
     state.stats.failed += 1;
     state.completed += 1;
-    markDependents(state, idx, .skipped);
+    return log_path;
+}
+
+fn streamDigest(stream: Stream) Digest {
+    return switch (stream) {
+        .bytes => |b| Digest.fromBytes(b),
+        .file => |f| f.digest,
+    };
 }
 
 fn markDependents(state: *SharedState, idx: usize, comptime outcome: Outcome) void {
@@ -647,7 +682,7 @@ fn markDependents(state: *SharedState, idx: usize, comptime outcome: Outcome) vo
         for (state.graph.dependents(cur)) |child| {
             if (state.outcomes[child] == .skipped or state.outcomes[child] == .incompatible) continue;
             state.outcomes[child] = outcome;
-            events.emit(state.scheduler.options.events, .{ .finished = .{ .slot = null, .outcome = outcome } });
+            events.emit(state.scheduler.options.events, .{ .finished = .{ .slot = null, .outcome = outcome, .label = state.nodes[child].id } });
             @field(state.stats, @tagName(outcome)) += 1;
             state.completed += 1;
             stack.append(alloc, child) catch |e| {
@@ -731,6 +766,7 @@ pub fn actionTarget(id: []const u8) []const u8 {
 const NodeOutcome = struct {
     result: ActionResult,
     cache_hit: bool,
+    cache: ?events.Where = null,
 };
 
 fn executeAttempts(
@@ -765,7 +801,7 @@ fn executeAttempts(
             return err;
         };
         failure.deinit();
-        events.emit(state.scheduler.options.events, .{ .retrying = .{ .slot = slot, .attempt = number + 1, .attempts = node.attempts } });
+        events.emit(state.scheduler.options.events, .{ .retrying = .{ .slot = slot, .attempt = number + 1, .attempts = node.attempts, .label = node.id, .log = log_path } });
     }
 }
 
@@ -841,15 +877,15 @@ fn executeOne(
     const local_ok = !opts.skip_local_action_cache and !retry;
     if (local_ok and opts.local_action_cache_first) {
         if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, action_digest)) |cached| {
-            return .{ .result = cached, .cache_hit = true };
+            return .{ .result = cached, .cache_hit = true, .cache = .local };
         }
     }
     if (!retry) if (try state.scheduler.executor.checkCache(state.io, allocator, req)) |remote_cached| {
-        return .{ .result = remote_cached, .cache_hit = true };
+        return .{ .result = remote_cached, .cache_hit = true, .cache = .remote };
     };
     if (local_ok and !opts.local_action_cache_first) {
         if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, action_digest)) |cached| {
-            return .{ .result = cached, .cache_hit = true };
+            return .{ .result = cached, .cache_hit = true, .cache = .local };
         }
     }
 

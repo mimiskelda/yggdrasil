@@ -52,6 +52,7 @@ const CliArgs = struct {
     remote_cache_wire: ?sindri.remote.grpc.Wire = null,
     remote_cache_max_upload: ?u64 = null,
     trace_path: ?[]const u8 = null,
+    build_event_path: ?[]const u8 = null,
     check: bool = false,
     all_rules: bool = false,
     list_rules: bool = false,
@@ -107,6 +108,7 @@ fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
     var remote_cache_wire: ?sindri.remote.grpc.Wire = null;
     var remote_cache_max_upload: ?u64 = null;
     var trace_path: ?[]const u8 = null;
+    var build_event_path: ?[]const u8 = null;
     var allow_empty: bool = false;
     var check = false;
     var all_rules = false;
@@ -224,6 +226,10 @@ fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
             const path = v orelse return error.MissingFlagValue;
             if (path.len == 0) return error.InvalidFlagValue;
             trace_path = path;
+        } else if (matchFlagValue(arg, "--build-event-file", argv, &i)) |v| {
+            const path = v orelse return error.MissingFlagValue;
+            if (path.len == 0) return error.InvalidFlagValue;
+            build_event_path = path;
         } else if (std.mem.eql(u8, arg, "--ci")) {
             if (cmd == .query) return error.UnknownFlag;
             ci_mode = true;
@@ -325,6 +331,7 @@ fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
         .remote_cache_wire = remote_cache_wire,
         .remote_cache_max_upload = remote_cache_max_upload,
         .trace_path = trace_path,
+        .build_event_path = build_event_path,
         .check = check,
         .all_rules = all_rules,
         .list_rules = list_rules,
@@ -810,6 +817,7 @@ fn runBuild(
     shared_stderr: *Io.Writer,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
+    build_events: ?*sindri.build_events.Log,
     progress: ?*sindri.progress.Tree,
 ) !?sindri.BuildSummary {
     defer if (progress) |p| p.stop();
@@ -840,6 +848,7 @@ fn runBuild(
         .profile = profile,
         .trace = trace,
         .progress = progress,
+        .build_events = build_events,
         .keep_going = args.keep_going,
         .skip_incompatible = args.skip_incompatible,
         .all_rules = args.all_rules,
@@ -895,6 +904,7 @@ fn runRun(
     capture_output: bool,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
+    build_events: ?*sindri.build_events.Log,
     progress: ?*sindri.progress.Tree,
 ) !?sindri.RunSummary {
     defer if (progress) |p| p.stop();
@@ -933,6 +943,7 @@ fn runRun(
         .profile = profile,
         .trace = trace,
         .progress = progress,
+        .build_events = build_events,
         .keep_going = args.keep_going,
         .dry_run = args.dry_run,
         .skip_incompatible = args.skip_incompatible,
@@ -950,6 +961,7 @@ fn runTest(
     shared_stderr: *Io.Writer,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
+    build_events: ?*sindri.build_events.Log,
     progress: ?*sindri.progress.Tree,
 ) !?sindri.TestSummary {
     defer if (progress) |p| p.stop();
@@ -981,6 +993,7 @@ fn runTest(
         .profile = profile,
         .trace = trace,
         .progress = progress,
+        .build_events = build_events,
         .action_output = if (args.no_action_output) null else shared_stderr,
         .flaky_attempts = args.flaky_attempts,
         .skip_incompatible = args.skip_incompatible,
@@ -999,6 +1012,7 @@ fn runSync(
     shared_stderr: *Io.Writer,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
+    build_events: ?*sindri.build_events.Log,
     progress: ?*sindri.progress.Tree,
 ) !sindri.sync_runner.Summary {
     defer if (progress) |p| p.stop();
@@ -1042,6 +1056,7 @@ fn runSync(
         .remote = try remoteConfig(args, env, diag),
         .profile = .{ .capture = &build_profile },
         .trace = trace,
+        .build_events = build_events,
     };
 
     const t_sync = if (trace != null) sindri.trace.now(io) else 0;
@@ -1061,6 +1076,7 @@ fn runSync(
             .trace = trace,
         });
     };
+    if (build_events) |e| e.syncResult(.{ .files = summary.files, .changes = summary.changes, .check = args.check });
     if (progress) |p| p.stop();
     if (summary.files == 0) {
         try stdout_writer.writeAll("sync: every BUILD.kdl is up to date\n");
@@ -1086,6 +1102,7 @@ const ResolverBuilder = struct {
     remote: sindri.pipeline.RemoteConfig,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
+    build_events: ?*sindri.build_events.Log,
 
     fn moduleBuilder(self: *ResolverBuilder) sindri.sync_runner.ModuleBuilder {
         return .{ .ctx = self, .buildFn = build };
@@ -1106,6 +1123,7 @@ const ResolverBuilder = struct {
             .remote = self.remote,
             .profile = self.profile,
             .trace = self.trace,
+            .build_events = self.build_events,
         });
         defer summary.deinit();
         const paths = try a.alloc([]const u8, labels.len);
@@ -1389,16 +1407,29 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
     defer if (trace) |*t| t.deinit();
     const trace_ptr: ?*sindri.trace.Trace = if (trace) |*t| t else null;
 
+    var event_file: BuildEventFile = .{};
+    event_file.open(io, gpa, parsed.build_event_path, t_start) catch |err| {
+        try stderr_writer.print("error: cannot create --build-event-file {s}: {s}\n", .{ parsed.build_event_path.?, @errorName(err) });
+        try stderr_writer.flush();
+        return 1;
+    };
+    defer event_file.close(io);
+    const events_ptr = event_file.log();
+    if (events_ptr) |e| startInvocation(io, gpa, e, argv, parsed);
+    var failure: ?anyerror = null;
+
     const exit_code: u8 = switch (parsed.command) {
         .query => blk: {
             runQuery(io, gpa, parsed, env, &diag, stdout_writer, stderr_writer, profile, trace_ptr, progress) catch |err| {
+                failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
             break :blk 0;
         },
         .build => blk: {
-            var summary = runBuild(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+            var summary = runBuild(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
+                failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
@@ -1406,7 +1437,8 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             break :blk 0;
         },
         .run, .check => blk: {
-            const maybe_summary = runRun(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, false, profile, trace_ptr, progress) catch |err| {
+            const maybe_summary = runRun(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, false, profile, trace_ptr, events_ptr, progress) catch |err| {
+                failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
@@ -1422,7 +1454,8 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             break :blk if (summary.exit_code > 0 and summary.exit_code <= 255) @intCast(summary.exit_code) else 1;
         },
         .@"test" => blk: {
-            const maybe_summary = runTest(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+            const maybe_summary = runTest(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
+                failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
@@ -1440,7 +1473,8 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             break :blk if (summary.failed()) 1 else 0;
         },
         .sync => blk: {
-            const summary = runSync(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
+            const summary = runSync(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
+                failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
             };
@@ -1448,12 +1482,74 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
         },
     };
 
+    var final_code = exit_code;
     if (trace_ptr) |t| writeTraceFile(io, gpa, parsed.trace_path.?, t) catch |err| {
         try stderr_writer.print("error: cannot write --trace file {s}: {s}\n", .{ parsed.trace_path.?, @errorName(err) });
         try stderr_writer.flush();
-        if (exit_code == 0) return 1;
+        if (final_code == 0) final_code = 1;
     };
-    return exit_code;
+    if (events_ptr) |e| {
+        e.invocationFinished(final_code, failure);
+        event_file.finish() catch |err| {
+            try stderr_writer.print("error: cannot write --build-event-file {s}: {s}\n", .{ parsed.build_event_path.?, @errorName(err) });
+            try stderr_writer.flush();
+            if (final_code == 0) final_code = 1;
+        };
+    }
+    return final_code;
+}
+
+const BuildEventFile = struct {
+    file: ?Io.File = null,
+    buf: [64 * 1024]u8 = undefined,
+    writer: Io.File.Writer = undefined,
+    events: sindri.build_events.Log = undefined,
+    finished: bool = false,
+
+    fn open(self: *BuildEventFile, io: Io, gpa: Allocator, path: ?[]const u8, origin_ns: i96) !void {
+        const p = path orelse return;
+        const file = try Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
+        self.file = file;
+        self.writer = .initStreaming(file, io, &self.buf);
+        self.events = .init(gpa, io, origin_ns, &self.writer.interface);
+        self.events.start();
+    }
+
+    fn log(self: *BuildEventFile) ?*sindri.build_events.Log {
+        return if (self.file != null) &self.events else null;
+    }
+
+    fn finish(self: *BuildEventFile) !void {
+        self.finished = true;
+        try self.events.finish();
+    }
+
+    fn close(self: *BuildEventFile, io: Io) void {
+        const file = self.file orelse return;
+        if (!self.finished) self.events.finish() catch {};
+        self.events.deinit();
+        file.close(io);
+        self.file = null;
+    }
+};
+
+fn startInvocation(io: Io, gpa: Allocator, events: *sindri.build_events.Log, argv: []const []const u8, args: CliArgs) void {
+    const start_dir = args.cwd orelse ".";
+    const cwd = Io.Dir.cwd().realPathFileAlloc(io, ".", gpa) catch null;
+    defer if (cwd) |p| gpa.free(p);
+    const workspace = sindri.fs.findWorkspaceRoot(io, gpa, start_dir) catch null;
+    defer if (workspace) |p| gpa.free(p);
+    const exe = std.process.executablePathAlloc(io, gpa) catch null;
+    defer if (exe) |p| gpa.free(p);
+    const digest: ?[64]u8 = if (exe) |p| sindri.build_events.fileSha256(io, p) catch null else null;
+    events.invocationStarted(.{
+        .command = @tagName(args.command),
+        .args = if (argv.len > 0) argv[1..] else argv,
+        .cwd = cwd,
+        .workspace = workspace,
+        .start_unix_ms = @intCast(@divTrunc(Io.Timestamp.now(io, .real).nanoseconds, std.time.ns_per_ms)),
+        .sindri = .{ .executable_sha256 = if (digest) |*d| d else null },
+    });
 }
 
 fn writeTraceFile(io: Io, gpa: Allocator, path: []const u8, trace: *const sindri.trace.Trace) !void {
@@ -1589,6 +1685,8 @@ fn printUsage(writer: *Io.Writer) !void {
         \\               instead of WORKSPACE.kdl's rules_dir or pinned rules archive; relative
         \\               to the workspace root. With it, --affected marks every target.
         \\Diagnosis:     --trace <file>  write a Chrome trace (open in Perfetto) of phases and actions
+        \\Events:        --build-event-file <file>  write the build's events as they happen, one JSON
+        \\               object per line (experimental; apps/sindri/docs/build-events.md)
         \\Output:        build and run print the stdout and stderr of every successful action,
         \\               executed or cached, on stderr; --no-action-output turns that off.
         \\               On a terminal, a live progress tree shows the phase and the running
@@ -2361,8 +2459,8 @@ test "build and run write a profile JSON when --allow-empty lets an empty select
         const profile: sindri.profile.Sink = .{ .json = &json.writer, .command = command };
 
         switch (args.command) {
-            .build => try std.testing.expectEqual(null, try runBuild(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, &out.writer, profile, null, null)),
-            .run => try std.testing.expectEqual(null, try runRun(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, false, profile, null, null)),
+            .build => try std.testing.expectEqual(null, try runBuild(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, &out.writer, profile, null, null, null)),
+            .run => try std.testing.expectEqual(null, try runRun(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, false, profile, null, null, null)),
             else => unreachable,
         }
 
@@ -2552,4 +2650,98 @@ test "query --rules prints each rule's source as text and as JSON" {
         try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
         try std.testing.expectEqualStrings(c.want, out.written());
     }
+}
+
+test "parseArgs accepts --build-event-file <file> on every command and rejects an empty path" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "query", "build", "run", "check", "test" }) |cmd| {
+        const argv = [_][]const u8{ "sindri", cmd, "//a:b", "--build-event-file", "events.ndjson" };
+        var args = try parseArgs(gpa, &argv);
+        defer args.deinit(gpa);
+        try std.testing.expectEqualStrings("events.ndjson", args.build_event_path.?);
+    }
+    {
+        var args = try parseArgs(gpa, &.{ "sindri", "sync", "--build-event-file=e.ndjson" });
+        defer args.deinit(gpa);
+        try std.testing.expectEqualStrings("e.ndjson", args.build_event_path.?);
+    }
+    try std.testing.expectError(error.MissingFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--build-event-file" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--build-event-file=" }));
+}
+
+fn readEvents(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !std.json.Parsed(std.json.Value) {
+    const text = try dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+    defer gpa.free(text);
+    try std.testing.expect(std.mem.endsWith(u8, text, "\n"));
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(gpa);
+    try json.append(gpa, '[');
+    var lines = std.mem.splitScalar(u8, text[0 .. text.len - 1], '\n');
+    var first = true;
+    while (lines.next()) |line| {
+        if (!first) try json.append(gpa, ',');
+        try json.appendSlice(gpa, line);
+        first = false;
+    }
+    try json.append(gpa, ']');
+    return std.json.parseFromSlice(std.json.Value, gpa, json.items, .{});
+}
+
+test "runCli writes the invocation's start and end to --build-event-file, also when the command fails" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"t\"\n" });
+    try tmp.dir.createDirPath(io, "a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/BUILD.kdl", .data = "genrule \"g\" {\n    outs \"g.out\"\n    cmd \"true\"\n}\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const events_path = try std.fs.path.join(gpa, &.{ root, "events.ndjson" });
+    defer gpa.free(events_path);
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    const stdout = try tmp.dir.createFile(io, "stdout", .{});
+    defer stdout.close(io);
+    const stderr = try tmp.dir.createFile(io, "stderr", .{});
+    defer stderr.close(io);
+
+    try std.testing.expectEqual(@as(u8, 0), try runCli(io, gpa, &.{ "sindri", "query", "//...", "--cwd", root, "--build-event-file", events_path }, &env, stdout, stderr));
+    {
+        var parsed = try readEvents(gpa, io, tmp.dir, "events.ndjson");
+        defer parsed.deinit();
+        const events = parsed.value.array.items;
+        try std.testing.expectEqual(@as(usize, 2), events.len);
+        const started = events[0].object;
+        try std.testing.expectEqualStrings("invocation_started", started.get("event").?.string);
+        try std.testing.expectEqualStrings("query", started.get("command").?.string);
+        try std.testing.expectEqualStrings("--build-event-file", started.get("args").?.array.items[4].string);
+        try std.testing.expectEqualStrings(root, started.get("workspace").?.string);
+        const sha = started.get("sindri").?.object.get("executable_sha256").?.string;
+        try std.testing.expectEqual(@as(usize, 64), sha.len);
+        const finished = events[1].object;
+        try std.testing.expectEqualStrings("invocation_finished", finished.get("event").?.string);
+        try std.testing.expectEqual(@as(i64, 1), finished.get("seq").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), finished.get("exit_code").?.integer);
+        try std.testing.expect(finished.get("error").? == .null);
+    }
+
+    try std.testing.expectEqual(@as(u8, 1), try runCli(io, gpa, &.{ "sindri", "build", "//a:missing", "--cwd", root, "--build-event-file", events_path }, &env, stdout, stderr));
+    {
+        var parsed = try readEvents(gpa, io, tmp.dir, "events.ndjson");
+        defer parsed.deinit();
+        const events = parsed.value.array.items;
+        try std.testing.expectEqualStrings("build", events[0].object.get("command").?.string);
+        const finished = events[events.len - 1].object;
+        try std.testing.expectEqualStrings("invocation_finished", finished.get("event").?.string);
+        try std.testing.expectEqual(@as(i64, 1), finished.get("exit_code").?.integer);
+        try std.testing.expect(finished.get("error").?.string.len > 0);
+    }
+
+    const missing = try std.fs.path.join(gpa, &.{ root, "missing", "events.ndjson" });
+    defer gpa.free(missing);
+    try std.testing.expectEqual(@as(u8, 1), try runCli(io, gpa, &.{ "sindri", "query", "//...", "--cwd", root, "--build-event-file", missing }, &env, stdout, stderr));
+    const err_out = try tmp.dir.readFileAlloc(io, "stderr", gpa, .limited(1 << 16));
+    defer gpa.free(err_out);
+    try std.testing.expect(std.mem.indexOf(u8, err_out, "cannot create --build-event-file") != null);
 }

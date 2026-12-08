@@ -1,6 +1,6 @@
 zig_binary "sindri" {
     srcs "src/cli/main.zig" "src/root.zig" {
-        glob "src/loader/*.zig" "src/engine/*.zig" "src/engine/testdata/*.zig" "src/cas/*.zig" "src/depset/*.zig" "src/roc_host/*.zig" "src/remote/*.zig"
+        glob "src/loader/*.zig" "src/engine/*.zig" "src/engine/testdata/*.zig" "src/engine/testdata/build_events/*.ndjson" "src/cas/*.zig" "src/depset/*.zig" "src/roc_host/*.zig" "src/remote/*.zig"
     }
     deps "//libs/zig/kdl:lib" "//libs/zig/curl:lib"
 }
@@ -31,6 +31,14 @@ bun_test "bench-test" {
         glob "bench/*.ts"
     }
     paths "apps/sindri/bench"
+}
+
+bun_test "build-events-test" {
+    deps (keep)"//:bun-workspace"
+    srcs "docs/build-events.md" "docs/build-events.test.ts" "docs/tsconfig.json" {
+        glob "src/engine/testdata/build_events/*.ndjson"
+    }
+    paths "apps/sindri/docs"
 }
 
 zig_fmt "fmt" {

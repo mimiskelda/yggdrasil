@@ -9,6 +9,9 @@
     },
     {
       "path": "./apps/sindri/bench/tsconfig.json"
+    },
+    {
+      "path": "./apps/sindri/docs/tsconfig.json"
     }
   ]
 }

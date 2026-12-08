@@ -40,6 +40,8 @@ const timeout_mod = @import("../loader/timeout.zig");
 const profile_mod = @import("profile.zig");
 const trace_mod = @import("trace.zig");
 const progress_mod = @import("progress.zig");
+const build_events = @import("build_events.zig");
+const events_mod = @import("events.zig");
 pub const DownloadOutputs = enum {
     toplevel,
     all,
@@ -182,6 +184,7 @@ pub const BuildOptions = struct {
     profile: profile_mod.Sink = .{},
     trace: ?*trace_mod.Trace = null,
     progress: ?*progress_mod.Tree = null,
+    build_events: ?*build_events.Log = null,
     keep_going: bool = false,
     tests_only: bool = false,
     flaky_attempts: ?u32 = null,
@@ -232,6 +235,7 @@ pub const RunOptions = struct {
     profile: profile_mod.Sink = .{},
     trace: ?*trace_mod.Trace = null,
     progress: ?*progress_mod.Tree = null,
+    build_events: ?*build_events.Log = null,
     keep_going: bool = false,
     flaky_attempts: ?u32 = null,
     dry_run: bool = false,
@@ -439,6 +443,7 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         .profile = opts.profile,
         .trace = opts.trace,
         .progress = opts.progress,
+        .build_events = opts.build_events,
         .keep_going = opts.keep_going,
         .skip_incompatible = opts.skip_incompatible,
         .run_steps = true,
@@ -507,10 +512,12 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         if (opts.progress) |p| p.stop();
         const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
         const step_opts = stepOptions(opts, &state, step);
-        const t_run = if (opts.trace != null) trace_mod.now(io) else 0;
+        const t_run = if (opts.trace != null or opts.build_events != null) trace_mod.now(io) else 0;
         const timeout_s = state.target_timeouts.get(step.label).?;
+        if (opts.build_events) |e| e.runStepStarted(step.label, 1);
         const res = try runTargetStep(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, timeout_s);
         if (opts.trace) |t| t.span(step.label, .run, t_run, trace_mod.now(io), .{ .target = step.label });
+        if (opts.build_events) |e| e.runStepFinished(runStepEvent(step.label, res.exit_code, res.timed_out, trace_mod.now(io) - t_run));
         if (try book.record(step.label, res, timeout_s)) break;
     }
 
@@ -532,6 +539,16 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         .build_stats = state.stats,
         .results = owned_results,
         .exit_code = book.first_failure,
+    };
+}
+
+fn runStepEvent(label: []const u8, exit_code: i32, timed_out: bool, elapsed_ns: i96) build_events.RunStepFinished {
+    return .{
+        .target = label,
+        .attempt = 1,
+        .exit_code = if (timed_out) null else exit_code,
+        .timed_out = timed_out,
+        .duration_ms = build_events.millis(elapsed_ns),
     };
 }
 
@@ -569,10 +586,12 @@ const RunBook = struct {
             .failed => {
                 try self.blocked.bad.put(self.gpa, label, .failed);
                 try self.skipped_runs.append(self.gpa, label);
+                if (self.opts.build_events) |e| e.runStepSkipped(label, .dependency_failed);
             },
             .incompatible => {
                 try self.blocked.bad.put(self.gpa, label, .incompatible);
                 try self.incompatible_runs.append(self.gpa, label);
+                if (self.opts.build_events) |e| e.runStepSkipped(label, .incompatible);
             },
         }
         return true;
@@ -685,9 +704,12 @@ const CheckBatch = struct {
         const label = job.step.label;
         if (self.opts.progress) |p| p.stepStarted(slot, label);
         defer if (self.opts.progress) |p| p.stepFinished(slot);
-        if (self.opts.trace != null) job.started_ns = trace_mod.now(self.io);
+        const timed = self.opts.trace != null or self.opts.build_events != null;
+        if (timed) job.started_ns = trace_mod.now(self.io);
+        if (self.opts.build_events) |e| e.runStepStarted(label, 1);
         job.outcome = self.execJob(job);
-        if (self.opts.trace != null) job.finished_ns = trace_mod.now(self.io);
+        if (timed) job.finished_ns = trace_mod.now(self.io);
+        if (self.opts.build_events) |e| if (job.outcome.?) |r| e.runStepFinished(runStepEvent(label, r.exit_code, r.timed_out, job.finished_ns - job.started_ns)) else |_| {};
         const failed = if (job.outcome.?) |r| r.timed_out or r.exit_code != 0 else |_| true;
         if (failed) self.stop.store(true, .release);
     }
@@ -885,6 +907,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         .profile = opts.profile,
         .trace = opts.trace,
         .progress = opts.progress,
+        .build_events = opts.build_events,
         .keep_going = true,
         .tests_only = true,
         .flaky_attempts = opts.flaky_attempts,
@@ -922,9 +945,11 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         const deps = try blocked.depsBad(step.label);
         if (deps != .no) {
             try blocked.bad.put(gpa, step.label, deps);
+            if (opts.build_events) |e| e.runStepSkipped(step.label, if (deps == .failed) .dependency_failed else .incompatible);
             if (result) |r| {
                 r.status = own.status(deps).?;
                 r.failed_attempts = try dupeAttempts(a, own.failed_attempts);
+                try emitTestResult(opts.build_events, a, r);
             }
             continue;
         }
@@ -937,11 +962,21 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         try tries.appendSlice(a, try dupeAttempts(a, own.failed_attempts));
         var number: u32 = 1;
         const outcome: test_report.Result = while (true) : (number += 1) {
-            const t_run = if (opts.trace != null) trace_mod.now(io) else 0;
+            const t_run = if (opts.trace != null or opts.build_events != null) trace_mod.now(io) else 0;
+            if (opts.build_events) |e| e.runStepStarted(step.label, number);
             var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, run_spec, state.target_timeouts.get(step.label).?, true);
             defer res.deinit(gpa, io);
-            if (opts.trace) |t| t.span(step.label, .run, t_run, trace_mod.now(io), .{ .target = step.label });
+            const t_ran = trace_mod.now(io);
+            if (opts.trace) |t| t.span(step.label, .run, t_run, t_ran, .{ .target = step.label });
             const exit_code = exitCodeOf(res.term);
+            var step_event: build_events.RunStepFinished = .{
+                .target = step.label,
+                .attempt = number,
+                .exit_code = if (res.timed_out) null else exit_code,
+                .timed_out = res.timed_out,
+                .duration_ms = build_events.millis(t_ran - t_run),
+            };
+            defer if (opts.build_events) |e| e.runStepFinished(step_event);
             if (!res.timed_out and exit_code == 0) break .{
                 .label = step.label,
                 .status = if (tries.items.len > 0) .flaky else .passed,
@@ -956,11 +991,12 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
             };
             if (number >= attempts) {
                 failed.output = try keepRunOutput(io, a, opts.workspace_root, failed.label, res.stdout, res.stderr);
+                if (failed.output == .saved) step_event.log = failed.output.saved.path;
                 break failed;
             }
-            try tries.append(a, .{
-                .log_path = try writeRunAttemptLog(io, a, opts.workspace_root, failed, number),
-            });
+            const attempt_log = try writeRunAttemptLog(io, a, opts.workspace_root, failed, number);
+            step_event.log = attempt_log;
+            try tries.append(a, .{ .log_path = attempt_log });
         };
         try blocked.bad.put(gpa, step.label, if (outcome.ok()) .no else .failed);
         if (result) |r| {
@@ -970,6 +1006,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
             r.exit_code = outcome.exit_code;
             r.output = outcome.output;
             r.failed_attempts = tries.items;
+            try emitTestResult(opts.build_events, a, r);
         } else if (!outcome.ok()) try dependency_failures.append(a, outcome);
     }
     for (state.root_labels, results) |label, *r| {
@@ -983,6 +1020,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         } else {
             r.cached = own.allCached();
         }
+        try emitTestResult(opts.build_events, a, r);
     }
 
     return .{
@@ -991,6 +1029,20 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         .dependency_failures = try dependency_failures.toOwnedSlice(a),
         .build_stats = state.stats,
     };
+}
+
+fn emitTestResult(log: ?*build_events.Log, arena: Allocator, r: *const test_report.Result) Allocator.Error!void {
+    const e = log orelse return;
+    const attempt_logs = try arena.alloc(?[]const u8, r.failed_attempts.len);
+    for (r.failed_attempts, attempt_logs) |t, *dst| dst.* = t.log_path;
+    e.testResult(.{
+        .target = r.label,
+        .status = @tagName(r.status),
+        .cached = r.cached,
+        .exit_code = r.exit_code,
+        .log = if (r.output == .saved) r.output.saved.path else null,
+        .attempt_logs = attempt_logs,
+    });
 }
 
 fn dupeAttempts(arena: Allocator, attempts: []const test_report.Attempt) Allocator.Error![]const test_report.Attempt {
@@ -1550,6 +1602,7 @@ fn executeHermeticPhase(
     const a = arena.allocator();
 
     const root_labels = try canonicalRootLabels(a, opts.target_labels);
+    if (opts.build_events) |e| e.targetsSelected(root_labels);
 
     var depsets = DepsetStore.init(gpa);
     errdefer depsets.deinit();
@@ -1926,6 +1979,7 @@ fn executeHermeticPhase(
         break :blk maybe_sb.?.executor();
     };
 
+    var fanout: events_mod.Fanout = undefined;
     var sched = scheduler_mod.Scheduler.init(gpa, cas, ac, exec_iface, .{
         .max_jobs = opts.max_jobs,
         .skip_local_action_cache = (remote_ptr != null) or opts.remote.ci_mode,
@@ -1937,7 +1991,8 @@ fn executeHermeticPhase(
         .trace = opts.trace,
         .keep_going = opts.keep_going,
         .action_output = opts.action_output,
-        .events = if (opts.progress) |p| p.listener() else null,
+        .events = events_mod.combine(&fanout, if (opts.progress) |p| p.listener() else null, if (opts.build_events) |e| e.listener() else null),
+        .remote_execution = remote_ptr != null,
         .child_progress = opts.progress,
         .incompatible = incompatible_nodes,
     });

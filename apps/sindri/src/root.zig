@@ -139,6 +139,7 @@ test {
     _ = @import("engine/keep_going.zig");
     _ = test_report;
     _ = @import("engine/test_e2e_test.zig");
+    _ = @import("engine/build_events_e2e_test.zig");
     _ = @import("engine/keep_going_e2e_test.zig");
     _ = @import("engine/check_batch_e2e_test.zig");
     _ = @import("engine/require_sandbox_e2e_test.zig");

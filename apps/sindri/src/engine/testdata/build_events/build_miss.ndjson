@@ -1,0 +1,9 @@
+{"v":1,"seq":0,"time_ms":0,"event":"invocation_started","command":"build","args":["build","-k","//lib/..."],"cwd":"/workspace","workspace":"/workspace","start_unix_ms":0,"sindri":{"executable_sha256":null}}
+{"v":1,"seq":1,"time_ms":0,"event":"targets_selected","targets":["//lib:after","//lib:bad","//lib:gen"]}
+{"v":1,"seq":2,"time_ms":0,"event":"actions_planned","count":3}
+{"v":1,"seq":3,"time_ms":0,"event":"action_started","action":"//lib:bad#0","target":"//lib:bad"}
+{"v":1,"seq":4,"time_ms":0,"event":"action_finished","action":"//lib:bad#0","target":"//lib:bad","outcome":"failed","attempt":1,"cache":null,"executed":"local","duration_ms":0,"exit_code":4,"signal":null,"stdout":{"hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":0},"stderr":{"hash":"cdd6c109503d4e19cad782eef4d9ba162af0d84727445edbb9d300df1adc6048","size":7},"log":"/workspace/.sindri/logs/lib+bad=0.log"}
+{"v":1,"seq":5,"time_ms":0,"event":"action_skipped","action":"//lib:after#0","target":"//lib:after","reason":"dependency_failed"}
+{"v":1,"seq":6,"time_ms":0,"event":"action_started","action":"//lib:gen#0","target":"//lib:gen"}
+{"v":1,"seq":7,"time_ms":0,"event":"action_finished","action":"//lib:gen#0","target":"//lib:gen","outcome":"succeeded","attempt":1,"cache":null,"executed":"local","duration_ms":0,"exit_code":0,"signal":null,"stdout":{"hash":"9f5936ff15d3a2ba7d3d8f21858338a6c1e2adc9fe34c685c7de5b4a00caa29a","size":10},"stderr":{"hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":0},"log":null}
+{"v":1,"seq":8,"time_ms":0,"event":"invocation_finished","exit_code":1,"error":"BuildFailed","duration_ms":0,"actions":{"total":3,"cached":0,"executed":2,"failed":1,"skipped":1,"incompatible":0}}
