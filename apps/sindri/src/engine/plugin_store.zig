@@ -340,7 +340,7 @@ pub fn checkPlan(a: Allocator, who: Who, plan: Plan, lockfile: []const u8, diag:
                 who.report(diag, "archive {s} has integrity \"{s}\", which is not \"sha512-\" and the base64 of 64 bytes", .{ ar.url, ar.pinText() });
             return error.PluginProtocol;
         }
-        if (std.mem.indexOf(u8, lockfile, ar.pinText()) == null) {
+        if (std.mem.find(u8, lockfile, ar.pinText()) == null) {
             who.report(diag, "the plugin returned archive {s} with {s} {s}, which the lock file does not pin; refusing to download it", .{ ar.url, ar.pinName(), ar.pinText() });
             return error.HashNotInLockfile;
         }

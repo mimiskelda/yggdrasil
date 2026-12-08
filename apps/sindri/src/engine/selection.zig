@@ -360,7 +360,7 @@ fn narrowToAffected(
     var bun_inputs: std.ArrayList(BunInput) = .empty;
     if (global_input == null) {
         for (ws_config.plugin_stores) |spec| {
-            if (!std.mem.eql(u8, std.fs.path.basenamePosix(spec.lockfile), "bun.lock")) continue;
+            if (!std.mem.eql(u8, Io.Dir.path.basenamePosix(spec.lockfile), "bun.lock")) continue;
             const lockfile = try a.dupe(u8, spec.lockfile);
             const dir = Io.Dir.path.dirnamePosix(lockfile) orelse "";
             const manifest = try joinPath(a, dir, "package.json");

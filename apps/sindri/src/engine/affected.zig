@@ -353,7 +353,7 @@ fn sortStrings(items: [][]const u8) void {
 }
 
 fn targetNameOf(label: []const u8) []const u8 {
-    const idx = std.mem.lastIndexOfScalar(u8, label, ':') orelse return label;
+    const idx = std.mem.findScalarLast(u8, label, ':') orelse return label;
     return label[idx + 1 ..];
 }
 
@@ -373,7 +373,7 @@ pub fn directlyAffected(
         try indexChangedUnder(allocator, &under, "", ci);
         var from: usize = 1;
         while (from < cf.path.len) {
-            const slash = std.mem.indexOfScalarPos(u8, cf.path, from, '/') orelse break;
+            const slash = std.mem.findScalarPos(u8, cf.path, from, '/') orelse break;
             try indexChangedUnder(allocator, &under, cf.path[0..slash], ci);
             from = slash + 1;
         }
@@ -607,9 +607,9 @@ fn jsonFingerprint(v: std.json.Value) u64 {
 }
 
 fn installedName(key: []const u8) []const u8 {
-    const last = std.mem.lastIndexOfScalar(u8, key, '/') orelse return key;
+    const last = std.mem.findScalarLast(u8, key, '/') orelse return key;
     const before = key[0..last];
-    const prev = if (std.mem.lastIndexOfScalar(u8, before, '/')) |i| i + 1 else 0;
+    const prev = if (std.mem.findScalarLast(u8, before, '/')) |i| i + 1 else 0;
     if (prev < before.len and before[prev] == '@') return key[prev..];
     return key[last + 1 ..];
 }
@@ -763,7 +763,7 @@ fn loadLockSide(a: Allocator, bytes: []const u8, reason: *[]const u8) Unattribut
 
         const id = v.array.items[0].string;
         if (id.len > 1) {
-            if (std.mem.lastIndexOfScalar(u8, id[1..], '@')) |at| {
+            if (std.mem.findScalarLast(u8, id[1..], '@')) |at| {
                 const resolution = id[at + 2 ..];
                 if (std.mem.startsWith(u8, resolution, "workspace:"))
                     try group.links.append(a, resolution["workspace:".len..]);
