@@ -226,6 +226,7 @@ test "validate only for modules that, with the local modules they call, need not
         "registry:fmt terraform_fmt -> :registry",
         "registry:plan terraform_plan -> :registry",
         "registry:apply terraform_apply -> :registry",
+        "registry:modules-vendor terraform_modules_vendor -> :registry",
         "uses-aws:fmt-check terraform_fmt_check -> :uses-aws",
         "uses-aws:fmt terraform_fmt -> :uses-aws",
         "uses-aws:plan terraform_plan -> :uses-aws",
@@ -285,6 +286,7 @@ test "validate with providers for a module needing downloaded providers whose ow
         "via-remote:fmt terraform_fmt -> :via-remote",
         "via-remote:plan terraform_plan -> :via-remote",
         "via-remote:apply terraform_apply -> :via-remote",
+        "via-remote:modules-vendor terraform_modules_vendor -> :via-remote",
     });
 }
 
@@ -366,6 +368,167 @@ test "a hand-written target of a kind keeps its name, and a name another target 
     });
 }
 
+test "a root whose module calls a remote module gets modules-vendor and no validate until it is vendored" {
+    try expectTargets(&.{
+        .{ .path = "live/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+    }, &.{
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "live:modules-vendor terraform_modules_vendor -> :live",
+    });
+}
+
+test "a vendored module gets validate with modules, and its manifest and tree in srcs" {
+    const files = [_]File{
+        .{ .path = "live/.terraform.lock.hcl", .contents = "" },
+        .{ .path = "live/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+        .{ .path = "live/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+        .{ .path = "live/terraform_modules/vpc/main.tf", .contents = "" },
+    };
+    try expectSummary(&files, &.{
+        "terraform_module live:live globs=*.tf,terraform_modules/** files=.terraform.lock.hcl,main.tf,terraform_modules/modules.json deps=",
+    });
+    try expectTargets(&files, &.{
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live modules=terraform_modules",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "live:modules-vendor terraform_modules_vendor -> :live",
+    });
+}
+
+test "a vendor target's dir names the vendored tree" {
+    const files = [_]File{
+        .{ .path = "live/BUILD.kdl", .contents = "terraform_module \"live\" {}\nterraform_modules_vendor \"get\" {\n    dir \"vendor/tf\"\n}\n" },
+        .{ .path = "live/main.tf", .contents = "module \"vpc\" { source = \"git::https://example.com/vpc.git\" }\n" },
+        .{ .path = "live/vendor/tf/modules.json", .contents = "{\"Modules\":[]}" },
+        .{ .path = "live/vendor/tf/vpc/main.tf", .contents = "" },
+        .{ .path = "live/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+        .{ .path = "live/terraform_modules/other/main.tf", .contents = "" },
+    };
+    try expectSummary(&files, &.{
+        "terraform_module live:live globs=*.tf,vendor/tf/** files=main.tf,vendor/tf/modules.json deps=",
+        "terraform_module live/terraform_modules/other:other globs=*.tf files=main.tf deps=",
+    });
+    try expectTargets(&files, &.{
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live modules=vendor/tf",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "live:get terraform_modules_vendor -> :live",
+        "live/terraform_modules/other:fmt-check terraform_fmt_check -> :other",
+        "live/terraform_modules/other:fmt terraform_fmt -> :other",
+        "live/terraform_modules/other:validate terraform_validate -> :other",
+        "live/terraform_modules/other:plan terraform_plan -> :other",
+        "live/terraform_modules/other:apply terraform_apply -> :other",
+    });
+}
+
+test "a vendor dir that leaves the module fails" {
+    try expectFailure(&.{
+        .{ .path = "a/BUILD.kdl", .contents = "terraform_modules_vendor \"v\" { dir \"../x\" }\n" },
+        .{ .path = "a/main.tf", .contents = "" },
+    }, "a/BUILD.kdl: terraform_modules_vendor dir \"../x\" is not a relative path inside the module");
+}
+
+test "files in a vendored tree make no targets, locks or deps" {
+    try expectTargets(&.{
+        .{ .path = "main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+        .{ .path = "terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+        .{ .path = "terraform_modules/BUILD.kdl", .contents = "not valid KDL {" },
+        .{ .path = "terraform_modules/vpc/BUILD.kdl", .contents = "terraform_modules_vendor \"v\" { dir \"../..\" }\n" },
+        .{ .path = "terraform_modules/vpc/.terraform.lock.hcl", .contents = "" },
+        .{ .path = "terraform_modules/vpc/main.tf", .contents = "module \"sub\" { source = \"./sub\" }\nresource \"aws_vpc\" \"v\" {}\n" },
+        .{ .path = "terraform_modules/vpc/sub/main.tf", .contents = "" },
+    }, &.{
+        ":fmt-check terraform_fmt_check -> :root",
+        ":fmt terraform_fmt -> :root",
+        ":validate terraform_validate -> :root modules=terraform_modules",
+        ":plan terraform_plan -> :root",
+        ":apply terraform_apply -> :root",
+        ":modules-vendor terraform_modules_vendor -> :root",
+    });
+}
+
+test "validate gets providers and modules for a pinned, vendored module" {
+    try expectTargetsWith(&.{
+        .{ .path = "live/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\nresource \"aws_s3_bucket\" \"b\" {}\n" },
+        .{ .path = "live/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+        .{ .path = "unpinned/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\nresource \"aws_s3_bucket\" \"b\" {}\n" },
+        .{ .path = "unpinned/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+    }, &.{.{ .name = "tf_live", .lockfile = "live/.terraform.lock.hcl" }}, &.{
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live providers=tf_live modules=terraform_modules",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "live:modules-vendor terraform_modules_vendor -> :live",
+        "unpinned:fmt-check terraform_fmt_check -> :unpinned",
+        "unpinned:fmt terraform_fmt -> :unpinned",
+        "unpinned:plan terraform_plan -> :unpinned",
+        "unpinned:apply terraform_apply -> :unpinned",
+        "unpinned:modules-vendor terraform_modules_vendor -> :unpinned",
+    });
+}
+
+test "a local module's remote call is vendored by its root" {
+    try expectTargets(&.{
+        .{ .path = "live/main.tf", .contents = "module \"net\" { source = \"../net\" }\n" },
+        .{ .path = "live/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+        .{ .path = "net/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+    }, &.{
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live modules=terraform_modules",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "live:modules-vendor terraform_modules_vendor -> :live",
+        "net:fmt-check terraform_fmt_check -> :net",
+        "net:fmt terraform_fmt -> :net",
+    });
+}
+
+test "an unresolvable or computed source blocks validate and vendoring, vendored or not" {
+    try expectTargets(&.{
+        .{ .path = "missing/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\nmodule \"x\" { source = \"../nothing\" }\n" },
+        .{ .path = "missing/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+        .{ .path = "computed/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\nmodule \"x\" { source = var.s }\n" },
+        .{ .path = "computed/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+    }, &.{
+        "computed:fmt-check terraform_fmt_check -> :computed",
+        "computed:fmt terraform_fmt -> :computed",
+        "computed:plan terraform_plan -> :computed",
+        "computed:apply terraform_apply -> :computed",
+        "missing:fmt-check terraform_fmt_check -> :missing",
+        "missing:fmt terraform_fmt -> :missing",
+        "missing:plan terraform_plan -> :missing",
+        "missing:apply terraform_apply -> :missing",
+    });
+}
+
+test "an existing vendor target keeps its name and is not counted as set up, and a taken name is not created" {
+    try expectTargets(&.{
+        .{ .path = "a/BUILD.kdl", .contents = "terraform_module \"a\" {}\nterraform_modules_vendor \"vendor\" {}\n" },
+        .{ .path = "a/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+        .{ .path = "b/BUILD.kdl", .contents = "terraform_module \"b\" {}\ngenrule \"modules-vendor\" {}\n" },
+        .{ .path = "b/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+    }, &.{
+        "a:fmt-check terraform_fmt_check -> :a",
+        "a:fmt terraform_fmt -> :a",
+        "a:plan terraform_plan -> :a",
+        "a:apply terraform_apply -> :a",
+        "a:vendor terraform_modules_vendor -> :a",
+        "b:fmt-check terraform_fmt_check -> :b",
+        "b:fmt terraform_fmt -> :b",
+        "b:plan terraform_plan -> :b",
+        "b:apply terraform_apply -> :b",
+    });
+}
+
 test "localModule" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -383,7 +546,7 @@ test "respond: the files and resolve requests" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":1,"files":["**/BUILD.kdl","**/.terraform.lock.hcl","**/*.tf","**/*.tofu","**/*.tf.json","**/*.tofu.json"]}
+        \\{"protocol":1,"files":["**/BUILD.kdl","**/.terraform.lock.hcl","**/modules.json","**/*.tf","**/*.tofu","**/*.tf.json","**/*.tofu.json"]}
     , try root.respond(a, "{\"protocol\":1,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
         \\{"protocol":1,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}

@@ -1,0 +1,18 @@
+terraform_module "vendored" {
+    srcs {
+        glob "*.tf" "terraform_modules/**"
+    }
+}
+
+terraform_fmt_check "fmt-check" {
+    deps ":vendored"
+}
+
+terraform_validate "validate" {
+    deps ":vendored"
+    modules "terraform_modules"
+}
+
+terraform_modules_vendor "modules-vendor" {
+    deps ":vendored"
+}

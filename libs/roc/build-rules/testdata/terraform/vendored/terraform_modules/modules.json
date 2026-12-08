@@ -1,0 +1,6 @@
+{
+  "Modules": [
+    { "Key": "", "Source": "", "Dir": "." },
+    { "Key": "label", "Source": "registry.opentofu.org/acme/label/null", "Version": "1.0.0", "Dir": "terraform_modules/label" }
+  ]
+}
