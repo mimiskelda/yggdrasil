@@ -44,7 +44,7 @@ const InProcessCache = struct {
     find_missing_times: std.ArrayList(i96) = .empty,
     refused_calls: usize = 0,
 
-    fn init(gpa: Allocator, io: Io) InProcessCache {
+    fn init(io: Io, gpa: Allocator) InProcessCache {
         return .{ .gpa = gpa, .io = io };
     }
 
@@ -220,7 +220,7 @@ const Fixture = struct {
     rules: wat_fixture.TemplateCompiler = .{},
     warnings: Io.Writer.Allocating,
 
-    fn init(gpa: Allocator, io: Io) !*Fixture {
+    fn init(io: Io, gpa: Allocator) !*Fixture {
         const f = try gpa.create(Fixture);
         errdefer gpa.destroy(f);
         f.* = .{
@@ -291,9 +291,9 @@ const output_b = "[A:libA]+[B:infraB]";
 test "remote cache: build, wipe .sindri/, rebuild executes nothing and downloads every output" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     const cache: pipeline.RemoteCacheConfig = .{ .transport = server.transport(), .upload = true };
 
@@ -326,9 +326,9 @@ test "remote cache: build, wipe .sindri/, rebuild executes nothing and downloads
 test "remote cache: a cold local store takes every compiled rule from the cache and compiles none" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
     var cold = try f.build(io, gpa, .{ .transport = server.transport(), .upload = true });
@@ -352,9 +352,9 @@ test "remote cache: a cold local store takes every compiled rule from the cache 
 test "remote cache: a rule entry whose Wasm blob is gone compiles the rule and stores it again" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     const cache: pipeline.RemoteCacheConfig = .{ .transport = server.transport(), .upload = true };
 
@@ -382,9 +382,9 @@ test "remote cache: a rule entry whose Wasm blob is gone compiles the rule and s
 test "remote cache: a hit whose output blob is gone re-executes the action and the build succeeds" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     const cache: pipeline.RemoteCacheConfig = .{ .transport = server.transport(), .upload = true };
 
@@ -404,9 +404,9 @@ test "remote cache: a hit whose output blob is gone re-executes the action and t
 test "remote cache: a cache that fails every call still builds, with one warning" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     server.broken = true;
 
@@ -421,7 +421,7 @@ test "remote cache: a cache that fails every call still builds, with one warning
 test "remote cache: an unreachable cache warns with the CURLcode and libcurl's text, never the token" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
     const token = "s3cr3t-token-value";
 
@@ -438,11 +438,11 @@ test "remote cache: an unreachable cache warns with the CURLcode and libcurl's t
 
     const prefix = "warning: remote cache lookup failed (CurlPerformFailed: curl 7, ";
     const out = f.warnings.written();
-    const start = std.mem.indexOf(u8, out, prefix) orelse return error.TestUnexpectedResult;
-    const line = out[start..][0 .. std.mem.indexOfScalar(u8, out[start..], '\n') orelse return error.TestUnexpectedResult];
+    const start = std.mem.find(u8, out, prefix) orelse return error.TestUnexpectedResult;
+    const line = out[start..][0 .. std.mem.findScalar(u8, out[start..], '\n') orelse return error.TestUnexpectedResult];
     try std.testing.expect(std.mem.endsWith(u8, line, "); building locally"));
     try std.testing.expect(line.len > prefix.len + "); building locally".len);
-    try std.testing.expect(std.mem.indexOf(u8, out, token) == null);
+    try std.testing.expect(std.mem.find(u8, out, token) == null);
     try std.testing.expect(std.ascii.findIgnoreCase(out, "authorization") == null);
     try std.testing.expect(std.ascii.findIgnoreCase(out, "bearer") == null);
 }
@@ -450,9 +450,9 @@ test "remote cache: an unreachable cache warns with the CURLcode and libcurl's t
 test "remote cache: without uploads a build reads the cache but writes nothing" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
     var sum = try f.build(io, gpa, .{ .transport = server.transport(), .upload = false });
@@ -467,9 +467,9 @@ test "remote cache: without uploads a build reads the cache but writes nothing" 
 test "remote cache: an action killed at its target's timeout fails with its label and is never uploaded" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
     try f.tmp.dir.writeFile(io, .{
@@ -504,16 +504,16 @@ test "remote cache: an action killed at its target's timeout fails with its labe
     } else |_| {}
     const msg = diag.get().?;
     try std.testing.expect(std.mem.startsWith(u8, msg, "action //apps/c:out#0 failed (timed out after 1s; killed with its process group)"));
-    try std.testing.expect(std.mem.indexOf(u8, msg, "before-hang") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "before-hang") != null);
     try std.testing.expectEqual(@as(usize, 2 + fixture_rules), server.result_updates);
 }
 
 test "remote cache: an execution block with properties changes neither local action keys nor remote-cache keys" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     const cache: pipeline.RemoteCacheConfig = .{ .transport = server.transport(), .upload = true };
 
@@ -552,9 +552,9 @@ test "remote cache: an execution block with properties changes neither local act
 test "remote cache: results uploaded from one host platform are not served to another" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
     var mac = try f.build(io, gpa, .{ .transport = server.transport(), .upload = true, .platform = .{ .os = "macos", .arch = "aarch64" } });
@@ -571,9 +571,9 @@ test "remote cache: results uploaded from one host platform are not served to an
 test "remote cache over gRPC-web: blobs above the batch threshold round-trip through the HTTP blob path" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
     var cold = try f.build(io, gpa, server.grpcWeb());
@@ -595,9 +595,9 @@ test "remote cache over gRPC-web: blobs above the batch threshold round-trip thr
 test "remote cache over gRPC-web: an HTTP download with the wrong digest is discarded and the action re-executes" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
     var cold = try f.build(io, gpa, server.grpcWeb());
@@ -617,9 +617,9 @@ test "remote cache over gRPC-web: an HTTP download with the wrong digest is disc
 test "remote cache: an action with an output over the upload limit is not uploaded and the build succeeds" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
     var config = server.grpcWeb();
@@ -643,9 +643,9 @@ test "remote cache: an action with an output over the upload limit is not upload
 test "remote cache over gRPC-web: a blob the cache refuses as too large skips that action's upload" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     server.put_limit = output_b.len;
 
@@ -661,9 +661,9 @@ test "remote cache over gRPC-web: a blob the cache refuses as too large skips th
 test "remote cache: a rate-limited cache pauses instead of turning off, and the build succeeds" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     server.rate_limited = true;
 
@@ -679,9 +679,9 @@ test "remote cache: a rate-limited cache pauses instead of turning off, and the 
 test "remote cache over gRPC-web: an HTTP 429 on an upload skips it and the build succeeds" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
     var other = server.grpcWeb();
@@ -739,12 +739,12 @@ fn writeManyOutputsRule(io: Io, gpa: Allocator, dir: Io.Dir, name: []const u8, c
 test "remote cache: an action referencing more than 500 blobs is not uploaded; one with 500 round-trips" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
     const at_cap = cache_client.max_action_result_blobs;
     try writeManyOutputsRule(io, gpa, f.tmp.dir, "fits", at_cap, 0);
     try writeManyOutputsRule(io, gpa, f.tmp.dir, "over", at_cap + 1, 0);
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     const cache: pipeline.RemoteCacheConfig = .{ .transport = server.transport(), .upload = true };
     const labels: []const []const u8 = &.{ "//libs/m:fits", "//libs/m:over" };
@@ -768,7 +768,7 @@ test "remote cache: an action referencing more than 500 blobs is not uploaded; o
 test "remote cache: a build finishing many actions at once stays within the FindMissingBlobs rate limit" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
     const small = 40;
     const large = 30;
@@ -783,7 +783,7 @@ test "remote cache: a build finishing many actions at once stays within the Find
         try writeManyOutputsRule(io, gpa, f.tmp.dir, name, 2, if (i < small) 0 else 64 * 1024);
         try labels.append(gpa, try std.fmt.allocPrint(gpa, "//libs/m:{s}", .{name}));
     }
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     server.find_missing_limit = 20;
     const cache: pipeline.RemoteCacheConfig = .{ .transport = server.transport(), .upload = true };
@@ -809,7 +809,7 @@ test "remote cache (gated): live REAPI server via SINDRI_TEST_REMOTE_CACHE" {
     const endpoint = std.testing.environ.getPosix("SINDRI_TEST_REMOTE_CACHE") orelse return error.SkipZigTest;
     if (endpoint.len == 0) return error.SkipZigTest;
 
-    const f = try Fixture.init(gpa, io);
+    const f = try Fixture.init(io, gpa);
     defer f.deinit(gpa);
     var cold = try f.build(io, gpa, .{ .endpoint = endpoint, .upload = true });
     defer cold.deinit();
@@ -846,7 +846,7 @@ const StreamHost = struct {
         return .{ .action = action, .action_digest = localDigest(), .input_root_digest = CasDigest.empty };
     }
 
-    fn init(gpa: Allocator, io: Io, server: *InProcessCache, config: caching_executor.Config) !*StreamHost {
+    fn init(io: Io, gpa: Allocator, server: *InProcessCache, config: caching_executor.Config) !*StreamHost {
         const h = try gpa.create(StreamHost);
         errdefer gpa.destroy(h);
         h.tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -864,7 +864,7 @@ const StreamHost = struct {
         return h;
     }
 
-    fn deinit(self: *StreamHost, gpa: Allocator, io: Io) void {
+    fn deinit(self: *StreamHost, io: Io, gpa: Allocator) void {
         self.client.deinit();
         self.ac.deinit(io);
         self.cas.deinit(io);
@@ -910,11 +910,11 @@ fn storedResult(server: *InProcessCache, gpa: Allocator) !proto.ActionResult {
 test "remote cache: an upload carries the stdout and stderr blobs and digests, and a hit fetches them in the same batch" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
-    const writer = try StreamHost.init(gpa, io, &server, .{ .upload = true });
-    defer writer.deinit(gpa, io);
+    const writer = try StreamHost.init(io, gpa, &server, .{ .upload = true });
+    defer writer.deinit(io, gpa);
     writer.stdout = "compiled 3 files\n";
     writer.stderr = "warning: unused variable\n";
     try writer.execute(io, gpa);
@@ -928,8 +928,8 @@ test "remote cache: an upload carries the stdout and stderr blobs and digests, a
     try std.testing.expect((try stored.stdout_digest.?.toCas()).eql(stdout_d));
     try std.testing.expect((try stored.stderr_digest.?.toCas()).eql(stderr_d));
 
-    const reader = try StreamHost.init(gpa, io, &server, .{});
-    defer reader.deinit(gpa, io);
+    const reader = try StreamHost.init(io, gpa, &server, .{});
+    defer reader.deinit(io, gpa);
     var hit = (try reader.lookup(io, gpa)).?;
     defer hit.deinit();
     try std.testing.expectEqual(@as(usize, 1), server.batch_reads);
@@ -949,19 +949,19 @@ test "remote cache: an upload carries the stdout and stderr blobs and digests, a
 test "remote cache: empty stdout and stderr are neither uploaded nor fetched, and the hit records empty ones" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
-    const writer = try StreamHost.init(gpa, io, &server, .{ .upload = true });
-    defer writer.deinit(gpa, io);
+    const writer = try StreamHost.init(io, gpa, &server, .{ .upload = true });
+    defer writer.deinit(io, gpa);
     try writer.execute(io, gpa);
     try std.testing.expectEqual(@as(usize, 1), server.blob_uploads);
     const stored = try storedResult(&server, gpa);
     defer stored.freeDecoded(gpa);
     try std.testing.expect(stored.stdout_digest == null and stored.stderr_digest == null);
 
-    const reader = try StreamHost.init(gpa, io, &server, .{});
-    defer reader.deinit(gpa, io);
+    const reader = try StreamHost.init(io, gpa, &server, .{});
+    defer reader.deinit(io, gpa);
     var hit = (try reader.lookup(io, gpa)).?;
     defer hit.deinit();
     const empty = CasDigest.empty;
@@ -974,11 +974,11 @@ test "remote cache: empty stdout and stderr are neither uploaded nor fetched, an
 test "remote cache: a stdout over the upload limit is left out of the uploaded result, which is still cached" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
-    const writer = try StreamHost.init(gpa, io, &server, .{ .upload = true, .max_upload_blob_bytes = 16 });
-    defer writer.deinit(gpa, io);
+    const writer = try StreamHost.init(io, gpa, &server, .{ .upload = true, .max_upload_blob_bytes = 16 });
+    defer writer.deinit(io, gpa);
     writer.stdout = "a line of output longer than the limit\n";
     writer.stderr = "short\n";
     try writer.execute(io, gpa);
@@ -994,14 +994,14 @@ test "remote cache: a stdout over the upload limit is left out of the uploaded r
 test "remote cache: a result without stdout and stderr is a hit with empty ones" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     try server.putBlob(StreamHost.output);
     var out_hex: [64]u8 = undefined;
     try seedResult(&server, .{ .output_files = &.{.{ .path = "out.txt", .digest = proto.Digest.fromCas(CasDigest.fromBytes(StreamHost.output), &out_hex) }} });
 
-    const reader = try StreamHost.init(gpa, io, &server, .{});
-    defer reader.deinit(gpa, io);
+    const reader = try StreamHost.init(io, gpa, &server, .{});
+    defer reader.deinit(io, gpa);
     var hit = (try reader.lookup(io, gpa)).?;
     defer hit.deinit();
     const empty = CasDigest.empty;
@@ -1014,7 +1014,7 @@ test "remote cache: a result without stdout and stderr is a hit with empty ones"
 test "remote cache: inline stdout bytes of a hit land in LocalCas and its stderr blob is fetched" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
     const stderr = "from the cas\n";
     try server.putBlob(StreamHost.output);
@@ -1027,8 +1027,8 @@ test "remote cache: inline stdout bytes of a hit land in LocalCas and its stderr
         .stderr_digest = proto.Digest.fromCas(CasDigest.fromBytes(stderr), &err_hex),
     });
 
-    const reader = try StreamHost.init(gpa, io, &server, .{});
-    defer reader.deinit(gpa, io);
+    const reader = try StreamHost.init(io, gpa, &server, .{});
+    defer reader.deinit(io, gpa);
     var hit = (try reader.lookup(io, gpa)).?;
     defer hit.deinit();
     try std.testing.expect(hit.stdout_digest.eql(CasDigest.fromBytes("inline output\n")));
@@ -1044,17 +1044,17 @@ test "remote cache: inline stdout bytes of a hit land in LocalCas and its stderr
 test "remote cache: a hit whose stdout blob is gone is a miss, and re-running uploads it again" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    var server = InProcessCache.init(gpa, io);
+    var server = InProcessCache.init(io, gpa);
     defer server.deinit();
 
-    const writer = try StreamHost.init(gpa, io, &server, .{ .upload = true });
-    defer writer.deinit(gpa, io);
+    const writer = try StreamHost.init(io, gpa, &server, .{ .upload = true });
+    defer writer.deinit(io, gpa);
     writer.stdout = "compiled\n";
     try writer.execute(io, gpa);
     server.dropBlob(CasDigest.fromBytes(writer.stdout));
 
-    const reader = try StreamHost.init(gpa, io, &server, .{ .upload = true });
-    defer reader.deinit(gpa, io);
+    const reader = try StreamHost.init(io, gpa, &server, .{ .upload = true });
+    defer reader.deinit(io, gpa);
     reader.stdout = writer.stdout;
     try std.testing.expect((try reader.lookup(io, gpa)) == null);
     try std.testing.expect((try reader.localEntry(io, gpa)) == null);

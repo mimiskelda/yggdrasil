@@ -17,7 +17,7 @@ pub const Cache = struct {
     map: std.StringHashMapUnmanaged(Loaded) = .empty,
     reads: usize = 0,
 
-    pub fn open(gpa: Allocator, io: Io, workspace_root: []const u8, rules_dir: []const u8, diag: ?*Diagnostic) !Cache {
+    pub fn open(io: Io, gpa: Allocator, workspace_root: []const u8, rules_dir: []const u8, diag: ?*Diagnostic) !Cache {
         var cache = try init(gpa, workspace_root, rules_dir);
         errdefer cache.deinit();
         try cache.checkProtocol(io, rule_protocol.supported, diag);
@@ -35,7 +35,7 @@ pub const Cache = struct {
         };
     }
 
-    pub fn openRoot(gpa: Allocator, io: Io, workspace_root: []const u8, root: rules_source.Root, diag: ?*Diagnostic) !Cache {
+    pub fn openRoot(io: Io, gpa: Allocator, workspace_root: []const u8, root: rules_source.Root, diag: ?*Diagnostic) !Cache {
         var cache = try init(gpa, workspace_root, root.dir);
         errdefer cache.deinit();
         cache.origin = root.origin;
@@ -189,7 +189,7 @@ test "Cache reads each rule source once and reports a missing or malformed decla
     try std.testing.expect(rule_decl.declares(try cache.get(io, "t", "//a:y", &diag), "DefaultInfo"));
     try std.testing.expectEqual(@as(usize, 1), cache.reads);
     try std.testing.expectError(error.InvalidRuleDeclaration, cache.get(io, "bad", "//a:z", &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "rule 'bad' (rules/bad.roc) must declare its providers") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "rule 'bad' (rules/bad.roc) must declare its providers") != null);
     try std.testing.expectError(error.UnknownRule, cache.get(io, "nope", "//a:w", &diag));
     try std.testing.expectEqualStrings("no rule 'nope' for target //a:w: rules/nope.roc not found (rules_dir from WORKSPACE.kdl)", diag.get().?);
 }
@@ -228,7 +228,7 @@ fn openWithRule(io: Io, gpa: Allocator, tmp: *std.testing.TmpDir, rule_roc: ?[]c
     if (rule_roc) |data| try tmp.dir.writeFile(io, .{ .sub_path = "rules/platform/Rule.roc", .data = data });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    return Cache.open(gpa, io, root, "rules", diag);
+    return Cache.open(io, gpa, root, "rules", diag);
 }
 
 test "open accepts rules that declare a protocol this Sindri speaks" {

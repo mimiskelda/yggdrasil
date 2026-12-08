@@ -312,7 +312,7 @@ fn expectLoadError(archive_base: bool, overlay: []const u8, files: []const [2][]
         return error.TestUnexpectedResult;
     } else |err| try testing.expectEqual(error.InvalidRulesOverlay, err);
     const got = diag.get() orelse "";
-    if (std.mem.indexOf(u8, got, want) == null) {
+    if (std.mem.find(u8, got, want) == null) {
         std.debug.print("want: {s}\ngot:  {s}\n", .{ want, got });
         return error.TestUnexpectedResult;
     }
@@ -341,7 +341,7 @@ test "an overlay that carries a platform directory fails to load" {
     var diag = diagnostic.Diagnostic.init(gpa);
     defer diag.deinit();
     try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "contains platform/") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "contains platform/") != null);
 }
 
 const FailingCompiler = struct {
@@ -383,7 +383,7 @@ test "an overlay inside the base rules_dir, or a symlinked overlay rule, fails t
         var diag = diagnostic.Diagnostic.init(gpa);
         defer diag.deinit();
         try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
-        try testing.expect(std.mem.indexOf(u8, diag.get().?, "overlaps the base rules") != null);
+        try testing.expect(std.mem.find(u8, diag.get().?, "overlaps the base rules") != null);
     }
     {
         var fx = try Fixture.init(gpa, false);
@@ -395,7 +395,7 @@ test "an overlay inside the base rules_dir, or a symlinked overlay rule, fails t
         var diag = diagnostic.Diagnostic.init(gpa);
         defer diag.deinit();
         try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
-        try testing.expect(std.mem.indexOf(u8, diag.get().?, "extra.roc is a symlink") != null);
+        try testing.expect(std.mem.find(u8, diag.get().?, "extra.roc is a symlink") != null);
     }
 }
 
@@ -410,7 +410,7 @@ test "an overlay applies over a base given only by the rules-dir override, and w
         var diag = diagnostic.Diagnostic.init(gpa);
         defer diag.deinit();
         try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:stamp"}, compiler.compiler(), &diag));
-        try testing.expect(std.mem.indexOf(u8, diag.get().?, "no base rules") != null);
+        try testing.expect(std.mem.find(u8, diag.get().?, "no base rules") != null);
     }
     var rules = rules_source.Resolver.init(gpa, fx.root, fx.store, rules_source.Override.select("rules", null));
     defer rules.deinit();

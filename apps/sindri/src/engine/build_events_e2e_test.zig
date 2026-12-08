@@ -60,7 +60,7 @@ const Fixture = struct {
     warn: Io.Writer.Allocating,
     host_env: std.process.Environ.Map,
 
-    fn init(self: *Fixture, gpa: Allocator, io: Io) !void {
+    fn init(self: *Fixture, io: Io, gpa: Allocator) !void {
         self.gpa = gpa;
         self.io = io;
         self.tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -86,7 +86,7 @@ const Fixture = struct {
     fn stream(self: *Fixture, comptime command: Invocation, args: []const []const u8, labels: []const []const u8, keep_going: bool) ![]u8 {
         var out: Io.Writer.Allocating = .init(self.gpa);
         defer out.deinit();
-        var log: build_events.Log = .init(self.gpa, self.io, 0, &out.writer);
+        var log: build_events.Log = .init(self.io, self.gpa, 0, &out.writer);
         defer log.deinit();
         log.clock = zeroClock;
         log.start();
@@ -194,7 +194,7 @@ fn expectGolden(comptime name: []const u8, actual: []const u8) !void {
 test "build event streams of a cache miss, a failing action, a cache hit, a failing test, retries and run steps match the golden streams" {
     const gpa = std.testing.allocator;
     var fx: Fixture = undefined;
-    try fx.init(gpa, std.testing.io);
+    try fx.init(std.testing.io, gpa);
     defer fx.deinit();
 
     const miss = try fx.stream(.build, &.{ "build", "-k", "//lib/..." }, &.{ "//lib:after", "//lib:bad", "//lib:gen" }, true);
@@ -210,7 +210,7 @@ test "build event streams of a cache miss, a failing action, a cache hit, a fail
     try expectGolden("test.ndjson", tests);
     const last_log = try fx.tmp.dir.readFileAlloc(fx.io, ".sindri/logs/t+smoke=run.attempt-2.log", gpa, .limited(1 << 16));
     defer gpa.free(last_log);
-    try std.testing.expect(std.mem.indexOf(u8, last_log, "smoke-out") != null);
+    try std.testing.expect(std.mem.find(u8, last_log, "smoke-out") != null);
 
     const runs = try fx.stream(.run, &.{ "run", "-k", "//r/..." }, &.{ "//r:after", "//r:fail", "//r:ok" }, true);
     defer gpa.free(runs);

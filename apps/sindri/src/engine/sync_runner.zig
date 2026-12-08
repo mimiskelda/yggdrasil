@@ -85,7 +85,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     var root = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{ .iterate = true });
     defer root.close(io);
 
-    const ws_src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(max_file_bytes));
+    const ws_src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
     var ws = workspace_mod.parseReporting(gpa, ws_src, diag) catch |err| {
         if (diag == null or diag.?.get() == null) diagnostic.report(diag, "WORKSPACE.kdl: {s}", .{@errorName(err)});
         return err;
@@ -172,7 +172,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
             fs_mod.build_filename
         else
             try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg.dir, fs_mod.build_filename });
-        const current: ?[]const u8 = root.readFileAlloc(io, build_path, a, .limited(max_file_bytes)) catch |err| switch (err) {
+        const current: ?[]const u8 = root.readFileAlloc(io, build_path, a, .limited(fs_mod.max_kdl_bytes)) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };

@@ -14,7 +14,7 @@ pub const Label = struct {
         var repo: ?[]const u8 = null;
         var after_repo = raw;
         if (std.mem.startsWith(u8, raw, "@")) {
-            const slashes = std.mem.indexOf(u8, raw, "//") orelse return error.InvalidLabel;
+            const slashes = std.mem.find(u8, raw, "//") orelse return error.InvalidLabel;
             const repo_name = raw[1..slashes];
             try validateRepoName(repo_name);
             repo = repo_name;
@@ -23,10 +23,10 @@ pub const Label = struct {
 
         if (!std.mem.startsWith(u8, after_repo, "//")) return error.InvalidLabel;
         const rest = after_repo[2..];
-        const colon = std.mem.indexOfScalar(u8, rest, ':') orelse {
+        const colon = std.mem.findScalar(u8, rest, ':') orelse {
             if (rest.len == 0) return error.InvalidLabel;
             const pkg = try validatePackagePath(rest);
-            const basename = if (std.mem.lastIndexOfScalar(u8, pkg, '/')) |idx|
+            const basename = if (std.mem.findScalarLast(u8, pkg, '/')) |idx|
                 pkg[idx + 1 ..]
             else
                 pkg;
@@ -88,14 +88,14 @@ fn validatePackagePath(pkg: []const u8) LabelError![]const u8 {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
             return error.InvalidLabel;
         }
-        if (std.mem.indexOfAny(u8, seg, ":\\") != null) return error.InvalidLabel;
+        if (std.mem.findAny(u8, seg, ":\\") != null) return error.InvalidLabel;
     }
     return pkg;
 }
 
 fn validateTargetName(name: []const u8) LabelError!void {
     if (name.len == 0) return error.InvalidLabel;
-    if (std.mem.indexOfAny(u8, name, ":/\\") != null) return error.InvalidLabel;
+    if (std.mem.findAny(u8, name, ":/\\") != null) return error.InvalidLabel;
 }
 
 test "parse canonical and relative labels" {

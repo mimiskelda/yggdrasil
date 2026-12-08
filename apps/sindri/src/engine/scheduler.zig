@@ -527,7 +527,7 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
     var block: Io.Writer.Allocating = .init(alloc);
     defer block.deinit();
     var streams: Streams = .{};
-    defer streams.deinit(alloc, state.io);
+    defer streams.deinit(state.io, alloc);
     if (state.scheduler.options.action_output != null) {
         if (run_result) |outcome| {
             streams = Streams.open(state.io, alloc, state.scheduler.cas, &outcome.result);
@@ -727,9 +727,9 @@ const Streams = struct {
         return self.stdout == .bytes and self.stderr == .bytes;
     }
 
-    fn deinit(self: *Streams, allocator: Allocator, io: Io) void {
-        self.stdout.deinit(allocator, io);
-        self.stderr.deinit(allocator, io);
+    fn deinit(self: *Streams, io: Io, allocator: Allocator) void {
+        self.stdout.deinit(io, allocator);
+        self.stderr.deinit(io, allocator);
     }
 };
 
@@ -1133,12 +1133,12 @@ test "keep_going runs every action not downstream of a failure and reports each 
     try std.testing.expect(artifacts.getByPath("out/ok.txt").?.digest != null);
 
     const msg = diag.get().?;
-    const a_at = std.mem.indexOf(u8, msg, "action //a:bad#0 failed (exit code 3)").?;
-    const b_at = std.mem.indexOf(u8, msg, "\n\nerror: action //b:bad#0 failed (exit code 4)").?;
+    const a_at = std.mem.find(u8, msg, "action //a:bad#0 failed (exit code 3)").?;
+    const b_at = std.mem.find(u8, msg, "\n\nerror: action //b:bad#0 failed (exit code 4)").?;
     try std.testing.expect(a_at == 0 and a_at < b_at);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-a") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-b") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "//c:mid") == null);
+    try std.testing.expect(std.mem.find(u8, msg, "broken-a") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "broken-b") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "//c:mid") == null);
     try tmp.dir.access(io, ".sindri/logs/a+bad=0.log", .{});
     try tmp.dir.access(io, ".sindri/logs/b+bad=0.log", .{});
 
@@ -1203,11 +1203,11 @@ test "without keep_going an action that fails after the first failure still save
     try std.testing.expectError(error.ActionFailed, sched.run(io, &nodes, &depsets, &artifacts));
 
     const msg = diag.get().?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-first") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-second") == null);
+    try std.testing.expect(std.mem.find(u8, msg, "broken-first") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "broken-second") == null);
     const second = try tmp.dir.readFileAlloc(io, ".sindri/logs/b+second=0.log", gpa, .limited(1 << 16));
     defer gpa.free(second);
-    try std.testing.expect(std.mem.indexOf(u8, second, "broken-second") != null);
+    try std.testing.expect(std.mem.find(u8, second, "broken-second") != null);
 }
 
 test "incompatible actions and their dependents end incompatible without running, and a failure skips nothing twice" {
@@ -1408,9 +1408,9 @@ test "Scheduler prints each action's output in one block when executed and repla
             for ([_][]const u8{ "out", "err" }) |stream| {
                 for (1..4) |line| try block.writer.print("{s} {s} {d}\n", .{ id, stream, line });
             }
-            try std.testing.expect(std.mem.indexOf(u8, out.written(), block.written()) != null);
+            try std.testing.expect(std.mem.find(u8, out.written(), block.written()) != null);
         }
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), "quiet") == null);
+        try std.testing.expect(std.mem.find(u8, out.written(), "quiet") == null);
         try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, out.written(), "From "));
     }
 }
@@ -1473,9 +1473,9 @@ test "Scheduler replays a stream past the in-memory limit whole, executed and on
         defer gpa.free(header);
         const small = try std.fmt.allocPrint(gpa, "From //p:small#0{s}:\nsmall\n", .{suffix});
         defer gpa.free(small);
-        const at = std.mem.indexOf(u8, out.written(), header).?;
+        const at = std.mem.find(u8, out.written(), header).?;
         try std.testing.expectEqualStrings(expected.written(), out.written()[at + header.len ..][0..expected.written().len]);
-        try std.testing.expect(std.mem.indexOf(u8, out.written(), small) != null);
+        try std.testing.expect(std.mem.find(u8, out.written(), small) != null);
         try std.testing.expectEqual(header.len + expected.written().len + small.len, out.written().len);
     }
 }
@@ -1564,7 +1564,7 @@ test "an action with attempts is tried again past the caches until it passes, ke
     try tmp.dir.access(io, ".sindri/logs/p+flaky=0.attempt-1.log", .{});
 
     try std.testing.expectEqual(@as(usize, 1), rep.failed_attempts[1].len);
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, ".sindri/logs/p+broken=0.attempt-2.log") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, ".sindri/logs/p+broken=0.attempt-2.log") != null);
     try std.testing.expectEqual(@as(usize, 0), rep.failed_attempts[2].len);
     try tmp.dir.access(io, ".sindri/logs/p+once=0.log", .{});
 }

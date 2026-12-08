@@ -853,7 +853,7 @@ test "materializeGuestOutput rejects invalid references without touching the sto
         var diag = Diagnostic.init(gpa);
         defer diag.deinit();
         try std.testing.expectError(error.InvalidRuleOutput, materializeGuestOutput(gpa, case.json, &depsets, &artifacts, null, &diag));
-        try std.testing.expect(std.mem.indexOf(u8, diag.get().?, case.needle) != null);
+        try std.testing.expect(std.mem.find(u8, diag.get().?, case.needle) != null);
         try std.testing.expectEqual(@as(usize, 0), depsets.count());
         try std.testing.expect(artifacts.getByPath("x") == null);
     }
@@ -955,7 +955,7 @@ test "WasmHost links unknown imports as traps: calling one fails the rule" {
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.WasmCallFailed, evaluateBytes(&host, gpa, wasm, "{}", &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "fd_write") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "fd_write") != null);
 }
 
 test "WasmHost rejects a guest whose sindri_eval returns an i32 instead of the packed i64" {

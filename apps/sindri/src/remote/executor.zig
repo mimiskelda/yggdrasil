@@ -629,7 +629,7 @@ pub const RemoteExecutor = struct {
         rel_path: []const u8,
         is_executable: bool,
     ) !void {
-        const slash = std.mem.lastIndexOfScalar(u8, rel_path, '/');
+        const slash = std.mem.findScalarLast(u8, rel_path, '/');
         if (slash) |i| try dest_dir.createDirPath(io, rel_path[0..i]);
 
         var name_buf: [64]u8 = undefined;
@@ -1970,7 +1970,7 @@ test "live REAPI cluster (gated): an action for the worker's platform runs; one 
     try std.testing.expectEqual(@as(usize, 0), remote.stats.remote_executions.load(.monotonic));
 }
 
-fn sharedSubtreeRoot(gpa: Allocator, io: Io, cas: *LocalCas, top: []const u8) !CasDigest {
+fn sharedSubtreeRoot(io: Io, gpa: Allocator, cas: *LocalCas, top: []const u8) !CasDigest {
     const x = CasDigest.fromBytes("x");
     const y = CasDigest.fromBytes("y");
     const z = CasDigest.fromBytes("z");
@@ -2023,7 +2023,7 @@ test "the REAPI digests and blobs are the same with the directory memo off, cold
     defer gpa.free(root);
     var cas = try LocalCas.init(io, gpa, root);
     defer cas.deinit(io);
-    const root_d = try sharedSubtreeRoot(gpa, io, &cas, "y");
+    const root_d = try sharedSubtreeRoot(io, gpa, &cas, "y");
 
     const golden_root = "a4531d50678ed3e98cab8ab290e7c7bf4cdad99f4f3b63778e09c4e726617d32";
     const golden = "83f9e600d3897069eda077ae7db9aee6a9f4f654f2c63413b242e9d9dfefac8e";
@@ -2061,8 +2061,8 @@ test "actions whose input roots share subtrees convert each directory once" {
     defer gpa.free(root);
     var cas = try LocalCas.init(io, gpa, root);
     defer cas.deinit(io);
-    const first = try sharedSubtreeRoot(gpa, io, &cas, "first");
-    const second = try sharedSubtreeRoot(gpa, io, &cas, "second");
+    const first = try sharedSubtreeRoot(io, gpa, &cas, "first");
+    const second = try sharedSubtreeRoot(io, gpa, &cas, "second");
 
     var off: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
     var unmemoized = try off.prepareReapiAction(io, gpa, memo_test_action, second, 60);
@@ -2113,7 +2113,7 @@ test "prepareReapiAction with the directory memo frees owned and borrowed blobs 
     defer gpa.free(root);
     var cas = try LocalCas.init(io, gpa, root);
     defer cas.deinit(io);
-    const root_d = try sharedSubtreeRoot(gpa, io, &cas, "y");
+    const root_d = try sharedSubtreeRoot(io, gpa, &cas, "y");
     try std.testing.checkAllAllocationFailures(gpa, prepareTwiceWithMemoAndFree, .{ &cas, memo_test_action, root_d, default_directory_memo_bytes });
     try std.testing.checkAllAllocationFailures(gpa, prepareTwiceWithMemoAndFree, .{ &cas, memo_test_action, root_d, 400 });
 }
@@ -2133,7 +2133,7 @@ test "concurrent actions sharing the directory memo prepare the same blobs as wi
     var want: [tops.len][64]u8 = undefined;
     var off: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
     for (tops, &roots, &want) |top, *r, *w| {
-        r.* = try sharedSubtreeRoot(gpa, io, &cas, top);
+        r.* = try sharedSubtreeRoot(io, gpa, &cas, top);
         var p = try off.prepareReapiAction(io, gpa, memo_test_action, r.*, 60);
         defer p.deinit();
         w.* = preparedFingerprint(&p);

@@ -75,7 +75,7 @@ pub fn emit(listener: ?Listener, event: ActionEvent) void {
 }
 
 pub fn actionTarget(id: []const u8) []const u8 {
-    const hash = std.mem.lastIndexOfScalar(u8, id, '#') orelse return id;
+    const hash = std.mem.findScalarLast(u8, id, '#') orelse return id;
     return id[0..hash];
 }
 

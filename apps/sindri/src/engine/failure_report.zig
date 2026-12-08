@@ -34,7 +34,7 @@ pub const ActionFailure = struct {
         self.* = .{ .allocator = allocator, .term = term, .stdout = .{ .bytes = out }, .stderr = .{ .bytes = err } };
     }
 
-    pub fn recordStreams(self: *ActionFailure, allocator: Allocator, io: Io, term: Termination, stdout: Stream, stderr: Stream) void {
+    pub fn recordStreams(self: *ActionFailure, io: Io, allocator: Allocator, term: Termination, stdout: Stream, stderr: Stream) void {
         self.deinit();
         self.* = .{ .allocator = allocator, .io = io, .term = term, .stdout = stdout, .stderr = stderr };
     }
@@ -92,7 +92,7 @@ pub fn tail(bytes: []const u8, limits: Limits) Tail {
 
     if (bytes.len - start > limits.max_bytes) {
         const cut = bytes.len - limits.max_bytes;
-        if (std.mem.indexOfScalarPos(u8, bytes[0..body_end], cut, '\n')) |nl| {
+        if (std.mem.findScalarPos(u8, bytes[0..body_end], cut, '\n')) |nl| {
             start = nl + 1;
         } else {
             start = cut;
@@ -152,7 +152,7 @@ const Indenter = struct {
     pub fn write(self: *Indenter, chunk: []const u8) Io.Writer.Error!void {
         var rest = chunk;
         while (rest.len > 0) {
-            const nl = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+            const nl = std.mem.findScalar(u8, rest, '\n') orelse rest.len;
             if (nl > 0) {
                 if (!self.started) try self.w.writeAll("    ");
                 self.started = true;
@@ -213,7 +213,7 @@ fn writeStream(
 
 pub fn writeShellQuoted(w: *Io.Writer, arg: []const u8) Io.Writer.Error!void {
     const safe = arg.len > 0 and for (arg) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "_@%+=:,./-", c) != null)) break false;
+        if (!(std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "_@%+=:,./-", c) != null)) break false;
     } else true;
     if (safe) return w.writeAll(arg);
     try w.writeByte('\'');
@@ -388,7 +388,7 @@ test "writeReport reports signals" {
     });
     defer gpa.free(text);
     try std.testing.expect(std.mem.startsWith(u8, text, "action //a:b#1 failed (killed by signal 9)\n  command: tool\n"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "  stdout:\n    partial\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "  stdout:\n    partial\n") != null);
 }
 
 test "writeReport reports a timeout with the limit and the output so far" {
@@ -402,7 +402,7 @@ test "writeReport reports a timeout with the limit and the output so far" {
     });
     defer gpa.free(text);
     try std.testing.expect(std.mem.startsWith(u8, text, "action //apps/c:test#0 failed (timed out after 10m; killed with its process group)\n"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "  stdout:\n    1 pass\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "  stdout:\n    1 pass\n") != null);
 }
 
 test "writeReport reports a remote worker's timeout with the limit and the output so far" {
@@ -416,7 +416,7 @@ test "writeReport reports a remote worker's timeout with the limit and the outpu
     });
     defer gpa.free(text);
     try std.testing.expect(std.mem.startsWith(u8, text, "action //apps/c:test#0 failed (timed out after 90s on the remote worker)\n"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "  stdout:\n    1 pass\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "  stdout:\n    1 pass\n") != null);
 }
 
 test "writeReport keeps the last lines of long output and points at the log" {
@@ -448,8 +448,8 @@ test "writeReport keeps the last lines of long output and points at the log" {
         \\
     , .{omitted});
     defer gpa.free(expected);
-    try std.testing.expect(std.mem.indexOf(u8, text, expected) != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "line 96") == null);
+    try std.testing.expect(std.mem.find(u8, text, expected) != null);
+    try std.testing.expect(std.mem.find(u8, text, "line 96") == null);
 
     const full = try renderAlloc(gpa, .{
         .label = "//a:b#0",
@@ -460,8 +460,8 @@ test "writeReport keeps the last lines of long output and points at the log" {
         .limits = null,
     });
     defer gpa.free(full);
-    try std.testing.expect(std.mem.indexOf(u8, full, "    line 0\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, full, "truncated") == null);
+    try std.testing.expect(std.mem.find(u8, full, "    line 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, full, "truncated") == null);
 }
 
 test "tail caps bytes at a line boundary, or mid-line without splitting UTF-8" {
@@ -522,7 +522,7 @@ test "logFileName gives labels that differ only in separators, case or prefix di
     defer for (names) |n| gpa.free(n);
     for (names, 0..) |a, i| {
         try std.testing.expect(!std.mem.startsWith(u8, a, "."));
-        try std.testing.expect(std.mem.indexOfScalar(u8, a[0 .. a.len - ".log".len], '.') == null);
+        try std.testing.expect(std.mem.findScalar(u8, a[0 .. a.len - ".log".len], '.') == null);
         for (names[i + 1 ..]) |b| try std.testing.expect(!std.ascii.eqlIgnoreCase(a, b));
     }
 }
@@ -549,16 +549,16 @@ test "persist writes the full log and records the truncated report" {
     if (persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:t#0", &.{"tool"}, &failure)) |p| gpa.free(p);
 
     const msg = diag.get().?;
-    try std.testing.expect(std.mem.indexOf(u8, msg, "exit code 2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "    last") != null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, "first") == null);
-    try std.testing.expect(std.mem.indexOf(u8, msg, ".sindri/logs/p+t=0.log") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "exit code 2") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "    last") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "first") == null);
+    try std.testing.expect(std.mem.find(u8, msg, ".sindri/logs/p+t=0.log") != null);
 
     const log = try tmp.dir.readFileAlloc(io, ".sindri/logs/p+t=0.log", gpa, .limited(1 << 20));
     defer gpa.free(log);
-    try std.testing.expect(std.mem.indexOf(u8, log, "    first\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, log, "    last\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, log, "truncated") == null);
+    try std.testing.expect(std.mem.find(u8, log, "    first\n") != null);
+    try std.testing.expect(std.mem.find(u8, log, "    last\n") != null);
+    try std.testing.expect(std.mem.find(u8, log, "truncated") == null);
 }
 
 fn fileFailure(io: Io, gpa: Allocator, dir: Io.Dir, term: Termination, stdout: []const u8, stderr: []const u8) !ActionFailure {
@@ -568,7 +568,7 @@ fn fileFailure(io: Io, gpa: Allocator, dir: Io.Dir, term: Termination, stdout: [
         s.* = .{ .file = .{ .file = try dir.openFile(io, name, .{}), .digest = .fromBytes(bytes) } };
     }
     var f: ActionFailure = .{};
-    f.recordStreams(gpa, io, term, streams[0], streams[1]);
+    f.recordStreams(io, gpa, term, streams[0], streams[1]);
     return f;
 }
 

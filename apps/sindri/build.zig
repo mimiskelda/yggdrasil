@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -82,7 +83,6 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-    linkWasmtime(exe.root_module, wasmtime_lib, wasmtime_link);
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the sindri CLI");
@@ -193,7 +193,7 @@ fn wasmtimeHeaderExists(b: *std.Build, prefix: []const u8) bool {
                 return path.len == header.len;
             },
         } else |_| {}
-        path = std.fs.path.dirname(path) orelse break;
+        path = Io.Dir.path.dirname(path) orelse break;
     }
     b.dependOnDirectoryMetadata(.{ .cwd_relative = "." });
     return false;

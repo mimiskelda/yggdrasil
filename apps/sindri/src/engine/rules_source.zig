@@ -340,7 +340,7 @@ pub const Resolver = struct {
         const a = self.arena.allocator();
         var resolved: ?Root = if (self.override) |o| blk: {
             if (o.path.len == 0) return error.InvalidRulesDir;
-            const dir = try std.fs.path.resolvePosix(a, &.{o.path});
+            const dir = try Io.Dir.path.resolvePosix(a, &.{o.path});
             self.announce(o, ws_config);
             break :blk .{ .dir = dir, .origin = o.origin };
         } else if (ws_config.rules_dir) |rd|

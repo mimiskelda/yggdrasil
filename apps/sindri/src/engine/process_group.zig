@@ -48,19 +48,19 @@ pub const CapturedResult = struct {
     stderr: Stream,
     timed_out: bool,
 
-    pub fn deinit(self: *CapturedResult, gpa: Allocator, io: Io) void {
-        self.stdout.deinit(gpa, io);
-        self.stderr.deinit(gpa, io);
+    pub fn deinit(self: *CapturedResult, io: Io, gpa: Allocator) void {
+        self.stdout.deinit(io, gpa);
+        self.stderr.deinit(io, gpa);
         self.* = undefined;
     }
 };
 
-pub fn run(gpa: Allocator, io: Io, opts: Options) !Result {
-    var res = try runCaptured(gpa, io, opts, null);
+pub fn run(io: Io, gpa: Allocator, opts: Options) !Result {
+    var res = try runCaptured(io, gpa, opts, null);
     return .{ .term = res.term, .stdout = @constCast(res.stdout.take().bytes), .stderr = @constCast(res.stderr.take().bytes), .timed_out = res.timed_out };
 }
 
-pub fn runCaptured(gpa: Allocator, io: Io, opts: Options, spool: ?Spool) !CapturedResult {
+pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !CapturedResult {
     const own_group = supported and opts.timeout_s != null and
         !(opts.stdio == .inherit and (Io.File.stdin().isTty(io) catch false));
     const capture = opts.stdio == .capture;
@@ -100,11 +100,11 @@ pub fn runCaptured(gpa: Allocator, io: Io, opts: Options, spool: ?Spool) !Captur
     var stdout: Stream = .empty;
     var stderr: Stream = .empty;
     errdefer {
-        stdout.deinit(gpa, io);
-        stderr.deinit(gpa, io);
+        stdout.deinit(io, gpa);
+        stderr.deinit(io, gpa);
     }
     if (capture) {
-        var sinks: [2]Sink = .{ .init(gpa, io, spool), .init(gpa, io, spool) };
+        var sinks: [2]Sink = .{ .init(io, gpa, spool), .init(io, gpa, spool) };
         defer for (&sinks) |*s| s.deinit();
         try drain(io, &.{ child.stdout.?, child.stderr.? }, &sinks);
         stdout = try sinks[0].finish();
@@ -182,7 +182,7 @@ const Sink = struct {
 
     const min_read = 4096;
 
-    fn init(gpa: Allocator, io: Io, spool: ?Spool) Sink {
+    fn init(io: Io, gpa: Allocator, spool: ?Spool) Sink {
         return .{ .gpa = gpa, .io = io, .spool = spool };
     }
 
@@ -299,7 +299,7 @@ test "run captures output and exit status within the limit" {
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
-    var res = try run(gpa, io, .{
+    var res = try run(io, gpa, .{
         .argv = &.{ "/bin/sh", "-c", "echo out; echo err >&2; exit 3" },
         .cwd = "/",
         .environ_map = &env,
@@ -325,7 +325,7 @@ test "run kills the whole process group at the limit and keeps the output so far
     try env.put("PATH", "/usr/bin:/bin");
 
     const t0 = Io.Timestamp.now(io, .awake);
-    var res = try run(gpa, io, .{
+    var res = try run(io, gpa, .{
         .argv = &.{ "/bin/sh", "-c", "echo started; sleep 300 & echo $! > grandchild.pid; wait" },
         .cwd = dir,
         .environ_map = &env,
@@ -349,7 +349,7 @@ test "run kills the whole process group at the limit and keeps the output so far
             },
             else => return err,
         };
-        if (isZombie(gpa, io, grandchild)) {
+        if (isZombie(io, gpa, grandchild)) {
             gone = true;
             break;
         }
@@ -370,7 +370,7 @@ test "run gives a wrapper's SIGTERM trap the grace period to print its log" {
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
 
-    var res = try run(gpa, io, .{
+    var res = try run(io, gpa, .{
         .argv = &.{ "/bin/sh", "-c", "exec 3>&2 >log 2>&1; trap 'cat log >&3' EXIT; trap 'exit 143' TERM; echo logged; sleep 300" },
         .cwd = dir,
         .environ_map = &env,
@@ -390,7 +390,7 @@ test "run kills a group that ignores SIGTERM once the grace period passes" {
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
 
-    var res = try run(gpa, io, .{
+    var res = try run(io, gpa, .{
         .argv = &.{ "/bin/sh", "-c", "trap '' TERM; echo stubborn; sleep 300" },
         .cwd = "/",
         .environ_map = &env,
@@ -417,7 +417,7 @@ test "waitExited returns once the child exits and leaves it for wait to reap" {
     defer if (!reaped) child.kill(io);
     const pid = child.id.?;
     try waitExited(io, pid);
-    try std.testing.expect(isZombie(gpa, io, pid));
+    try std.testing.expect(isZombie(io, gpa, pid));
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 7 }, try child.wait(io));
     reaped = true;
 }
@@ -456,13 +456,13 @@ test "runCaptured spools tens of MiB on both streams in bounded memory and keeps
     var peak: PeakAllocator = .{ .child = std.testing.allocator };
     const gpa = peak.allocator();
     const size = 40 * 1024 * 1024;
-    var res = try runCaptured(gpa, io, .{
+    var res = try runCaptured(io, gpa, .{
         .argv = &.{ "/bin/sh", "-c", "(yes out | head -c 41943040) & (yes err | head -c 41943040 >&2) & wait; exit 1" },
         .cwd = "/",
         .environ_map = &env,
         .timeout_s = 120,
     }, .{ .dir = tmp.dir });
-    defer res.deinit(gpa, io);
+    defer res.deinit(io, gpa);
 
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 1 }, res.term);
     try std.testing.expect(peak.peak < 4 * default_memory_limit);
@@ -492,14 +492,14 @@ test "runCaptured keeps a stream under the memory limit in memory and leaves no 
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
 
-    var res = try runCaptured(gpa, io, .{
+    var res = try runCaptured(io, gpa, .{
         .argv = &.{ "/bin/sh", "-c", "head -c 100 /dev/zero | tr '\\0' x; echo small >&2; sleep 300" },
         .cwd = "/",
         .environ_map = &env,
         .timeout_s = 1,
         .grace_s = 1,
     }, .{ .dir = tmp.dir, .memory_limit = 64 });
-    defer res.deinit(gpa, io);
+    defer res.deinit(io, gpa);
     try std.testing.expect(res.timed_out);
     try std.testing.expect(res.stdout == .file);
     try std.testing.expectEqual(@as(u64, 100), res.stdout.len());
@@ -517,12 +517,12 @@ test "runCaptured keeps a stream of exactly the memory limit in memory and spool
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
 
-    var res = try runCaptured(gpa, io, .{
+    var res = try runCaptured(io, gpa, .{
         .argv = &.{ "/bin/sh", "-c", "head -c 64 /dev/zero; head -c 65 /dev/zero >&2" },
         .cwd = "/",
         .environ_map = &env,
     }, .{ .dir = tmp.dir, .memory_limit = 64 });
-    defer res.deinit(gpa, io);
+    defer res.deinit(io, gpa);
     try std.testing.expect(res.stdout == .bytes);
     try std.testing.expectEqual(@as(u64, 64), res.stdout.len());
     try std.testing.expect(res.stderr == .file);
@@ -589,7 +589,7 @@ const PeakAllocator = struct {
     }
 };
 
-fn isZombie(gpa: Allocator, io: Io, pid: posix.pid_t) bool {
+fn isZombie(io: Io, gpa: Allocator, pid: posix.pid_t) bool {
     var buf: [16]u8 = undefined;
     const pid_s = std.fmt.bufPrint(&buf, "{d}", .{pid}) catch return false;
     const res = std.process.run(gpa, io, .{ .argv = &.{ "/bin/ps", "-o", "stat=", "-p", pid_s } }) catch return false;

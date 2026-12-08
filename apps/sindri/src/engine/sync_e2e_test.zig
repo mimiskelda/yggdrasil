@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 const testing = std.testing;
 const sync_runner = @import("sync_runner.zig");
 const fixture = @import("sync_fixture_resolver");
@@ -68,7 +69,7 @@ const Workspace = struct {
 };
 
 fn write(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
-    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(testing.io, parent);
+    if (Io.Dir.path.dirname(path)) |parent| try dir.createDirPath(testing.io, parent);
     try dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
 }
 
@@ -189,7 +190,7 @@ test "sync writes one profile with its own phases and the resolver build's count
         try testing.expect(phases.contains(name));
     }
     try testing.expect(std.mem.startsWith(u8, line.written(), "sindri-profile: targets=0 actions=3 "));
-    try testing.expect(std.mem.indexOf(u8, line.written(), " plugins=1 source_files=3 packages=") != null);
+    try testing.expect(std.mem.find(u8, line.written(), " plugins=1 source_files=3 packages=") != null);
 
     var names: std.ArrayList(u8) = .empty;
     defer names.deinit(testing.allocator);

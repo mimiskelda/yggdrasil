@@ -833,14 +833,14 @@ test "Set.check rejects unknown toolchains and toolchains without a host platfor
 
     try set.check(&.{"bun"}, "//a:b", &diag);
     try testing.expectError(error.UnknownToolchain, set.check(&.{ "bun", "node" }, "//a:b", &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "unknown toolchain 'node'") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "unknown toolchain 'node'") != null);
     try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"zig"}, "//a:b", &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "macos-aarch64") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "macos-aarch64") != null);
 
     var unknown = try Set.initWithLockfiles(testing.allocator, &ws, null, .{});
     defer unknown.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, unknown.check(&.{"bun"}, "//a:b", &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "--remote-platform") != null);
     try testing.expectError(error.UnknownToolchain, unknown.check(&.{"node"}, "//a:b", &diag));
 }
 
@@ -871,11 +871,11 @@ test "bun_packages resolve per lockfile and platform, with no PATH dirs" {
     var unreadable = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .bun = &.{null} });
     defer unreadable.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, unreadable.check(&.{"pkgs"}, "//a:b", &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "bun.lock cannot be read") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "bun.lock cannot be read") != null);
     var remote = try Set.initWithLockfiles(gpa, &ws, null, .{ .bun = &.{lock_a} });
     defer remote.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, remote.check(&.{"pkgs"}, "//a:b", &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "--remote-platform") != null);
 }
 
 test "cargo_crates resolve per lockfile only, on every platform, with no PATH dirs" {
@@ -908,7 +908,7 @@ test "cargo_crates resolve per lockfile only, on every platform, with no PATH di
     var unreadable = try Set.initWithLockfiles(gpa, &ws, .{ .os = "macos", .arch = "aarch64" }, .{ .cargo = &.{null} });
     defer unreadable.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, unreadable.check(&.{"crates"}, "//a:b", &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "cargo_crates 'crates', but its lockfile Cargo.lock cannot be read") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "cargo_crates 'crates', but its lockfile Cargo.lock cannot be read") != null);
 }
 
 test "plugin stores key on the plugin module's sha256, the lockfile and the platform, and a label plugin needs its built module" {
@@ -967,7 +967,7 @@ test "plugin stores key on the plugin module's sha256, the lockfile and the plat
     var remote = try Set.initWithLockfiles(gpa, &ws, null, .{ .plugin_stores = &.{ lock_a, lock_a, lock_a }, .plugin_modules = &.{ null, module_a, null } });
     defer remote.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, remote.check(&.{"pkgs"}, "//a:b", &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "--remote-platform") != null);
 
     const built_paths: []const ?[]const u8 = &.{ null, null, "sindri-out/tools/plugin.wasm" };
     var built = try Set.initWithLockfiles(gpa, &ws, mac, .{ .plugin_stores = &.{ lock_a, lock_a, lock_a }, .plugin_modules = &.{ null, module_a, module_b }, .plugin_module_paths = built_paths });
@@ -1290,7 +1290,7 @@ test "Set.ensure merges a toolchain platform's archives into one read-only tree 
         if (!c.ok) {
             try testing.expectError(error.ArchiveEntryExists, set.ensure(io, gpa, &.{"rust"}, &diag));
             const msg = diag.get().?;
-            try testing.expect(std.mem.indexOf(u8, msg, "rust-std.tar.xz writes 'rust-std-1-y/rust-std-y/manifest.in'") != null);
+            try testing.expect(std.mem.find(u8, msg, "rust-std.tar.xz writes 'rust-std-1-y/rust-std-y/manifest.in'") != null);
             var store = try Io.Dir.openDirAbsolute(io, cas.store_path, .{});
             defer store.close(io);
             try testing.expectError(error.FileNotFound, store.statFile(io, set.resolved[0].dir_rel, .{}));
@@ -1481,17 +1481,17 @@ test "rule_scripts without a rules root, without scripts/, or with a symlink in 
     defer diag.deinit();
 
     try testing.expectError(error.RuleScriptsMissing, fx.mount(io, gpa, null, Platform.host, &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "//pkg:x") != null);
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "no rules root") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "//pkg:x") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "no rules root") != null);
 
     try fx.ws_dir.createDirPath(io, "bare");
     try testing.expectError(error.RuleScriptsMissing, fx.mount(io, gpa, "bare", Platform.host, &diag));
     const missing = try Io.Dir.path.join(gpa, &.{ fx.ws_root, "bare", "scripts" });
     defer gpa.free(missing);
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "//pkg:x") != null);
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, missing) != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "//pkg:x") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, missing) != null);
 
     try fx.ws_dir.symLink(io, "gen.sh", "rules/scripts/link.sh", .{});
     try testing.expectError(error.ToolchainHasSymlinks, fx.mount(io, gpa, "rules", Platform.host, &diag));
-    try testing.expect(std.mem.indexOf(u8, diag.get().?, "link.sh") != null);
+    try testing.expect(std.mem.find(u8, diag.get().?, "link.sh") != null);
 }

@@ -565,7 +565,7 @@ fn runRulesListing(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ ctx.workspace_root, sindri.fs.workspace_filename }), a, .limited(4 * 1024 * 1024));
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ ctx.workspace_root, sindri.fs.workspace_filename }), a, .limited(sindri.fs.max_kdl_bytes));
     var ws_config = try sindri.workspace.parseReporting(gpa, ws_source, diag);
     defer ws_config.deinit();
     const root = try ctx.rules.root(io, &ws_config, diag) orelse {
@@ -1480,7 +1480,7 @@ const BuildEventFile = struct {
         const file = try Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
         self.file = file;
         self.writer = .initStreaming(file, io, &self.buf);
-        self.events = .init(gpa, io, origin_ns, &self.writer.interface);
+        self.events = .init(io, gpa, origin_ns, &self.writer.interface);
         self.events.start();
     }
 
@@ -2253,7 +2253,7 @@ test "runQuery --affected writes the same graph and dot as querying the affected
         .{ "notes.txt", "" },
     };
     for (files) |f| {
-        if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+        if (Io.Dir.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
         try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
     }
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2278,7 +2278,7 @@ test "runQuery --affected writes the same graph and dot as querying the affected
         const direct = try runQueryForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, output, "//apps/b:b", "//libs/a:a" });
         defer gpa.free(direct);
         try std.testing.expectEqualStrings(direct, affected);
-        try std.testing.expect(std.mem.indexOf(u8, affected, "//apps/c:c") == null);
+        try std.testing.expect(std.mem.find(u8, affected, "//apps/c:c") == null);
     }
 
     try tmp.dir.writeFile(io, .{ .sub_path = "libs/a/a.zig", .data = "" });
@@ -2455,7 +2455,7 @@ test "runQuery reads an expression from the selectors and writes DOT for express
         .{ "apps/c/BUILD.kdl", "bin \"c\" {\n    deps \"//libs/b:b\" \"//libs/a:a\"\n}\n" },
     };
     for (files) |f| {
-        if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+        if (Io.Dir.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
         try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
     }
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2523,9 +2523,9 @@ test "runCli returns a failing exit code to main instead of exiting the process"
     try tmp.dir.writeFile(io, .{ .sub_path = "a/BUILD.kdl", .data = "genrule \"g\" {\n    outs \"g.out\"\n    cmd \"true\"\n}\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const profile_path = try std.fs.path.join(gpa, &.{ root, "profile.json" });
+    const profile_path = try Io.Dir.path.join(gpa, &.{ root, "profile.json" });
     defer gpa.free(profile_path);
-    const trace_path = try std.fs.path.join(gpa, &.{ root, "missing", "trace.json" });
+    const trace_path = try Io.Dir.path.join(gpa, &.{ root, "missing", "trace.json" });
     defer gpa.free(trace_path);
 
     var env = std.process.Environ.Map.init(gpa);
@@ -2541,7 +2541,7 @@ test "runCli returns a failing exit code to main instead of exiting the process"
 
     const err_out = try tmp.dir.readFileAlloc(io, "stderr", gpa, .limited(1 << 16));
     defer gpa.free(err_out);
-    try std.testing.expect(std.mem.indexOf(u8, err_out, "cannot write --trace file") != null);
+    try std.testing.expect(std.mem.find(u8, err_out, "cannot write --trace file") != null);
     const profile = try tmp.dir.readFileAlloc(io, "profile.json", gpa, .limited(1 << 16));
     defer gpa.free(profile);
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, profile, .{});
@@ -2557,9 +2557,9 @@ test "sync --trace records the sync span and the phase that failed" {
     try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"t\"\nplugin \"gone\" wasm=\"missing.wasm\" {\n    sync { include \"libs/**\"; }\n}\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const trace_path = try std.fs.path.join(gpa, &.{ root, "trace.json" });
+    const trace_path = try Io.Dir.path.join(gpa, &.{ root, "trace.json" });
     defer gpa.free(trace_path);
-    const store = try std.fs.path.join(gpa, &.{ root, "store" });
+    const store = try Io.Dir.path.join(gpa, &.{ root, "store" });
     defer gpa.free(store);
 
     var env = std.process.Environ.Map.init(gpa);
@@ -2637,7 +2637,7 @@ test "parseArgs accepts --build-event-file <file> on every command and rejects a
     try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--build-event-file=" }));
 }
 
-fn readEvents(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !std.json.Parsed(std.json.Value) {
+fn readEvents(io: Io, gpa: Allocator, dir: Io.Dir, path: []const u8) !std.json.Parsed(std.json.Value) {
     const text = try dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(text);
     try std.testing.expect(std.mem.endsWith(u8, text, "\n"));
@@ -2665,7 +2665,7 @@ test "runCli writes the invocation's start and end to --build-event-file, also w
     try tmp.dir.writeFile(io, .{ .sub_path = "a/BUILD.kdl", .data = "genrule \"g\" {\n    outs \"g.out\"\n    cmd \"true\"\n}\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const events_path = try std.fs.path.join(gpa, &.{ root, "events.ndjson" });
+    const events_path = try Io.Dir.path.join(gpa, &.{ root, "events.ndjson" });
     defer gpa.free(events_path);
     var env = std.process.Environ.Map.init(gpa);
     defer env.deinit();
@@ -2676,7 +2676,7 @@ test "runCli writes the invocation's start and end to --build-event-file, also w
 
     try std.testing.expectEqual(@as(u8, 0), try runCli(io, gpa, &.{ "sindri", "query", "//...", "--cwd", root, "--build-event-file", events_path }, &env, stdout, stderr));
     {
-        var parsed = try readEvents(gpa, io, tmp.dir, "events.ndjson");
+        var parsed = try readEvents(io, gpa, tmp.dir, "events.ndjson");
         defer parsed.deinit();
         const events = parsed.value.array.items;
         try std.testing.expectEqual(@as(usize, 2), events.len);
@@ -2696,7 +2696,7 @@ test "runCli writes the invocation's start and end to --build-event-file, also w
 
     try std.testing.expectEqual(@as(u8, 1), try runCli(io, gpa, &.{ "sindri", "build", "//a:missing", "--cwd", root, "--build-event-file", events_path }, &env, stdout, stderr));
     {
-        var parsed = try readEvents(gpa, io, tmp.dir, "events.ndjson");
+        var parsed = try readEvents(io, gpa, tmp.dir, "events.ndjson");
         defer parsed.deinit();
         const events = parsed.value.array.items;
         try std.testing.expectEqualStrings("build", events[0].object.get("command").?.string);
@@ -2706,10 +2706,10 @@ test "runCli writes the invocation's start and end to --build-event-file, also w
         try std.testing.expect(finished.get("error").?.string.len > 0);
     }
 
-    const missing = try std.fs.path.join(gpa, &.{ root, "missing", "events.ndjson" });
+    const missing = try Io.Dir.path.join(gpa, &.{ root, "missing", "events.ndjson" });
     defer gpa.free(missing);
     try std.testing.expectEqual(@as(u8, 1), try runCli(io, gpa, &.{ "sindri", "query", "//...", "--cwd", root, "--build-event-file", missing }, &env, stdout, stderr));
     const err_out = try tmp.dir.readFileAlloc(io, "stderr", gpa, .limited(1 << 16));
     defer gpa.free(err_out);
-    try std.testing.expect(std.mem.indexOf(u8, err_out, "cannot create --build-event-file") != null);
+    try std.testing.expect(std.mem.find(u8, err_out, "cannot create --build-event-file") != null);
 }

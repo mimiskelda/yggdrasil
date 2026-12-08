@@ -112,7 +112,7 @@ pub fn select(
     errdefer if (!arena_owned_by_result) arena.deinit();
     const a = arena.allocator();
 
-    const ws_source = try readWorkspaceFile(io, a, workspace_root, fs_mod.workspace_filename);
+    const ws_source = try readWorkspaceFile(io, a, workspace_root, fs_mod.workspace_filename, fs_mod.max_kdl_bytes);
     var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
     defer ws_config.deinit();
     var own_rules = rules_source.Resolver.init(gpa, workspace_root, null, null);
@@ -175,9 +175,9 @@ pub fn select(
     var decls: ?rule_decls.Cache = null;
     defer if (decls) |*d| d.deinit();
     if (req.providers.len > 0 or req.only != null) {
-        decls = try rule_decls.Cache.openRoot(gpa, io, workspace_root, try requireRules(io, rules, &ws_config, diag), diag);
+        decls = try rule_decls.Cache.openRoot(io, gpa, workspace_root, try requireRules(io, rules, &ws_config, diag), diag);
     } else if (anyWildcard(includes.items) or anyWildcard(excludes.items)) {
-        if (try rules.root(io, &ws_config, diag)) |root| decls = try rule_decls.Cache.openRoot(gpa, io, workspace_root, root, diag);
+        if (try rules.root(io, &ws_config, diag)) |root| decls = try rule_decls.Cache.openRoot(io, gpa, workspace_root, root, diag);
     }
     const wildcard_behaviours = admittedBehaviours(req.providers, req.wildcard_providers);
     var candidates: std.ArrayList([]const u8) = .empty;
@@ -352,7 +352,7 @@ fn narrowToAffected(
         for (changed) |cf| {
             if (!std.mem.eql(u8, cf.path, fs_mod.workspace_filename)) continue;
             const old = try gitShowOptional(io, s, workspace_root, merge_base, fs_mod.workspace_filename);
-            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, s, workspace_root, fs_mod.workspace_filename);
+            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, s, workspace_root, fs_mod.workspace_filename, fs_mod.max_kdl_bytes);
             if (try affected_mod.workspaceChangedIgnoringTags(s, old, new)) global_input = cf.path;
         }
     }
@@ -361,14 +361,14 @@ fn narrowToAffected(
     if (global_input == null) {
         for (ws_config.bun_packages) |spec| {
             const lockfile = try a.dupe(u8, spec.lockfile);
-            const dir = std.fs.path.dirnamePosix(lockfile) orelse "";
+            const dir = Io.Dir.path.dirnamePosix(lockfile) orelse "";
             const manifest = try joinPath(a, dir, "package.json");
             for ([_][]const u8{ lockfile, manifest }, 0..) |path, i| {
                 if (global_input != null) break;
                 const cf = findChange(changed, path) orelse continue;
                 if (containsBunInput(bun_inputs.items, path)) continue;
                 const old = try gitShowOptional(io, s, workspace_root, merge_base, path);
-                const new: ?[]const u8 = if (cf.kind == .deleted) null else try readWorkspaceFile(io, s, workspace_root, path);
+                const new: ?[]const u8 = if (cf.kind == .deleted) null else try readWorkspaceFile(io, s, workspace_root, path, 16 * 1024 * 1024);
                 const change = if (i == 0)
                     try affected_mod.diffBunLockfile(s, old, new)
                 else
@@ -420,7 +420,7 @@ fn narrowToAffected(
         }
 
         if (decls.* == null) if (try rules.root(io, ws_config, diag)) |root| {
-            decls.* = try rule_decls.Cache.openRoot(gpa, io, workspace_root, root, diag);
+            decls.* = try rule_decls.Cache.openRoot(io, gpa, workspace_root, root, diag);
         };
         var index_targets = try s.alloc(affected_mod.IndexTarget, g.targets.len);
         var direct: std.ArrayList([]const u8) = .empty;
@@ -470,7 +470,7 @@ fn overlayChange(overlay_dir: []const u8, path: []const u8) OverlayChange {
     if (path.len <= overlay_dir.len + 1 or !std.mem.startsWith(u8, path, overlay_dir) or path[overlay_dir.len] != '/') return .none;
     const rest = path[overlay_dir.len + 1 ..];
     if (!std.mem.endsWith(u8, rest, ".roc")) return .none;
-    if (std.mem.indexOfScalar(u8, rest, '/') != null) return .global;
+    if (std.mem.findScalar(u8, rest, '/') != null) return .global;
     const stem = rest[0 .. rest.len - ".roc".len];
     if (stem.len == 0 or stem[0] == '.') return .none;
     if (std.ascii.isUpper(stem[0])) return .global;
@@ -737,9 +737,9 @@ fn hasBuildFile(io: Io, a: Allocator, root_dir: Io.Dir, pkg: []const u8) !bool {
     return true;
 }
 
-fn readWorkspaceFile(io: Io, a: Allocator, ws_root: []const u8, rel: []const u8) ![]const u8 {
+fn readWorkspaceFile(io: Io, a: Allocator, ws_root: []const u8, rel: []const u8, limit: usize) ![]const u8 {
     const path = try Io.Dir.path.join(a, &.{ ws_root, rel });
-    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
+    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit));
 }
 
 fn readBuildFile(io: Io, a: Allocator, ws_root: []const u8, pkg: []const u8) ![]const u8 {
@@ -747,7 +747,7 @@ fn readBuildFile(io: Io, a: Allocator, ws_root: []const u8, pkg: []const u8) ![]
         try Io.Dir.path.join(a, &.{ ws_root, fs_mod.build_filename })
     else
         try Io.Dir.path.join(a, &.{ ws_root, pkg, fs_mod.build_filename });
-    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
+    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(fs_mod.max_kdl_bytes));
 }
 
 fn buildFilePackage(path: []const u8) []const u8 {
@@ -760,7 +760,7 @@ pub fn ownerPackage(io: Io, a: Allocator, ws_root: []const u8, path: []const u8)
     defer root_dir.close(io);
     var dir: []const u8 = path;
     while (true) {
-        dir = if (std.mem.lastIndexOfScalar(u8, dir, '/')) |i| dir[0..i] else "";
+        dir = if (std.mem.findScalarLast(u8, dir, '/')) |i| dir[0..i] else "";
         if (try hasBuildFile(io, a, root_dir, dir)) return dir;
         if (dir.len == 0) return null;
     }
@@ -869,7 +869,7 @@ const Fixture = struct {
             .{ "broken/BUILD.kdl", "this is {{{ not kdl \"" },
         };
         for (files) |f| {
-            if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+            if (Io.Dir.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
             try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
         }
         const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -890,7 +890,7 @@ const Fixture = struct {
 
     fn run(self: *Fixture, cwd_rel: []const u8, req: Request) !Selection {
         const gpa = std.testing.allocator;
-        const cwd = if (cwd_rel.len == 0) try gpa.dupe(u8, self.root) else try std.fs.path.join(gpa, &.{ self.root, cwd_rel });
+        const cwd = if (cwd_rel.len == 0) try gpa.dupe(u8, self.root) else try Io.Dir.path.join(gpa, &.{ self.root, cwd_rel });
         defer gpa.free(cwd);
         return select(std.testing.io, gpa, self.root, cwd, &self.cfg, &self.env, req, null);
     }
@@ -1336,7 +1336,7 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
         .{ "libs/zig/k/k.zig", "test {}\n" },
     };
     for (files) |f| {
-        if (std.fs.path.dirname(f[0])) |d| try fx.tmp.dir.createDirPath(std.testing.io, d);
+        if (Io.Dir.path.dirname(f[0])) |d| try fx.tmp.dir.createDirPath(std.testing.io, d);
         try fx.write(f[0], f[1]);
     }
     if (!try fx.gitInit()) return error.SkipZigTest;
@@ -1363,7 +1363,7 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
         defer sel.deinit();
         try std.testing.expectEqual(@as(usize, 7), sel.labels.len);
         try std.testing.expectEqualStrings("bun.lock", sel.affected.?.global_input.?);
-        try std.testing.expect(std.mem.indexOf(u8, sel.affected.?.bun_inputs[0].fallback.?, "not valid JSON") != null);
+        try std.testing.expect(std.mem.find(u8, sel.affected.?.bun_inputs[0].fallback.?, "not valid JSON") != null);
     }
 
     try fx.write("bun.lock", lock);
@@ -1447,7 +1447,7 @@ test "a retired behavioural tag fails with the provider that replaced it" {
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.UndeclaredTag, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."} }, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "tag 'manual', which Sindri no longer gives a meaning: wildcards skip publish and serve targets") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "tag 'manual', which Sindri no longer gives a meaning: wildcards skip publish and serve targets") != null);
 }
 
 test "--affected: a change of the rules pin marks everything, and an override marks everything" {

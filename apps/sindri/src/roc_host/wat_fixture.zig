@@ -313,7 +313,7 @@ pub const TemplateCompiler = struct {
 
 fn withoutDeclaration(src: []const u8) []const u8 {
     if (!std.mem.startsWith(u8, src, "declared_providers ")) return src;
-    const nl = std.mem.indexOfScalar(u8, src, '\n') orelse return "";
+    const nl = std.mem.findScalar(u8, src, '\n') orelse return "";
     return src[nl + 1 ..];
 }
 
@@ -328,9 +328,9 @@ pub fn withMatchingDeclaration(allocator: Allocator, template: []const u8) Alloc
     const marker = "{\"name\":\"";
     var rest = template;
     var first = true;
-    while (std.mem.indexOf(u8, rest, marker)) |at| {
+    while (std.mem.find(u8, rest, marker)) |at| {
         rest = rest[at + marker.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse break;
+        const end = std.mem.findScalar(u8, rest, '"') orelse break;
         try out.print(allocator, "{s}\"{s}\"", .{ if (first) "" else ", ", rest[0..end] });
         first = false;
     }

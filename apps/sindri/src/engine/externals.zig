@@ -459,9 +459,9 @@ test "buildExternalDirs lists http_archive externals only, and unknown or git ex
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.UnknownExternal, resolveRequested(&ws, "nope", "//a:b", &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "'nope'") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "'nope'") != null);
     try std.testing.expectError(error.UnsupportedExternal, resolveRequested(&ws, "repo_b", "//a:b", &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "git_repo") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "git_repo") != null);
 }
 
 test "ensureRequested extracts a CAS-cached http_archive once into its tool dir" {
@@ -625,7 +625,7 @@ test "ensureRequested refuses to extract a CAS blob that does not match its pinn
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.HashMismatch, fx.ensure(&diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "does not match its pinned sha256") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "does not match its pinned sha256") != null);
     try std.testing.expectEqual(@as(usize, 0), try fx.toolsDirEntryCount());
     try std.testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, blob_rel, .{}));
 }
@@ -645,8 +645,8 @@ test "ensureRequested rejects an archive escaping its tool dir and leaves nothin
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.ToolExtractionFailed, fx.ensure(&diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "'bin/../../../../evil'") != null);
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "ArchiveEntryPathUnsafe") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "'bin/../../../../evil'") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "ArchiveEntryPathUnsafe") != null);
     try std.testing.expectEqual(@as(usize, 0), try fx.toolsDirEntryCount());
     try std.testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "evil", .{}));
     try std.testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, ".sindri/evil", .{}));

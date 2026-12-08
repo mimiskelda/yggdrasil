@@ -67,9 +67,9 @@ pub fn writeMessage(io: Io, w: *Io.Writer, message: []const u8) Io.Writer.Error!
     if (include_key_state.load(.acquire) != 2) return w.writeAll(message);
     const marker = includeMarker(&include_key);
     var rest = message;
-    while (std.mem.indexOf(u8, rest, &marker)) |start| {
+    while (std.mem.find(u8, rest, &marker)) |start| {
         const path_start = start + marker.len;
-        const end = std.mem.indexOfScalarPos(u8, rest, path_start, 0) orelse break;
+        const end = std.mem.findScalarPos(u8, rest, path_start, 0) orelse break;
         try w.writeAll(rest[0..start]);
         const path = rest[path_start..end];
         copyFile(io, w, path) catch |err| switch (err) {

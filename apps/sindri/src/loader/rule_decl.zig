@@ -68,9 +68,9 @@ pub fn parse(a: Allocator, source: []const u8) ParseError![]const []const u8 {
     if (std.mem.startsWith(u8, source, head)) {
         at = head.len;
     } else {
-        at = (std.mem.indexOf(u8, source, "\n" ++ head) orelse return error.MissingDeclaration) + 1 + head.len;
+        at = (std.mem.find(u8, source, "\n" ++ head) orelse return error.MissingDeclaration) + 1 + head.len;
     }
-    while (at < source.len and std.mem.indexOfScalar(u8, " \t\r\n", source[at]) != null) at += 1;
+    while (at < source.len and std.mem.findScalar(u8, " \t\r\n", source[at]) != null) at += 1;
     if (at == source.len or source[at] != '[') return error.InvalidDeclaration;
     const start = at + 1;
     var names: std.ArrayList([]const u8) = .empty;
@@ -87,7 +87,7 @@ pub fn parse(a: Allocator, source: []const u8) ParseError![]const []const u8 {
             ']' => return names.items,
             '"' => {
                 if (!want_name) return error.InvalidDeclaration;
-                const end = std.mem.indexOfAnyPos(u8, source, i + 1, "\"\\\n") orelse return error.InvalidDeclaration;
+                const end = std.mem.findAnyPos(u8, source, i + 1, "\"\\\n") orelse return error.InvalidDeclaration;
                 if (source[end] != '"' or end == i + 1) return error.InvalidDeclaration;
                 try names.append(a, source[i + 1 .. end]);
                 want_name = false;

@@ -44,7 +44,7 @@ fn writeWorkspace(io: Io, dir: Io.Dir) !void {
 }
 
 fn contains(haystack: []const u8, needle: []const u8) bool {
-    return std.mem.indexOf(u8, haystack, needle) != null;
+    return std.mem.find(u8, haystack, needle) != null;
 }
 
 test "build --keep-going reports both failures, skips the dependent and builds the rest" {
@@ -314,8 +314,8 @@ test "build --keep-going --ci prints each failure's own output for labels that d
     try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
     const msg = printed.written();
 
-    const first = std.mem.indexOf(u8, msg, "action //a:b_c#0 failed") orelse return error.TestUnexpectedResult;
-    const second = std.mem.indexOf(u8, msg, "action //a_b:c#0 failed") orelse return error.TestUnexpectedResult;
+    const first = std.mem.find(u8, msg, "action //a:b_c#0 failed") orelse return error.TestUnexpectedResult;
+    const second = std.mem.find(u8, msg, "action //a_b:c#0 failed") orelse return error.TestUnexpectedResult;
     const first_report = msg[first..if (second > first) second else msg.len];
     const second_report = msg[second..if (first > second) first else msg.len];
     try std.testing.expect(contains(first_report, "output-of-a-b_c"));

@@ -254,7 +254,7 @@ fn parsePackageFromDisk(
     };
     defer pkg_dir.close(io);
 
-    const build_source = pkg_dir.readFileAlloc(io, fs_mod.build_filename, gpa, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+    const build_source = pkg_dir.readFileAlloc(io, fs_mod.build_filename, gpa, .limited(fs_mod.max_kdl_bytes)) catch |err| switch (err) {
         error.FileNotFound => return error.PackageNotFound,
         else => return err,
     };
@@ -324,7 +324,7 @@ pub fn loadTargetGraphRootsWith(
     const ws_path = try Io.Dir.path.join(gpa, &.{ workspace_root, fs_mod.workspace_filename });
     defer gpa.free(ws_path);
 
-    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(4 * 1024 * 1024));
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(fs_mod.max_kdl_bytes));
     defer gpa.free(ws_source);
 
     var ws_config = try workspace_mod.parse(gpa, ws_source);

@@ -59,7 +59,7 @@ pub fn match(pattern: []const u8, path: []const u8) bool {
 fn nextSegment(input: []const u8, pos: *usize) ?[]const u8 {
     while (pos.* < input.len) {
         const start = pos.*;
-        const end = std.mem.indexOfScalarPos(u8, input, start, '/') orelse input.len;
+        const end = std.mem.findScalarPos(u8, input, start, '/') orelse input.len;
         pos.* = if (end < input.len) end + 1 else end;
         if (end > start) return input[start..end];
     }

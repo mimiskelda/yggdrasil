@@ -5,6 +5,7 @@ const glob_match = @import("glob_match.zig");
 
 pub const workspace_filename = "WORKSPACE.kdl";
 pub const build_filename = "BUILD.kdl";
+pub const max_kdl_bytes = 16 * 1024 * 1024;
 
 pub const DiscoveryError = error{
     WorkspaceNotFound,
@@ -55,7 +56,7 @@ pub fn expandGlob(
     while (segs.next()) |seg| if (glob_match.isSkippedDirName(seg)) return &.{};
     var end: usize = 0;
     while (end < scope.prefix.len) {
-        end = std.mem.indexOfScalarPos(u8, scope.prefix, end + 1, '/') orelse scope.prefix.len;
+        end = std.mem.findScalarPos(u8, scope.prefix, end + 1, '/') orelse scope.prefix.len;
         const st = pkg_dir.statFile(io, scope.prefix[0..end], .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => return &.{},
             else => return err,
@@ -134,7 +135,7 @@ fn walkScope(pattern: []const u8) WalkScope {
     var rest_start: usize = 0;
     while (it.next()) |seg| {
         if (it.index == null) break;
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or std.mem.indexOfAny(u8, seg, "*?[]{}\\") != null) break;
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or std.mem.findAny(u8, seg, "*?[]{}\\") != null) break;
         prefix_end = rest_start + seg.len;
         rest_start = it.index.?;
     }
@@ -284,7 +285,7 @@ test "expandGlob with a literal prefix or a bounded depth finds the same files" 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     for ([_][]const u8{ "libs/rust/a/Cargo.toml", "libs/rust/a/src/Cargo.toml", "libs/rust/b/Cargo.toml", "libs/Cargo.toml", "top.ts", "deep/x.ts", "libs/node_modules/m/Cargo.toml" }) |f| {
-        if (std.fs.path.dirname(f)) |d| try tmp.dir.createDirPath(io, d);
+        if (Io.Dir.path.dirname(f)) |d| try tmp.dir.createDirPath(io, d);
         try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "" });
     }
     try tmp.dir.symLink(io, "deep", "linked", .{ .is_directory = true });

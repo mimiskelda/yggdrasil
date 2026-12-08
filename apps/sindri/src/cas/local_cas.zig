@@ -504,7 +504,7 @@ test "writeFileAtomic in exclusive mode refuses an existing temp name and keeps 
 
     var probe_buf: [64]u8 = undefined;
     const probe = LocalCas.nextTempName("x", &probe_buf);
-    const last_dash = std.mem.lastIndexOfScalar(u8, probe, '-').?;
+    const last_dash = std.mem.findScalarLast(u8, probe, '-').?;
     const counter = try std.fmt.parseInt(u64, probe[last_dash + 1 ..], 10);
     var next_buf: [64]u8 = undefined;
     const next = try std.fmt.bufPrint(&next_buf, "w{s}-{d}", .{ probe[1..last_dash], counter + 1 });

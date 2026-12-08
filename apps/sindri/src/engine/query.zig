@@ -86,7 +86,7 @@ pub fn run(
     if (req.want_edges) needs.graph = true;
 
     if (needs.tag_filters.items.len > 0) {
-        const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(4 * 1024 * 1024));
+        const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(fs_mod.max_kdl_bytes));
         var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
         defer ws_config.deinit();
         for (needs.tag_filters.items) |raw| {
@@ -167,10 +167,10 @@ pub fn run(
             .attrs = t.attrs,
         });
         if (needs.providers) {
-            const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(4 * 1024 * 1024));
+            const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(fs_mod.max_kdl_bytes));
             var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
             defer ws_config.deinit();
-            var decls = try rule_decls.Cache.openRoot(a, io, workspace_root, try selection.requireRules(io, rules, &ws_config, diag), diag);
+            var decls = try rule_decls.Cache.openRoot(io, a, workspace_root, try selection.requireRules(io, rules, &ws_config, diag), diag);
             for (nodes.items) |*n| n.providers = try decls.get(io, n.rule, n.label, diag);
             stats.rule_declarations_read = decls.reads;
         }
@@ -332,7 +332,7 @@ const Fixture = struct {
             .{ "apps/y/BUILD.kdl", "bin \"y\" {\n    deps \"//apps/x:x\"\n}\n" },
         };
         for (files) |f| {
-            if (std.fs.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+            if (Io.Dir.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
             try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
         }
         const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -353,7 +353,7 @@ const Fixture = struct {
 
     fn run(self: *Fixture, cwd_rel: []const u8, req: Request, diag: ?*diagnostic.Diagnostic) !Result {
         const gpa = std.testing.allocator;
-        const cwd = if (cwd_rel.len == 0) try gpa.dupe(u8, self.root) else try std.fs.path.join(gpa, &.{ self.root, cwd_rel });
+        const cwd = if (cwd_rel.len == 0) try gpa.dupe(u8, self.root) else try Io.Dir.path.join(gpa, &.{ self.root, cwd_rel });
         defer gpa.free(cwd);
         return run_(std.testing.io, gpa, self.root, cwd, &self.cfg, &self.env, req, diag);
     }

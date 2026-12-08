@@ -90,7 +90,7 @@ pub const Log = struct {
     task: ?Io.Future(void) = null,
     clock: *const fn (io: Io) i96 = monotonicNow,
 
-    pub fn init(gpa: Allocator, io: Io, origin_ns: i96, sink: *Io.Writer) Log {
+    pub fn init(io: Io, gpa: Allocator, origin_ns: i96, sink: *Io.Writer) Log {
         return .{ .gpa = gpa, .io = io, .origin_ns = origin_ns, .sink = sink };
     }
 
@@ -308,10 +308,10 @@ fn testClock(io: Io) i96 {
     return 0;
 }
 
-fn collect(gpa: Allocator, io: Io, threaded: bool, body: *const fn (*Log) void) ![]u8 {
+fn collect(io: Io, gpa: Allocator, threaded: bool, body: *const fn (*Log) void) ![]u8 {
     var out: Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
-    var log: Log = .init(gpa, io, 0, &out.writer);
+    var log: Log = .init(io, gpa, 0, &out.writer);
     defer log.deinit();
     log.clock = testClock;
     if (threaded) log.start();
@@ -336,7 +336,7 @@ fn sampleBuild(log: *Log) void {
 
 test "action events become one JSON line each, in order, with the action counts at the end" {
     const gpa = std.testing.allocator;
-    const stream = try collect(gpa, std.testing.io, false, sampleBuild);
+    const stream = try collect(std.testing.io, gpa, false, sampleBuild);
     defer gpa.free(stream);
     try std.testing.expectEqualStrings(
         \\{"v":1,"seq":0,"time_ms":0,"event":"targets_selected","targets":["//a:ok","//a:bad"]}
@@ -354,9 +354,9 @@ test "action events become one JSON line each, in order, with the action counts 
 
 test "the writer task writes the same stream as writing inline" {
     const gpa = std.testing.allocator;
-    const inline_stream = try collect(gpa, std.testing.io, false, sampleBuild);
+    const inline_stream = try collect(std.testing.io, gpa, false, sampleBuild);
     defer gpa.free(inline_stream);
-    const threaded_stream = try collect(gpa, std.testing.io, true, sampleBuild);
+    const threaded_stream = try collect(std.testing.io, gpa, true, sampleBuild);
     defer gpa.free(threaded_stream);
     try std.testing.expectEqualStrings(inline_stream, threaded_stream);
 }
@@ -380,7 +380,7 @@ fn concurrentEmitters(log: *Log) void {
 
 test "events emitted from several threads arrive whole, numbered without gaps" {
     const gpa = std.testing.allocator;
-    const stream = try collect(gpa, std.testing.io, true, concurrentEmitters);
+    const stream = try collect(std.testing.io, gpa, true, concurrentEmitters);
     defer gpa.free(stream);
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, stream, "\n"), '\n');
     var expected: u64 = 0;
@@ -397,7 +397,7 @@ test "a sink that fails stops the writes and fails finish, and emitting stays sa
     const gpa = std.testing.allocator;
     var buf: [8]u8 = undefined;
     var fixed: Io.Writer = .fixed(&buf);
-    var log: Log = .init(gpa, std.testing.io, 0, &fixed);
+    var log: Log = .init(std.testing.io, gpa, 0, &fixed);
     defer log.deinit();
     log.start();
     log.targetsSelected(&.{"//a:a"});

@@ -49,7 +49,7 @@ pub fn sourceUrl(a: Allocator, source: []const u8, template: ?[]const u8, diag: 
         }
         return a.dupe(u8, source);
     };
-    if (std.mem.indexOf(u8, t, placeholder) == null or !isHttpUrl(t)) {
+    if (std.mem.find(u8, t, placeholder) == null or !isHttpUrl(t)) {
         diagnostic.report(diag, "--from must be an http(s) URL containing {s}, got {s}", .{ placeholder, t });
         return error.InvalidTemplate;
     }
@@ -69,12 +69,12 @@ fn isHttpUrl(s: []const u8) bool {
 }
 
 fn pathEnd(url: []const u8) usize {
-    return std.mem.indexOfAny(u8, url, "?#") orelse url.len;
+    return std.mem.findAny(u8, url, "?#") orelse url.len;
 }
 
 pub fn fileName(url: []const u8) []const u8 {
     const path = url[0..pathEnd(url)];
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return path;
+    const slash = std.mem.findScalarLast(u8, path, '/') orelse return path;
     return path[slash + 1 ..];
 }
 
@@ -84,7 +84,7 @@ pub fn isChecksumUrl(url: []const u8) bool {
 
 pub fn siblingUrl(a: Allocator, url: []const u8, name: []const u8) Allocator.Error![]u8 {
     const path = url[0..pathEnd(url)];
-    const slash = std.mem.lastIndexOfScalar(u8, path, '/').?;
+    const slash = std.mem.findScalarLast(u8, path, '/').?;
     return std.mem.concat(a, u8, &.{ path[0 .. slash + 1], name });
 }
 
@@ -95,7 +95,7 @@ pub const Checksum = struct {
 
 pub fn parseChecksum(bytes: []const u8) Error!Checksum {
     const line = std.mem.trimEnd(u8, bytes, "\r\n");
-    if (std.mem.indexOfAny(u8, line, "\r\n") != null) return error.InvalidChecksumFile;
+    if (std.mem.findAny(u8, line, "\r\n") != null) return error.InvalidChecksumFile;
     if (line.len < 64 + 3) return error.InvalidChecksumFile;
     const sha256 = line[0..64];
     if (!isLowerHex(sha256)) return error.InvalidChecksumFile;
@@ -209,11 +209,11 @@ fn lastProperty(node: kdl.Node, key: []const u8) ?kdl.Property {
 }
 
 fn valueStart(src: []const u8, span: kdl.Span) usize {
-    const eq = span.start + std.mem.indexOfScalar(u8, src[span.start..span.end], '=').?;
+    const eq = span.start + std.mem.findScalar(u8, src[span.start..span.end], '=').?;
     var i = eq + 1;
     i = skipBlanks(src, i, span.end);
     if (i < span.end and src[i] == '(') {
-        if (std.mem.indexOfScalarPos(u8, src[0..span.end], i, ')')) |close| i = skipBlanks(src, close + 1, span.end);
+        if (std.mem.findScalarPos(u8, src[0..span.end], i, ')')) |close| i = skipBlanks(src, close + 1, span.end);
     }
     return i;
 }
@@ -256,7 +256,7 @@ pub fn protocolOf(source: ?[]const u8) Protocol {
 const max_checksum_bytes = 4096;
 
 fn replaceWorkspace(io: Io, a: Allocator, root: Io.Dir, expected: []const u8, text: []const u8, diag: ?*Diagnostic) !void {
-    const current = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(16 * 1024 * 1024));
+    const current = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
     if (!std.mem.eql(u8, current, expected)) {
         diagnostic.report(diag, "{s} changed while the pin was downloading; it is unchanged, run the command again", .{fs_mod.workspace_filename});
         return error.WorkspaceChanged;
@@ -285,7 +285,7 @@ pub const Outcome = struct {
 pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Writer, diag: ?*Diagnostic) !Outcome {
     var root = try Io.Dir.openDirAbsolute(io, opts.ws_root, .{});
     defer root.close(io);
-    const src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(16 * 1024 * 1024));
+    const src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
     var config = workspace_mod.parseReporting(a, src, diag) catch |err| {
         if (diag) |d| if (d.get() == null) d.set("{s}: {s}", .{ fs_mod.workspace_filename, @errorName(err) });
         return error.InvalidWorkspace;

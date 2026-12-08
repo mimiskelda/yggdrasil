@@ -720,7 +720,7 @@ pub const RuleEngine = struct {
         const data = dir.readFileAlloc(self.io, key_hex, self.allocator, .limited(256)) catch return null;
         defer self.allocator.free(data);
         const trimmed = std.mem.trim(u8, data, " \t\r\n");
-        const colon = std.mem.indexOfScalar(u8, trimmed, ':') orelse return null;
+        const colon = std.mem.findScalar(u8, trimmed, ':') orelse return null;
         const hash = Digest.parseHexHash(trimmed[0..colon]) catch return null;
         const size_bytes = std.fmt.parseInt(u64, trimmed[colon + 1 ..], 10) catch return null;
         return .{ .hash = hash, .size_bytes = size_bytes };
@@ -1063,7 +1063,7 @@ test "RuleEngine surfaces roc's stderr when compilation fails" {
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.RocCompileFailed, engine.compileRule(rule_path, &diag));
-    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "TYPE MISMATCH in r.roc") != null);
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "TYPE MISMATCH in r.roc") != null);
 }
 
 test "RuleEngine reuses compiled modules across processes and recompiles a corrupt or incompatible one" {

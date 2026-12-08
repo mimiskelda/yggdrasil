@@ -95,7 +95,7 @@ pub fn parse(allocator: Allocator, raw: []const u8, cwd_package: []const u8) Pat
     const absolute = std.mem.startsWith(u8, body, "//");
     const rest = if (absolute) body[2..] else body;
 
-    const colon = std.mem.indexOfScalar(u8, rest, ':');
+    const colon = std.mem.findScalar(u8, rest, ':');
     const pkg_part = if (colon) |c| rest[0..c] else rest;
     const target_part: ?[]const u8 = if (colon) |c| rest[c + 1 ..] else null;
 
@@ -178,7 +178,7 @@ fn normalizeInto(allocator: Allocator, path: []const u8, out: *std.ArrayList([]c
 
 fn parseTargetSpec(allocator: Allocator, t: []const u8) PatternError!TargetSpec {
     if (std.mem.eql(u8, t, "all") or std.mem.eql(u8, t, "*")) return .all;
-    if (std.mem.indexOfScalar(u8, t, '*') != null) return error.InvalidPattern;
+    if (std.mem.findScalar(u8, t, '*') != null) return error.InvalidPattern;
     const as_label = try std.fmt.allocPrint(allocator, "//:{s}", .{t});
     defer allocator.free(as_label);
     _ = label.Label.parseCanonical(as_label) catch |err| switch (err) {
@@ -191,7 +191,7 @@ fn parseTargetSpec(allocator: Allocator, t: []const u8) PatternError!TargetSpec 
 fn isLiteralSegment(seg: []const u8) bool {
     if (seg.len == 0) return false;
     if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
-    return std.mem.indexOfAny(u8, seg, "*:\\") == null and !std.mem.eql(u8, seg, "...");
+    return std.mem.findAny(u8, seg, "*:\\") == null and !std.mem.eql(u8, seg, "...");
 }
 
 fn segmentMatches(pattern_seg: []const u8, actual: []const u8) bool {
