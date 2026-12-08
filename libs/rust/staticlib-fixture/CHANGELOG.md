@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/mimiskelda/yggdrasil/compare/rust-staticlib-fixture-v1.1.0...rust-staticlib-fixture-v2.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sindri:** the module now exports sindri_plugin and offers store protocol 2, which a Sindri without plugin store protocol 2 refuses.
+
+### Features
+
+* **sindri:** cargo_crates becomes a store of the rust plugin ([#92](https://github.com/mimiskelda/yggdrasil/issues/92)) ([31d8be4](https://github.com/mimiskelda/yggdrasil/commit/31d8be48b5e78222c8d001f3af11ad73b7e1fa5b))
+
 ## [1.1.0](https://github.com/mimiskelda/hoddmimir/compare/rust-staticlib-fixture-v1.0.0...rust-staticlib-fixture-v1.1.0) (2026-12-04)
 
 
