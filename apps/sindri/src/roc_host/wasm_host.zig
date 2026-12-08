@@ -478,16 +478,6 @@ pub const WasmHost = struct {
         return self.addModule(hash, try self.compileModule(wasm_bytes, diag));
     }
 
-    pub fn evaluateRaw(
-        self: *WasmHost,
-        allocator: Allocator,
-        wasm_bytes: []const u8,
-        input_json: []const u8,
-        diag: ?*Diagnostic,
-    ) ![]u8 {
-        return self.evaluateModule(allocator, try self.moduleFor(wasm_bytes, diag), input_json, diag);
-    }
-
     pub fn evaluateModule(
         self: *WasmHost,
         allocator: Allocator,
@@ -572,34 +562,6 @@ pub const WasmHost = struct {
             return error.WasmMemoryOutOfBounds;
         }
         return allocator.dupe(u8, mem[out_ptr .. out_ptr + out_len]);
-    }
-
-    pub fn evaluateRuleJson(
-        self: *WasmHost,
-        allocator: Allocator,
-        wasm_bytes: []const u8,
-        input_json: []const u8,
-        depsets: *DepsetStore,
-        artifacts: *ArtifactRegistry,
-        diag: ?*Diagnostic,
-    ) !ir.RuleOutput {
-        const raw = try self.evaluateRaw(allocator, wasm_bytes, input_json, diag);
-        defer allocator.free(raw);
-        return materializeGuestOutput(allocator, raw, depsets, artifacts, null, diag);
-    }
-
-    pub fn evaluateRule(
-        self: *WasmHost,
-        allocator: Allocator,
-        wasm_bytes: []const u8,
-        input: RuleInput,
-        depsets: *DepsetStore,
-        artifacts: *ArtifactRegistry,
-        diag: ?*Diagnostic,
-    ) !ir.RuleOutput {
-        const input_json = try input.toJsonAlloc(allocator);
-        defer allocator.free(input_json);
-        return self.evaluateRuleJson(allocator, wasm_bytes, input_json, depsets, artifacts, diag);
     }
 };
 
@@ -831,11 +793,11 @@ test "materializeGuestOutput creates declared depsets, registers generated outpu
     try std.testing.expectEqual(@as(usize, 1), out.externals.len);
     try std.testing.expectEqualStrings("tool_a", out.externals[0]);
 
-    const input_flat = try depsets.flatten(gpa, input_ds, .postorder);
+    const input_flat = try depsets.flatten(gpa, input_ds);
     defer gpa.free(input_flat);
     try std.testing.expectEqualSlices(ArtifactId, &.{ dep_src, own_src }, input_flat);
 
-    const files_flat = try depsets.flatten(gpa, files_ds, .postorder);
+    const files_flat = try depsets.flatten(gpa, files_ds);
     defer gpa.free(files_flat);
     try std.testing.expectEqual(@as(usize, 1), files_flat.len);
     const gen = artifacts.get(files_flat[0]).?;
@@ -844,7 +806,7 @@ test "materializeGuestOutput creates declared depsets, registers generated outpu
 
     var again = try materializeGuestOutput(gpa, json, &depsets, &artifacts, null, null);
     defer again.deinit();
-    const again_flat = try depsets.flatten(gpa, again.findProvider("DefaultInfo").?.getField("files").?.depset, .postorder);
+    const again_flat = try depsets.flatten(gpa, again.findProvider("DefaultInfo").?.getField("files").?.depset);
     defer gpa.free(again_flat);
     try std.testing.expectEqualSlices(ArtifactId, files_flat, again_flat);
 }
@@ -942,7 +904,11 @@ test "WasmHost evaluates a protocol v2 guest that sees externals and depset_file
         .externals = &.{.{ .name = "tool_a", .dir = ".sindri/tools/tool_a-0123456789ab" }},
         .depset_files = &.{.{ .id = 0, .paths = &.{ "libs/a/a.txt", "libs/a/b.txt" } }},
     };
-    var out = try host.evaluateRule(gpa, wasm, input, &depsets, &artifacts, null);
+    const input_json = try input.toJsonAlloc(gpa);
+    defer gpa.free(input_json);
+    const raw = try evaluateBytes(&host, gpa, wasm, input_json, null);
+    defer gpa.free(raw);
+    var out = try materializeGuestOutput(gpa, raw, &depsets, &artifacts, null, null);
     defer out.deinit();
 
     const seen = out.findProvider("Seen").?;
@@ -950,6 +916,10 @@ test "WasmHost evaluates a protocol v2 guest that sees externals and depset_file
     const files = seen.getField("files").?.string_list;
     try std.testing.expectEqual(@as(usize, 2), files.len);
     try std.testing.expectEqualStrings("libs/a/b.txt", files[1]);
+}
+
+fn evaluateBytes(host: *WasmHost, gpa: Allocator, wasm_bytes: []const u8, input_json: []const u8, diag: ?*Diagnostic) ![]u8 {
+    return host.evaluateModule(gpa, try host.moduleFor(wasm_bytes, diag), input_json, diag);
 }
 
 test "WasmHost turns sindri.rule_error + trap into RuleFailed with the guest's message" {
@@ -962,7 +932,7 @@ test "WasmHost turns sindri.rule_error + trap into RuleFailed with the guest's m
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
 
-    try std.testing.expectError(error.RuleFailed, host.evaluateRaw(gpa, wasm, "{}", &diag));
+    try std.testing.expectError(error.RuleFailed, evaluateBytes(&host, gpa, wasm, "{}", &diag));
     try std.testing.expectEqualStrings("missing required attr `out`", diag.get().?);
 }
 
@@ -984,7 +954,7 @@ test "WasmHost links unknown imports as traps: calling one fails the rule" {
     defer host.deinit();
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    try std.testing.expectError(error.WasmCallFailed, host.evaluateRaw(gpa, wasm, "{}", &diag));
+    try std.testing.expectError(error.WasmCallFailed, evaluateBytes(&host, gpa, wasm, "{}", &diag));
     try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "fd_write") != null);
 }
 
@@ -1003,7 +973,7 @@ test "WasmHost rejects a guest whose sindri_eval returns an i32 instead of the p
     defer host.deinit();
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    try std.testing.expectError(error.WasmInvalidResult, host.evaluateRaw(gpa, wasm, "{}", &diag));
+    try std.testing.expectError(error.WasmInvalidResult, evaluateBytes(&host, gpa, wasm, "{}", &diag));
     try std.testing.expectEqualStrings("rule export `sindri_eval` must return one i64, not i32", diag.get().?);
 }
 
@@ -1022,7 +992,7 @@ test "WasmHost rejects a guest whose sindri_alloc returns an i64 instead of an i
     defer host.deinit();
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    try std.testing.expectError(error.WasmInvalidResult, host.evaluateRaw(gpa, wasm, "{}", &diag));
+    try std.testing.expectError(error.WasmInvalidResult, evaluateBytes(&host, gpa, wasm, "{}", &diag));
     try std.testing.expectEqualStrings("rule export `sindri_alloc` must return one i32, not i64", diag.get().?);
 }
 
@@ -1108,7 +1078,7 @@ test "materializeGuestOutput translates canonical ids and rejects ids outside th
         \\ "providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]}]}
     , &depsets, &artifacts, ids, null);
     defer out.deinit();
-    const flat = try depsets.flatten(gpa, out.providers[0].getField("files").?.depset, .postorder);
+    const flat = try depsets.flatten(gpa, out.providers[0].getField("files").?.depset);
     defer gpa.free(flat);
     try std.testing.expectEqualSlices(ArtifactId, &.{ 0, src }, flat);
 

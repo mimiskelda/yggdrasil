@@ -388,10 +388,6 @@ pub const Set = struct {
     rule_scripts: ?*RuleScripts = null,
     locks: []Io.Mutex,
 
-    pub fn init(gpa: Allocator, ws_config: *const workspace_mod.WorkspaceConfig, platform_in: ?Platform) !Set {
-        return initWithLockfiles(gpa, ws_config, platform_in, .{});
-    }
-
     pub fn initWithLockfiles(gpa: Allocator, ws_config: *const workspace_mod.WorkspaceConfig, platform_in: ?Platform, lockfiles: Lockfiles) !Set {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
@@ -821,7 +817,7 @@ test "multi-archive toolchain digests cover every archive sha256 and exclude, in
 test "Set.check rejects unknown toolchains and toolchains without a host platform" {
     var ws = try workspace_mod.parse(testing.allocator, two_platforms);
     defer ws.deinit();
-    var set = try Set.init(testing.allocator, &ws, .{ .os = "macos", .arch = "aarch64" });
+    var set = try Set.initWithLockfiles(testing.allocator, &ws, .{ .os = "macos", .arch = "aarch64" }, .{});
     defer set.deinit();
     var diag = Diagnostic.init(testing.allocator);
     defer diag.deinit();
@@ -832,7 +828,7 @@ test "Set.check rejects unknown toolchains and toolchains without a host platfor
     try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"zig"}, "//a:b", &diag));
     try testing.expect(std.mem.indexOf(u8, diag.get().?, "macos-aarch64") != null);
 
-    var unknown = try Set.init(testing.allocator, &ws, null);
+    var unknown = try Set.initWithLockfiles(testing.allocator, &ws, null, .{});
     defer unknown.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, unknown.check(&.{"bun"}, "//a:b", &diag));
     try testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform") != null);
@@ -1045,7 +1041,7 @@ test "Set.ensure installs a toolchain read-only into its content-addressed dir o
     defer gpa.free(src);
     var ws = try workspace_mod.parse(gpa, src);
     defer ws.deinit();
-    var set = try Set.init(gpa, &ws, .{ .os = "linux", .arch = "x86_64" });
+    var set = try Set.initWithLockfiles(gpa, &ws, .{ .os = "linux", .arch = "x86_64" }, .{});
     defer set.deinit();
     set.attach(root, &cas);
 
@@ -1080,7 +1076,7 @@ test "Set.ensure installs a toolchain read-only into its content-addressed dir o
 
     var blob_buf: [128]u8 = undefined;
     try tmp.dir.deleteFile(io, try std.fmt.bufPrint(&blob_buf, ".sindri/cas/blobs/{s}", .{&hex}));
-    var set2 = try Set.init(gpa, &ws, .{ .os = "linux", .arch = "x86_64" });
+    var set2 = try Set.initWithLockfiles(gpa, &ws, .{ .os = "linux", .arch = "x86_64" }, .{});
     defer set2.deinit();
     set2.attach(root, &cas);
     const m2 = try set2.ensure(io, gpa, &.{"tool"}, null);
@@ -1133,7 +1129,7 @@ test "Set.ensure from several processes sharing a store installs one complete tr
         fn install(w: *@This()) !void {
             var cas = try local_cas.LocalCas.init(testing.io, testing.allocator, w.root);
             defer cas.deinit(testing.io);
-            var set = try Set.init(testing.allocator, w.ws, .{ .os = "linux", .arch = "x86_64" });
+            var set = try Set.initWithLockfiles(testing.allocator, w.ws, .{ .os = "linux", .arch = "x86_64" }, .{});
             defer set.deinit();
             set.attach(w.root, &cas);
             const mounts = try set.ensure(testing.io, testing.allocator, &.{"tool"}, null);
@@ -1198,7 +1194,7 @@ test "Set.ensure installs a toolchain while another toolchain's install holds it
     var ws = try workspace_mod.parse(gpa, src);
     defer ws.deinit();
 
-    var set = try Set.init(gpa, &ws, .{ .os = "linux", .arch = "x86_64" });
+    var set = try Set.initWithLockfiles(gpa, &ws, .{ .os = "linux", .arch = "x86_64" }, .{});
     defer set.deinit();
     set.attach(root, &cas);
     const a = set.indexOf("a").?;
@@ -1264,7 +1260,7 @@ test "Set.ensure merges a toolchain platform's archives into one read-only tree 
         defer gpa.free(src);
         var ws = try workspace_mod.parse(gpa, src);
         defer ws.deinit();
-        var set = try Set.init(gpa, &ws, .{ .os = "linux", .arch = "x86_64" });
+        var set = try Set.initWithLockfiles(gpa, &ws, .{ .os = "linux", .arch = "x86_64" }, .{});
         defer set.deinit();
         set.attach(root, &cas);
         var diag = Diagnostic.init(gpa);
@@ -1325,7 +1321,7 @@ test "resolveArgv0 searches the action PATH, not Sindri's" {
 test "Set.digests frees its result when a toolchain is unknown" {
     var ws = try workspace_mod.parse(testing.allocator, two_platforms);
     defer ws.deinit();
-    var set = try Set.init(testing.allocator, &ws, .{ .os = "macos", .arch = "aarch64" });
+    var set = try Set.initWithLockfiles(testing.allocator, &ws, .{ .os = "macos", .arch = "aarch64" }, .{});
     defer set.deinit();
     try testing.expectError(error.UnknownToolchain, set.digests(testing.allocator, &.{ "bun", "node" }));
 }
@@ -1373,7 +1369,7 @@ const RuleScriptsFixture = struct {
         defer if (scripts_abs) |d| gpa.free(d);
         var rs = try RuleScripts.init(gpa, self.ws_root, scripts_abs);
         defer rs.deinit(gpa);
-        var set = try Set.init(gpa, &self.ws, platform);
+        var set = try Set.initWithLockfiles(gpa, &self.ws, platform, .{});
         defer set.deinit();
         set.attach(self.ws_root, &self.cas);
         set.attachRuleScripts(&rs);

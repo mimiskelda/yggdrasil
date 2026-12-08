@@ -121,7 +121,7 @@ fn freeResults(gpa: Allocator, results: *std.StringHashMapUnmanaged(ir.RuleOutpu
 
 fn bundleInputPaths(gpa: Allocator, results: *const std.StringHashMapUnmanaged(ir.RuleOutput), stores: *const Stores) ![][]const u8 {
     const app_out = results.get("//apps/demo:bundle").?;
-    const ids = try stores.depsets.flatten(gpa, app_out.actions[0].input_depset, .postorder);
+    const ids = try stores.depsets.flatten(gpa, app_out.actions[0].input_depset);
     defer gpa.free(ids);
     const paths = try gpa.alloc([]const u8, ids.len);
     for (ids, 0..) |id, i| paths[i] = stores.artifacts.get(id).?.exec_path;

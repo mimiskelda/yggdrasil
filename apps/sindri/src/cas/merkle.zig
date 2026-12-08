@@ -179,89 +179,6 @@ pub fn buildAndStoreTree(
     return try tree.storeInto(io, cas);
 }
 
-pub const WalkOptions = struct {
-    exclude_git: bool = true,
-};
-
-pub fn hashDirectory(
-    io: Io,
-    allocator: Allocator,
-    dir: Io.Dir,
-    options: WalkOptions,
-) !Digest {
-    var walker = try dir.walk(allocator);
-    defer walker.deinit();
-
-    var entries: std.ArrayList(TreeEntry) = .empty;
-    defer {
-        for (entries.items) |e| allocator.free(e.path);
-        entries.deinit(allocator);
-    }
-
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-
-        const norm = try normalizeRelPath(allocator, entry.path);
-        if (options.exclude_git and isGitPath(norm)) {
-            allocator.free(norm);
-            continue;
-        }
-        errdefer allocator.free(norm);
-
-        const st = try dir.statFile(io, entry.path, .{});
-        const file_digest = try local_cas.hashFile(io, dir, entry.path);
-
-        try entries.append(allocator, .{
-            .path = norm,
-            .digest = file_digest,
-            .is_executable = isExecutablePermissions(st.permissions),
-        });
-    }
-
-    var tree = try buildTree(allocator, entries.items);
-    defer tree.deinit();
-    return tree.root_digest;
-}
-
-pub fn ingestDirectory(
-    io: Io,
-    allocator: Allocator,
-    cas: *LocalCas,
-    dir: Io.Dir,
-    options: WalkOptions,
-) !Digest {
-    var walker = try dir.walk(allocator);
-    defer walker.deinit();
-
-    var entries: std.ArrayList(TreeEntry) = .empty;
-    defer {
-        for (entries.items) |e| allocator.free(e.path);
-        entries.deinit(allocator);
-    }
-
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-
-        const norm = try normalizeRelPath(allocator, entry.path);
-        if (options.exclude_git and isGitPath(norm)) {
-            allocator.free(norm);
-            continue;
-        }
-        errdefer allocator.free(norm);
-
-        const st = try dir.statFile(io, entry.path, .{});
-        const file_digest = try cas.putFile(io, dir, entry.path);
-
-        try entries.append(allocator, .{
-            .path = norm,
-            .digest = file_digest,
-            .is_executable = isExecutablePermissions(st.permissions),
-        });
-    }
-
-    return try buildAndStoreTree(io, allocator, cas, entries.items);
-}
-
 const BuilderDir = struct {
     files: std.StringHashMapUnmanaged(FileNode) = .empty,
     subdirs: std.StringHashMapUnmanaged(*BuilderDir) = .empty,
@@ -347,23 +264,6 @@ fn finalizeDir(
         .bytes = bytes,
     });
     return digest;
-}
-
-fn normalizeRelPath(allocator: Allocator, path: []const u8) Allocator.Error![]u8 {
-    const out = try allocator.dupe(u8, path);
-    if (Io.Dir.path.sep != '/') {
-        std.mem.replaceScalar(u8, out, Io.Dir.path.sep, '/');
-    }
-    return out;
-}
-
-fn isGitPath(norm_path: []const u8) bool {
-    return std.mem.eql(u8, norm_path, ".git") or
-        std.mem.startsWith(u8, norm_path, ".git/");
-}
-
-fn isExecutablePermissions(perms: Io.File.Permissions) bool {
-    return perms.toMode() & 0o111 != 0;
 }
 
 fn appendU32Le(list: *std.ArrayList(u8), allocator: Allocator, value: u32) Allocator.Error!void {
@@ -495,38 +395,6 @@ test "Merkle tree rejects invalid, duplicate, and conflicting paths" {
             .{ .path = "../escape.txt", .digest = d },
         }),
     );
-}
-
-test "hashDirectory and ingestDirectory exclude .git and produce matching digests" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-
-    try tmp.dir.createDirPath(io, "tree/.git/objects");
-    try tmp.dir.createDirPath(io, "tree/src");
-    try tmp.dir.writeFile(io, .{ .sub_path = "tree/.git/HEAD", .data = "ref: refs/heads/main\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "tree/.git/objects/fake", .data = "ignored" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "tree/src/lib.zig", .data = "pub const v = 1;\n" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "tree/BUILD.kdl", .data = "zig_library \"lib\" {}\n" });
-
-    var tree_dir = try tmp.dir.openDir(io, "tree", .{ .iterate = true });
-    defer tree_dir.close(io);
-
-    var cas = try LocalCas.init(io, gpa, root);
-    defer cas.deinit(io);
-
-    const hashed_only = try hashDirectory(io, gpa, tree_dir, .{ .exclude_git = true });
-    try std.testing.expectEqual(@as(usize, 0), try cas.blobCount(io));
-
-    const ingested = try ingestDirectory(io, gpa, &cas, tree_dir, .{ .exclude_git = true });
-    try std.testing.expect(hashed_only.eql(ingested));
-    try std.testing.expect(cas.contains(io, ingested));
-    try std.testing.expectEqual(@as(usize, 4), try cas.blobCount(io));
 }
 
 test "deserializeDirectoryNode rejects entry counts the blob is too short to hold" {

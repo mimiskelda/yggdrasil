@@ -339,7 +339,7 @@ test "buildStates and status: a failure beats a timeout, which beats a skip, whi
         .{ .id = "//f:t#0", .action = dummy, .depends_on = &.{} },
         .{ .id = "//f:t#1", .action = dummy, .depends_on = &.{} },
     };
-    const retried = [_]scheduler.FailedAttempt{.{ .number = 1, .timed_out = true, .log_path = "/ws/.sindri/logs/d+t=0.attempt-1.log" }};
+    const retried = [_]scheduler.FailedAttempt{.{ .log_path = "/ws/.sindri/logs/d+t=0.attempt-1.log" }};
     const states = try buildStates(
         arena.allocator(),
         &nodes,

@@ -120,7 +120,7 @@ pub const ArtifactRegistry = struct {
         depsets: *const DepsetStore,
         depset_id: DepsetId,
     ) !merkle.BuiltTree {
-        const artifact_ids = try depsets.flatten(allocator, depset_id, .postorder);
+        const artifact_ids = try depsets.flatten(allocator, depset_id);
         defer allocator.free(artifact_ids);
         const tree_entries = try allocator.alloc(merkle.TreeEntry, artifact_ids.len);
         defer allocator.free(tree_entries);
@@ -153,8 +153,6 @@ pub const ScheduledAction = struct {
 };
 
 pub const FailedAttempt = struct {
-    number: u32,
-    timed_out: bool,
     log_path: ?[]const u8,
 };
 
@@ -762,7 +760,7 @@ fn executeAttempts(
             .workspace_root = opts.log_root,
             .attempt = number,
         }, node.id, node.action.argv, failure);
-        tries.append(allocator, .{ .number = number, .timed_out = timedOut(failure), .log_path = log_path }) catch |err| {
+        tries.append(allocator, .{ .log_path = log_path }) catch |err| {
             if (log_path) |p| allocator.free(p);
             return err;
         };
@@ -801,7 +799,7 @@ fn executeOne(
     failure: *failure_report.ActionFailure,
     diag: *diagnostic.Diagnostic,
 ) anyerror!NodeOutcome {
-    const artifact_ids = try state.depsets.flatten(allocator, node.action.input_depset, .postorder);
+    const artifact_ids = try state.depsets.flatten(allocator, node.action.input_depset);
     defer allocator.free(artifact_ids);
     const tree_entries = try allocator.alloc(merkle.TreeEntry, artifact_ids.len);
     defer allocator.free(tree_entries);
@@ -888,7 +886,7 @@ test "input tree entries hold each path once when a path is registered again or 
     const right = try depsets.create(&.{shared}, &.{left});
     const top = try depsets.create(&.{ out, shared }, &.{ left, right });
 
-    const ids = try depsets.flatten(gpa, top, .postorder);
+    const ids = try depsets.flatten(gpa, top);
     defer gpa.free(ids);
     const entries = try gpa.alloc(merkle.TreeEntry, ids.len);
     defer gpa.free(entries);
@@ -1470,8 +1468,6 @@ test "an action with attempts is tried again past the caches until it passes, ke
 
     const tries = rep.failed_attempts[0];
     try std.testing.expectEqual(@as(usize, 2), tries.len);
-    try std.testing.expect(tries[0].timed_out and !tries[1].timed_out);
-    try std.testing.expectEqual(@as(u32, 2), tries[1].number);
     try std.testing.expect(std.mem.endsWith(u8, tries[1].log_path.?, ".sindri/logs/p+flaky=0.attempt-2.log"));
     try tmp.dir.access(io, ".sindri/logs/p+flaky=0.attempt-1.log", .{});
 
