@@ -21,6 +21,13 @@ on:
         required: false
         type: string
         default: ubuntu-24.04
+      trace-artifact:
+        description: >-
+          The name of the artifact with the steps' traces and profiles, unique
+          among the callers in one workflow run; the run attempt is appended.
+        required: false
+        type: string
+        default: sindri-trace
       save-cache:
         description: >-
           Save the sync resolver cache for a key it lacks. Only runs on main
@@ -91,7 +98,13 @@ jobs:
       - name: BUILD.kdl deps in sync
         shell: bash
         working-directory: ${{ github.workspace }}
-        run: ./sindri sync --check
+        env:
+          PROFILE_DIR: ${{ runner.temp }}/sindri-profile
+          TRACE_DIR: ${{ runner.temp }}/sindri-trace
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROFILE_DIR" "$TRACE_DIR"
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/1-sync.json" ./sindri sync --check --trace "$TRACE_DIR/1-sync.json"
       - name: Stage the sync resolver cache
         id: sync-stage
         if: steps.sync-cache.outputs.restored == 'false' && inputs.save-cache
@@ -118,14 +131,15 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           PROFILE_DIR: ${{ runner.temp }}/sindri-profile
+          TRACE_DIR: ${{ runner.temp }}/sindri-trace
         run: |
           set -euo pipefail
-          mkdir -p "$PROFILE_DIR"
+          mkdir -p "$PROFILE_DIR" "$TRACE_DIR"
           echo "Affected targets:"
           ./sindri query --affected --allow-empty --provides TestInfo --provides CheckInfo //... -//:test
           status=0
-          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-affected-test.json" ./sindri test --affected --allow-empty //... -//:test || status=1
-          SINDRI_PROFILE_JSON="$PROFILE_DIR/3-affected-check.json" ./sindri check --affected --allow-empty //... || status=1
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-affected-test.json" ./sindri test --affected --allow-empty --trace "$TRACE_DIR/2-affected-test.json" //... -//:test || status=1
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/3-affected-check.json" ./sindri check --affected --allow-empty --trace "$TRACE_DIR/3-affected-check.json" //... || status=1
           exit "$status"
       - name: All checks
         if: ${{ !inputs.affected }}
@@ -133,12 +147,13 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           PROFILE_DIR: ${{ runner.temp }}/sindri-profile
+          TRACE_DIR: ${{ runner.temp }}/sindri-trace
         run: |
           set -euo pipefail
-          mkdir -p "$PROFILE_DIR"
+          mkdir -p "$PROFILE_DIR" "$TRACE_DIR"
           status=0
-          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-all-test.json" ./sindri test //... -//:test || status=1
-          SINDRI_PROFILE_JSON="$PROFILE_DIR/3-all-check.json" ./sindri check //... || status=1
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-all-test.json" ./sindri test --trace "$TRACE_DIR/2-all-test.json" //... -//:test || status=1
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/3-all-check.json" ./sindri check --trace "$TRACE_DIR/3-all-check.json" //... || status=1
           exit "$status"
       # RUN_CHECKS, by label (see its comment); `--affected` on pull requests.
       - name: Checks by label
@@ -146,18 +161,28 @@ jobs:
         working-directory: ${{ github.workspace }}
         env:
           SINDRI_PROFILE_JSON: ${{ runner.temp }}/sindri-profile/4-run-binary.json
+          TRACE: ${{ runner.temp }}/sindri-trace/4-run-binary.json
           AFFECTED: ${{ inputs.affected && '--affected --allow-empty' || '' }}
         run: |
           set -euo pipefail
-          mkdir -p "$(dirname "$SINDRI_PROFILE_JSON")"
+          mkdir -p "$(dirname "$SINDRI_PROFILE_JSON")" "$(dirname "$TRACE")"
           # shellcheck disable=SC2086 # Both are lists of words.
-          ./sindri run $AFFECTED $RUN_CHECKS
+          ./sindri run $AFFECTED --trace "$TRACE" $RUN_CHECKS
       # Action counts, remote cache hits and uploads per step, for the job summary.
       - name: Sindri profile
         if: always()
         shell: bash
         working-directory: ${{ github.workspace }}
         run: bun .github/actions/setup-sindri/profile-summary.mjs "$RUNNER_TEMP/sindri-profile"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ inputs.trace-artifact }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/sindri-trace
+            ${{ runner.temp }}/sindri-profile
+          retention-days: 7
+          if-no-files-found: ignore
       - uses: ./.github/actions/sindri-compile-cache
         if: ${{ !cancelled() }}
         with:

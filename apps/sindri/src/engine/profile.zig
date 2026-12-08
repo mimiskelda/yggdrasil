@@ -9,10 +9,16 @@ pub const Sink = struct {
     json: ?*Io.Writer = null,
     command: []const u8 = "build",
     execution_platform: ?Platform = null,
+    capture: ?*Capture = null,
 
     pub fn enabled(self: Sink) bool {
-        return self.line != null or self.json != null;
+        return self.line != null or self.json != null or self.capture != null;
     }
+};
+
+pub const Capture = struct {
+    counters: BuildCounters = .{},
+    phases: BuildPhases = .{},
 };
 
 pub const Platform = struct {
@@ -64,6 +70,26 @@ pub const QueryPhases = struct {
     select: i96 = 0,
 };
 
+pub const SyncCounters = struct {
+    build: BuildCounters = .{},
+    plugins: usize = 0,
+    source_files: usize = 0,
+    packages: usize = 0,
+    build_files_changed: usize = 0,
+    changes: usize = 0,
+};
+
+pub const SyncPhases = struct {
+    build: BuildPhases = .{},
+    walk: i96 = 0,
+    build_plugins: i96 = 0,
+    load_plugins: i96 = 0,
+    resolve: i96 = 0,
+    read_sources: i96 = 0,
+    plan: i96 = 0,
+    write: i96 = 0,
+};
+
 pub fn ms(ns: i96) f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
 }
@@ -76,8 +102,17 @@ pub fn peakRssBytes() u64 {
 }
 
 pub fn writeBuildLine(w: *Io.Writer, phases: BuildPhases, c: BuildCounters, peak_rss: u64, execution_platform: ?Platform) !void {
+    try w.writeAll("sindri-profile:");
+    try writeBuildFields(w, phases, c);
+    try w.print(" peak_rss_mib={d:.1}", .{mib(peak_rss)});
+    if (execution_platform) |p| try w.print(" execution_platform={s}-{s}", .{ p.os, p.arch });
+    try w.writeByte('\n');
+    try w.flush();
+}
+
+fn writeBuildFields(w: *Io.Writer, phases: BuildPhases, c: BuildCounters) !void {
     try w.print(
-        "sindri-profile: targets={d} actions={d} load_graph_ms={d:.1} analysis_ms={d:.1} ingest_srcs_ms={d:.1} depset_files_ms={d:.1} rule_compile_ms={d:.1} rule_eval_ms={d:.1} externals_ms={d:.1} execute_ms={d:.1} compile_hits={d} compile_misses={d} compile_remote_hits={d} eval_hits={d} eval_misses={d} module_compiles={d} module_loads={d} executed={d} action_cache_hits={d} files_ingested={d} files_hashed={d} remote_cache_hits={d} remote_cache_uploads={d} remote_blobs_downloaded={d} remote_blobs_uploaded={d} peak_rss_mib={d:.1}",
+        " targets={d} actions={d} load_graph_ms={d:.1} analysis_ms={d:.1} ingest_srcs_ms={d:.1} depset_files_ms={d:.1} rule_compile_ms={d:.1} rule_eval_ms={d:.1} externals_ms={d:.1} execute_ms={d:.1} compile_hits={d} compile_misses={d} compile_remote_hits={d} eval_hits={d} eval_misses={d} module_compiles={d} module_loads={d} executed={d} action_cache_hits={d} files_ingested={d} files_hashed={d} remote_cache_hits={d} remote_cache_uploads={d} remote_blobs_downloaded={d} remote_blobs_uploaded={d}",
         .{
             c.targets,                  c.actions,               ms(phases.load_graph),   ms(phases.analysis),
             ms(phases.ingest_srcs),     ms(phases.depset_files), ms(phases.rule_compile), ms(phases.rule_eval),
@@ -85,11 +120,23 @@ pub fn writeBuildLine(w: *Io.Writer, phases: BuildPhases, c: BuildCounters, peak
             c.rule_compile_remote_hits, c.rule_eval_hits,        c.rule_eval_misses,      c.module_compiles,
             c.module_loads,             c.actions_executed,      c.action_cache_hits,     c.files_ingested,
             c.files_hashed,             c.remote_cache_hits,     c.remote_cache_uploads,  c.remote_blobs_downloaded,
-            c.remote_blobs_uploaded,    mib(peak_rss),
+            c.remote_blobs_uploaded,
         },
     );
-    if (execution_platform) |p| try w.print(" execution_platform={s}-{s}", .{ p.os, p.arch });
-    try w.writeByte('\n');
+}
+
+pub fn writeSyncLine(w: *Io.Writer, phases: SyncPhases, c: SyncCounters, peak_rss: u64) !void {
+    try w.writeAll("sindri-profile:");
+    try writeBuildFields(w, phases.build, c.build);
+    try w.print(
+        " plugins={d} source_files={d} packages={d} build_files_changed={d} changes={d} walk_ms={d:.1} build_plugins_ms={d:.1} load_plugins_ms={d:.1} resolve_ms={d:.1} read_sources_ms={d:.1} plan_ms={d:.1} write_ms={d:.1} peak_rss_mib={d:.1}\n",
+        .{
+            c.plugins,          c.source_files,          c.packages,               c.build_files_changed,
+            c.changes,          ms(phases.walk),         ms(phases.build_plugins), ms(phases.load_plugins),
+            ms(phases.resolve), ms(phases.read_sources), ms(phases.plan),          ms(phases.write),
+            mib(peak_rss),
+        },
+    );
     try w.flush();
 }
 
@@ -113,13 +160,12 @@ pub fn writeJson(w: *Io.Writer, command: []const u8, execution_platform: ?Platfo
         try s.write(p);
     }
     try s.objectField("counters");
-    try s.write(counters);
+    try s.beginObject();
+    try writeCounterFields(&s, counters);
+    try s.endObject();
     try s.objectField("phases_ms");
     try s.beginObject();
-    inline for (@typeInfo(@TypeOf(phases)).@"struct".field_names) |name| {
-        try s.objectField(name);
-        try s.write(@round(ms(@field(phases, name)) * 1000) / 1000);
-    }
+    try writePhaseFields(&s, phases);
     try s.endObject();
     try s.objectField("peak_rss_bytes");
     try s.write(peak_rss);
@@ -128,11 +174,38 @@ pub fn writeJson(w: *Io.Writer, command: []const u8, execution_platform: ?Platfo
     try w.flush();
 }
 
+fn writeCounterFields(s: *std.json.Stringify, counters: anytype) !void {
+    inline for (@typeInfo(@TypeOf(counters)).@"struct".field_names) |name| {
+        if (@typeInfo(@TypeOf(@field(counters, name))) == .@"struct") {
+            try writeCounterFields(s, @field(counters, name));
+        } else {
+            try s.objectField(name);
+            try s.write(@field(counters, name));
+        }
+    }
+}
+
+fn writePhaseFields(s: *std.json.Stringify, phases: anytype) !void {
+    inline for (@typeInfo(@TypeOf(phases)).@"struct".field_names) |name| {
+        if (@typeInfo(@TypeOf(@field(phases, name))) == .@"struct") {
+            try writePhaseFields(s, @field(phases, name));
+        } else {
+            try s.objectField(name);
+            try s.write(@round(ms(@field(phases, name)) * 1000) / 1000);
+        }
+    }
+}
+
 pub fn emit(sink: Sink, counters: anytype, phases: anytype) !void {
+    if (sink.capture) |c| if (@TypeOf(counters) == BuildCounters) {
+        c.* = .{ .counters = counters, .phases = phases };
+    };
+    if (sink.line == null and sink.json == null) return;
     const peak = peakRssBytes();
     if (sink.line) |w| switch (@TypeOf(counters)) {
         BuildCounters => try writeBuildLine(w, phases, counters, peak, sink.execution_platform),
         QueryCounters => try writeQueryLine(w, phases, counters, peak),
+        SyncCounters => try writeSyncLine(w, phases, counters, peak),
         else => @compileError("unsupported profile counters"),
     };
     if (sink.json) |w| try writeJson(w, sink.command, sink.execution_platform, counters, phases, peak);
@@ -191,4 +264,14 @@ test "writeJson leaves execution_platform out when it is unknown" {
 test "peakRssBytes reports this process's resident memory" {
     if (builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     try std.testing.expect(peakRssBytes() > 1024 * 1024);
+}
+
+test "a capturing sink keeps a build's counters and phases and writes nothing" {
+    var captured: Capture = .{};
+    const sink: Sink = .{ .capture = &captured };
+    try std.testing.expect(sink.enabled());
+    try emit(sink, BuildCounters{ .actions = 7, .remote_cache_hits = 5 }, BuildPhases{ .execute = 9 });
+    try std.testing.expectEqual(7, captured.counters.actions);
+    try std.testing.expectEqual(5, captured.counters.remote_cache_hits);
+    try std.testing.expectEqual(9, captured.phases.execute);
 }

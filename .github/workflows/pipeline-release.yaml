@@ -41,6 +41,8 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/reusable-ci.yaml
+    with:
+      trace-artifact: sindri-trace-release-verify
     secrets:
       remote-cache-token: ${{ secrets.DRAUPNIR_TOKEN_CI_MAIN }}
 

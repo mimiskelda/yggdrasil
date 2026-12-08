@@ -3,6 +3,8 @@ const testing = std.testing;
 const sync_runner = @import("sync_runner.zig");
 const fixture = @import("sync_fixture_resolver");
 const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const profile = @import("profile.zig");
+const trace = @import("trace.zig");
 
 const Workspace = struct {
     tmp: testing.TmpDir,
@@ -33,7 +35,14 @@ const Workspace = struct {
         self.tmp.cleanup();
     }
 
-    fn sync(self: *Workspace, opts: struct { check: bool = false, patterns: []const []const u8 = &.{}, builder: ?sync_runner.ModuleBuilder = null }, out: *std.Io.Writer, diag: *sync_runner.Diagnostic) !sync_runner.Summary {
+    fn sync(self: *Workspace, opts: struct {
+        check: bool = false,
+        patterns: []const []const u8 = &.{},
+        builder: ?sync_runner.ModuleBuilder = null,
+        profile: profile.Sink = .{},
+        build_profile: ?*const profile.Capture = null,
+        trace: ?*trace.Trace = null,
+    }, out: *std.Io.Writer, diag: *sync_runner.Diagnostic) !sync_runner.Summary {
         return sync_runner.run(testing.io, testing.allocator, .{
             .workspace_root = self.root,
             .patterns = opts.patterns,
@@ -41,6 +50,9 @@ const Workspace = struct {
             .module_builder = opts.builder,
             .diagnostic = diag,
             .out = out,
+            .profile = opts.profile,
+            .build_profile = opts.build_profile,
+            .trace = opts.trace,
         });
     }
 
@@ -131,6 +143,58 @@ test "sync --check reports drift and writes nothing; sync fixes it; a second syn
     try testing.expectEqual(0, (try ws.sync(.{}, &out.writer, &diag)).files);
     try testing.expectEqual(0, (try ws.sync(.{ .check = true }, &out.writer, &diag)).files);
     try testing.expectEqualStrings("", out.written());
+}
+
+test "sync writes one profile with its own phases and the resolver build's counters, and traces each plugin's phases" {
+    const files = standardFiles();
+    var ws = try Workspace.init(&files);
+    defer ws.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+    var json: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer json.deinit();
+    var line: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer line.deinit();
+    var tr: trace.Trace = .init(testing.allocator, trace.now(testing.io), "sync");
+    defer tr.deinit();
+    const build_profile: profile.Capture = .{
+        .counters = .{ .actions = 3, .remote_cache_hits = 2 },
+        .phases = .{ .execute = 4_500_000 },
+    };
+
+    const summary = try ws.sync(.{
+        .check = true,
+        .profile = .{ .line = &line.writer, .json = &json.writer, .command = "sync" },
+        .build_profile = &build_profile,
+        .trace = &tr,
+    }, &out.writer, &diag);
+    try testing.expectEqual(2, summary.files);
+
+    try testing.expectEqual(1, std.mem.count(u8, json.written(), "\n"));
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("sync", parsed.value.object.get("command").?.string);
+    const counters = parsed.value.object.get("counters").?.object;
+    try testing.expectEqual(1, counters.get("plugins").?.integer);
+    try testing.expectEqual(3, counters.get("source_files").?.integer);
+    try testing.expectEqual(2, counters.get("build_files_changed").?.integer);
+    try testing.expectEqual(3, counters.get("changes").?.integer);
+    try testing.expectEqual(3, counters.get("actions").?.integer);
+    try testing.expectEqual(2, counters.get("remote_cache_hits").?.integer);
+    const phases = parsed.value.object.get("phases_ms").?.object;
+    try testing.expectEqual(4.5, phases.get("execute").?.float);
+    for ([_][]const u8{ "walk", "build_plugins", "load_plugins", "resolve", "read_sources", "plan", "write" }) |name| {
+        try testing.expect(phases.contains(name));
+    }
+    try testing.expect(std.mem.startsWith(u8, line.written(), "sindri-profile: targets=0 actions=3 "));
+    try testing.expect(std.mem.indexOf(u8, line.written(), " plugins=1 source_files=3 packages=") != null);
+
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(testing.allocator);
+    for (tr.events.items) |e| try names.print(testing.allocator, "{s}{s}{s};", .{ e.name, if (e.args.target != null) "@" else "", e.args.target orelse "" });
+    try testing.expectEqualStrings("walk;build_plugins;load_plugins@fixture;resolve@fixture;read_sources@fixture;resolve@fixture;plan;write;", names.items);
 }
 
 test "files the workspace's .gitignore files ignore never reach the resolver" {
