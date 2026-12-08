@@ -41,4 +41,5 @@ bun_test "sync-test" {
     srcs "sync.test.ts"
     deps ":wasm"
     paths "libs/zig/plugin-rust/sync.test.ts"
+    pass_through_env "SINDRI_LAUNCHER_OPTIMIZE"
 }

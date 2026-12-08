@@ -3,15 +3,18 @@ description: >-
   Actions caches for a job whose ./sindri launcher may compile Sindri
   (decision 0237 and 2026-12-07-sindri-launcher-cache-in-default-directory). `phase: launcher`, before setup-sindri: restores
   the launcher's binary cache in its default directory, keyed by the
-  launcher's source hash, so a job whose Sindri sources were
+  launcher's source hash and, for SINDRI_LAUNCHER_OPTIMIZE=Debug, the mode
+  (decision 2026-12-08-debug-sindri-for-branch-checks), so a job whose Sindri sources were
   compiled before (a re-run, a rebase that leaves them alone) finds the binary
   and setup-sindri reports it as ready. `phase: zig`, after setup-sindri and
-  only when no binary was ready: restores Zig's global cache and
+  only when the job compiles apps/sindri: restores Zig's global cache and
   apps/sindri/.zig-cache (the build runner, the translate-c tool, the C
   libraries and wasmtime.h's translation; about half of the compile's 3.5
   minutes), keyed by the runner's CPU model because Zig builds the build
   runner and the translate-c tool for the native CPU. `phase: save`, last:
-  saves what this job compiled into an entry it did not restore exactly.
+  saves the launcher's binary when this job compiled it (a restored binary
+  does not count), and the Zig caches when a build in apps/sindri wrote to
+  them after the restore, each only into an entry it did not restore exactly.
 inputs:
   phase:
     description: "'launcher', 'zig' or 'save'."
@@ -29,11 +32,26 @@ runs:
           echo "::error::SINDRI_LAUNCHER_CACHE is set; tests that run ./sindri without SINDRI_* variables would not find the binary"
           exit 1
         fi
+        case "${SINDRI_LAUNCHER_OPTIMIZE:-ReleaseFast}" in
+          ReleaseFast)
+            mode=""
+            binary=sindri-compiled
+            ;;
+          Debug)
+            mode="debug-"
+            binary=sindri-compiled-debug
+            ;;
+          *)
+            echo "::error::SINDRI_LAUNCHER_OPTIMIZE must be ReleaseFast or Debug, not '$SINDRI_LAUNCHER_OPTIMIZE'"
+            exit 1
+            ;;
+        esac
         dir="${XDG_CACHE_HOME:-$HOME/.cache}/sindri/launcher"
         hash=$(./sindri --launcher-hash)
-        key="sindri-launcher-$RUNNER_OS-$RUNNER_ARCH-$hash"
+        key="sindri-launcher-$mode$RUNNER_OS-$RUNNER_ARCH-$hash"
         {
           echo "SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY=$dir/$hash-*"
+          echo "SINDRI_COMPILE_CACHE_LAUNCHER_BINARY=$binary"
           echo "SINDRI_COMPILE_CACHE_LAUNCHER_KEY=$key"
         } >> "$GITHUB_ENV"
         echo "entry=$dir/$hash-*" >> "$GITHUB_OUTPUT"
@@ -92,9 +110,12 @@ runs:
         HIT: ${{ steps.zig-cache.outputs.cache-hit == 'true' }}
       run: |
         set -euo pipefail
+        marker="$RUNNER_TEMP/sindri-compile-cache-zig-restored"
+        touch "$marker"
         {
           echo "SINDRI_COMPILE_CACHE_ZIG_KEY=$KEY"
           echo "SINDRI_COMPILE_CACHE_ZIG_HIT=$HIT"
+          echo "SINDRI_COMPILE_CACHE_ZIG_MARKER=$marker"
         } >> "$GITHUB_ENV"
 
     - name: Find what this job compiled
@@ -103,21 +124,23 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        compiled=false
-        if [ -n "${SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY:-}" ] && compgen -G "$SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY/sindri-compiled" >/dev/null; then
-          compiled=true
-        fi
         launcher=false
-        if [ "$compiled" = true ] && [ "${SINDRI_COMPILE_CACHE_LAUNCHER_HIT:-}" = false ]; then
+        if [ "${SINDRI_COMPILE_CACHE_LAUNCHER_HIT:-}" = false ] && [ -n "${SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY:-}" ] &&
+          compgen -G "$SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY/${SINDRI_COMPILE_CACHE_LAUNCHER_BINARY:-sindri-compiled}" >/dev/null; then
           launcher=true
         fi
+        written=false
+        if [ -n "${SINDRI_COMPILE_CACHE_ZIG_MARKER:-}" ] && [ -f "$SINDRI_COMPILE_CACHE_ZIG_MARKER" ] && [ -d apps/sindri/.zig-cache ] &&
+          [ -n "$(find apps/sindri/.zig-cache -newer "$SINDRI_COMPILE_CACHE_ZIG_MARKER" -print -quit)" ]; then
+          written=true
+        fi
         zig=false
-        if [ "$compiled" = true ] && [ "${SINDRI_COMPILE_CACHE_ZIG_HIT:-}" = false ]; then
+        if [ "$written" = true ] && [ "${SINDRI_COMPILE_CACHE_ZIG_HIT:-}" = false ]; then
           zig=true
         fi
         echo "launcher=$launcher" >> "$GITHUB_OUTPUT"
         echo "zig=$zig" >> "$GITHUB_OUTPUT"
-        echo "Compiled Sindri: $compiled; save the binary: $launcher; save the Zig caches: $zig"
+        echo "Compiled the launcher's binary: $launcher; compiled apps/sindri after restoring the Zig caches: $written; save the Zig caches: $zig"
     - name: Save the Sindri binary for these sources
       if: inputs.phase == 'save' && steps.compiled.outputs.launcher == 'true'
       uses: actions/cache/save@v6
