@@ -1,0 +1,9 @@
+{"v":1,"seq":0,"time_ms":0,"event":"invocation_started","command":"test","args":["test","//t:smoke","--flaky-attempts=2"],"cwd":"/workspace","workspace":"/workspace","start_unix_ms":0,"sindri":{"executable_sha256":null}}
+{"v":1,"seq":1,"time_ms":1,"event":"targets_selected","targets":["//t:smoke"]}
+{"v":1,"seq":2,"time_ms":1,"event":"actions_planned","count":0}
+{"v":1,"seq":3,"time_ms":2,"event":"run_step_started","target":"//t:smoke","attempt":1}
+{"v":1,"seq":4,"time_ms":40,"event":"run_step_finished","target":"//t:smoke","attempt":1,"exit_code":3,"timed_out":false,"duration_ms":38,"log":"/workspace/.sindri/logs/t+smoke=run.attempt-1.log"}
+{"v":1,"seq":5,"time_ms":41,"event":"run_step_started","target":"//t:smoke","attempt":2}
+{"v":1,"seq":6,"time_ms":80,"event":"run_step_finished","target":"//t:smoke","attempt":2,"exit_code":0,"timed_out":false,"duration_ms":39,"log":null}
+{"v":1,"seq":7,"time_ms":80,"event":"test_result","target":"//t:smoke","status":"flaky","cached":false,"exit_code":null,"log":null,"attempt_logs":["/workspace/.sindri/logs/t+smoke=run.attempt-1.log"]}
+{"v":1,"seq":8,"time_ms":81,"event":"invocation_finished","exit_code":0,"error":null,"duration_ms":81,"actions":{"total":0,"cached":0,"executed":0,"failed":0,"skipped":0,"incompatible":0}}

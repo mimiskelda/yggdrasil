@@ -609,6 +609,13 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
                     .attempt = lastAttempt(state, idx),
                 }, node.id, node.action.argv, &failure);
             }
+        } else if (err == error.ActionFailed and failure.isRecorded()) {
+            const opts = state.scheduler.options;
+            log_path = failure_report.persist(state.io, alloc, null, .{
+                .workspace_root = opts.log_root,
+                .truncate = opts.truncate_failure_output,
+                .attempt = lastAttempt(state, idx),
+            }, node.id, node.action.argv, &failure);
         }
     }
 }
@@ -1140,6 +1147,67 @@ test "keep_going runs every action not downstream of a failure and reports each 
     defer artifacts2.deinit();
     for ([_][]const u8{ "out/ok.txt", "out/bad_a.txt", "out/mid.txt", "out/bad_b.txt", "out/top.txt" }) |p| _ = try artifacts2.registerGenerated(p);
     try std.testing.expectError(error.ActionFailed, fail_fast.run(io, &nodes, &depsets, &artifacts2));
+}
+
+test "without keep_going an action that fails after the first failure still saves its log" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+    var sb = try executor_mod.SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.warn_writer = &warn_buf.writer;
+
+    var depsets = DepsetStore.init(gpa);
+    defer depsets.deinit();
+    var artifacts = ArtifactRegistry.init(gpa);
+    defer artifacts.deinit();
+    _ = try artifacts.registerGenerated("out/first.txt");
+    _ = try artifacts.registerGenerated("out/second.txt");
+    const empty = try depsets.create(&.{}, &.{});
+
+    const env = [_]ir.EnvVar{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+    const sh = struct {
+        fn action(comptime cmd: []const u8, ds: DepsetId, comptime out: []const u8) Action {
+            return .{
+                .argv = &.{ "/bin/sh", "-c", cmd },
+                .env = &env,
+                .input_depset = ds,
+                .outputs = &.{out},
+                .platform_properties = &.{},
+            };
+        }
+    };
+    const nodes = [_]ScheduledAction{
+        .{ .id = "//b:second#0", .action = sh.action("sleep 1; echo broken-second >&2; exit 4", empty, "out/second.txt"), .depends_on = &.{} },
+        .{ .id = "//a:first#0", .action = sh.action("echo broken-first >&2; exit 3", empty, "out/first.txt"), .depends_on = &.{} },
+    };
+
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    var sched = Scheduler.init(gpa, &cas, &ac, sb.executor(), .{
+        .max_jobs = 2,
+        .diagnostic = &diag,
+        .log_root = root,
+    });
+    try std.testing.expectError(error.ActionFailed, sched.run(io, &nodes, &depsets, &artifacts));
+
+    const msg = diag.get().?;
+    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-first") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "broken-second") == null);
+    const second = try tmp.dir.readFileAlloc(io, ".sindri/logs/b+second=0.log", gpa, .limited(1 << 16));
+    defer gpa.free(second);
+    try std.testing.expect(std.mem.indexOf(u8, second, "broken-second") != null);
 }
 
 test "incompatible actions and their dependents end incompatible without running, and a failure skips nothing twice" {

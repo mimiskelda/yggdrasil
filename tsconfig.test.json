@@ -12,6 +12,9 @@
     },
     {
       "path": "./apps/sindri/docs/tsconfig.json"
+    },
+    {
+      "path": "./.github/actions/sindri-build-events/tsconfig.json"
     }
   ]
 }

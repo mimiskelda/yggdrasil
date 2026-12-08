@@ -67,7 +67,7 @@ bun_install "install" {
 
 bun_lint_workspace "lint" {
     srcs "bunfig.toml"
-    paths "apps/sindri/bench" "apps/sindri/docs" "scripts" \
+    paths "apps/sindri/bench" "apps/sindri/docs" "scripts" ".github/actions/sindri-build-events" \
         "libs/roc/build-rules/scripts" "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" "libs/roc/build-rules/buf_breaking.test.mjs"
 }
 
@@ -89,7 +89,7 @@ bun_test "test-actions" {
     hermetic #false
     deps ":bun-workspace"
     srcs {
-        glob ".github/actions/**"
+        glob ".github/actions/**" "apps/sindri/src/engine/testdata/build_events/**"
     }
     paths ".github/actions"
 }

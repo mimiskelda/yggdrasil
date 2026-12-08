@@ -1,0 +1,2 @@
+{"v":1,"seq":0,"time_ms":0,"event":"invocation_started","command":"build","args":["build","//nope:x"],"cwd":"/workspace","workspace":"/workspace","start_unix_ms":0,"sindri":{"executable_sha256":null}}
+{"v":1,"seq":1,"time_ms":12,"event":"invocation_finished","exit_code":1,"error":"TargetNotFound","duration_ms":12,"actions":{"total":0,"cached":0,"executed":0,"failed":0,"skipped":0,"incompatible":0}}

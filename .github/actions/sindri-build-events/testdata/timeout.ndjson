@@ -1,0 +1,8 @@
+{"v":1,"seq":0,"time_ms":0,"event":"invocation_started","command":"check","args":["check","-k","//..."],"cwd":"/workspace","workspace":"/workspace","start_unix_ms":0,"sindri":{"executable_sha256":null}}
+{"v":1,"seq":1,"time_ms":3,"event":"targets_selected","targets":["//c:lint","//lib:slow"]}
+{"v":1,"seq":2,"time_ms":3,"event":"actions_planned","count":1}
+{"v":1,"seq":3,"time_ms":4,"event":"action_started","action":"//lib:slow#0","target":"//lib:slow"}
+{"v":1,"seq":4,"time_ms":60004,"event":"action_finished","action":"//lib:slow#0","target":"//lib:slow","outcome":"timed_out","attempt":1,"cache":null,"executed":"local","duration_ms":60000,"exit_code":null,"signal":null,"stdout":null,"stderr":null,"log":"/workspace/.sindri/logs/lib+slow=0.log"}
+{"v":1,"seq":5,"time_ms":60005,"event":"run_step_started","target":"//c:lint","attempt":1}
+{"v":1,"seq":6,"time_ms":60100,"event":"run_step_finished","target":"//c:lint","attempt":1,"exit_code":-9,"timed_out":false,"duration_ms":95,"log":null}
+{"v":1,"seq":7,"time_ms":60101,"event":"invocation_finished","exit_code":1,"error":"BuildFailed","duration_ms":60101,"actions":{"total":1,"cached":0,"executed":1,"failed":1,"skipped":0,"incompatible":0}}

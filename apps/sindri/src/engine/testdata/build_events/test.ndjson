@@ -16,8 +16,8 @@
 {"v":1,"seq":15,"time_ms":0,"event":"run_step_started","target":"//t:smoke","attempt":1}
 {"v":1,"seq":16,"time_ms":0,"event":"run_step_finished","target":"//t:smoke","attempt":1,"exit_code":3,"timed_out":false,"duration_ms":0,"log":"/workspace/.sindri/logs/t+smoke=run.attempt-1.log"}
 {"v":1,"seq":17,"time_ms":0,"event":"run_step_started","target":"//t:smoke","attempt":2}
-{"v":1,"seq":18,"time_ms":0,"event":"run_step_finished","target":"//t:smoke","attempt":2,"exit_code":3,"timed_out":false,"duration_ms":0,"log":null}
-{"v":1,"seq":19,"time_ms":0,"event":"test_result","target":"//t:smoke","status":"failed","cached":false,"exit_code":3,"log":null,"attempt_logs":["/workspace/.sindri/logs/t+smoke=run.attempt-1.log"]}
+{"v":1,"seq":18,"time_ms":0,"event":"run_step_finished","target":"//t:smoke","attempt":2,"exit_code":3,"timed_out":false,"duration_ms":0,"log":"/workspace/.sindri/logs/t+smoke=run.attempt-2.log"}
+{"v":1,"seq":19,"time_ms":0,"event":"test_result","target":"//t:smoke","status":"failed","cached":false,"exit_code":3,"log":"/workspace/.sindri/logs/t+smoke=run.attempt-2.log","attempt_logs":["/workspace/.sindri/logs/t+smoke=run.attempt-1.log"]}
 {"v":1,"seq":20,"time_ms":0,"event":"run_step_started","target":"//t:smoke_ok","attempt":1}
 {"v":1,"seq":21,"time_ms":0,"event":"run_step_finished","target":"//t:smoke_ok","attempt":1,"exit_code":0,"timed_out":false,"duration_ms":0,"log":null}
 {"v":1,"seq":22,"time_ms":0,"event":"test_result","target":"//t:smoke_ok","status":"passed","cached":false,"exit_code":null,"log":null,"attempt_logs":[]}
