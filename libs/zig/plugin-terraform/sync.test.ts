@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test';
-import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -40,6 +40,17 @@ const files: Record<string, string> = {
   'pinned/.terraform.lock.hcl': '',
   'pinned/main.tf': 'resource "aws_s3_bucket" "b" {}\n',
   'unpinned/main.tf': 'resource "aws_s3_bucket" "b" {}\n',
+  'vendored/main.tf':
+    'module "label" {\n  source  = "acme/label/null"\n  version = "1.0.0"\n  name    = "vendored"\n}\n\noutput "id" {\n  value = module.label.id\n}\n',
+  'vendored/BUILD.kdl': 'terraform_module "vendored" {\n    srcs {\n        glob "*.tf"\n    }\n}\n',
+  'vendored/terraform_modules/modules.json': JSON.stringify({
+    Modules: [
+      { Key: '', Source: '', Dir: '.' },
+      { Key: 'label', Source: 'registry.opentofu.org/acme/label/null', Version: '1.0.0', Dir: 'terraform_modules/label' },
+    ],
+  }),
+  'vendored/terraform_modules/label/main.tf': 'variable "name" {\n  type = string\n}\n\noutput "id" {\n  value = "acme-${var.name}"\n}\n',
+  'vendored/terraform_modules/label/.terraform.lock.hcl': '',
 };
 
 let dir = '';
@@ -75,6 +86,11 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   expect(drift.out).toContain('//modules/network:validate: + terraform_validate target');
   expect(drift.out).not.toContain('//live:validate');
   expect(drift.out).not.toContain('//modules/network:plan');
+  expect(drift.out).toContain('//live:modules-vendor: + terraform_modules_vendor target');
+  expect(drift.out).toContain('//vendored:vendored: + glob terraform_modules/**');
+  expect(drift.out).toContain('//vendored:validate: + terraform_validate target');
+  expect(drift.out).toContain('//vendored:modules-vendor: + terraform_modules_vendor target');
+  expect(drift.out).not.toContain('//vendored/terraform_modules');
 
   expect(sindri('sync').code).toBe(0);
   const live = readFileSync(join(dir, 'live/BUILD.kdl'), 'utf8');
@@ -97,6 +113,13 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   const unpinned = readFileSync(join(dir, 'unpinned/BUILD.kdl'), 'utf8');
   expect(unpinned).toContain('terraform_fmt_check "fmt-check"');
   expect(unpinned).not.toContain('terraform_validate');
+  expect(live).toContain('terraform_modules_vendor "modules-vendor" {\n    deps ":live"\n}\n');
+  const vendored = readFileSync(join(dir, 'vendored/BUILD.kdl'), 'utf8');
+  expect(vendored).toStartWith('terraform_module "vendored" {\n    srcs {\n        glob "*.tf" "terraform_modules/**"\n    }\n}\n');
+  expect(vendored).toContain('terraform_validate "validate" {\n    modules "terraform_modules"\n    deps ":vendored"\n}\n');
+  expect(vendored).toContain('terraform_modules_vendor "modules-vendor" {\n    deps ":vendored"\n}\n');
+  expect(existsSync(join(dir, 'vendored/terraform_modules/BUILD.kdl'))).toBe(false);
+  expect(existsSync(join(dir, 'vendored/terraform_modules/label/BUILD.kdl'))).toBe(false);
 
   const clean = sindri('sync', '--check');
   expect(clean.out).not.toContain('out of date');
@@ -114,6 +137,7 @@ test(
     const check = sindri('check', '//...', '-//pinned/...');
     expect(check.out).toContain('//live:fmt-check');
     expect(check.out).toContain('//modules/network:validate');
+    expect(check.out).toContain('//vendored:validate');
     expect(check.code).toBe(0);
   },
   15 * 60_000,
@@ -142,3 +166,10 @@ test(
   },
   15 * 60_000,
 );
+
+test('sync drops the vendored tree from srcs when it is gone', () => {
+  rmSync(join(dir, 'vendored/terraform_modules'), { recursive: true });
+  const drift = sindri('sync', '--check');
+  expect(drift.out).toContain('//vendored:vendored: - glob terraform_modules/**');
+  expect(drift.code).toBe(1);
+}, 120_000);

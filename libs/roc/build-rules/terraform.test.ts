@@ -360,3 +360,212 @@ test(
     assert.match(again.output, /0 executed, 1 cached/);
   },
 );
+
+const vendoredHint =
+  /^\s*vendored: init failed offline\. .*remote modules from vendored\/terraform_modules, vendored by `sindri run \/\/vendored:modules-vendor`/m;
+
+test('validate takes vendored remote modules offline, and fmt-check leaves the vendored tree alone', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  const build = sindri(root, ['build', '//vendored:validate', '//vendored:fmt-check']);
+  assert.equal(build.status, 0, build.output);
+  assert.match(build.output, /vendored is valid/);
+  assert.match(build.output, /vendored is formatted/);
+  assert.ok(!fs.existsSync(path.join(root, 'vendored', '.terraform')), 'validate wrote into the workspace');
+});
+
+test('validate fails offline with the vendoring hint when a vendored call is stale', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  const main = path.join(root, 'vendored', 'main.tf');
+  const original = fs.readFileSync(main, 'utf8');
+
+  fs.writeFileSync(main, original.replace('version = "1.0.0"', 'version = "1.0.1"'));
+  const version = sindri(root, ['build', '//vendored:validate']);
+  assert.notEqual(version.status, 0, version.output);
+  assert.match(version.output, /Module version requirements have changed/);
+  assert.match(version.output, vendoredHint);
+
+  fs.writeFileSync(main, original.replace('"acme/label/null"', '"acme/tag/null"'));
+  const source = sindri(root, ['build', '//vendored:validate']);
+  assert.notEqual(source.status, 0, source.output);
+  assert.match(source.output, /Module source has changed/);
+  assert.match(source.output, vendoredHint);
+});
+
+test('validate fails offline with the vendoring hint when a remote call was never vendored', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  fs.appendFileSync(path.join(root, 'vendored', 'main.tf'), '\nmodule "extra" {\n  source  = "acme/extra/null"\n  version = "2.0.0"\n}\n');
+  const validate = sindri(root, ['build', '//vendored:validate']);
+  assert.notEqual(validate.status, 0, validate.output);
+  assert.match(validate.output, /Module not installed/);
+  assert.match(validate.output, vendoredHint);
+});
+
+function git(cwd: string, args: string[]): void {
+  const result = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...sindriEnv(),
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z',
+      GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z',
+    },
+  });
+  assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stdout}${result.stderr}`);
+}
+
+function tree(dir: string, prefix = ''): string[] {
+  return fs
+    .readdirSync(dir, { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : 1))
+    .flatMap((entry) => {
+      const rel = `${prefix}${entry.name}`;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) return [`${rel}/`, ...tree(full, `${rel}/`)];
+      return [`${rel} ${sha256(fs.readFileSync(full)).toString('hex')}`];
+    });
+}
+
+function vendorPackage(root: string, dir: string, main: string): void {
+  fs.mkdirSync(path.join(root, dir), { recursive: true });
+  fs.writeFileSync(path.join(root, dir, 'main.tf'), main);
+  fs.writeFileSync(
+    path.join(root, dir, 'BUILD.kdl'),
+    `terraform_module "${dir}" {\n    srcs {\n        glob "*.tf" "terraform_modules/**"\n    }\n}\n\nterraform_validate "validate" {\n    deps ":${dir}"\n    modules "terraform_modules"\n}\n\nterraform_modules_vendor "modules-vendor" {\n    deps ":${dir}"\n}\n`,
+  );
+}
+
+function gitUpstream(t: TestContext): string {
+  const upstream = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-rules-terraform-git-')));
+  t.after(() => fs.rmSync(upstream, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(upstream, 'sub'));
+  fs.mkdirSync(path.join(upstream, '.github'));
+  fs.writeFileSync(
+    path.join(upstream, 'main.tf'),
+    'variable "name" {\n  type = string\n}\n\nmodule "sub" {\n  source = "./sub"\n}\n\noutput "id" {\n  value = "${var.name}-${module.sub.suffix}"\n}\n',
+  );
+  fs.writeFileSync(path.join(upstream, 'sub', 'main.tf'), 'output "suffix" {\n  value = "git"\n}\n');
+  fs.writeFileSync(path.join(upstream, '.gitignore'), '*.tfstate\n');
+  fs.writeFileSync(path.join(upstream, '.github', 'ci.yaml'), 'on: push\n');
+  git(upstream, ['init', '-q', '-b', 'main']);
+  git(upstream, ['add', '-A']);
+  git(upstream, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'module']);
+  git(upstream, ['tag', 'v1.0.0']);
+  return upstream;
+}
+
+function gitConsumer(upstream: string, ref: string): string {
+  return `module "label" {\n  source = "git::file://${upstream}?ref=${ref}"\n  name   = "x"\n}\n\noutput "id" {\n  value = module.label.id\n}\n`;
+}
+
+test('modules-vendor vendors a git module tree reproducibly, without .git or temporary paths, for validate', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  const upstream = gitUpstream(t);
+  vendorPackage(root, 'consumer', gitConsumer(upstream, 'v1.0.0'));
+
+  const missing = sindri(root, ['build', '//consumer:validate']);
+  assert.notEqual(missing.status, 0, missing.output);
+  assert.match(missing.output, /Module not installed/);
+  assert.match(missing.output, /consumer: init failed offline\. .*`sindri run \/\/consumer:modules-vendor`/);
+
+  const vendored = path.join(root, 'consumer', 'terraform_modules');
+  const first = sindri(root, ['run', '//consumer:modules-vendor']);
+  assert.equal(first.status, 0, first.output);
+  assert.match(first.output, /consumer\/terraform_modules: vendored 2 module\(s\); commit it/);
+  const listing = tree(vendored);
+  assert.ok(!listing.some((entry) => entry.split('/').some((part) => part.startsWith('.'))), listing.join('\n'));
+  const manifest = fs.readFileSync(path.join(vendored, 'modules.json'), 'utf8');
+  assert.deepEqual(
+    JSON.parse(manifest).Modules.map((m: { Key: string; Dir: string }) => [m.Key, m.Dir]),
+    [
+      ['', '.'],
+      ['label', 'terraform_modules/label'],
+      ['label.sub', 'terraform_modules/label/sub'],
+    ],
+  );
+  assert.ok(!manifest.includes('sindri-tf-data') && !manifest.includes('"Dir":"/'), manifest);
+  assert.ok(manifest.endsWith('}\n') && !manifest.endsWith('\n\n'), JSON.stringify(manifest));
+  assert.deepEqual(
+    fs.readdirSync(path.join(root, 'consumer')).filter((name) => name.startsWith('.')),
+    [],
+  );
+
+  fs.writeFileSync(path.join(vendored, 'label', 'leftover.tf'), '');
+  const second = sindri(root, ['run', '//consumer:modules-vendor']);
+  assert.equal(second.status, 0, second.output);
+  assert.deepEqual(tree(vendored), listing);
+
+  fs.writeFileSync(path.join(vendored, 'label', 'sentinel.tf'), '');
+  const before = tree(vendored);
+  const dry = sindri(root, ['run', '--dry-run', '//consumer:modules-vendor']);
+  assert.equal(dry.status, 0, dry.output);
+  assert.match(dry.output, /would vendor 2 module\(s\); left unchanged/);
+  assert.deepEqual(tree(vendored), before);
+  assert.deepEqual(
+    fs.readdirSync(path.join(root, 'consumer')).filter((name) => name.startsWith('.')),
+    [],
+  );
+
+  const validate = sindri(root, ['build', '//consumer:validate']);
+  assert.equal(validate.status, 0, validate.output);
+  assert.match(validate.output, /consumer is valid/);
+});
+
+test('modules-vendor refuses a module tree with a symbolic link and leaves the vendored tree alone', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  const upstream = gitUpstream(t);
+  vendorPackage(root, 'consumer', gitConsumer(upstream, 'v1.0.0'));
+  const vendored = path.join(root, 'consumer', 'terraform_modules');
+  const first = sindri(root, ['run', '//consumer:modules-vendor']);
+  assert.equal(first.status, 0, first.output);
+  const listing = tree(vendored);
+
+  fs.symlinkSync('/etc/hosts', path.join(upstream, 'sub', 'hosts'));
+  git(upstream, ['add', '-A']);
+  git(upstream, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'link']);
+  git(upstream, ['tag', 'v1.1.0']);
+  fs.writeFileSync(path.join(root, 'consumer', 'main.tf'), gitConsumer(upstream, 'v1.1.0'));
+
+  for (const args of [
+    ['run', '--dry-run', '//consumer:modules-vendor'],
+    ['run', '//consumer:modules-vendor'],
+  ]) {
+    const linked = sindri(root, args);
+    assert.notEqual(linked.status, 0, linked.output);
+    assert.match(linked.output, /consumer\/terraform_modules: left unchanged: the downloaded modules hold symbolic links/);
+    assert.match(linked.output, /^\.\/label\/sub\/hosts$/m);
+    assert.deepEqual(tree(vendored), listing);
+  }
+  assert.deepEqual(
+    fs.readdirSync(path.join(root, 'consumer')).filter((name) => name.startsWith('.')),
+    [],
+  );
+});
+
+test(
+  'modules-vendor vendors cloudposse/label/null from registry.opentofu.org and validate passes offline',
+  {
+    timeout: 15 * 60_000,
+    skip: process.env.SINDRI_TERRAFORM_NETWORK_TEST === '1' ? false : 'needs the public OpenTofu registry; set SINDRI_TERRAFORM_NETWORK_TEST=1 to run it',
+  },
+  async (t) => {
+    const root = workspace(t);
+    vendorPackage(
+      root,
+      'label',
+      'module "label" {\n  source  = "cloudposse/label/null"\n  version = "0.25.0"\n  name    = "x"\n}\n\noutput "id" {\n  value = module.label.id\n}\n',
+    );
+    const vendor = await sindriAsync(root, ['run', '//label:modules-vendor']);
+    assert.equal(vendor.status, 0, vendor.output);
+    const listing = tree(path.join(root, 'label', 'terraform_modules'));
+    assert.ok(!listing.some((entry) => entry.split('/').some((part) => part.startsWith('.'))), listing.join('\n'));
+    const again = await sindriAsync(root, ['run', '//label:modules-vendor']);
+    assert.equal(again.status, 0, again.output);
+    assert.deepEqual(tree(path.join(root, 'label', 'terraform_modules')), listing);
+
+    const validate = await sindriAsync(root, ['build', '//label:validate']);
+    assert.equal(validate.status, 0, validate.output);
+    assert.match(validate.output, /label is valid/);
+  },
+);
