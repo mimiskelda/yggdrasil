@@ -1197,6 +1197,8 @@ test "directlyAffected matches srcs, widens deleted non-srcs to owner package, a
     const direct = try directlyAffected(a, &sample_targets, &changed, &.{});
     try expectStrings(&.{ "//:root", "//libs/a:lib", "//libs/a:test", "//libs/b:lib" }, direct);
 
+    try expectStrings(&.{"//libs/a:lib"}, try directlyAffected(a, &sample_targets, &.{.{ .path = "libs/a/src/a.zig", .kind = .deleted, .owner_package = "libs/a" }}, &.{}));
+
     const build_changes = [_]BuildFileChange{
         .{ .package = "apps/x", .diff = .{ .targets = &.{"bin"} } },
         .{ .package = "libs/a", .diff = .{ .targets = &.{} } },
@@ -1391,6 +1393,34 @@ test "diffBunLockfile: a transitive re-pin changes exactly the packages whose cl
     try expectPackages(&.{""}, try diffBunLockfile(a, lock_base, ts));
     const dep = try lockVariant(a, &.{.{ "\"ms@2.1.3\", \"\", {}", "\"ms@2.1.3\", \"\", { \"dependencies\": { \"ansi\": \"^6\" } }" }});
     try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, lock_base, dep));
+}
+
+test "diffBunLockfile: a changed workspace changes the workspaces that depend on it, by name or by link" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lib_dep: [2][]const u8 = .{ "\"ms\": \"^2\", }, }", "\"ms\": \"^2\", \"left-pad\": \"^1\", }, }" };
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, lock_base, try lockVariant(a, &.{lib_dep})));
+
+    const no_link: [2][]const u8 = .{ "    \"@x/lib\": [\"@x/lib@workspace:libs/lib\"],\n", "" };
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, try lockVariant(a, &.{no_link}), try lockVariant(a, &.{ no_link, lib_dep })));
+
+    const renamed: [2][]const u8 = .{ "\"name\": \"@x/lib\"", "\"name\": \"@x/renamed\"" };
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, try lockVariant(a, &.{renamed}), try lockVariant(a, &.{ renamed, lib_dep })));
+}
+
+test "diffBunLockfile: a dependency cycle between workspaces changes both or neither" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cycle: [2][]const u8 = .{ "\"ms\": \"^2\", }, }", "\"ms\": \"^2\", \"a\": \"workspace:*\", }, }" };
+    const base = try lockVariant(a, &.{cycle});
+    const ms = try lockVariant(a, &.{ cycle, .{ "\"sha512-ms2\"", "\"sha512-ms2-other\"" } });
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, base, ms));
+    const left_pad = try lockVariant(a, &.{ cycle, .{ "\"sha512-leftpad\"", "\"sha512-leftpad-other\"" } });
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, base, left_pad));
+    const ansi = try lockVariant(a, &.{ cycle, .{ "\"sha512-ansi5\"", "\"sha512-ansi5-other\"" } });
+    try expectPackages(&.{"apps/b"}, try diffBunLockfile(a, base, ansi));
 }
 
 test "diffBunLockfile: changes it cannot attribute and lockfiles it cannot read are global" {
