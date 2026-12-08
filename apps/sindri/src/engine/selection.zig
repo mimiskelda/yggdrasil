@@ -32,6 +32,7 @@ pub const Request = struct {
     wildcard_providers: []const []const u8 = &.{},
     affected: ?AffectedRequest = null,
     allow_empty: bool = false,
+    check_visibility: bool = true,
     rules: ?*rules_source.Resolver = null,
 };
 
@@ -275,7 +276,7 @@ pub fn select(
             result.deinit();
             return err;
         }
-        narrowToAffected(io, gpa, &result, workspace_root, config, &ws_config, rules, &changes, &decls, diag) catch |err| {
+        narrowToAffected(io, gpa, &result, workspace_root, config, &ws_config, rules, &changes, &decls, req.check_visibility, diag) catch |err| {
             result.deinit();
             return err;
         };
@@ -316,6 +317,7 @@ fn narrowToAffected(
     rules: *rules_source.Resolver,
     git_changes: *const GitChanges,
     decls: *?rule_decls.Cache,
+    check_visibility: bool,
     diag: ?*Diagnostic,
 ) !void {
     const a = sel.arena.allocator();
@@ -391,7 +393,7 @@ fn narrowToAffected(
 
     var workspace_targets: std.ArrayList([]const u8) = .empty;
     if (global_input == null and sel.labels.len > 0) {
-        var g = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, sel.labels, config, .{ .diagnostic = diag }) catch |err| {
+        var g = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, sel.labels, config, .{ .diagnostic = diag, .check_visibility = check_visibility }) catch |err| {
             if (err == error.VisibilityViolation) return err;
             diagnostic.report(diag, "failed to load the dependency graph of the selected targets ({s})", .{@errorName(err)});
             return err;

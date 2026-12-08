@@ -43,6 +43,7 @@ pub const Result = struct {
     value: qe.Value,
     labels: []const []const u8,
     stats: Stats = .{},
+    bun_inputs: []const selection.BunInput = &.{},
 
     pub fn deinit(self: *Result) void {
         if (self.resolved) |*r| r.deinit();
@@ -114,10 +115,25 @@ pub fn run(
         try roots.appendSlice(a, ls);
     }
     var affected_labels: std.StringHashMapUnmanaged([]const []const u8) = .empty;
+    var bun_inputs: std.ArrayList(selection.BunInput) = .empty;
     for (needs.affected.items) |ref| {
         const key = ref orelse "";
         if (affected_labels.contains(key)) continue;
-        const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, .{ .affected = .{ .base_ref = ref }, .allow_empty = true, .wildcard_providers = needs.provider_names.items }, diag);
+        var sel = try selection.select(io, gpa, workspace_root, cwd_abs, config, env, .{
+            .affected = .{ .base_ref = ref },
+            .allow_empty = true,
+            .wildcard_providers = needs.provider_names.items,
+            .check_visibility = false,
+            .rules = rules,
+        }, diag);
+        defer sel.deinit();
+        const ls = try dupeStrings(a, sel.labels);
+        if (sel.affected) |aff| for (aff.bun_inputs) |bi| try bun_inputs.append(a, .{
+            .path = try a.dupe(u8, bi.path),
+            .changed_packages = try dupeStrings(a, bi.changed_packages),
+            .targets = try dupeStrings(a, bi.targets),
+            .fallback = if (bi.fallback) |f| try a.dupe(u8, f) else null,
+        });
         stats.selections += 1;
         try affected_labels.put(a, key, ls);
         try roots.appendSlice(a, ls);
@@ -214,6 +230,7 @@ pub fn run(
         .value = value,
         .labels = labels,
         .stats = stats,
+        .bun_inputs = bun_inputs.items,
     };
 }
 
@@ -273,10 +290,15 @@ fn selectLabels(
 ) ![]const []const u8 {
     var with_rules = req;
     with_rules.rules = rules;
+    with_rules.check_visibility = false;
     var sel = try selection.select(io, gpa, workspace_root, cwd_abs, config, env, with_rules, diag);
     defer sel.deinit();
-    const out = try a.alloc([]const u8, sel.labels.len);
-    for (out, sel.labels) |*o, l| o.* = try a.dupe(u8, l);
+    return dupeStrings(a, sel.labels);
+}
+
+fn dupeStrings(a: Allocator, strings: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try a.alloc([]const u8, strings.len);
+    for (out, strings) |*o, l| o.* = try a.dupe(u8, l);
     return out;
 }
 
