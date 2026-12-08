@@ -128,7 +128,7 @@ fn bundleInputPaths(gpa: Allocator, results: *const std.StringHashMapUnmanaged(i
     return paths;
 }
 
-test "Phase 3 E2E: 2-level libs -> apps concat_files rule via Wasmtime, declared depsets, and memoization" {
+test "2-level libs -> apps concat_files rule via Wasmtime, declared depsets, and memoization" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -140,7 +140,7 @@ test "Phase 3 E2E: 2-level libs -> apps concat_files rule via Wasmtime, declared
     try tmp.dir.writeFile(io, .{
         .sub_path = "WORKSPACE.kdl",
         .data =
-        \\workspace "phase3-e2e"
+        \\workspace "roc-host-e2e"
         \\rules_dir "rules"
         \\visibility {
         \\    allow_deps from="apps/**" to="libs/**"

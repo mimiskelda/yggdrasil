@@ -11,7 +11,7 @@ const proto = @import("proto.zig");
 const grpc = @import("grpc.zig");
 const cache_client = @import("cache_client.zig");
 const http_blobs = @import("http_blobs.zig");
-const phase5 = @import("phase5_e2e_test.zig");
+const executor_e2e = @import("executor_e2e_test.zig");
 const action_cache = @import("../cas/action_cache.zig");
 const caching_executor = @import("caching_executor.zig");
 const ir = @import("../engine/ir.zig");
@@ -230,7 +230,7 @@ const Fixture = struct {
             .warnings = .init(gpa),
         };
         f.root = try f.tmp.dir.realPathFileAlloc(io, ".", gpa);
-        try phase5.createPhase5ThreeStepFixture(io, f.tmp.dir);
+        try executor_e2e.createThreeStepFixture(io, f.tmp.dir);
         return f;
     }
 

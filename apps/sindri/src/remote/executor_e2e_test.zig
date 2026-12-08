@@ -374,11 +374,11 @@ fn wrapExecuteResponseStatus(alloc: Allocator, ar: proto.ActionResult, cached: b
     return okSingleResponse(alloc, op_bytes);
 }
 
-pub fn createPhase5ThreeStepFixture(io: Io, dir: Io.Dir) !void {
+pub fn createThreeStepFixture(io: Io, dir: Io.Dir) !void {
     try dir.writeFile(io, .{
         .sub_path = "WORKSPACE.kdl",
         .data =
-        \\workspace "phase5-remote-fixture"
+        \\workspace "remote-fixture"
         \\rules_dir "rules"
         \\visibility {
         \\    allow_deps from="libs/**" to="libs/**"
@@ -437,7 +437,7 @@ pub fn createPhase5ThreeStepFixture(io: Io, dir: Io.Dir) !void {
     });
 }
 
-test "Phase 5 integration: Build Without the Bytes over REAPI v2 + wiped .sindri/ CI cache hit" {
+test "Build Without the Bytes over REAPI v2 + wiped .sindri/ CI cache hit" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -445,7 +445,7 @@ test "Phase 5 integration: Build Without the Bytes over REAPI v2 + wiped .sindri
     defer repo_tmp.cleanup();
     const repo_root = try repo_tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(repo_root);
-    try createPhase5ThreeStepFixture(io, repo_tmp.dir);
+    try createThreeStepFixture(io, repo_tmp.dir);
     var rules_compiler: wat_fixture.TemplateCompiler = .{};
 
     var server_tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -556,7 +556,7 @@ test "Phase 5 integration: Build Without the Bytes over REAPI v2 + wiped .sindri
     }
 }
 
-test "Phase 5 integration: a failed remote action reports its command, exit code and output fetched from the CAS" {
+test "a failed remote action reports its command, exit code and output fetched from the CAS" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -567,7 +567,7 @@ test "Phase 5 integration: a failed remote action reports its command, exit code
     try repo_tmp.dir.writeFile(io, .{
         .sub_path = "WORKSPACE.kdl",
         .data =
-        \\workspace "phase5-failure-fixture"
+        \\workspace "remote-failure-fixture"
         \\rules_dir "rules"
         \\
         ,
@@ -624,7 +624,7 @@ test "Phase 5 integration: a failed remote action reports its command, exit code
     try std.testing.expectEqual(@as(usize, 2), server.downloaded_hashes.items.len);
 }
 
-test "Phase 5 integration: the worker enforces the action's timeout and the report names the limit and the output so far" {
+test "the worker enforces the action's timeout and the report names the limit and the output so far" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -635,7 +635,7 @@ test "Phase 5 integration: the worker enforces the action's timeout and the repo
     try repo_tmp.dir.writeFile(io, .{
         .sub_path = "WORKSPACE.kdl",
         .data =
-        \\workspace "phase5-timeout-fixture"
+        \\workspace "remote-timeout-fixture"
         \\rules_dir "rules"
         \\
         ,
@@ -692,7 +692,7 @@ test "Phase 5 integration: the worker enforces the action's timeout and the repo
     try std.testing.expectEqual(@as(usize, 0), server.action_cache.count());
 }
 
-test "Phase 5 integration (gated): live REAPI v2 cluster via SINDRI_REMOTE_EXECUTOR" {
+test "gated: live REAPI v2 cluster via SINDRI_REMOTE_EXECUTOR" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -704,7 +704,7 @@ test "Phase 5 integration (gated): live REAPI v2 cluster via SINDRI_REMOTE_EXECU
     defer repo_tmp.cleanup();
     const repo_root = try repo_tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(repo_root);
-    try createPhase5ThreeStepFixture(io, repo_tmp.dir);
+    try createThreeStepFixture(io, repo_tmp.dir);
     var rules_compiler: wat_fixture.TemplateCompiler = .{};
 
     var cfg = BuildConfig.init(gpa, "linux", "x86_64");
@@ -874,7 +874,7 @@ const RemoteToolchainFixture = struct {
     }
 };
 
-test "Phase 5: a remote action runs its toolchain from the grafted _toolchains input tree" {
+test "a remote action runs its toolchain from the grafted _toolchains input tree" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
@@ -899,7 +899,7 @@ test "Phase 5: a remote action runs its toolchain from the grafted _toolchains i
     try std.testing.expectEqual(@as(usize, 1), fx.server.remote_exec_count);
 }
 
-test "Phase 5: a remote action that changes directory still finds its toolchain on PATH" {
+test "a remote action that changes directory still finds its toolchain on PATH" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
@@ -922,7 +922,7 @@ test "Phase 5: a remote action that changes directory still finds its toolchain 
     }
 }
 
-test "Phase 5: a remote toolchain request without --remote-platform fails at analysis" {
+test "a remote toolchain request without --remote-platform fails at analysis" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
@@ -948,7 +948,7 @@ const remote_rule_scripts_rule =
     "\"env\":[{\"key\":\"PATH\",\"value\":\"/usr/bin:/bin\"}],\"input_depset\":0,\"outputs\":[\"pkg/out.txt\"],\"platform_properties\":[],\"toolchains\":[\"rule_scripts\"]}]," ++
     "\"run_spec\":null,\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":1}}]}]}";
 
-test "Phase 5: a remote action reads rule_scripts from the grafted input tree, on any remote platform" {
+test "a remote action reads rule_scripts from the grafted input tree, on any remote platform" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
@@ -980,7 +980,7 @@ test "Phase 5: a remote action reads rule_scripts from the grafted input tree, o
     try std.testing.expectEqualStrings("edited\ngrafted\n", edited);
 }
 
-test "Phase 5: a remote platform other than the host uses its own toolchain pin and action key, never the host's" {
+test "a remote platform other than the host uses its own toolchain pin and action key, never the host's" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
@@ -1016,7 +1016,7 @@ test "Phase 5: a remote platform other than the host uses its own toolchain pin 
     try std.testing.expect(std.mem.startsWith(u8, out_host, "host-tool\n"));
 }
 
-test "Phase 5: toolchains resolve for the execution platform chosen from the execution block" {
+test "toolchains resolve for the execution platform chosen from the execution block" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
@@ -1072,7 +1072,7 @@ fn propertiesRule(comptime props: []const u8) []const u8 {
         "\"run_spec\":null,\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":1}}]}]}";
 }
 
-test "Phase 5: a remote action is sent the chosen platform's properties, and a conflicting one fails at analysis" {
+test "a remote action is sent the chosen platform's properties, and a conflicting one fails at analysis" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
@@ -1113,7 +1113,7 @@ test "Phase 5: a remote action is sent the chosen platform's properties, and a c
     try std.testing.expectEqual(@as(usize, 1), fx.server.remote_exec_count);
 }
 
-test "Phase 5: a toolchain not pinned for the chosen platform fails, never falling through to the next offered" {
+test "a toolchain not pinned for the chosen platform fails, never falling through to the next offered" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
