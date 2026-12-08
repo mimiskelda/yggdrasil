@@ -2031,18 +2031,23 @@ test "the REAPI digests and blobs are the same with the directory memo off, cold
     const golden_root = "a4531d50678ed3e98cab8ab290e7c7bf4cdad99f4f3b63778e09c4e726617d32";
     const golden = "83f9e600d3897069eda077ae7db9aee6a9f4f654f2c63413b242e9d9dfefac8e";
 
-    var off: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
-    try expectPreparedFingerprint(&off, root_d, golden_root, golden);
+    var server: EvictingServer = .{};
+    defer server.deinit();
 
-    var on: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined, .directories = .init(gpa, default_directory_memo_bytes) };
-    defer on.directories.deinit();
+    var off = try RemoteExecutor.init(gpa, server.transport(), &cas, .{ .directory_memo_bytes = 0 });
+    defer off.deinit();
+    try expectPreparedFingerprint(&off, root_d, golden_root, golden);
+    try std.testing.expectEqual(0, off.directories.entries.count());
+
+    var on = try RemoteExecutor.init(gpa, server.transport(), &cas, .{});
+    defer on.deinit();
     try expectPreparedFingerprint(&on, root_d, golden_root, golden);
     const converted = on.directories.entries.count();
     try expectPreparedFingerprint(&on, root_d, golden_root, golden);
     try std.testing.expectEqual(converted, on.directories.entries.count());
 
-    var full: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined, .directories = .init(gpa, 400) };
-    defer full.directories.deinit();
+    var full = try RemoteExecutor.init(gpa, server.transport(), &cas, .{ .directory_memo_bytes = 400 });
+    defer full.deinit();
     try expectPreparedFingerprint(&full, root_d, golden_root, golden);
     try std.testing.expect(full.directories.entries.count() > 0);
     try std.testing.expect(full.directories.entries.count() < converted);
@@ -2062,16 +2067,58 @@ test "actions whose input roots share subtrees convert each directory once" {
     const first = try sharedSubtreeRoot(gpa, io, &cas, "first");
     const second = try sharedSubtreeRoot(gpa, io, &cas, "second");
 
+    var off: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
+    var unmemoized = try off.prepareReapiAction(io, gpa, memo_test_action, second, 60);
+    const want = preparedFingerprint(&unmemoized);
+    unmemoized.deinit();
+
     var executor: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined, .directories = .init(gpa, default_directory_memo_bytes) };
     defer executor.directories.deinit();
     var a = try executor.prepareReapiAction(io, gpa, memo_test_action, first, 60);
     defer a.deinit();
     const after_first = executor.directories.entries.count();
+
+    const second_root_hex = second.toHex();
+    var it = cas.blobs_dir.iterate();
+    var stale: std.ArrayList([]u8) = .empty;
+    defer {
+        for (stale.items) |name| gpa.free(name);
+        stale.deinit(gpa);
+    }
+    while (try it.next(io)) |entry| {
+        if (!std.mem.eql(u8, entry.name, &second_root_hex)) try stale.append(gpa, try gpa.dupe(u8, entry.name));
+    }
+    try std.testing.expect(stale.items.len > 0);
+    for (stale.items) |name| try cas.blobs_dir.deleteFile(io, name);
+
     var b = try executor.prepareReapiAction(io, gpa, memo_test_action, second, 60);
     defer b.deinit();
+    try std.testing.expectEqualStrings(&want, &preparedFingerprint(&b));
     try std.testing.expectEqual(after_first + 1, executor.directories.entries.count());
     try std.testing.expect(!a.reapi_input_root_digest.eql(b.reapi_input_root_digest));
-    try std.testing.expectEqual(a.mem_blobs.items.len, b.mem_blobs.items.len);
+}
+
+fn prepareTwiceWithMemoAndFree(allocator: Allocator, cas: *LocalCas, action: ir.Action, root: CasDigest, memo_bytes: usize) !void {
+    var executor: RemoteExecutor = .{ .allocator = allocator, .client = undefined, .cas = cas, .skip_cache_lookup = false, .uploads = undefined, .directories = .init(allocator, memo_bytes) };
+    defer executor.directories.deinit();
+    var cold = try executor.prepareReapiAction(std.testing.io, allocator, action, root, 60);
+    defer cold.deinit();
+    var warm = try executor.prepareReapiAction(std.testing.io, allocator, action, root, 60);
+    defer warm.deinit();
+}
+
+test "prepareReapiAction with the directory memo frees owned and borrowed blobs once when an allocation fails" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const root_d = try sharedSubtreeRoot(gpa, io, &cas, "y");
+    try std.testing.checkAllAllocationFailures(gpa, prepareTwiceWithMemoAndFree, .{ &cas, memo_test_action, root_d, default_directory_memo_bytes });
+    try std.testing.checkAllAllocationFailures(gpa, prepareTwiceWithMemoAndFree, .{ &cas, memo_test_action, root_d, 400 });
 }
 
 test "concurrent actions sharing the directory memo prepare the same blobs as without it" {
