@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const workspace_mod = @import("../loader/workspace.zig");
 const fs_mod = @import("../loader/fs.zig");
+const rule_file = @import("../loader/rule_file.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const store_dir = @import("../cas/store_dir.zig");
 const externals = @import("externals.zig");
@@ -45,9 +46,21 @@ pub const Overlay = struct {
     rules: []const []const u8,
     modules: []const []const u8,
     overrides: []const []const u8,
+    zig_rules: []const []const u8 = &.{},
 
     pub fn has(self: Overlay, rule: []const u8) bool {
         return fs_mod.containsStr(self.rules, rule);
+    }
+
+    pub fn langOf(self: Overlay, rule: []const u8) rule_file.Lang {
+        return if (fs_mod.containsStr(self.zig_rules, rule)) .zig else .roc;
+    }
+
+    pub fn uses(self: Overlay, lang: rule_file.Lang) bool {
+        return switch (lang) {
+            .zig => self.zig_rules.len > 0,
+            .roc => self.rules.len > self.zig_rules.len,
+        };
     }
 
     pub fn source(self: Overlay, rule: []const u8) ?RuleSource {
@@ -60,6 +73,17 @@ pub const Root = struct {
     dir: []const u8,
     origin: []const u8,
     overlay: ?Overlay = null,
+    base_rules: []const rule_file.Entry = &.{},
+
+    pub fn langOf(self: Root, rule: []const u8) rule_file.Lang {
+        if (self.overlay) |o| if (o.has(rule)) return o.langOf(rule);
+        return rule_file.langOf(self.base_rules, rule) orelse .roc;
+    }
+
+    pub fn uses(self: Root, lang: rule_file.Lang) bool {
+        if (self.overlay) |o| if (o.uses(lang)) return true;
+        return rule_file.uses(self.base_rules, lang);
+    }
 
     pub fn scriptsDir(self: Root, a: Allocator, ws_root: []const u8) Allocator.Error![]u8 {
         return Io.Dir.path.resolve(a, &.{ ws_root, self.dir, "scripts" });
@@ -75,15 +99,16 @@ pub const Root = struct {
     }
 
     pub fn ruleFileAbs(self: Root, a: Allocator, ws_root: []const u8, rule: []const u8) Allocator.Error![]u8 {
-        const file = try std.fmt.allocPrint(a, "{s}.roc", .{rule});
+        const file = try rule_file.fileNameOf(a, rule, self.langOf(rule));
         defer a.free(file);
         if (self.overlay) |o| if (o.has(rule)) return Io.Dir.path.join(a, &.{ o.dir_abs, file });
         return Io.Dir.path.resolve(a, &.{ ws_root, self.dir, file });
     }
 
     pub fn ruleFileShown(self: Root, a: Allocator, rule: []const u8) Allocator.Error![]u8 {
-        if (self.overlay) |o| if (o.has(rule)) return std.fmt.allocPrint(a, "{s}/{s}.roc", .{ o.dir, rule });
-        return std.fmt.allocPrint(a, "{s}/{s}.roc", .{ self.dir, rule });
+        const ext = self.langOf(rule).extension();
+        if (self.overlay) |o| if (o.has(rule)) return std.fmt.allocPrint(a, "{s}/{s}{s}", .{ o.dir, rule, ext });
+        return std.fmt.allocPrint(a, "{s}/{s}{s}", .{ self.dir, rule, ext });
     }
 };
 
@@ -95,28 +120,36 @@ pub const RuleListing = struct {
 
 pub fn listRules(io: Io, a: Allocator, ws_root: []const u8, root: Root) ![]RuleListing {
     const base_abs = try Io.Dir.path.resolve(a, &.{ ws_root, root.dir });
-    const base = try ruleNamesIn(io, a, base_abs);
+    var listed = root;
+    listed.base_rules = try rule_file.listAbs(io, a, base_abs);
+    const base = try rule_file.names(a, listed.base_rules);
     var names: std.ArrayList([]const u8) = .empty;
     try names.appendSlice(a, base);
     if (root.overlay) |o| for (o.rules) |r| if (!fs_mod.containsStr(base, r)) try names.append(a, r);
     std.mem.sort([]const u8, names.items, {}, fs_mod.lessThanStr);
     const out = try a.alloc(RuleListing, names.items.len);
-    for (out, names.items) |*l, n| l.* = .{ .name = n, .source = root.source(n), .file = try root.ruleFileShown(a, n) };
+    for (out, names.items) |*l, n| l.* = .{ .name = n, .source = root.source(n), .file = try listed.ruleFileShown(a, n) };
     return out;
 }
 
 pub fn ruleNamesIn(io: Io, a: Allocator, dir_abs: []const u8) ![]const []const u8 {
-    var dir = try Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true });
-    defer dir.close(io);
-    var names: std.ArrayList([]const u8) = .empty;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (std.mem.startsWith(u8, entry.name, ".") or !std.mem.endsWith(u8, entry.name, ".roc")) continue;
-        try names.append(a, try a.dupe(u8, entry.name[0 .. entry.name.len - ".roc".len]));
+    return rule_file.names(a, try rule_file.listAbs(io, a, dir_abs));
+}
+
+pub fn reportBothLanguages(diag: ?*Diagnostic, dir_shown: []const u8, rule: []const u8) void {
+    diagnostic.report(diag, "rule '{s}' is defined twice, as {s}/{s}.roc and {s}/{s}.zig; a rule is written in one language: remove one of the files", .{ rule, dir_shown, rule, dir_shown, rule });
+}
+
+pub fn listBaseRules(io: Io, a: Allocator, base_abs: []const u8, base_shown: []const u8, diag: ?*Diagnostic) ![]const rule_file.Entry {
+    const entries = rule_file.listAbs(io, a, base_abs) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return &.{},
+        else => return err,
+    };
+    if (rule_file.firstInBothLanguages(entries)) |name| {
+        reportBothLanguages(diag, base_shown, name);
+        return error.RuleInBothLanguages;
     }
-    std.mem.sort([]const u8, names.items, {}, fs_mod.lessThanStr);
-    return names.items;
+    return entries;
 }
 
 pub fn missingOverrides(io: Io, a: Allocator, base_abs: []const u8, overrides: []const []const u8) ![]const []const u8 {
@@ -165,6 +198,7 @@ pub fn loadOverlay(
         }
     }
     var rules: std.ArrayList([]const u8) = .empty;
+    var zig_rules: std.ArrayList([]const u8) = .empty;
     var modules: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
@@ -173,21 +207,32 @@ pub fn loadOverlay(
             diagnostic.report(diag, "rules_overlay \"{s}\" contains platform/: an overlay adds or replaces rules and always compiles against the base rules' platform ({s}); remove it", .{ spec.dir, base.origin });
             return error.InvalidRulesOverlay;
         }
-        if (!std.mem.endsWith(u8, entry.name, ".roc")) continue;
+        if (std.mem.eql(u8, entry.name, rule_file.zig_library_dir)) {
+            diagnostic.report(diag, "rules_overlay \"{s}\" contains {s}: an overlay adds or replaces rules and always compiles against the base rules' Zig rule library ({s}); remove it", .{ spec.dir, rule_file.zig_library_dir, base.origin });
+            return error.InvalidRulesOverlay;
+        }
+        const file = rule_file.split(entry.name) orelse continue;
         if (entry.kind == .sym_link) {
             diagnostic.report(diag, "rules_overlay \"{s}\": {s} is a symlink; overlay rules and modules must be regular files, so --affected sees their changes", .{ spec.dir, entry.name });
             return error.InvalidRulesOverlay;
         }
         if (entry.kind != .file) continue;
-        const stem = entry.name[0 .. entry.name.len - ".roc".len];
-        if (isModuleFile(stem)) {
+        if (isModuleFile(file.name)) {
             try modules.append(a, try a.dupe(u8, entry.name));
-        } else if (stem.len > 0) {
-            try rules.append(a, try a.dupe(u8, stem));
+            continue;
         }
+        if (fs_mod.containsStr(rules.items, file.name)) {
+            reportBothLanguages(diag, spec.dir, file.name);
+            return error.RuleInBothLanguages;
+        }
+        const name = try a.dupe(u8, file.name);
+        try rules.append(a, name);
+        if (file.lang == .zig) try zig_rules.append(a, name);
     }
     std.mem.sort([]const u8, rules.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, zig_rules.items, {}, fs_mod.lessThanStr);
     std.mem.sort([]const u8, modules.items, {}, fs_mod.lessThanStr);
+    const listed: Overlay = .{ .dir = spec.dir, .dir_abs = dir_abs, .rules = rules.items, .modules = &.{}, .overrides = &.{}, .zig_rules = zig_rules.items };
 
     const base_rules = ruleNamesIn(io, a, base_abs) catch |err| {
         diagnostic.report(diag, "rules directory '{s}' ({s}) is not a directory ({s})", .{ base.dir, base.origin, @errorName(err) });
@@ -195,17 +240,17 @@ pub fn loadOverlay(
     };
     for (rules.items) |r| {
         if (fs_mod.containsStr(base_rules, r) and !fs_mod.containsStr(spec.overrides, r)) {
-            diagnostic.report(diag, "overlay rule '{s}' ({s}/{s}.roc) has the name of a base rule ({s}); add `override \"{s}\"` to the rules_overlay block in WORKSPACE.kdl to replace the base rule, or rename the file", .{ r, spec.dir, r, base.origin, r });
+            diagnostic.report(diag, "overlay rule '{s}' ({s}/{s}{s}) has the name of a base rule ({s}); add `override \"{s}\"` to the rules_overlay block in WORKSPACE.kdl to replace the base rule, or rename the file", .{ r, spec.dir, r, listed.langOf(r).extension(), base.origin, r });
             return error.InvalidRulesOverlay;
         }
     }
     for (spec.overrides) |o| {
         if (!fs_mod.containsStr(rules.items, o)) {
-            diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but {s}/{s}.roc does not exist", .{ o, spec.dir, o });
+            diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but neither {s}/{s}.roc nor {s}/{s}.zig exists", .{ o, spec.dir, o, spec.dir, o });
             return error.InvalidRulesOverlay;
         }
         if (!fs_mod.containsStr(base_rules, o)) {
-            diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but the base rules ({s}) have no rule '{s}'; remove the override line to add {s}/{s}.roc as a new rule", .{ o, base.origin, o, spec.dir, o });
+            diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but the base rules ({s}) have no rule '{s}'; remove the override line to add {s}/{s}{s} as a new rule", .{ o, base.origin, o, spec.dir, o, listed.langOf(o).extension() });
             return error.InvalidRulesOverlay;
         }
     }
@@ -217,19 +262,24 @@ pub fn loadOverlay(
         .rules = rules.items,
         .modules = modules.items,
         .overrides = overrides,
+        .zig_rules = zig_rules.items,
     };
 }
 
 pub const overlay_tree_prefix = "overlay-";
 const overlay_tree_marker = ".composed";
 
-pub fn overlayContextDigest(io: Io, gpa: Allocator, overlay: Overlay, base_context: [32]u8) ![32]u8 {
+pub fn overlayContextDigest(io: Io, gpa: Allocator, overlay: Overlay, lang: rule_file.Lang, base_context: [32]u8) ![32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("sindri-rules-overlay-v1\x00");
+    hasher.update(switch (lang) {
+        .roc => "sindri-rules-overlay-v1\x00",
+        .zig => "sindri-rules-overlay-zig-v1\x00",
+    });
     hasher.update(&base_context);
     var dir = try Io.Dir.openDirAbsolute(io, overlay.dir_abs, .{});
     defer dir.close(io);
     for (overlay.modules) |m| {
+        if (rule_file.Lang.ofPath(m) != lang) continue;
         const contents = try dir.readFileAlloc(io, m, gpa, .unlimited);
         defer gpa.free(contents);
         updateLenPrefixed(&hasher, m);
@@ -255,7 +305,7 @@ pub fn composeOverlayTree(io: Io, gpa: Allocator, store_root: []const u8, base_a
     defer src.close(io);
 
     var files: std.ArrayList([]const u8) = .empty;
-    for (overlay.rules) |r| try files.append(a, try std.fmt.allocPrint(a, "{s}.roc", .{r}));
+    for (overlay.rules) |r| try files.append(a, try rule_file.fileNameOf(a, r, overlay.langOf(r)));
     try files.appendSlice(a, overlay.modules);
     std.mem.sort([]const u8, files.items, {}, fs_mod.lessThanStr);
     const contents = try a.alloc([]const u8, files.items.len);
@@ -292,6 +342,8 @@ pub fn composeOverlayTree(io: Io, gpa: Allocator, store_root: []const u8, base_a
     for (files.items, contents) |f, c| try tmp.writeFile(io, .{ .sub_path = f, .data = c });
     const platform_abs = try Io.Dir.path.join(a, &.{ base_abs, "platform" });
     try tmp.symLink(io, platform_abs, "platform", .{ .is_directory = true });
+    const library_abs = try Io.Dir.path.join(a, &.{ base_abs, rule_file.zig_library_dir });
+    try tmp.symLink(io, library_abs, rule_file.zig_library_dir, .{ .is_directory = true });
     try tmp.writeFile(io, .{ .sub_path = overlay_tree_marker, .data = "" });
     Io.Dir.rename(parent, tmp_name, parent, name, io) catch {
         externals.deleteTreeForce(io, parent, tmp_name);
@@ -349,6 +401,10 @@ pub const Resolver = struct {
             .{ .dir = try self.ensureArchive(io, ar, diag), .origin = "the rules archive pinned in WORKSPACE.kdl" }
         else
             null;
+        if (resolved) |*r| {
+            const base_abs = try Io.Dir.path.resolve(a, &.{ self.ws_root, r.dir });
+            r.base_rules = try listBaseRules(io, a, base_abs, r.dir, diag);
+        }
         if (ws_config.rules_overlay) |spec| {
             const r = if (resolved) |*r| r else {
                 diagnostic.report(diag, "WORKSPACE.kdl names a `rules_overlay` but no base rules: add `rules_dir \"<path>\"` or a `rules {{ http_archive ... }}` block, or pass {s}=<dir>; overlay rules compile against the base rules' platform", .{override_flag});
@@ -461,4 +517,29 @@ test "a tree at the archive's path without a sealed marker is installed again" {
     var dir = try Io.Dir.openDirAbsolute(io, got.dir, .{});
     defer dir.close(io);
     _ = try dir.statFile(io, "genrule.roc", .{});
+}
+
+test "an overlay helper module changes only the context digest of its own language" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.roc", .data = "module []\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.zig", .data = "pub const x = 1;\n" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_abs);
+    const overlay: Overlay = .{ .dir = "overlay", .dir_abs = dir_abs, .rules = &.{}, .modules = &.{ "Helper.roc", "Helper.zig" }, .overrides = &.{} };
+    const base: [32]u8 = @splat(7);
+    const roc_before = try overlayContextDigest(io, gpa, overlay, .roc, base);
+    const zig_before = try overlayContextDigest(io, gpa, overlay, .zig, base);
+    try std.testing.expect(!std.mem.eql(u8, &roc_before, &zig_before));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.zig", .data = "pub const x = 2;\n" });
+    const zig_after = try overlayContextDigest(io, gpa, overlay, .zig, base);
+    try std.testing.expect(!std.mem.eql(u8, &zig_before, &zig_after));
+    try std.testing.expectEqual(roc_before, try overlayContextDigest(io, gpa, overlay, .roc, base));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.roc", .data = "module [y]\n" });
+    try std.testing.expect(!std.mem.eql(u8, &roc_before, &try overlayContextDigest(io, gpa, overlay, .roc, base)));
+    try std.testing.expectEqual(zig_after, try overlayContextDigest(io, gpa, overlay, .zig, base));
 }

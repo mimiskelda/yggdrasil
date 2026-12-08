@@ -1,0 +1,1 @@
+{"label":"//apps/regent:smoke","package":"apps/regent","name":"smoke","rule":"smoke_test","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//a:bad","providers":[{"name":"ExecutableInfo","fields":[{"key":"path","value":{"type":"integer","value":1}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

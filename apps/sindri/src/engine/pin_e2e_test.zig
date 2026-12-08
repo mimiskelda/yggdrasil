@@ -263,6 +263,48 @@ test "pin rules to a per-hash digest through the archive's sidecar, warning when
     try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_rules_sha, &sha }, .{ old_rules_url, outcome.url } });
 }
 
+test "pin rules reports the protocol of each rule language the archive uses, and a Zig rule library without one" {
+    const gpa = testing.allocator;
+    const Case = struct { files: []const archive_mod.TestEntry, roc: ?pin.Protocol, zig: ?pin.Protocol, printed: []const u8, warned: ?[]const u8 };
+    const roc_rule: archive_mod.TestEntry = .{ .name = "lib.roc", .data = "app [rule] {}\n" };
+    const zig_rule: archive_mod.TestEntry = .{ .name = "genrule.zig", .data = "pub const declared_providers = .{\"DefaultInfo\"};\n" };
+    const roc_protocol: archive_mod.TestEntry = .{ .name = "platform/Rule.roc", .data = wat_fixture.rule_protocol_source };
+    const zig_protocol: archive_mod.TestEntry = .{ .name = "sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 99;\n" };
+    const speaks = std.fmt.comptimePrint("{d}", .{@import("../loader/rule_protocol.zig").supported.max});
+    const cases = [_]Case{
+        .{ .files = &.{ roc_rule, zig_rule, roc_protocol, zig_protocol }, .roc = .{ .speaks = @import("../loader/rule_protocol.zig").supported.max }, .zig = .{ .speaks = 99 }, .printed = "  rule protocol 99 (Zig rules, sindri-rule/src/protocol.zig); this Sindri speaks", .warned = "warning: the new rules speak rule protocol 99 (Zig rules, sindri-rule/src/protocol.zig)" },
+        .{ .files = &.{zig_rule}, .roc = null, .zig = .missing, .printed = "  rule protocol: none declared in sindri-rule/src/protocol.zig\n", .warned = "warning: the new rules declare no valid rule protocol in sindri-rule/src/protocol.zig; this Sindri will refuse to load them\n" },
+        .{ .files = &.{ roc_rule, roc_protocol }, .roc = .{ .speaks = @import("../loader/rule_protocol.zig").supported.max }, .zig = null, .printed = "  rule protocol " ++ speaks ++ "; this Sindri speaks", .warned = null },
+    };
+    for (cases) |c| {
+        const archive = try archive_mod.buildArchive(gpa, .tar_gz, c.files);
+        defer gpa.free(archive);
+        const sha = sha256Hex(archive);
+        const pointer = try std.fmt.allocPrint(gpa, "{s}  sindri-rules-x.tar.gz\n", .{&sha});
+        defer gpa.free(pointer);
+        const routes = [_]Route{
+            .{ .path = "/v1/sindri-rules.sha256", .body = pointer },
+            .{ .path = "/v1/sindri-rules-x.tar.gz", .body = archive },
+        };
+        var server: Server = undefined;
+        try server.start(&routes);
+        defer server.stop();
+        const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/v1/sindri-rules.sha256", .{server.port});
+        defer gpa.free(url);
+
+        var fx = try Fixture.init(gpa, workspace_src);
+        defer fx.deinit(gpa);
+        var run: Run = undefined;
+        runPin(gpa, &fx, .rules, url, null, &run);
+        defer run.deinit();
+        const outcome = try run.result;
+        try testing.expectEqual(c.roc, outcome.protocol);
+        try testing.expectEqual(c.zig, outcome.zig_protocol);
+        try testing.expect(std.mem.find(u8, run.out.written(), c.printed) != null);
+        if (c.warned) |w| try testing.expect(std.mem.find(u8, run.warn.written(), w) != null) else try testing.expectEqualStrings("", run.warn.written());
+    }
+}
+
 test "pin rules to an unknown version fails naming the checksum URL and leaves WORKSPACE.kdl untouched" {
     const gpa = testing.allocator;
     var server: Server = undefined;

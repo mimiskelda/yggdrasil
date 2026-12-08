@@ -1,0 +1,1 @@
+{"depsets":[{"direct":[9],"generated":[],"transitive":[3]}],"actions":[],"run_spec":{"entrypoint":["./tool"],"pass_through_env":[],"input_depset":0,"toolchains":[]},"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]}],"externals":[]}

@@ -326,7 +326,7 @@ test "an overlay rule with a base rule's name and no override line fails to load
 
 test "an override without an overlay file, or naming a rule the base lacks, fails to load" {
     for ([_]bool{ false, true }) |archive_base| {
-        try expectLoadError(archive_base, "rules_overlay \"overlay\" {\n    override \"stamp\"\n}\n", &.{.{ "extra.roc", overlayStamp("x") }}, "overrides rule 'stamp', but overlay/stamp.roc does not exist");
+        try expectLoadError(archive_base, "rules_overlay \"overlay\" {\n    override \"stamp\"\n}\n", &.{.{ "extra.roc", overlayStamp("x") }}, "overrides rule 'stamp', but neither overlay/stamp.roc nor overlay/stamp.zig exists");
         try expectLoadError(archive_base, "rules_overlay \"overlay\" {\n    override \"extra\"\n}\n", &.{.{ "extra.roc", overlayStamp("x") }}, "overrides rule 'extra', but the base rules");
     }
 }
@@ -354,6 +354,7 @@ const FailingCompiler = struct {
     fn compile(ctx: *anyopaque, io: Io, allocator: Allocator, path: []const u8) anyerror![]u8 {
         const self: *FailingCompiler = @ptrCast(@alignCast(ctx));
         if (std.mem.endsWith(u8, path, "/stamp.roc")) return error.RocCompileFailed;
+        if (std.mem.endsWith(u8, path, "/stamp.zig")) return error.ZigCompileFailed;
         return self.inner.compiler().compileFn(&self.inner, io, allocator, path);
     }
 };
@@ -430,4 +431,138 @@ test "build --all-rules names a broken overlay rule by its overlay file" {
     defer diag.deinit();
     try testing.expectError(error.RocCompileFailed, fx.buildWith(gpa, &.{}, compiler.compiler(), &diag, .{ .all_rules = true }));
     try testing.expect(std.mem.startsWith(u8, diag.get().?, "overlay rule 'stamp' (overlay/stamp.roc) does not compile against the platform of the base rules"));
+}
+
+fn zigOverlayStamp(comptime value: []const u8) []const u8 {
+    return wat_fixture.zigDeclared("\"DefaultInfo\"", stampTemplate(",{\"key\":\"STAMP\",\"value\":\"" ++ value ++ "\"}"));
+}
+
+fn writeZigLibrary(fx: *Fixture) !void {
+    try fx.tmp.dir.createDirPath(testing.io, "ws/rules/sindri-rule/src");
+    try fx.tmp.dir.writeFile(testing.io, .{ .sub_path = "ws/rules/sindri-rule/src/protocol.zig", .data = wat_fixture.zig_protocol_source });
+}
+
+test "an overlay Zig rule overrides a base Roc rule and compiles in a tree that links the base's Zig rule library" {
+    const gpa = testing.allocator;
+    var fx = try Fixture.init(gpa, false);
+    defer fx.deinit(gpa);
+    try writeZigLibrary(&fx);
+    try fx.overlayFile("stamp.zig", zigOverlayStamp("zig"));
+    try fx.workspace(gpa, overlay_block);
+    var compiler: wat_fixture.TemplateCompiler = .{};
+    {
+        var s = try fx.build(gpa, &.{ "//libs/a:lib", "//libs/a:stamp" }, compiler.compiler(), null);
+        defer s.deinit();
+        try testing.expectEqual(@as(usize, 2), s.stats.executed);
+    }
+    try fx.expectOutput(gpa, "s.built", "[S:zig]");
+
+    var store = try fx.tmp.dir.openDir(testing.io, "store/" ++ rules_source.store_subdir, .{ .iterate = true });
+    defer store.close(testing.io);
+    var it = store.iterate();
+    var trees: usize = 0;
+    while (try it.next(testing.io)) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, rules_source.overlay_tree_prefix)) continue;
+        trees += 1;
+        var tree = try store.openDir(testing.io, entry.name, .{});
+        defer tree.close(testing.io);
+        _ = try tree.statFile(testing.io, "stamp.zig", .{});
+        _ = try tree.statFile(testing.io, "sindri-rule/src/protocol.zig", .{});
+    }
+    try testing.expectEqual(@as(usize, 1), trees);
+
+    var ws: workspace_mod.WorkspaceConfig = undefined;
+    var resolver: rules_source.Resolver = undefined;
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    const root = (try fx.resolve(gpa, &ws, &resolver, &diag)).?;
+    defer ws.deinit();
+    defer resolver.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const listing = try rules_source.listRules(testing.io, arena.allocator(), fx.root, root);
+    try testing.expectEqual(@as(usize, 2), listing.len);
+    try testing.expectEqualStrings("rules/genrule.roc", listing[0].file);
+    try testing.expectEqualStrings("overlay/stamp.zig", listing[1].file);
+    try testing.expectEqual(rules_source.RuleSource.override, listing[1].source);
+}
+
+test "base rules mixing Roc and Zig load each rule from its own file" {
+    const gpa = testing.allocator;
+    var fx = try Fixture.init(gpa, false);
+    defer fx.deinit(gpa);
+    try writeZigLibrary(&fx);
+    try fx.tmp.dir.deleteFile(testing.io, "ws/rules/stamp.roc");
+    try fx.tmp.dir.writeFile(testing.io, .{ .sub_path = "ws/rules/stamp.zig", .data = zigOverlayStamp("base-zig") });
+    try fx.workspace(gpa, "");
+    var compiler: wat_fixture.TemplateCompiler = .{};
+    {
+        var s = try fx.build(gpa, &.{ "//libs/a:lib", "//libs/a:stamp" }, compiler.compiler(), null);
+        defer s.deinit();
+        try testing.expectEqual(@as(usize, 2), s.stats.executed);
+    }
+    try fx.expectOutput(gpa, "a.built", "[A:libA]");
+    try fx.expectOutput(gpa, "s.built", "[S:base-zig]");
+    {
+        var s = try fx.buildWith(gpa, &.{}, compiler.compiler(), null, .{ .all_rules = true });
+        defer s.deinit();
+        try testing.expectEqual(@as(usize, 2), s.rules_compiled);
+    }
+}
+
+test "a rule written in both languages fails to load naming both files, in the base rules or in the overlay" {
+    const gpa = testing.allocator;
+    {
+        var fx = try Fixture.init(gpa, false);
+        defer fx.deinit(gpa);
+        try writeZigLibrary(&fx);
+        try fx.tmp.dir.writeFile(testing.io, .{ .sub_path = "ws/rules/stamp.zig", .data = zigOverlayStamp("x") });
+        try fx.workspace(gpa, "");
+        var compiler: wat_fixture.TemplateCompiler = .{};
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try testing.expectError(error.RuleInBothLanguages, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
+        try testing.expectEqualStrings("rule 'stamp' is defined twice, as rules/stamp.roc and rules/stamp.zig; a rule is written in one language: remove one of the files", diag.get().?);
+    }
+    {
+        var fx = try Fixture.init(gpa, false);
+        defer fx.deinit(gpa);
+        try writeZigLibrary(&fx);
+        try fx.overlayFile("stamp.roc", overlayStamp("x"));
+        try fx.overlayFile("stamp.zig", zigOverlayStamp("x"));
+        try fx.workspace(gpa, overlay_block);
+        var compiler: wat_fixture.TemplateCompiler = .{};
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try testing.expectError(error.RuleInBothLanguages, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
+        try testing.expectEqualStrings("rule 'stamp' is defined twice, as overlay/stamp.roc and overlay/stamp.zig; a rule is written in one language: remove one of the files", diag.get().?);
+    }
+}
+
+test "an overlay that carries a Zig rule library fails to load" {
+    const gpa = testing.allocator;
+    var fx = try Fixture.init(gpa, false);
+    defer fx.deinit(gpa);
+    try fx.tmp.dir.createDirPath(testing.io, "ws/overlay/sindri-rule/src");
+    try fx.workspace(gpa, "rules_overlay \"overlay\"\n");
+    var compiler: wat_fixture.TemplateCompiler = .{};
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
+    try testing.expectEqualStrings("rules_overlay \"overlay\" contains sindri-rule: an overlay adds or replaces rules and always compiles against the base rules' Zig rule library (rules_dir from WORKSPACE.kdl); remove it", diag.get().?);
+}
+
+test "an overlay Zig rule that does not compile names the overlay file and the base's Zig rule library protocol" {
+    const gpa = testing.allocator;
+    var fx = try Fixture.init(gpa, false);
+    defer fx.deinit(gpa);
+    try writeZigLibrary(&fx);
+    try fx.overlayFile("stamp.zig", zigOverlayStamp("x"));
+    try fx.workspace(gpa, overlay_block);
+    var compiler: FailingCompiler = .{};
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.ZigCompileFailed, fx.build(gpa, &.{"//libs/a:stamp"}, compiler.compiler(), &diag));
+    const want = std.fmt.comptimePrint("overlay rule 'stamp' (overlay/stamp.zig) for //libs/a:stamp does not compile against the Zig rule library of the base rules (rules_dir from WORKSPACE.kdl, rule protocol {d})", .{@import("../loader/rule_protocol.zig").supported.max});
+    try testing.expect(std.mem.startsWith(u8, diag.get().?, want));
 }

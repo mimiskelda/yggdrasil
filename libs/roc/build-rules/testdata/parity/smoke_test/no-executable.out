@@ -1,0 +1,1 @@
+{"error":"deps must include a target that provides ExecutableInfo (for example a bun_compile target)"}

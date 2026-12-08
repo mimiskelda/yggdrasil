@@ -1,0 +1,1 @@
+{"label":"//:gen","package":"","name":"gen","rule":"genrule","srcs":["in.txt"],"src_artifact_ids":[21],"deps":[{"label":"//d:d","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":4}}]}]}],"attrs":{"cmd":"true","outs":"a/b.txt"},"externals":{},"depset_files":{}}

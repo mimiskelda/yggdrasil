@@ -1,0 +1,26 @@
+zig_library "lib" {
+    srcs {
+        glob "src/*.zig"
+    }
+}
+
+zig_library "package" {
+    srcs "build.zig" "build.zig.zon"
+    deps ":lib"
+}
+
+zig_test "test" {
+    deps ":package" "//libs/zig/curl:zig-cache"
+}
+
+zig_fmt "fmt" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}
+
+zig_fmt_check "fmt-check" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/**/*.zig"
+    }
+}

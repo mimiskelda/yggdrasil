@@ -1,0 +1,1 @@
+{"depsets":[{"direct":[],"generated":[],"transitive":[0]}],"actions":[],"run_spec":{"entrypoint":["/bin/sh","-c","cat \"$1\"","--","apps/sindri/cargo-crates-fixture.txt"],"pass_through_env":[],"input_depset":0,"toolchains":[]},"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]},{"name":"TestInfo","fields":[]}],"externals":[]}

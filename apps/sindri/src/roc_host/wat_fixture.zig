@@ -312,7 +312,7 @@ pub const TemplateCompiler = struct {
 };
 
 fn withoutDeclaration(src: []const u8) []const u8 {
-    if (!std.mem.startsWith(u8, src, "declared_providers ")) return src;
+    if (!std.mem.startsWith(u8, src, "declared_providers ") and !std.mem.startsWith(u8, src, "pub const declared_providers ")) return src;
     const nl = std.mem.findScalar(u8, src, '\n') orelse return "";
     return src[nl + 1 ..];
 }
@@ -320,6 +320,12 @@ fn withoutDeclaration(src: []const u8) []const u8 {
 pub fn declared(comptime providers: []const u8, comptime template: []const u8) []const u8 {
     return "declared_providers = [" ++ providers ++ "]\n" ++ template;
 }
+
+pub fn zigDeclared(comptime providers: []const u8, comptime template: []const u8) []const u8 {
+    return "pub const declared_providers = .{" ++ providers ++ "};\n" ++ template;
+}
+
+pub const zig_protocol_source = std.fmt.comptimePrint("pub const protocol_version = {d};\n", .{rule_protocol.supported.max});
 
 pub fn withMatchingDeclaration(allocator: Allocator, template: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;

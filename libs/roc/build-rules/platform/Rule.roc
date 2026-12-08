@@ -3,7 +3,7 @@ import JsonValue
 Rule :: [].{
 
 	protocol_version : U32
-	protocol_version = 3
+	protocol_version = 4
 
 	ProviderValue : [
 		String(Str),

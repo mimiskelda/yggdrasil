@@ -1,7 +1,19 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { cpus, tmpdir } from 'node:os';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -71,8 +83,10 @@ function treeDigest(repo: string, dir: string): string | null {
   if (r.exitCode !== 0) return null;
   const h = createHash('sha256');
   for (const path of [...new Set(r.stdout.split('\0').filter(Boolean))].toSorted()) {
-    if (!existsSync(join(repo, path))) continue;
-    h.update(`${path}\0${sha256(readFileSync(join(repo, path)))}\n`);
+    const abs = join(repo, path);
+    if (!existsSync(abs)) continue;
+    const contents = lstatSync(abs).isSymbolicLink() ? `link\0${readlinkSync(abs)}` : readFileSync(abs);
+    h.update(`${path}\0${sha256(contents)}\n`);
   }
   return h.digest('hex');
 }
@@ -82,8 +96,10 @@ function measuredInputs(repo: string): Record<string, string> {
   for (const file of ['sindri', 'mise.toml', 'WORKSPACE.kdl']) {
     if (existsSync(join(repo, file))) inputs[file] = sha256(readFileSync(join(repo, file)));
   }
-  const rules = treeDigest(repo, 'libs/roc/build-rules');
-  if (rules !== null) inputs['libs/roc/build-rules'] = rules;
+  for (const dir of ['libs/roc/build-rules', 'libs/zig/sindri-rule']) {
+    const digest = treeDigest(repo, dir);
+    if (digest !== null) inputs[dir] = digest;
+  }
   return inputs;
 }
 

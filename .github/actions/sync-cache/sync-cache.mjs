@@ -11,14 +11,17 @@ export const EXTRA_KEY_FILES = [
   'apps/sindri/src/cas/action_cache.zig',
   'apps/sindri/src/cas/merkle.zig',
   'apps/sindri/src/engine/toolchains.zig',
-  'libs/roc/build-rules/genrule.roc',
+  'libs/roc/build-rules/genrule.zig',
   'libs/roc/build-rules/zig_library.roc',
 ];
 
+export const EXTRA_KEY_DIRS = ['libs/zig/sindri-rule/src'];
+
 const PACKAGE_FILES = ['BUILD.kdl', 'build.zig', 'build.zig.zon'];
 
-export function keyFiles(listDir, packages = PACKAGES, extra = EXTRA_KEY_FILES) {
+export function keyFiles(listDir, packages = PACKAGES, extra = EXTRA_KEY_FILES, extraDirs = EXTRA_KEY_DIRS) {
   const files = new Set(extra);
+  for (const dir of extraDirs) for (const rel of listDir(dir)) files.add(rel);
   for (const pkg of packages) {
     for (const name of PACKAGE_FILES) files.add(path.posix.join(pkg, name));
     for (const rel of listDir(path.posix.join(pkg, 'src'))) files.add(rel);

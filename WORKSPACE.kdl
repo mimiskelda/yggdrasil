@@ -1,16 +1,18 @@
 workspace "yggdrasil"
-// Every build rule is a Roc file `<rules_dir>/<rule>.roc` (Sindri has no built-in rules).
+// Every build rule is a Roc file `<rules_dir>/<rule>.roc` or a Zig file
+// `<rules_dir>/<rule>.zig` (Sindri has no built-in rules).
 rules_dir "libs/roc/build-rules"
 
 // `--affected`: changes here mark every target affected (Sindri itself is built from these).
-// mise.toml, rules_dir's .roc, platform/host.zig and scripts/ and WORKSPACE.kdl are global, so changing a
-// toolchain pin below marks every target affected.
+// mise.toml, rules_dir's .roc and .zig rules, platform/host.zig, sindri-rule/ and scripts/ and
+// WORKSPACE.kdl are global, so changing a toolchain pin below marks every target affected.
+// The Zig rule library is global through its real path (rules_dir reaches it by a symlink).
 // The root package.json and bun.lock (the typescript plugin's `bun_packages`
 // store) are not listed: a change to them affects only the Bun targets of the
 // packages whose resolved dependencies changed
 // (docs/decisions/0031-sindri-affected-bun-lockfile.md).
 affected {
-    global_inputs "sindri" "apps/sindri/**" "libs/zig/kdl/**" "libs/zig/curl/**"
+    global_inputs "sindri" "apps/sindri/**" "libs/zig/kdl/**" "libs/zig/curl/**" "libs/zig/sindri-rule/src/**"
 }
 
 // Selection tags (`--tags`): free-form metadata for selecting targets. What a

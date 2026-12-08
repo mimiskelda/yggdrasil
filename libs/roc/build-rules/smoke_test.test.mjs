@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { renderWorkspaceSteps, ruleLines } from './rule-script.mjs';
 
-const LINES = ruleLines('smoke_test.roc', 'script_lines');
+const LINES = ruleLines('smoke_test.zig', 'script_lines');
 const LABEL = '//t:smoke';
 
 function workspace(t) {

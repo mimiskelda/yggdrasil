@@ -10,3 +10,4 @@ bun.lock
 # Generated code (gen/, such as the Buf rules' consumer fixture) is never
 # formatted by hand.
 gen/
+libs/roc/build-rules/testdata/parity/

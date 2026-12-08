@@ -47,6 +47,10 @@
       "component": "plugin-typescript",
       "release-type": "simple",
       "initial-version": "2.0.0"
+    },
+    "libs/zig/sindri-rule": {
+      "component": "sindri-rule",
+      "release-type": "simple"
     }
   }
 }
