@@ -5,6 +5,7 @@ const local_cas = @import("../cas/local_cas.zig");
 const digest_mod = @import("../cas/digest.zig");
 const diagnostic = @import("diagnostic.zig");
 const externals = @import("externals.zig");
+const fetch_mod = @import("../cas/fetch.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
 const Digest = digest_mod.Digest;
@@ -123,6 +124,31 @@ pub fn openVerified(io: Io, cas: *local_cas.LocalCas, d: Digest, comptime Hash: 
         return null;
     }
     return file;
+}
+
+pub fn openCachedOrFetch(io: Io, gpa: Allocator, cas: *local_cas.LocalCas, url: []const u8, sha256: [32]u8, step: *[]const u8, failure: *fetch_mod.Failure) !Io.File {
+    if (cas.statHash(io, sha256)) |blob| {
+        step.* = "verify";
+        if (try openVerified(io, cas, blob, std.crypto.hash.sha2.Sha256, sha256)) |file| return file;
+        const hex = blob.toHex();
+        cas.blobs_dir.deleteFile(io, &hex) catch {};
+    }
+    return (try fetchPinnedRetrying(io, gpa, cas, url, std.crypto.hash.sha2.Sha256, sha256, failure)).file;
+}
+
+pub fn fetchPinnedRetrying(io: Io, gpa: Allocator, cas: *local_cas.LocalCas, url: []const u8, comptime Hash: type, expected: [Hash.digest_length]u8, failure: *fetch_mod.Failure) !fetch_mod.Fetcher.Pinned {
+    var fetcher = fetch_mod.Fetcher.init(io, gpa, cas);
+    var attempt: usize = 1;
+    while (true) : (attempt += 1) {
+        if (fetcher.fetchPinned(url, Hash, expected)) |p| return p else |err| switch (err) {
+            error.HashMismatch, error.OutOfMemory => return err,
+            else => if (attempt == fetch_attempts) {
+                failure.* = fetcher.last_failure;
+                failure.attempts = attempt;
+                return err;
+            },
+        }
+    }
 }
 
 pub const TestRegistry = struct {
@@ -319,4 +345,88 @@ test "a store moved into place but not yet made read-only is not ready, and the 
     defer gpa.free(kept);
     try std.testing.expectEqualStrings("kept", kept);
     try std.testing.expectEqual(externals.InstallState.complete, externals.installState(io, tmp.dir, marker_rel, "m", true));
+}
+
+const FlakyServer = struct {
+    server: Io.net.Server,
+    io: Io,
+    body: []const u8,
+    failures: usize,
+    requests: usize,
+    served: usize = 0,
+
+    fn run(self: *FlakyServer) void {
+        while (self.served < self.requests) {
+            var stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            self.served += 1;
+            var recv_buf: [4096]u8 = undefined;
+            var send_buf: [4096]u8 = undefined;
+            var net_reader = stream.reader(self.io, &recv_buf);
+            var net_writer = stream.writer(self.io, &send_buf);
+            var http_server = std.http.Server.init(&net_reader.interface, &net_writer.interface);
+            var req = http_server.receiveHead() catch return;
+            if (self.served <= self.failures)
+                req.respond("", .{ .status = .service_unavailable, .keep_alive = false }) catch return
+            else
+                req.respond(self.body, .{ .keep_alive = false }) catch return;
+        }
+    }
+
+    fn fetch(self: *FlakyServer, cas: *local_cas.LocalCas, expected: [32]u8, failure: *fetch_mod.Failure) !fetch_mod.Fetcher.Pinned {
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/blob", .{self.server.socket.address.getPort()});
+        const t = try std.Thread.spawn(.{}, run, .{self});
+        defer t.join();
+        return fetchPinnedRetrying(std.testing.io, std.testing.allocator, cas, url, std.crypto.hash.sha2.Sha256, expected, failure);
+    }
+};
+
+fn flakyServer(body: []const u8, failures: usize, requests: usize) !FlakyServer {
+    const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    return .{ .server = try addr.listen(std.testing.io, .{ .reuse_address = true }), .io = std.testing.io, .body = body, .failures = failures, .requests = requests };
+}
+
+test "fetchPinnedRetrying retries failed downloads up to fetch_attempts and records the last failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ws = try TestWorkspace.init(gpa, "lock", "");
+    defer ws.deinit(gpa);
+    var sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("payload", &sum, .{});
+
+    var flaky = try flakyServer("payload", fetch_attempts - 1, fetch_attempts);
+    defer flaky.server.deinit(io);
+    var failure: fetch_mod.Failure = .{};
+    const pinned = try flaky.fetch(&ws.cas, sum, &failure);
+    defer pinned.file.close(io);
+    try std.testing.expectEqual(@as(usize, fetch_attempts), flaky.served);
+    try std.testing.expectEqual(@as(usize, 0), failure.attempts);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("payload", buf[0..try pinned.file.readPositional(io, &.{&buf}, 0)]);
+
+    var down = try flakyServer("payload", fetch_attempts, fetch_attempts);
+    defer down.server.deinit(io);
+    if (down.fetch(&ws.cas, sum, &failure)) |p| {
+        p.file.close(io);
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expectEqual(@as(usize, fetch_attempts), down.served);
+    try std.testing.expectEqual(@as(usize, fetch_attempts), failure.attempts);
+}
+
+test "fetchPinnedRetrying does not retry a download that does not match its pin" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ws = try TestWorkspace.init(gpa, "lock", "");
+    defer ws.deinit(gpa);
+    var sum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("payload", &sum, .{});
+
+    var tampered = try flakyServer("tampered", 0, 1);
+    defer tampered.server.deinit(io);
+    var failure: fetch_mod.Failure = .{};
+    try std.testing.expectError(error.HashMismatch, tampered.fetch(&ws.cas, sum, &failure));
+    try std.testing.expectEqual(@as(usize, 1), tampered.served);
+    try std.testing.expectEqual(@as(usize, 0), try ws.cas.blobCount(io));
 }

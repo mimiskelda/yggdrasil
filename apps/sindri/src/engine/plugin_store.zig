@@ -578,14 +578,7 @@ const Fill = struct {
         const hash = try Digest.parseHexHash(ar.sha256);
 
         job.step = "fetch";
-        var file = if (f.cas.statHash(io, hash)) |blob| cached: {
-            job.step = "verify";
-            break :cached try package_store.openVerified(io, f.cas, blob, Sha256, hash) orelse retry: {
-                const hex = blob.toHex();
-                f.cas.blobs_dir.deleteFile(io, &hex) catch {};
-                break :retry try f.fetchVerified(ar.url, hash, &job.failure);
-            };
-        } else try f.fetchVerified(ar.url, hash, &job.failure);
+        var file = try package_store.openCachedOrFetch(io, f.gpa, f.cas, ar.url, hash, &job.step, &job.failure);
         defer file.close(io);
 
         job.step = "unpack";
@@ -595,21 +588,6 @@ const Fill = struct {
         var read_buf: [64 * 1024]u8 = undefined;
         var reader = file.reader(io, &read_buf);
         try archive.extractWith(io, f.gpa, &reader, ar.format, dest, null, .{ .strip_components = ar.strip_components });
-    }
-
-    fn fetchVerified(f: *const Fill, url: []const u8, hash: [32]u8, failure: *fetch_mod.Failure) !Io.File {
-        var fetcher = fetch_mod.Fetcher.init(f.io, f.gpa, f.cas);
-        var attempt: usize = 1;
-        while (true) : (attempt += 1) {
-            if (fetcher.fetchPinned(url, Sha256, hash)) |p| return p.file else |err| switch (err) {
-                error.HashMismatch, error.OutOfMemory => return err,
-                else => if (attempt == package_store.fetch_attempts) {
-                    failure.* = fetcher.last_failure;
-                    failure.attempts = attempt;
-                    return err;
-                },
-            }
-        }
     }
 };
 
