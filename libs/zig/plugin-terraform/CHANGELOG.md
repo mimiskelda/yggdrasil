@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/mimiskelda/yggdrasil/compare/plugin-terraform-v2.1.0...plugin-terraform-v3.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sindri:** plugins offering store protocol 1 no longer work with this Sindri; they must answer "protocol": 2 and advertise "store": 2.
+
+### Features
+
+* **sindri:** bun_packages becomes a store of the typescript plugin ([#89](https://github.com/mimiskelda/yggdrasil/issues/89)) ([6ed79c7](https://github.com/mimiskelda/yggdrasil/commit/6ed79c7f3279532487d317b04e2dd68575ef6dba))
+
 ## [2.1.0](https://github.com/mimiskelda/yggdrasil/compare/plugin-terraform-v2.0.0...plugin-terraform-v2.1.0) (2026-12-08)
 
 

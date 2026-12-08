@@ -1,5 +1,18 @@
 # Changelog
 
+## [6.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v5.0.0...build-rules-v6.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sindri:** the module now exports sindri_plugin and offers store protocol 2, which a Sindri without plugin store protocol 2 refuses.
+* **sindri:** plugins offering store protocol 1 no longer work with this Sindri; they must answer "protocol": 2 and advertise "store": 2.
+
+### Features
+
+* **sindri:** bun_packages becomes a store of the typescript plugin ([#89](https://github.com/mimiskelda/yggdrasil/issues/89)) ([6ed79c7](https://github.com/mimiskelda/yggdrasil/commit/6ed79c7f3279532487d317b04e2dd68575ef6dba))
+* **sindri:** cargo_crates becomes a store of the rust plugin ([#92](https://github.com/mimiskelda/yggdrasil/issues/92)) ([31d8be4](https://github.com/mimiskelda/yggdrasil/commit/31d8be48b5e78222c8d001f3af11ad73b7e1fa5b))
+
 ## [5.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v4.0.0...build-rules-v5.0.0) (2026-12-08)
 
 

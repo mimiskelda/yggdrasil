@@ -1,5 +1,26 @@
 # Changelog
 
+## [4.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v3.1.0...sindri-v4.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sindri:** the module now exports sindri_plugin and offers store protocol 2, which a Sindri without plugin store protocol 2 refuses.
+* **sindri:** plugins offering store protocol 1 no longer work with this Sindri; they must answer "protocol": 2 and advertise "store": 2.
+
+### Features
+
+* **ci:** annotate Sindri failures from the build event stream ([#87](https://github.com/mimiskelda/yggdrasil/issues/87)) ([b2167fb](https://github.com/mimiskelda/yggdrasil/commit/b2167fbb52c0ef1bdceaa0ab21e0f2874cbb046d))
+* **sindri:** bun_packages becomes a store of the typescript plugin ([#89](https://github.com/mimiskelda/yggdrasil/issues/89)) ([6ed79c7](https://github.com/mimiskelda/yggdrasil/commit/6ed79c7f3279532487d317b04e2dd68575ef6dba))
+* **sindri:** cargo_crates becomes a store of the rust plugin ([#92](https://github.com/mimiskelda/yggdrasil/issues/92)) ([31d8be4](https://github.com/mimiskelda/yggdrasil/commit/31d8be48b5e78222c8d001f3af11ad73b7e1fa5b))
+* **sindri:** let a plugin store use a wasm=//label plugin ([#85](https://github.com/mimiskelda/yggdrasil/issues/85)) ([216d0d2](https://github.com/mimiskelda/yggdrasil/commit/216d0d27f62b677d74ef689bfc7f450c3b437c9b))
+* **sindri:** save the output of failed run and check steps for build events ([#91](https://github.com/mimiskelda/yggdrasil/issues/91)) ([c1ff153](https://github.com/mimiskelda/yggdrasil/commit/c1ff153c387c124eb70265fa61da3c5326c570e4))
+
+
+### Bug Fixes
+
+* **sindri:** align query visibility, affected notes and the build empty-selection stream ([#93](https://github.com/mimiskelda/yggdrasil/issues/93)) ([b18478f](https://github.com/mimiskelda/yggdrasil/commit/b18478f929287b856541cd1a5033ce66570f4a20))
+
 ## [3.1.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v3.0.0...sindri-v3.1.0) (2026-12-08)
 
 
