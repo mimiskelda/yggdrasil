@@ -12,7 +12,7 @@ jq -c 'select(.event == "action_finished" and .outcome == "failed") | {target, e
 ## Guarantees
 
 - `seq` numbers the events of one file 0, 1, 2, … without gaps, in the order they were written. `invocation_started` is first, `invocation_finished` last.
-- An action's `action_started` comes before its `action_retrying` and `action_finished`, and an action finishes before any action depending on it starts. With `-j` above 1, the events of concurrent actions interleave: key on `action` and `target`.
+- An action's `action_started` comes before its `action_retrying` and `action_finished`, and an action finishes before any action depending on it starts. With `-j` above 1, the events of concurrent actions interleave, as do those of the check run steps `sindri check` runs together: key on `action` and `target`.
 - Events are written while the command runs, flushed in batches by a background task, so `tail -f` shows them promptly.
 - A command that crashes, is killed or is interrupted leaves complete lines and at most one incomplete last line, which a consumer drops; `invocation_finished` is then missing.
 
