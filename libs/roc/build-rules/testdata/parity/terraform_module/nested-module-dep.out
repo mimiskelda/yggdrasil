@@ -1,1 +1,1 @@
-{"error":"invalid rule input: srcs and src_artifact_ids differ in length"}
+{"depsets":[{"direct":[1],"generated":[],"transitive":[2]}],"actions":[],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]},{"name":"TerraformModuleInfo","fields":[{"key":"dir","value":{"type":"string","value":"a"}}]}],"externals":[]}
