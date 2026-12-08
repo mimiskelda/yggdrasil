@@ -36,6 +36,7 @@ pub const attempts = @import("loader/attempts.zig");
 const exec_constraint = @import("loader/exec_constraint.zig");
 pub const profile = @import("engine/profile.zig");
 pub const trace = @import("engine/trace.zig");
+pub const build_events = @import("engine/build_events.zig");
 const events = @import("engine/events.zig");
 pub const progress = @import("engine/progress.zig");
 const roc_host = struct {
@@ -126,6 +127,7 @@ test {
     _ = attempts;
     _ = profile;
     _ = trace;
+    _ = build_events;
     _ = events;
     _ = progress;
     _ = roc_host.wasm_host;
