@@ -518,3 +518,28 @@ test "a tree at the archive's path without a sealed marker is installed again" {
     defer dir.close(io);
     _ = try dir.statFile(io, "genrule.roc", .{});
 }
+
+test "an overlay helper module changes only the context digest of its own language" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.roc", .data = "module []\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.zig", .data = "pub const x = 1;\n" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_abs);
+    const overlay: Overlay = .{ .dir = "overlay", .dir_abs = dir_abs, .rules = &.{}, .modules = &.{ "Helper.roc", "Helper.zig" }, .overrides = &.{} };
+    const base: [32]u8 = @splat(7);
+    const roc_before = try overlayContextDigest(io, gpa, overlay, .roc, base);
+    const zig_before = try overlayContextDigest(io, gpa, overlay, .zig, base);
+    try std.testing.expect(!std.mem.eql(u8, &roc_before, &zig_before));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.zig", .data = "pub const x = 2;\n" });
+    const zig_after = try overlayContextDigest(io, gpa, overlay, .zig, base);
+    try std.testing.expect(!std.mem.eql(u8, &zig_before, &zig_after));
+    try std.testing.expectEqual(roc_before, try overlayContextDigest(io, gpa, overlay, .roc, base));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "Helper.roc", .data = "module [y]\n" });
+    try std.testing.expect(!std.mem.eql(u8, &roc_before, &try overlayContextDigest(io, gpa, overlay, .roc, base)));
+    try std.testing.expectEqual(zig_after, try overlayContextDigest(io, gpa, overlay, .zig, base));
+}

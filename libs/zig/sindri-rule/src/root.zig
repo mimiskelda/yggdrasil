@@ -65,6 +65,7 @@ fn Declared(comptime R: type) type {
             for (protocol.behaviours) |b| {
                 for (out) |n| if (std.mem.eql(u8, n, b)) {
                     found = found ++ .{b};
+                    break;
                 };
             }
             if (found.len > 1) @compileError(std.fmt.comptimePrint(
@@ -128,12 +129,6 @@ fn providerMismatch(arena: Allocator, out: Output, declared: []const []const u8)
 pub fn contains(items: []const []const u8, item: []const u8) bool {
     for (items) |i| if (std.mem.eql(u8, i, item)) return true;
     return false;
-}
-
-pub fn withAttrs(ctx: *Context, input: Input, attrs: []const AttrEntry) Error!Input {
-    var out = input;
-    out.attrs = try ctx.list(AttrEntry, attrs);
-    return out;
 }
 
 pub const testing = @import("testing.zig");

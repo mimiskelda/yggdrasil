@@ -29,11 +29,12 @@ export function normalizedMode(mode: number): 0o644 | 0o755 {
   return mode & 0o111 ? 0o755 : 0o644;
 }
 
-function walk(root: string, rel = ''): string[] {
+function walk(root: string, rel = '', skipLibrary = false): string[] {
   const out: string[] = [];
   for (const dirent of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
     if (dirent.name.startsWith('.')) continue;
     const child = rel ? `${rel}/${dirent.name}` : dirent.name;
+    if (skipLibrary && child === ZIG_RULE_LIBRARY) continue;
     if (dirent.isDirectory() || (child === ZIG_RULE_LIBRARY && dirent.isSymbolicLink() && fs.statSync(path.join(root, child)).isDirectory()))
       out.push(...walk(root, child));
     else if (dirent.isFile()) out.push(child);
@@ -50,7 +51,7 @@ function entry(root: string, rel: string, as = rel): Entry {
 }
 
 export function readSources(rulesDir: string, zigLibrary?: string): Entry[] {
-  const own = walk(rulesDir).filter((rel) => isPackaged(rel) && !(zigLibrary && rel.startsWith(`${ZIG_RULE_LIBRARY}/`)));
+  const own = walk(rulesDir, '', Boolean(zigLibrary)).filter(isPackaged);
   const library = zigLibrary
     ? walk(zigLibrary)
         .map((rel) => ({ rel, as: `${ZIG_RULE_LIBRARY}/${rel}` }))

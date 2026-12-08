@@ -160,15 +160,16 @@ test('a workspace pinned to the rules archive builds with no local rules and com
   const store = tempDir(t, 'sindri-rules-store-');
   const profiles = tempDir(t, 'sindri-rules-profile-');
   const local = consumer(t);
-  const first = await sindriAsync(local, ['build', '//greet:bundle'], { SINDRI_CACHE_DIR: store });
+  const first = await sindriAsync(local, ['build', '//greet:bundle', '//:npm-policy'], { SINDRI_CACHE_DIR: store });
   assert.equal(first.status, 0, first.output);
 
   const pin = await serve(t, archive(readSources(rulesDir), buildHostObject(rulesDir, zig())));
   const root = consumer(t, pinned(pin));
   const profile = path.join(profiles, 'archive.json');
-  const build = await sindriAsync(root, ['build', '//greet:bundle'], { SINDRI_CACHE_DIR: store, SINDRI_PROFILE_JSON: profile });
+  const build = await sindriAsync(root, ['build', '//greet:bundle', '//:npm-policy'], { SINDRI_CACHE_DIR: store, SINDRI_PROFILE_JSON: profile });
   assert.equal(build.status, 0, build.output);
   assert.ok(fs.existsSync(path.join(root, 'sindri-out', 'dist', 'greet', 'index.js')), build.output);
+  assert.ok(fs.existsSync(path.join(root, 'sindri-out', 'npm-policy.ts')), build.output);
   const compiles = ruleCompiles(profile);
   assert.equal(compiles.misses, 0, build.output);
   assert.ok(compiles.hits > 0, build.output);

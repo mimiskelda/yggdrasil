@@ -24,10 +24,6 @@ pub const zig_library_dir = "sindri-rule";
 pub const Entry = struct {
     name: []const u8,
     lang: Lang,
-
-    pub fn fileName(self: Entry, a: Allocator) Allocator.Error![]u8 {
-        return fileNameOf(a, self.name, self.lang);
-    }
 };
 
 pub fn fileNameOf(a: Allocator, name: []const u8, lang: Lang) Allocator.Error![]u8 {

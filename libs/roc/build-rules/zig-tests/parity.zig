@@ -6,10 +6,7 @@ const options = @import("options");
 test "every parity fixture gives the Roc rule's recorded output byte for byte" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
-    var dir = std.Io.Dir.cwd().openDir(io, options.fixtures, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
-        else => return err,
-    };
+    var dir = try std.Io.Dir.cwd().openDir(io, options.fixtures, .{ .iterate = true });
     defer dir.close(io);
     var checked: usize = 0;
     var it = dir.iterate();
