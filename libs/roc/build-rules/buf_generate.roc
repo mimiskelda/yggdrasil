@@ -31,9 +31,9 @@ expect
 		with_attrs([("check", Bool(Bool.True))]),
 	].map(|input| Bun.commands_of(rule(input)))
 		== [
-			Ok((Err(NoAction), ["/bin/sh", "-c", "set -eu\ncd \"\$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' '--header' 'Made by //schema:generate. DO NOT EDIT.' '--gen-root' 'out/gen' \"\$@\"", "--"])),
+			Ok((Err(NoAction), ["/bin/sh", "-c", "set -eu\ncd \"\$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"\$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' '--header=Made by //schema:generate. DO NOT EDIT.' '--gen-root=out/gen' \"\$@\"", "--"])),
 			Ok((Err(NoAction), ["/bin/sh", "-c", "set -eu\ncd \"\$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' \"\$@\"", "--"])),
-			Ok((Err(NoAction), ["/bin/sh", "-c", "set -eu\ncd \"\$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' '--gen-root' 'gen' \"\$@\"", "--"])),
+			Ok((Err(NoAction), ["/bin/sh", "-c", "set -eu\ncd \"\$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' '--gen-root=gen' \"\$@\"", "--"])),
 			Err("missing required string attribute 'scope'"),
 			Err("missing required string attribute 'gen_root'"),
 			Err("attribute 'gen_root' must be a workspace-relative directory such as \"gen\", without '.' or '..' segments: ../gen"),

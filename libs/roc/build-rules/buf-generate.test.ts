@@ -40,3 +40,11 @@ test('buf-generate rejects a gen root that is not a plain workspace-relative dir
     assert.match(result.stderr, /^buf_generate: --gen-root must be a workspace-relative directory/, genRoot);
   }
 });
+
+test('buf-generate refuses a header of more than one line, and takes option values that start with a dash', () => {
+  const multiLine = runScript(['--scope', 'acme', '--header', 'one\ntwo', '--gen-root', 'gen', '--check']);
+  assert.notEqual(multiLine.status, 0);
+  assert.match(multiLine.stderr, /^buf_generate: --header must be one line\nusage: /);
+  const dashed = runScript(['--scope', 'acme', '--header=-- made --', '--gen-root=-gen', '--vendr', 'x']);
+  assert.match(dashed.stderr, /Unknown option '--vendr'/);
+});

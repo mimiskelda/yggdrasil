@@ -214,12 +214,8 @@ export function routeGenerated(staging: FileTree, options: RouteOptions): Map<st
     if (runtime === undefined) throw new ProtoScriptError(`generated Lua clients but no ${LUA_RUNTIME} runtime`);
     add(luaPackageFiles('exec-rpc', `@${options.scope}/exec-rpc-lua`, new Map([[LUA_RUNTIME, runtime]]), options));
   }
-  routed.set(treeBuildPath(options.genRoot), treeBuildFile(routed.keys(), options));
+  routed.set(`${options.genRoot}/BUILD.kdl`, treeBuildFile(routed.keys(), options));
   return routed;
-}
-
-export function treeBuildPath(genRoot: string): string {
-  return `${genRoot}/BUILD.kdl`;
 }
 
 function treeBuildFile(paths: Iterable<string>, options: RouteOptions): string {

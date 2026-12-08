@@ -9,11 +9,11 @@ Two of hoddmimir's conventions were still built into the rules package (hoddmimi
 
 ## Decision
 
-- `buf_generate` and `buf_generate_check` take two more attributes, required with the packaged generator and passed on, when set, to a workspace `generator`: `header` (the generated-file header, written as the first comment line of each generated `.ts` and `BUILD.kdl` file and as each generated `package.json`'s `description`) and `gen_root` (the workspace-relative directory of the generated tree; empty, `.` and `..` segments, a leading or trailing `/` and backslashes are refused at analysis and by the script). They become `--header` and `--gen-root`. The tree file is `<gen_root>/BUILD.kdl` (`//<gen_root>:tree`), and its deps are `//<gen_root>/<lang>/<name>`.
+- `buf_generate` and `buf_generate_check` take two more attributes, required with the packaged generator and passed on, when set, to a workspace `generator`: `header` (the generated-file header, written as the first comment line of each generated `.ts` and `BUILD.kdl` file and as each generated `package.json`'s `description`) and `gen_root` (the workspace-relative directory of the generated tree; empty, `.` and `..` segments, a leading or trailing `/` and backslashes are refused at analysis and by the script). They become `--header=<value>` and `--gen-root=<value>`, so a value may start with `-`. A `header` must be one non-empty line. The tree file is `<gen_root>/BUILD.kdl` (`//<gen_root>:tree`), and its deps are `//<gen_root>/<lang>/<name>`.
 - The proto root needs no attribute: `buf generate` reports paths relative to the `buf.yaml` module, wherever it lives. The generator's messages no longer name `proto/` or `//proto:generate`; the check says to run the `buf_generate` target.
 - `NpmPackageInfo` gains `publish_files`, a depset of the archive and the policy's files. `npm_publish` adds it to its run inputs and imports the policy from the run directory (`$PWD/<policy>`), as it already did the archive. A source policy and a generated one work the same way.
 - `testdata/consumer` uses its own layout: protos under `schema/`, the header `Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT.`, `gen_root "gen/acme"`, and a `genrule` policy, and `consumer.test.ts` dry-run publishes `//greet:publish`. The gen root stays under the fixture's `gen/`, which the comment ratchet treats as generated ([0211](0211-comment-ratchet-exemptions.md)).
-- This is a breaking change to the rules: a consumer adds the two attributes, and a policy that read workspace files relative to its own location lists them in its target or uses `SINDRI_WORKSPACE_ROOT`. The rules README states the migration. yggdrasil has no Buf or npm targets of its own; the fixture is its consumer.
+- This is a breaking change to the rules: a consumer adds the two attributes, and a policy that read workspace files relative to its own location finds them through `SINDRI_WORKSPACE_ROOT` instead (the policy target still provides exactly one file). The rules README states the migration. yggdrasil has no Buf or npm targets of its own; the fixture is its consumer.
 
 ## Alternatives rejected
 
@@ -27,7 +27,7 @@ Two of hoddmimir's conventions were still built into the rules package (hoddmimi
 ## Consequences
 
 - A consumer moving its pin past this release adds `header` and `gen_root` to its Buf targets; with hoddmimir's old values only the comment of `gen/BUILD.kdl` changes when it regenerates. hoddmimir no longer publishes npm packages (its decision 0227), so the policy change affects no current consumer.
-- The publish imports the policy from `.sindri/run/<dir>/`, where workspace packages are not installed: a policy should import only runtime built-ins and the files its target provides.
+- The publish imports the policy from `.sindri/run/<dir>/`, where workspace packages are not installed: a policy should import only runtime built-ins, and read any other workspace file through `SINDRI_WORKSPACE_ROOT`.
 
 ## Links
 

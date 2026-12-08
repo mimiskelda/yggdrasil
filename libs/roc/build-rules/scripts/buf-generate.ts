@@ -127,6 +127,7 @@ function main(argv: readonly string[]): number {
   }
   if (!values.scope) throw new ProtoScriptError(`--scope is required\n${usage}`);
   if (!values.header) throw new ProtoScriptError(`--header is required\n${usage}`);
+  if (/[\r\n]/.test(values.header)) throw new ProtoScriptError(`--header must be one line\n${usage}`);
   const genRoot = values['gen-root'];
   if (genRoot === undefined) throw new ProtoScriptError(`--gen-root is required\n${usage}`);
   if (!validGenRoot(genRoot)) {

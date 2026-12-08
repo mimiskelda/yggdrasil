@@ -38,7 +38,7 @@ expect
 		with_attrs([("check", Bool(Bool.True))]),
 	].map(|input| Bun.commands_of(rule(input)).map_ok(|(action, _)| action))
 		== [
-			Ok(Ok(Action.render(Bun.action_prelude(Bool.True).concat([Buf.require_workspace, Run(Cmd.new("bun").args([ToolchainPath("rule_scripts", "buf-generate.ts"), Opt("--scope", Lit("acme")), Opt("--header", Lit("Generated. DO NOT EDIT.")), Opt("--gen-root", Lit("gen"))]).flag("--check").rest())]), Sandbox))),
+			Ok(Ok(Action.render(Bun.action_prelude(Bool.True).concat([Buf.require_workspace, Run(Cmd.new("bun").args([ToolchainPath("rule_scripts", "buf-generate.ts"), Opt("--scope", Lit("acme")), OptEq("--header", Lit("Generated. DO NOT EDIT.")), OptEq("--gen-root", Lit("gen"))]).flag("--check").rest())]), Sandbox))),
 			Ok(Ok(Action.render(Bun.action_prelude(Bool.True).concat([Buf.require_workspace, Run(Cmd.new("bun").input("tools/gen.ts").flag("--check").rest())]), Sandbox))),
 			Err("`buf_generate_check` always checks; remove `check`"),
 		]
