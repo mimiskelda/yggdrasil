@@ -191,9 +191,25 @@ elif [ -n "${HOME:-}" ]; then
 else
     CACHE_ROOT="$ROOT/.sindri/launcher"
 fi
+case "${SINDRI_LAUNCHER_OPTIMIZE:-ReleaseFast}" in
+    ReleaseFast)
+        OPTIMIZE=ReleaseFast
+        COMPILED_NAME=sindri-compiled
+        WASMTIME_LINK=${SINDRI_WASMTIME_LINK:-static}
+        ;;
+    Debug)
+        OPTIMIZE=Debug
+        COMPILED_NAME=sindri-compiled-debug
+        WASMTIME_LINK=${SINDRI_WASMTIME_LINK:-dynamic}
+        ;;
+    *)
+        echo "sindri: SINDRI_LAUNCHER_OPTIMIZE must be ReleaseFast or Debug, not '$SINDRI_LAUNCHER_OPTIMIZE'" >&2
+        exit 1
+        ;;
+esac
 ENTRY="$CACHE_ROOT/$HASH-$PLATFORM"
 PREBUILT="$ENTRY/sindri-prebuilt"
-COMPILED="$ENTRY/sindri-compiled"
+COMPILED="$ENTRY/$COMPILED_NAME"
 
 from_source() {
     case "${SINDRI_BUILD_FROM_SOURCE:-}" in
@@ -550,11 +566,15 @@ compile() {
         echo "sindri: zig not found on PATH (install zig or activate mise)" >&2
         exit 1
     fi
-    echo "sindri: building sindri from apps/sindri..." >&2
+    if [ "$OPTIMIZE" = ReleaseFast ]; then
+        echo "sindri: building sindri from apps/sindri..." >&2
+    else
+        echo "sindri: building sindri ($OPTIMIZE) from apps/sindri..." >&2
+    fi
     prefix="$ENTRY/.zig-out.$$"
     target=$(release_target)
-    if ! (cd "$ROOT/apps/sindri" && "$ZIG" build -Doptimize=ReleaseFast --prefix "$prefix" \
-        "-Dwasmtime-link=${SINDRI_WASMTIME_LINK:-static}" -Dcpu=baseline ${target:+"$target"}) >&2; then
+    if ! (cd "$ROOT/apps/sindri" && "$ZIG" build "-Doptimize=$OPTIMIZE" --prefix "$prefix" \
+        "-Dwasmtime-link=$WASMTIME_LINK" -Dcpu=baseline ${target:+"$target"}) >&2; then
         rm -rf "$prefix"
         exit 1
     fi

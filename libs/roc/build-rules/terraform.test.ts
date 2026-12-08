@@ -42,9 +42,22 @@ function workspace(t: TestContext, extra: string[] = []): string {
   return root;
 }
 
+const inheritedSindriEnv = new Set([
+  'SINDRI_ROC',
+  'SINDRI_ZIG',
+  'SINDRI_BUN',
+  'SINDRI_CACHE_DIR',
+  'SINDRI_REMOTE_CACHE',
+  'SINDRI_REMOTE_CACHE_TRANSPORT',
+  'SINDRI_REMOTE_INSTANCE_NAME',
+  'SINDRI_REMOTE_CACHE_TOKEN',
+  'SINDRI_LAUNCHER_OPTIMIZE',
+]);
+
 function sindriEnv(): Record<string, string | undefined> {
-  const launcherTools = new Set(['SINDRI_ROC', 'SINDRI_ZIG', 'SINDRI_BUN']);
-  return Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('TF_') && (!key.startsWith('SINDRI_') || launcherTools.has(key))));
+  return Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith('TF_') && (!key.startsWith('SINDRI_') || inheritedSindriEnv.has(key))),
+  );
 }
 
 function plain(output: string): string {

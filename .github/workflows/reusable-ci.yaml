@@ -28,6 +28,15 @@ on:
         required: false
         type: string
         default: sindri-trace
+      launcher-optimize:
+        description: >-
+          The ./sindri launcher's mode (SINDRI_LAUNCHER_OPTIMIZE): ReleaseFast,
+          or Debug for branch checks, which then run the Debug smoke tests
+          instead of the release ones (decision
+          2026-12-08-debug-sindri-for-branch-checks).
+        required: false
+        type: string
+        default: ReleaseFast
       save-cache:
         description: >-
           Save the sync resolver cache for a key it lacks. Only runs on main
@@ -54,6 +63,8 @@ jobs:
     timeout-minutes: 30
     env:
       SINDRI_PROFILE: '1'
+      SINDRI_LAUNCHER_OPTIMIZE: ${{ inputs.launcher-optimize }}
+      SKIP_TESTS: ${{ inputs.launcher-optimize == 'Debug' && '-//apps/sindri:smoke-help -//apps/sindri:smoke-unknown-command' || '' }}
       # The checks `test` and `check` cannot select: their rules (run_binary,
       # release_asset) declare neither TestInfo nor CheckInfo. Remove the list
       # once they are test or check rules; such a check added meanwhile must
@@ -80,12 +91,12 @@ jobs:
           # are installed only if one of them compiles Sindri (e.g.
           # //apps/sindri:test is affected) or no prebuilt binary matches.
           compile-for: |
-            --provides TestInfo --provides CheckInfo ${{ inputs.affected && '--affected' || '' }} //... -//:test
+            --provides TestInfo --provides CheckInfo ${{ inputs.affected && '--affected' || '' }} //... -//:test ${{ env.SKIP_TESTS }}
             ${{ inputs.affected && '--affected' || '' }} ${{ env.RUN_CHECKS }}
           remote-cache-token: ${{ secrets.remote-cache-token }}
           remote-instance-name: yggdrasil
       - uses: ./.github/actions/sindri-compile-cache
-        if: steps.setup.outputs.prebuilt != 'true'
+        if: steps.setup.outputs.compile == 'true'
         with:
           phase: zig
       - uses: ./.github/actions/sync-cache
@@ -137,10 +148,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$PROFILE_DIR" "$TRACE_DIR" "$EVENTS_DIR"
+          read -ra skip <<<"$SKIP_TESTS"
           echo "Affected targets:"
-          ./sindri query --affected --allow-empty --provides TestInfo --provides CheckInfo //... -//:test
+          ./sindri query --affected --allow-empty --provides TestInfo --provides CheckInfo //... -//:test "${skip[@]}"
           status=0
-          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-affected-test.json" ./sindri test --affected --allow-empty --trace "$TRACE_DIR/2-affected-test.json" --build-event-file "$EVENTS_DIR/2-affected-test.ndjson" //... -//:test || status=1
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-affected-test.json" ./sindri test --affected --allow-empty --trace "$TRACE_DIR/2-affected-test.json" --build-event-file "$EVENTS_DIR/2-affected-test.ndjson" //... -//:test "${skip[@]}" || status=1
           SINDRI_PROFILE_JSON="$PROFILE_DIR/3-affected-check.json" ./sindri check --affected --allow-empty --trace "$TRACE_DIR/3-affected-check.json" --build-event-file "$EVENTS_DIR/3-affected-check.ndjson" //... || status=1
           exit "$status"
       - name: All checks
@@ -154,8 +166,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$PROFILE_DIR" "$TRACE_DIR" "$EVENTS_DIR"
+          read -ra skip <<<"$SKIP_TESTS"
           status=0
-          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-all-test.json" ./sindri test --trace "$TRACE_DIR/2-all-test.json" --build-event-file "$EVENTS_DIR/2-all-test.ndjson" //... -//:test || status=1
+          SINDRI_PROFILE_JSON="$PROFILE_DIR/2-all-test.json" ./sindri test --trace "$TRACE_DIR/2-all-test.json" --build-event-file "$EVENTS_DIR/2-all-test.ndjson" //... -//:test "${skip[@]}" || status=1
           SINDRI_PROFILE_JSON="$PROFILE_DIR/3-all-check.json" ./sindri check --trace "$TRACE_DIR/3-all-check.json" --build-event-file "$EVENTS_DIR/3-all-check.ndjson" //... || status=1
           exit "$status"
       # RUN_CHECKS, by label (see its comment); `--affected` on pull requests.

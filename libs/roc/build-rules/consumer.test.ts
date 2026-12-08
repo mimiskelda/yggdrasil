@@ -63,9 +63,28 @@ function consumer(t: TestContext, rules = `rules_dir ${JSON.stringify(rulesDir)}
   return root;
 }
 
+const inheritedSindriEnv = new Set([
+  'SINDRI_ROC',
+  'SINDRI_ZIG',
+  'SINDRI_BUN',
+  'SINDRI_CACHE_DIR',
+  'SINDRI_REMOTE_CACHE',
+  'SINDRI_REMOTE_CACHE_TRANSPORT',
+  'SINDRI_REMOTE_INSTANCE_NAME',
+  'SINDRI_REMOTE_CACHE_TOKEN',
+  'SINDRI_LAUNCHER_OPTIMIZE',
+]);
+
+function sindriEnv(extraEnv: Record<string, string>): Record<string, string | undefined> {
+  return { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SINDRI_') || inheritedSindriEnv.has(key))), ...extraEnv };
+}
+
+function isolatedStore(store: string): Record<string, string> {
+  return { SINDRI_CACHE_DIR: store, SINDRI_REMOTE_CACHE: '' };
+}
+
 function sindri(root: string, args: string[], extraEnv: Record<string, string> = {}): { status: number | null; output: string } {
-  const launcherTools = new Set(['SINDRI_ROC', 'SINDRI_ZIG', 'SINDRI_BUN']);
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SINDRI_') || launcherTools.has(key))), ...extraEnv };
+  const env = sindriEnv(extraEnv);
   const [command, ...rest] = args;
   const result = spawnSync(path.join(repo, 'sindri'), [command!, '--cwd', root, ...rest], { cwd: repo, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return { status: result.status, output: `${result.stdout}${result.stderr}` };
@@ -130,8 +149,7 @@ function pinned(pin: { url: string; sha256: string }): string {
 }
 
 function sindriAsync(root: string, args: string[], extraEnv: Record<string, string>): Promise<{ status: number | null; output: string }> {
-  const launcherTools = new Set(['SINDRI_ROC', 'SINDRI_ZIG', 'SINDRI_BUN']);
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SINDRI_') || launcherTools.has(key))), ...extraEnv };
+  const env = sindriEnv(extraEnv);
   const [command, ...rest] = args;
   return new Promise((resolve, reject) => {
     const child = spawn(path.join(repo, 'sindri'), [command!, '--cwd', root, ...rest], { cwd: repo, env });
@@ -160,13 +178,13 @@ test('a workspace pinned to the rules archive builds with no local rules and com
   const store = tempDir(t, 'sindri-rules-store-');
   const profiles = tempDir(t, 'sindri-rules-profile-');
   const local = consumer(t);
-  const first = await sindriAsync(local, ['build', '//greet:bundle', '//:npm-policy'], { SINDRI_CACHE_DIR: store });
+  const first = await sindriAsync(local, ['build', '//greet:bundle', '//:npm-policy'], isolatedStore(store));
   assert.equal(first.status, 0, first.output);
 
   const pin = await serve(t, archive(readSources(rulesDir), buildHostObject(rulesDir, zig())));
   const root = consumer(t, pinned(pin));
   const profile = path.join(profiles, 'archive.json');
-  const build = await sindriAsync(root, ['build', '//greet:bundle', '//:npm-policy'], { SINDRI_CACHE_DIR: store, SINDRI_PROFILE_JSON: profile });
+  const build = await sindriAsync(root, ['build', '//greet:bundle', '//:npm-policy'], { ...isolatedStore(store), SINDRI_PROFILE_JSON: profile });
   assert.equal(build.status, 0, build.output);
   assert.ok(fs.existsSync(path.join(root, 'sindri-out', 'dist', 'greet', 'index.js')), build.output);
   assert.ok(fs.existsSync(path.join(root, 'sindri-out', 'npm-policy.ts')), build.output);
@@ -185,7 +203,7 @@ test('rules archived for another rule protocol fail to load with both versions',
   );
   const pin = await serve(t, archive(sources, Buffer.from('not a host')));
   const root = consumer(t, pinned(pin));
-  const build = await sindriAsync(root, ['build', '//greet:bundle'], { SINDRI_CACHE_DIR: tempDir(t, 'sindri-rules-store-') });
+  const build = await sindriAsync(root, ['build', '//greet:bundle'], isolatedStore(tempDir(t, 'sindri-rules-store-')));
   assert.notEqual(build.status, 0, build.output);
   assert.match(build.output, /speak rule protocol 99; this Sindri speaks \d+( to \d+)?: update Sindri, or pin rules for protocol \d+/);
 });

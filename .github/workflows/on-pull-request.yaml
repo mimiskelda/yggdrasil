@@ -77,6 +77,7 @@ jobs:
     uses: ./.github/workflows/reusable-ci.yaml
     with:
       affected: ${{ github.event_name == 'push' || inputs.affected }}
+      launcher-optimize: ${{ (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release-please--branches--main') && 'Debug' || 'ReleaseFast' }}
       save-cache: ${{ github.ref == 'refs/heads/main' }}
     # A pull request branch writes with the ci-pr token; main and the release
     # PR are main's code, with ci-main (decision 0084).

@@ -92,6 +92,34 @@ smoke_test "smoke-unknown-command" {
     expected_output ""
 }
 
+zig_compile "native-debug" {
+    deps ":sindri"
+    srcs "build.zig" "build.zig.zon"
+    optimize "Debug"
+    flags "-Dwasmtime-link=dynamic" "-Dcpu=baseline" {
+        select {
+            os="linux" arch="x86_64" "-Dtarget=x86_64-linux-gnu.2.31"
+            os="linux" arch="aarch64" "-Dtarget=aarch64-linux-gnu.2.31"
+            os="macos" arch="aarch64" "-Dtarget=aarch64-macos.15.0"
+            default
+        }
+    }
+    output_path "dist/debug/sindri"
+}
+
+smoke_test "smoke-debug-help" {
+    deps ":native-debug"
+    args "--help"
+    output_matches "^Usage:"
+}
+
+smoke_test "smoke-debug-unknown-command" {
+    deps ":native-debug"
+    args "frobnicate"
+    exit_code 2
+    expected_output ""
+}
+
 // `dist/release-assets/sindri-<os>-<arch>` and its `.sha256`, for the platform
 // selected by `--os`/`--arch` (the host by default), after every smoke test.
 release_asset "release-asset" {

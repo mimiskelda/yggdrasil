@@ -183,32 +183,79 @@ describe('./sindri launcher', () => {
     assert.equal(ws.compiles(), 1);
   });
 
-  test("compiles with exactly the flags apps/sindri/BUILD.kdl's :native uses, on every platform", async () => {
-    const build = readFileSync(join(import.meta.dirname, '..', 'apps/sindri/BUILD.kdl'), 'utf8');
-    const native = build.slice(build.indexOf('zig_compile "native"'));
-    const body = native.slice(0, native.indexOf('\n}\n'));
-    const common = [...body.slice(0, body.indexOf('select')).matchAll(/"(-D[^"]+)"/g)].map((m) => m[1]);
-    const arms = [...body.matchAll(/os="(\w+)" arch="(\w+)" "(-Dtarget=[^"]+)"/g)].map(([, os = '', arch = '', flag = '']) => ({ os, arch, flag }));
-    assert.ok(arms.length >= 3, 'BUILD.kdl selects a -Dtarget per release platform');
-    const uname = { linux: 'Linux', macos: 'Darwin' } as Record<string, string>;
-    const machine = { x86_64: 'x86_64', aarch64: 'arm64' } as Record<string, string>;
-    const cases = [
-      ...arms.map(({ os, arch, flag }) => ({ name: `${os}-${arch}`, s: uname[os], m: machine[arch], glibc: true, target: [flag] })),
-      { name: 'macos-x86_64 (no release target)', s: 'Darwin', m: 'x86_64', glibc: false, target: [] },
-      { name: 'linux-x86_64 without glibc', s: 'Linux', m: 'x86_64', glibc: false, target: [] },
-    ];
-    for (const c of cases) {
-      assert.ok(c.s && c.m, `BUILD.kdl selects an unknown platform: ${c.name}`);
-      const ws = workspace();
-      const bin = join(dirname(ws.root), 'host-bin');
-      write(join(bin, 'uname'), `#!/bin/sh\ncase "$1" in -s) echo ${c.s} ;; -m) echo ${c.m} ;; esac\n`, 0o755);
-      write(join(bin, 'getconf'), c.glibc ? '#!/bin/sh\necho "glibc 2.39"\n' : '#!/bin/sh\nexit 1\n', 0o755);
-      write(join(bin, 'bun'), '#!/bin/sh\n', 0o755);
-      // eslint-disable-next-line no-await-in-loop -- each launch writes zig.log, which is read before the next
-      assert.equal((await launch(ws, ['query'], { SINDRI_BUN: join(bin, 'bun') })).stdout, 'compiled query\n', c.name);
-      const call = readFileSync(join(dirname(ws.root), 'zig.log'), 'utf8').trim();
-      assert.equal(call.replace(/ --prefix \S+/, ''), ['build', '-Doptimize=ReleaseFast', ...common, ...c.target].join(' '), c.name);
-    }
+  for (const { target, mode } of [
+    { target: 'native', mode: {} },
+    { target: 'native-debug', mode: { SINDRI_LAUNCHER_OPTIMIZE: 'Debug' } },
+  ]) {
+    test(`compiles with exactly the flags apps/sindri/BUILD.kdl's :${target} uses, on every platform`, async () => {
+      const build = readFileSync(join(import.meta.dirname, '..', 'apps/sindri/BUILD.kdl'), 'utf8');
+      const start = build.indexOf(`zig_compile "${target}"`);
+      assert.ok(start >= 0, `BUILD.kdl has zig_compile "${target}"`);
+      const block = build.slice(start);
+      const body = block.slice(0, block.indexOf('\n}\n'));
+      const optimize = body.match(/^\s*optimize "(\w+)"/m)?.[1] ?? 'ReleaseFast';
+      const common = [...body.slice(0, body.indexOf('select')).matchAll(/"(-D[^"]+)"/g)].map((m) => m[1]);
+      const arms = [...body.matchAll(/os="(\w+)" arch="(\w+)" "(-Dtarget=[^"]+)"/g)].map(([, os = '', arch = '', flag = '']) => ({ os, arch, flag }));
+      assert.ok(arms.length >= 3, 'BUILD.kdl selects a -Dtarget per release platform');
+      const uname = { linux: 'Linux', macos: 'Darwin' } as Record<string, string>;
+      const machine = { x86_64: 'x86_64', aarch64: 'arm64' } as Record<string, string>;
+      const cases = [
+        ...arms.map(({ os, arch, flag }) => ({ name: `${os}-${arch}`, s: uname[os], m: machine[arch], glibc: true, target: [flag] })),
+        { name: 'macos-x86_64 (no release target)', s: 'Darwin', m: 'x86_64', glibc: false, target: [] },
+        { name: 'linux-x86_64 without glibc', s: 'Linux', m: 'x86_64', glibc: false, target: [] },
+      ];
+      for (const c of cases) {
+        assert.ok(c.s && c.m, `BUILD.kdl selects an unknown platform: ${c.name}`);
+        const ws = workspace();
+        const bin = join(dirname(ws.root), 'host-bin');
+        write(join(bin, 'uname'), `#!/bin/sh\ncase "$1" in -s) echo ${c.s} ;; -m) echo ${c.m} ;; esac\n`, 0o755);
+        write(join(bin, 'getconf'), c.glibc ? '#!/bin/sh\necho "glibc 2.39"\n' : '#!/bin/sh\nexit 1\n', 0o755);
+        write(join(bin, 'bun'), '#!/bin/sh\n', 0o755);
+        // eslint-disable-next-line no-await-in-loop -- each launch writes zig.log, which is read before the next
+        assert.equal((await launch(ws, ['query'], { SINDRI_BUN: join(bin, 'bun'), ...mode })).stdout, 'compiled query\n', c.name);
+        const call = readFileSync(join(dirname(ws.root), 'zig.log'), 'utf8').trim();
+        assert.equal(call.replace(/ --prefix \S+/, ''), ['build', `-Doptimize=${optimize}`, ...common, ...c.target].join(' '), c.name);
+      }
+    });
+  }
+
+  test('SINDRI_LAUNCHER_OPTIMIZE=Debug compiles a Debug binary that a ReleaseFast launch never runs, and the reverse', async () => {
+    const ws = workspace();
+    const debug = { SINDRI_LAUNCHER_OPTIMIZE: 'Debug' };
+    const first = await launch(ws, ['query'], debug);
+    assert.deepEqual([first.code, first.stdout, first.stderr], [0, 'compiled query\n', 'sindri: building sindri (Debug) from apps/sindri...\n']);
+    assert.match(readFileSync(join(dirname(ws.root), 'zig.log'), 'utf8'), /^build -Doptimize=Debug --prefix \S+ -Dwasmtime-link=dynamic -Dcpu=baseline/);
+    assert.equal((await launch(ws, ['query'], debug)).stdout, 'compiled query\n');
+    assert.equal(ws.compiles(), 1);
+    const release = await launch(ws, ['query']);
+    assert.equal(release.stderr, 'sindri: building sindri from apps/sindri...\n');
+    assert.equal(ws.compiles(), 2);
+    assert.match(readFileSync(join(dirname(ws.root), 'zig.log'), 'utf8').split('\n')[1] ?? '', /^build -Doptimize=ReleaseFast /);
+    await launch(ws, ['query'], { SINDRI_LAUNCHER_OPTIMIZE: 'ReleaseFast' });
+    await launch(ws, ['query'], debug);
+    assert.equal(ws.compiles(), 2);
+  });
+
+  test('SINDRI_LAUNCHER_OPTIMIZE=Debug runs the prebuilt release binary when one matches, without compiling', async () => {
+    const ws = workspace();
+    await publish(ws);
+    assert.equal((await launch(ws, ['query'], { SINDRI_LAUNCHER_OPTIMIZE: 'Debug' })).stdout, 'prebuilt query\n');
+    assert.equal(ws.compiles(), 0);
+    const fetched = workspace();
+    await publishByHash(fetched);
+    assert.equal((await launch(fetched, ['--launcher-fetch'], { ...TOKEN, SINDRI_LAUNCHER_OPTIMIZE: 'Debug' })).code, 0);
+    assert.equal((await launch(fetched, ['query'], { SINDRI_LAUNCHER_OPTIMIZE: 'Debug' })).stdout, 'prebuilt query\n');
+    assert.equal(fetched.compiles(), 0);
+  });
+
+  test('SINDRI_LAUNCHER_OPTIMIZE=Debug keeps SINDRI_WASMTIME_LINK, and an unknown mode fails before anything runs', async () => {
+    const ws = workspace();
+    await launch(ws, ['query'], { SINDRI_LAUNCHER_OPTIMIZE: 'Debug', SINDRI_WASMTIME_LINK: 'static' });
+    assert.match(readFileSync(join(dirname(ws.root), 'zig.log'), 'utf8'), /^build -Doptimize=Debug --prefix \S+ -Dwasmtime-link=static /);
+    const unknown = await launch(ws, ['query'], { SINDRI_LAUNCHER_OPTIMIZE: 'ReleaseSmall' });
+    assert.deepEqual([unknown.code, unknown.stdout], [1, '']);
+    assert.match(unknown.stderr, /SINDRI_LAUNCHER_OPTIMIZE must be ReleaseFast or Debug, not 'ReleaseSmall'/);
+    assert.equal(ws.compiles(), 1);
   });
 
   test('compiles when a Sindri source changes after the manifest was written', async () => {

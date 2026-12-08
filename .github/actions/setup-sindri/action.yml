@@ -74,7 +74,10 @@ outputs:
     description: "'true' when a ready Sindri binary (prebuilt or cached) was available, else 'false'."
     value: ${{ steps.prebuilt.outputs.prebuilt }}
   compile:
-    description: "'true' when the job compiles apps/sindri (the Wasmtime C API was installed), else 'false'."
+    description: >-
+      'true' when the job compiles apps/sindri, or its ready Sindri binary is a
+      Debug build that links Wasmtime dynamically (SINDRI_LAUNCHER_OPTIMIZE=Debug;
+      the Wasmtime C API was installed), else 'false'.
     value: ${{ steps.compile.outputs.needed }}
 runs:
   using: composite
@@ -205,7 +208,11 @@ runs:
         PREBUILT: ${{ steps.prebuilt.outputs.prebuilt }}
       run: |
         set -euo pipefail
+        launcher_cache=${SINDRI_LAUNCHER_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/sindri/launcher}
         if [ "$COMPILE_DEPS" = "always" ] || [ "$PREBUILT" != "true" ]; then
+          echo "needed=true" >> "$GITHUB_OUTPUT"
+        elif [ "${SINDRI_LAUNCHER_OPTIMIZE:-}" = Debug ] && ! compgen -G "$launcher_cache/$(./sindri --launcher-hash)-*/sindri-prebuilt" >/dev/null; then
+          echo "The ready Sindri binary is a Debug build, which links the Wasmtime C API dynamically"
           echo "needed=true" >> "$GITHUB_OUTPUT"
         elif [ -z "${COMPILE_FOR//[[:space:]]/}" ]; then
           echo "needed=false" >> "$GITHUB_OUTPUT"
