@@ -928,6 +928,7 @@ fn runRun(
         .warn_writer = shared_stderr,
         .action_output = if (args.no_action_output) null else shared_stderr,
         .capture_output = capture_output,
+        .run_output = shared_stderr,
         .remote = try remoteConfig(args, host_env, diag),
         .profile = profile,
         .trace = trace,
@@ -1536,7 +1537,9 @@ fn printUsage(writer: *Io.Writer) !void {
         \\
         \\Check: `run` of the selected targets whose rule declares CheckInfo (format, lint, type
         \\  and drift checks), e.g. sindri check --affected; a selection without a check fails
-        \\  unless --allow-empty. Hermetic checks are cached actions that run in parallel.
+        \\  unless --allow-empty. Hermetic checks are cached actions that run in parallel; checks
+        \\  that are run steps run up to -j at a time (WorkspaceInfo ones one at a time), each
+        \\  printing its output when it finishes.
         \\
         \\Test: builds and runs the selected targets whose rule declares TestInfo (bun_test,
         \\  zig_test, rust_test, smoke_test), never evaluating the others. It keeps going
