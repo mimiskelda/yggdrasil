@@ -53,6 +53,7 @@ pub const cas = struct {
     const fetch = @import("cas/fetch.zig");
     const action_cache = @import("cas/action_cache.zig");
     pub const store_dir = @import("cas/store_dir.zig");
+    pub const hashFile = local_cas.hashFile;
 };
 pub const remote = struct {
     const proto = @import("remote/proto.zig");

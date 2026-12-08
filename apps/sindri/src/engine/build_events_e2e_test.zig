@@ -27,7 +27,7 @@ fn writeWorkspace(io: Io, dir: Io.Dir) !void {
     try wat_fixture.writeStubRules(io, dir, "rules");
     try dir.writeFile(io, .{ .sub_path = "rules/test_genrule.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.genrule_template)) });
     try dir.writeFile(io, .{ .sub_path = "rules/test_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.stack_run_template)) });
-    inline for (.{ "lib", "t" }) |pkg| {
+    inline for (.{ "lib", "t", "r" }) |pkg| {
         try dir.createDirPath(io, pkg);
         try dir.writeFile(io, .{ .sub_path = pkg ++ "/src.txt", .data = pkg });
     }
@@ -37,7 +37,12 @@ fn writeWorkspace(io: Io, dir: Io.Dir) !void {
     try dir.writeFile(io, .{ .sub_path = "t/BUILD.kdl", .data = comptime "test_" ++ genrule("pass", "    deps \"//lib:gen\"\n", "cat lib/gen.out > t/pass.out") ++
         run("test_run", "smoke", "", "echo smoke-out; exit 3") ++
         run("test_run", "smoke_ok", "", "true") ++
-        "test_" ++ genrule("skipped", "    deps \"//lib:bad\"\n", "true") });
+        "test_" ++ genrule("skipped", "    deps \"//lib:bad\"\n", "true") ++
+        "test_" ++ genrule("flaky_bad", "", "exit 6") ++
+        run("test_run", "needs_bad", "    deps \"//lib:bad\"\n", "true") });
+    try dir.writeFile(io, .{ .sub_path = "r/BUILD.kdl", .data = comptime run("stack_run", "ok", "", "true") ++
+        run("stack_run", "fail", "", "exit 7") ++
+        run("stack_run", "after", "    deps \"//r:fail\"\n", "true") });
 }
 
 fn zeroClock(io: Io) i96 {
@@ -76,7 +81,7 @@ const Fixture = struct {
         self.tmp.cleanup();
     }
 
-    const Invocation = enum { build, @"test" };
+    const Invocation = enum { build, run, @"test" };
 
     fn stream(self: *Fixture, comptime command: Invocation, args: []const []const u8, labels: []const []const u8, keep_going: bool) ![]u8 {
         var out: Io.Writer.Allocating = .init(self.gpa);
@@ -117,6 +122,23 @@ const Fixture = struct {
                     code = 1;
                 }
             },
+            .run => {
+                var summary = try pipeline.runTarget(self.io, self.gpa, .{
+                    .workspace_root = self.root,
+                    .target_labels = labels,
+                    .config = &self.cfg,
+                    .host_env = &self.host_env,
+                    .rule_compiler = self.compiler.compiler(),
+                    .max_jobs = 1,
+                    .diagnostic = &diag,
+                    .warn_writer = &self.warn.writer,
+                    .capture_output = true,
+                    .keep_going = keep_going,
+                    .build_events = &log,
+                });
+                defer summary.deinit();
+                if (summary.exit_code != 0) code = 1;
+            },
             .@"test" => {
                 var summary = try pipeline.runTests(self.io, self.gpa, .{
                     .workspace_root = self.root,
@@ -127,6 +149,7 @@ const Fixture = struct {
                     .max_jobs = 1,
                     .diagnostic = &diag,
                     .warn_writer = &self.warn.writer,
+                    .flaky_attempts = 2,
                     .build_events = &log,
                 });
                 defer summary.deinit();
@@ -168,7 +191,7 @@ fn expectGolden(comptime name: []const u8, actual: []const u8) !void {
     };
 }
 
-test "build event streams of a cache miss, a failing action, a cache hit and a failing test match the golden streams" {
+test "build event streams of a cache miss, a failing action, a cache hit, a failing test, retries and run steps match the golden streams" {
     const gpa = std.testing.allocator;
     var fx: Fixture = undefined;
     try fx.init(gpa, std.testing.io);
@@ -182,7 +205,11 @@ test "build event streams of a cache miss, a failing action, a cache hit and a f
     defer gpa.free(hit);
     try expectGolden("build_hit.ndjson", hit);
 
-    const tests = try fx.stream(.@"test", &.{ "test", "//t/..." }, &.{ "//t:pass", "//t:skipped", "//t:smoke", "//t:smoke_ok" }, true);
+    const tests = try fx.stream(.@"test", &.{ "test", "//t/...", "--flaky-attempts=2" }, &.{ "//t:flaky_bad", "//t:needs_bad", "//t:pass", "//t:skipped", "//t:smoke", "//t:smoke_ok" }, true);
     defer gpa.free(tests);
     try expectGolden("test.ndjson", tests);
+
+    const runs = try fx.stream(.run, &.{ "run", "-k", "//r/..." }, &.{ "//r:after", "//r:fail", "//r:ok" }, true);
+    defer gpa.free(runs);
+    try expectGolden("run.ndjson", runs);
 }

@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-07
+- Supersedes: [0105](0105-sindri-live-progress-tree.md) (the rule that an action listener takes no lock)
 
 ## Context
 
@@ -9,7 +10,7 @@ Sindri reports through stderr, `SINDRI_PROFILE` and `--trace`. None of them is a
 
 ## Decision
 
-`--build-event-file=<path>` (or `--build-event-file <path>`) on any command creates or truncates `<path>`, relative to the current directory, and writes one JSON object per line, in order, while the command runs. `build`, `run`, `check`, `test` and `sync` write the events below; `query` writes only the start and end of the invocation. A file that cannot be created fails the command with exit status 1 before it does anything.
+`--build-event-file=<path>` (or `--build-event-file <path>`) on `query`, `build`, `run`, `check`, `test` and `sync` creates or truncates `<path>`, relative to the current directory, and writes one JSON object per line, in order, while the command runs. `build`, `run`, `check`, `test` and `sync` write the events below; `query` writes only the start and end of the invocation. A file that cannot be created fails the command with exit status 1 before it does anything.
 
 ### Events
 
@@ -27,7 +28,7 @@ Every event carries:
 | `actions_planned` | once per scheduler run | `count` |
 | `action_started` | an action is handed to a worker | `action` (`//pkg:target#n`), `target` |
 | `action_retrying` | an attempt failed and another follows | `action`, `target`, `attempt` (the failed one), `attempts`, `log` |
-| `action_finished` | an action ends | `action`, `target`, `outcome` (`succeeded`, `cached`, `failed`, `timed_out`), `attempt`, `cache` (`local`, `remote` or null), `executed` (`local`, `remote` or null), `duration_ms`, `exit_code`, `signal`, `stdout`, `stderr` (`{hash, size}` of the stream in the CAS, or null), `log` |
+| `action_finished` | an action ends | `action`, `target`, `outcome` (`succeeded`, `cached`, `failed`, `timed_out`), `attempt`, `cache` (`local`, `remote` or null), `executed` (`local`, `remote` or null), `duration_ms`, `exit_code`, `signal`, `stdout`, `stderr` (`{hash, size}` of a successful or cached action's stream in the CAS, or null), `log` |
 | `action_skipped` | an action will not run | `action`, `target`, `reason` (`dependency_failed`, `incompatible`) |
 | `run_step_started` | a run step (`run`, `check`, `test`) starts | `target`, `attempt` |
 | `run_step_finished` | it ends | `target`, `attempt`, `exit_code`, `timed_out`, `duration_ms`, `log` |
@@ -36,7 +37,7 @@ Every event carries:
 | `sync_result` | `sync` has planned its edits | `files`, `changes`, `check` |
 | `invocation_finished` | last | `exit_code`, `error` (the error's name, or null), `duration_ms`, `actions` (`total`, `cached`, `executed`, `failed`, `skipped`, `incompatible`, counted from the events above) |
 
-`log` is the absolute path of the log Sindri wrote for the failure (`.sindri/logs/`, [2026-12-07-sindri-injective-log-file-names](2026-12-07-sindri-injective-log-file-names.md)), or null. `stdout` and `stderr` are the digests of the action's captured streams, so a consumer with the store can fetch them. The field tables, their types and which may be null are in `apps/sindri/docs/build-events.md`; a test checks golden streams of a small build against it.
+`log` is the absolute path of the log Sindri wrote for the failure (`.sindri/logs/`, [2026-12-07-sindri-injective-log-file-names](2026-12-07-sindri-injective-log-file-names.md)), or null. `stdout` and `stderr` are the digests of a successful or cached action's captured streams, so a consumer with the store can fetch them; a failed action's streams are not stored in the CAS, so they are null and its output is in `log`. The field tables, their types and which may be null are in `apps/sindri/docs/build-events.md`; a test checks golden streams of a small build against it.
 
 The Sindri version is the SHA-256 of the running executable. Prebuilt binaries are built once per source hash and later copied unchanged into a release ([0004](0004-sindri-prebuilt-binaries.md)), so a binary cannot know the release version it will be published as; the digest names it exactly and matches `prebuilt.json` and the release `.sha256` sidecars.
 
@@ -50,7 +51,7 @@ The Sindri version is the SHA-256 of the running executable. Prebuilt binaries a
 
 - The scheduler's listener ([0105](0105-sindri-live-progress-tree.md)) gains the fields the stream needs (action index, label and timing on `finished`, cache source, exit status, stream digests, log path). The stream's listener formats one line into memory and signals the writer task; it never writes the file, so a worker never waits for the disk. This relaxes 0105's "no lock" for this one listener: its mutex guards a buffer append, the writer task holds it only to swap buffers, and it is never held across I/O.
 - With both the progress tree and the stream on, the scheduler calls a fan-out of the two listeners; with one, that one; with neither, `null`, as before. Without the flag nothing is opened, no task starts, and every other call site is a null check. The scheduler takes an action's start time when tracing or when a listener is set.
-- An action's log path and stream digests come from data the scheduler already holds; a failed action's in-memory stream (64 KiB at most) is hashed only when a listener is set.
+- An action's log path and stream digests come from data the scheduler already holds; nothing is hashed or read for the stream.
 
 ### Sinks
 
@@ -79,7 +80,7 @@ The stream is experimental until a first consumer exists: events and fields may 
 
 ## Consequences
 
-- `--build-event-file` works on every command; only the commands that build write more than the invocation events.
+- `--build-event-file` works on every command but `pin` and `cache`; `query` writes only the invocation events.
 - `events.ActionEvent.finished` carries more fields; the progress tree ignores them.
 - The schema doc and the golden streams change with every new field; the golden test fails until they agree.
 - Phase events (`load`, `analysis`, `execute`) and REAPI stage events are not in the stream; they can be added as new events without raising `v`.

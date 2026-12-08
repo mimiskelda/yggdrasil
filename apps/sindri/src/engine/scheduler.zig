@@ -519,8 +519,6 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
                 .signal => |sig| finish.signal = sig,
                 else => {},
             }
-            finish.stdout = streamDigest(failure.stdout);
-            finish.stderr = streamDigest(failure.stderr);
         }
     }
     var log_path: ?[]u8 = null;
@@ -662,13 +660,6 @@ fn recordFailure(
     return log_path;
 }
 
-fn streamDigest(stream: Stream) Digest {
-    return switch (stream) {
-        .bytes => |b| Digest.fromBytes(b),
-        .file => |f| f.digest,
-    };
-}
-
 fn markDependents(state: *SharedState, idx: usize, comptime outcome: Outcome) void {
     comptime std.debug.assert(outcome == .skipped or outcome == .incompatible);
     const alloc = state.scheduler.allocator;
@@ -758,10 +749,7 @@ pub fn writeActionOutputStreams(io: Io, w: *Io.Writer, id: []const u8, cached: b
     }
 }
 
-pub fn actionTarget(id: []const u8) []const u8 {
-    const hash = std.mem.lastIndexOfScalar(u8, id, '#') orelse return id;
-    return id[0..hash];
-}
+pub const actionTarget = events.actionTarget;
 
 const NodeOutcome = struct {
     result: ActionResult,

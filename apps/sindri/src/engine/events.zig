@@ -1,3 +1,4 @@
+const std = @import("std");
 const Digest = @import("../cas/digest.zig").Digest;
 
 pub const Outcome = enum { succeeded, cached, failed, timed_out, skipped, incompatible };
@@ -71,4 +72,44 @@ pub const StageReporter = struct {
 
 pub fn emit(listener: ?Listener, event: ActionEvent) void {
     if (listener) |l| l.emit(event);
+}
+
+pub fn actionTarget(id: []const u8) []const u8 {
+    const hash = std.mem.lastIndexOfScalar(u8, id, '#') orelse return id;
+    return id[0..hash];
+}
+
+const Recorder = struct {
+    name: u8,
+    log: *std.ArrayList(u8),
+
+    fn listener(self: *Recorder) Listener {
+        return .{ .ptr = self, .onActionFn = onAction };
+    }
+
+    fn onAction(ptr: *anyopaque, event: ActionEvent) void {
+        const self: *Recorder = @ptrCast(@alignCast(ptr));
+        const kind: u8 = switch (event) {
+            .begin => 'b',
+            .started => 's',
+            .finished => 'f',
+            else => '?',
+        };
+        self.log.appendSliceAssumeCapacity(&.{ self.name, kind });
+    }
+};
+
+test "combine passes events to each listener given, in order, and to none without one" {
+    var buf: [64]u8 = undefined;
+    var log: std.ArrayList(u8) = .initBuffer(&buf);
+    var a: Recorder = .{ .name = 'a', .log = &log };
+    var b: Recorder = .{ .name = 'b', .log = &log };
+    var fanout: Fanout = undefined;
+    try std.testing.expectEqual(null, combine(&fanout, null, null));
+    emit(combine(&fanout, a.listener(), null), .{ .begin = .{ .total = 1 } });
+    emit(combine(&fanout, null, b.listener()), .{ .begin = .{ .total = 1 } });
+    const both = combine(&fanout, a.listener(), b.listener());
+    emit(both, .{ .started = .{ .slot = 0, .label = "//a:a#0" } });
+    emit(both, .{ .finished = .{ .slot = 0, .outcome = .succeeded } });
+    try std.testing.expectEqualStrings("abbbasbsafbf", log.items);
 }

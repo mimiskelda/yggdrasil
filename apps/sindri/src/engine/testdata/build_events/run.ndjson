@@ -1,0 +1,8 @@
+{"v":1,"seq":0,"time_ms":0,"event":"invocation_started","command":"run","args":["run","-k","//r/..."],"cwd":"/workspace","workspace":"/workspace","start_unix_ms":0,"sindri":{"executable_sha256":null}}
+{"v":1,"seq":1,"time_ms":0,"event":"targets_selected","targets":["//r:after","//r:fail","//r:ok"]}
+{"v":1,"seq":2,"time_ms":0,"event":"run_step_started","target":"//r:fail","attempt":1}
+{"v":1,"seq":3,"time_ms":0,"event":"run_step_finished","target":"//r:fail","attempt":1,"exit_code":7,"timed_out":false,"duration_ms":0,"log":null}
+{"v":1,"seq":4,"time_ms":0,"event":"run_step_skipped","target":"//r:after","reason":"dependency_failed"}
+{"v":1,"seq":5,"time_ms":0,"event":"run_step_started","target":"//r:ok","attempt":1}
+{"v":1,"seq":6,"time_ms":0,"event":"run_step_finished","target":"//r:ok","attempt":1,"exit_code":0,"timed_out":false,"duration_ms":0,"log":null}
+{"v":1,"seq":7,"time_ms":0,"event":"invocation_finished","exit_code":1,"error":null,"duration_ms":0,"actions":{"total":0,"cached":0,"executed":0,"failed":0,"skipped":0,"incompatible":0}}

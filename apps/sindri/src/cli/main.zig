@@ -1504,7 +1504,6 @@ const BuildEventFile = struct {
     buf: [64 * 1024]u8 = undefined,
     writer: Io.File.Writer = undefined,
     events: sindri.build_events.Log = undefined,
-    finished: bool = false,
 
     fn open(self: *BuildEventFile, io: Io, gpa: Allocator, path: ?[]const u8, origin_ns: i96) !void {
         const p = path orelse return;
@@ -1520,13 +1519,11 @@ const BuildEventFile = struct {
     }
 
     fn finish(self: *BuildEventFile) !void {
-        self.finished = true;
         try self.events.finish();
     }
 
     fn close(self: *BuildEventFile, io: Io) void {
         const file = self.file orelse return;
-        if (!self.finished) self.events.finish() catch {};
         self.events.deinit();
         file.close(io);
         self.file = null;
@@ -1541,7 +1538,7 @@ fn startInvocation(io: Io, gpa: Allocator, events: *sindri.build_events.Log, arg
     defer if (workspace) |p| gpa.free(p);
     const exe = std.process.executablePathAlloc(io, gpa) catch null;
     defer if (exe) |p| gpa.free(p);
-    const digest: ?[64]u8 = if (exe) |p| sindri.build_events.fileSha256(io, p) catch null else null;
+    const digest: ?[64]u8 = if (exe) |p| if (sindri.cas.hashFile(io, Io.Dir.cwd(), p)) |d| d.toHex() else |_| null else null;
     events.invocationStarted(.{
         .command = @tagName(args.command),
         .args = if (argv.len > 0) argv[1..] else argv,

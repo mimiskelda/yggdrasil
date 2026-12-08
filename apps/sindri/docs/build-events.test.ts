@@ -147,4 +147,17 @@ describe('golden streams', () => {
     assert.ok(events.some((e) => e.event === 'action_skipped'));
     assert.ok(events.some((e) => e.event === 'test_result' && e.status === 'failed'));
   });
+
+  test('together hold every documented event but sync_result, which needs a sync plugin', () => {
+    const seen = new Set(
+      goldens.flatMap((f) =>
+        readFileSync(path.join(goldenDir, f), 'utf8')
+          .trimEnd()
+          .split('\n')
+          .map((l) => (JSON.parse(l) as { event: string }).event),
+      ),
+    );
+    const missing = [...schema.events.keys()].filter((e) => !seen.has(e));
+    assert.deepEqual(missing, ['sync_result']);
+  });
 });

@@ -1,6 +1,6 @@
 # Build event stream
 
-`--build-event-file=<path>` makes Sindri write a machine-readable, ordered record of a command while it runs: one JSON object per line ([NDJSON](https://github.com/ndjson/ndjson-spec)), in `<path>` (created or truncated, relative to the current directory). Every command takes the flag; `build`, `run`, `check`, `test` and `sync` write the events below, `query` only `invocation_started` and `invocation_finished`. The design is [decision 2026-12-07-sindri-build-event-stream](../../../docs/decisions/2026-12-07-sindri-build-event-stream.md).
+`--build-event-file=<path>` makes Sindri write a machine-readable, ordered record of a command while it runs: one JSON object per line ([NDJSON](https://github.com/ndjson/ndjson-spec)), in `<path>` (created or truncated, relative to the current directory). `build`, `run`, `check`, `test` and `sync` take the flag and write the events below; `query` takes it and writes only `invocation_started` and `invocation_finished`. The design is [decision 2026-12-07-sindri-build-event-stream](../../../docs/decisions/2026-12-07-sindri-build-event-stream.md).
 
 **The stream is experimental** until a first consumer exists: events and fields may still change between releases. Every change that removes or renames a field or event, or changes what a field means, raises the schema version `v`; a new event or field does not, so a consumer ignores what it does not know.
 
@@ -98,8 +98,8 @@ An action that started has ended.
 | `duration_ms` | `integer` | Wall time from start to end, cache lookup included. |
 | `exit_code` | `integer?` | The process's exit status; null when it was killed by a signal, timed out or never ran. |
 | `signal` | `integer?` | The signal that killed it, or null. |
-| `stdout` | `blob?` | The captured stdout in the content-addressed store, or null. |
-| `stderr` | `blob?` | The captured stderr, or null. |
+| `stdout` | `blob?` | The captured stdout of a `succeeded` or `cached` action in the content-addressed store; null for a failed action, whose output is in `log`. |
+| `stderr` | `blob?` | The captured stderr, likewise. |
 | `log` | `string?` | Absolute path of the failure log in `.sindri/logs/`, or null. |
 
 ### `action_skipped`
@@ -209,4 +209,4 @@ Last event of a command that finished.
 
 ## Golden streams
 
-`src/engine/build_events_e2e_test.zig` builds a small fixture (a cache miss, a failing action and its skipped dependent, a cache hit, a passing and a failing test) and compares the streams, with times and the workspace path normalized, to `src/engine/testdata/build_events/*.ndjson`. `docs/build-events.test.ts` (`//apps/sindri:build-events-test`) checks those streams against the tables in this file: every event and field documented, every documented field present with its type, `seq` without gaps, `invocation_started` first and `invocation_finished` last. A change to the events updates the code, the golden streams and this file together.
+`src/engine/build_events_e2e_test.zig` builds a small fixture (a cache miss, a failing action and its skipped dependent, a cache hit, passing and failing tests with a retried action and run step, a skipped run step, and `sindri run -k` with a failing and a skipped run step) and compares the streams, with times and the workspace path normalized, to `src/engine/testdata/build_events/*.ndjson`. `docs/build-events.test.ts` (`//apps/sindri:build-events-test`) checks those streams against the tables in this file: every event and field documented, every documented field present with its type, `seq` without gaps, `invocation_started` first and `invocation_finished` last, and every documented event but `sync_result` present in some stream. A change to the events updates the code, the golden streams and this file together.

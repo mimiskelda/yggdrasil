@@ -69,10 +69,7 @@ fn blob(d: ?Digest) ?Blob {
     return if (d) |digest| .{ .digest = digest } else null;
 }
 
-pub fn actionTarget(id: []const u8) []const u8 {
-    const hash = std.mem.lastIndexOfScalar(u8, id, '#') orelse return id;
-    return id[0..hash];
-}
+const actionTarget = events.actionTarget;
 
 pub fn millis(ns: anytype) u64 {
     return @intCast(@divTrunc(@max(ns, 0), std.time.ns_per_ms));
@@ -89,7 +86,6 @@ pub const Log = struct {
     seq: u64 = 0,
     counts: Counts = .{},
     closed: bool = false,
-    dropped: usize = 0,
     write_failed: bool = false,
     task: ?Io.Future(void) = null,
     clock: *const fn (io: Io) i96 = monotonicNow,
@@ -116,6 +112,7 @@ pub const Log = struct {
     }
 
     pub fn deinit(self: *Log) void {
+        if (self.task != null) self.finish() catch {};
         self.pending.deinit(self.gpa);
         self.* = undefined;
     }
@@ -156,7 +153,7 @@ pub const Log = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const now = self.clock(self.io);
-        self.append("invocation_finished", now, .{
+        _ = self.append("invocation_finished", now, .{
             .exit_code = exit_code,
             .@"error" = if (err) |e| @errorName(e) else null,
             .duration_ms = millis(now - self.origin_ns),
@@ -225,19 +222,17 @@ pub const Log = struct {
     pub fn emit(self: *Log, comptime name: []const u8, fields: anytype) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.count(name, fields);
-        self.append(name, self.clock(self.io), fields);
+        if (self.append(name, self.clock(self.io), fields)) self.count(name, fields);
     }
 
-    fn append(self: *Log, comptime name: []const u8, now: i96, fields: anytype) void {
-        if (self.closed) return;
+    fn append(self: *Log, comptime name: []const u8, now: i96, fields: anytype) bool {
+        if (self.closed) return false;
         const mark = self.pending.items.len;
         var out: Io.Writer.Allocating = .fromArrayList(self.gpa, &self.pending);
         encode(&out.writer, self.seq, millis(now - self.origin_ns), name, fields) catch {
             self.pending = out.toArrayList();
             self.pending.shrinkRetainingCapacity(mark);
-            self.dropped += 1;
-            return;
+            return false;
         };
         self.pending = out.toArrayList();
         self.seq += 1;
@@ -247,6 +242,7 @@ pub const Log = struct {
         } else {
             self.cond.signal(self.io);
         }
+        return true;
     }
 
     fn drainLoop(self: *Log) void {
@@ -305,23 +301,6 @@ pub fn encode(w: *Io.Writer, seq: u64, time_ms: u64, comptime name: []const u8, 
     }
     try s.endObject();
     try w.writeByte('\n');
-}
-
-pub fn fileSha256(io: Io, path: []const u8) ![Digest.hex_len]u8 {
-    const file = try Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    var buf: [64 * 1024]u8 = undefined;
-    var reader = file.reader(io, &buf);
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    while (true) {
-        const chunk = reader.interface.peekGreedy(1) catch |err| switch (err) {
-            error.EndOfStream => break,
-            else => |e| return e,
-        };
-        hasher.update(chunk);
-        reader.interface.toss(chunk.len);
-    }
-    return Digest.hashToHex(hasher.finalResult());
 }
 
 fn testClock(io: Io) i96 {
