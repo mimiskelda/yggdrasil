@@ -47,6 +47,7 @@ const Fixture = struct {
     out: Io.Writer.Allocating,
     diag: pipeline.Diagnostic,
     events: ?*build_events.Log = null,
+    step_output: ?[2]Io.File = null,
 
     fn init(self: *Fixture, comptime steps: []const Step) !void {
         const gpa = std.testing.allocator;
@@ -90,6 +91,7 @@ const Fixture = struct {
             .max_jobs = jobs,
             .keep_going = keep_going,
             .build_events = self.events,
+            .step_output = self.step_output,
         });
     }
 
@@ -266,4 +268,64 @@ test "with a build event log a failed check in a batch saves its output and repo
     defer fx.gpa.free(saved);
     try std.testing.expectEqualStrings("bad-out\nbad-err\n", saved);
     try std.testing.expectEqual(@as(?[]u8, null), try finishedLog(fx.gpa, stream.written(), "//c:good"));
+}
+
+test "with a build event log a run step with the terminal copies its output there and keeps it in a log only when it fails" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .name = "bad", .rule = "check_run", .script = "echo bad-out; echo bad-err >&2; exit 3" },
+        .{ .name = "good", .rule = "check_run", .script = "echo good-out" },
+    });
+    defer fx.deinit();
+    const out = try fx.tmp.dir.createFile(fx.io, "terminal-out", .{ .read = true });
+    defer out.close(fx.io);
+    const err = try fx.tmp.dir.createFile(fx.io, "terminal-err", .{ .read = true });
+    defer err.close(fx.io);
+    fx.step_output = .{ out, err };
+    var stream: Io.Writer.Allocating = .init(fx.gpa);
+    defer stream.deinit();
+    var log: build_events.Log = .init(fx.gpa, fx.io, 0, &stream.writer);
+    defer log.deinit();
+    log.start();
+    fx.events = &log;
+
+    for ([_][]const u8{ "//c:bad", "//c:good" }) |label| {
+        var sum = try fx.run(&.{label}, 4, true);
+        sum.deinit();
+    }
+    try log.finish();
+
+    const out_text = try fx.tmp.dir.readFileAlloc(fx.io, "terminal-out", fx.gpa, .limited(4096));
+    defer fx.gpa.free(out_text);
+    try std.testing.expectEqualStrings("bad-out\ngood-out\n", out_text);
+    const err_text = try fx.tmp.dir.readFileAlloc(fx.io, "terminal-err", fx.gpa, .limited(4096));
+    defer fx.gpa.free(err_text);
+    try std.testing.expectEqualStrings("bad-err\n", err_text);
+    try std.testing.expectEqualStrings("", fx.out.written());
+
+    const bad = (try finishedLog(fx.gpa, stream.written(), "//c:bad")).?;
+    defer fx.gpa.free(bad);
+    const saved = try Io.Dir.cwd().readFileAlloc(fx.io, bad, fx.gpa, .limited(4096));
+    defer fx.gpa.free(saved);
+    try std.testing.expectEqual(@as(usize, 16), saved.len);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "bad-out\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "bad-err\n") != null);
+    try std.testing.expectEqual(@as(?[]u8, null), try finishedLog(fx.gpa, stream.written(), "//c:good"));
+    var logs = try fx.tmp.dir.openDir(fx.io, ".sindri/logs", .{ .iterate = true });
+    defer logs.close(fx.io);
+    var it = logs.iterate();
+    var names: usize = 0;
+    while (try it.next(fx.io)) |_| names += 1;
+    try std.testing.expectEqual(@as(usize, 1), names);
+}
+
+test "without a build event log a run step with the terminal saves no log" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{.{ .name = "bad", .rule = "check_run", .script = "exit 3" }});
+    defer fx.deinit();
+
+    var sum = try fx.run(&.{"//c:bad"}, 4, true);
+    defer sum.deinit();
+    try std.testing.expectEqual(@as(i32, 3), sum.exit_code);
+    try std.testing.expectError(error.FileNotFound, fx.tmp.dir.access(fx.io, ".sindri/logs/c+bad=run.log", .{}));
 }

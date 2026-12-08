@@ -232,6 +232,7 @@ pub const RunOptions = struct {
     action_output: ?*Io.Writer = null,
     capture_output: bool = false,
     run_output: ?*Io.Writer = null,
+    step_output: ?[2]Io.File = null,
     remote: RemoteConfig = .{},
     profile: profile_mod.Sink = .{},
     trace: ?*trace_mod.Trace = null,
@@ -1152,9 +1153,8 @@ const TeeLog = struct {
     file: Io.File,
     path: []u8,
 
-    fn open(io: Io, gpa: Allocator, ws_root: []const u8, label: []const u8) Allocator.Error!?TeeLog {
-        if (Io.File.stdout().isTty(io) catch true) return null;
-        if (Io.File.stderr().isTty(io) catch true) return null;
+    fn open(io: Io, gpa: Allocator, ws_root: []const u8, label: []const u8, output: [2]Io.File) Allocator.Error!?TeeLog {
+        for (output) |f| if (f.isTty(io) catch true) return null;
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const rel = try runLogRel(arena_state.allocator(), label, null);
@@ -1314,11 +1314,12 @@ fn runTargetStep(
 ) !RunResult {
     const label_copy = try gpa.dupe(u8, label);
     errdefer gpa.free(label_copy);
-    var tee = if (opts.build_events != null and !opts.capture_output) try TeeLog.open(io, gpa, opts.workspace_root, label) else null;
+    const output = opts.step_output orelse .{ Io.File.stdout(), Io.File.stderr() };
+    var tee = if (opts.build_events != null and !opts.capture_output) try TeeLog.open(io, gpa, opts.workspace_root, label, output) else null;
     errdefer if (tee) |*t| {
         _ = t.finish(io, gpa, false);
     };
-    const tee_files: ?process_group.Tee = if (tee) |t| .{ .stdout = Io.File.stdout(), .stderr = Io.File.stderr(), .log = t.file } else null;
+    const tee_files: ?process_group.Tee = if (tee) |t| .{ .stdout = output[0], .stderr = output[1], .log = t.file } else null;
     var res = try runOne(io, gpa, opts, state, cas, remote_ptr, run_spec, timeout_s, false, tee_files);
     errdefer res.deinit(io, gpa);
     const exit_code = exitCodeOf(res.term);

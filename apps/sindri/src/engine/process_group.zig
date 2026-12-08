@@ -131,14 +131,14 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
         stdout = try sinks[0].finish();
         stderr = try sinks[1].finish();
     } else if (tee) |t| {
-        var logged: u64 = 0;
+        var log: TeeLog = .{ .file = t.log };
         if (merged) |fds| {
-            var sinks: [1]TeeSink = .{.{ .io = io, .out = t.stdout, .log = t.log, .logged = &logged }};
+            var sinks: [1]TeeSink = .{.{ .io = io, .out = t.stdout, .log = &log }};
             try drain(io, &.{.{ .handle = fds[0], .flags = .{ .nonblocking = false } }}, &sinks);
         } else {
             var sinks: [2]TeeSink = .{
-                .{ .io = io, .out = t.stdout, .log = t.log, .logged = &logged },
-                .{ .io = io, .out = t.stderr, .log = t.log, .logged = &logged },
+                .{ .io = io, .out = t.stdout, .log = &log },
+                .{ .io = io, .out = t.stderr, .log = &log },
             };
             try drain(io, &.{ child.stdout.?, child.stderr.? }, &sinks);
         }
@@ -164,14 +164,18 @@ fn sameFile(io: Io, a: Io.File, b: Io.File) bool {
     return sa.inode == sb.inode and sa.kind == sb.kind and sa.ctime.nanoseconds == sb.ctime.nanoseconds;
 }
 
+const TeeLog = struct {
+    file: Io.File,
+    written: u64 = 0,
+    ok: bool = true,
+};
+
 const TeeSink = struct {
     io: Io,
     out: Io.File,
-    log: Io.File,
-    logged: *u64,
+    log: *TeeLog,
     buf: [16 * 1024]u8 = undefined,
     out_ok: bool = true,
-    log_ok: bool = true,
 
     fn free(s: *TeeSink) ![]u8 {
         return &s.buf;
@@ -182,10 +186,12 @@ const TeeSink = struct {
         if (s.out_ok) s.out.writeStreamingAll(s.io, chunk) catch {
             s.out_ok = false;
         };
-        if (s.log_ok) s.log.writePositionalAll(s.io, chunk, s.logged.*) catch {
-            s.log_ok = false;
+        if (!s.log.ok) return;
+        s.log.file.writePositionalAll(s.io, chunk, s.log.written) catch {
+            s.log.ok = false;
+            return;
         };
-        s.logged.* += n;
+        s.log.written += n;
     }
 };
 
@@ -643,6 +649,10 @@ test "runCaptured with tee keeps the order of stdout and stderr when both go to 
     try env.put("PATH", "/usr/bin:/bin");
     const both = try tmp.dir.createFile(io, "both", .{ .read = true });
     defer both.close(io);
+    const dup_fd = std.c.dup(both.handle);
+    try std.testing.expect(dup_fd >= 0);
+    const both_again: Io.File = .{ .handle = dup_fd, .flags = .{ .nonblocking = false } };
+    defer both_again.close(io);
     const log = try tmp.dir.createFile(io, "log", .{ .read = true });
     defer log.close(io);
 
@@ -651,7 +661,7 @@ test "runCaptured with tee keeps the order of stdout and stderr when both go to 
         .argv = &.{ "/bin/sh", "-c", script },
         .cwd = "/",
         .environ_map = &env,
-        .stdio = .{ .tee = .{ .stdout = both, .stderr = both, .log = log } },
+        .stdio = .{ .tee = .{ .stdout = both, .stderr = both_again, .log = log } },
     }, null);
     defer res.deinit(io, gpa);
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
