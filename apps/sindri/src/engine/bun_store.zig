@@ -124,18 +124,7 @@ fn lookupIndex(s: *const Shared, index_rel: []const u8) ?Digest {
 }
 
 fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8, failure: *fetch_mod.Failure) !Io.File {
-    var fetcher = fetch_mod.Fetcher.init(s.io, s.gpa, s.cas);
-    var attempt: usize = 1;
-    const pinned = while (true) : (attempt += 1) {
-        if (fetcher.fetchSha512(pkg.url, pkg.integrity)) |p| break p else |err| switch (err) {
-            error.HashMismatch, error.OutOfMemory => return err,
-            else => if (attempt == package_store.fetch_attempts) {
-                failure.* = fetcher.last_failure;
-                failure.attempts = attempt;
-                return err;
-            },
-        }
-    };
+    const pinned = try package_store.fetchPinnedRetrying(s.io, s.gpa, s.cas, pkg.url, Sha512, pkg.integrity, failure);
     errdefer pinned.file.close(s.io);
     const d = pinned.digest;
     var line_buf: [Digest.line_max_len]u8 = undefined;
