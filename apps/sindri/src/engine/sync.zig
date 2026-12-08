@@ -28,6 +28,13 @@ pub const Dep = union(enum) {
     target: struct { dir: []const u8, name: []const u8 },
 };
 
+pub const Attr = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+const reserved_attr_keys = [_][]const u8{ "rule", "name", "srcs", "glob", "globs", "files", "provides", "deps" };
+
 pub const Resolved = struct {
     resolver: []const u8,
     dir: []const u8,
@@ -38,6 +45,7 @@ pub const Resolved = struct {
     files: ?[]const []const u8 = null,
     provides: []const []const u8 = &.{},
     deps: []const Dep = &.{},
+    attrs: []const Attr = &.{},
 };
 
 pub const Desired = struct {
@@ -46,6 +54,7 @@ pub const Desired = struct {
     srcs: []const []const u8 = &.{},
     globs: []const []const u8 = &.{},
     files: ?[]const []const u8 = null,
+    attrs: []const Attr = &.{},
     deps: []const []const u8 = &.{},
 };
 
@@ -65,35 +74,59 @@ pub const Scope = struct {
     }
 };
 
-pub fn filesRequestJson(a: Allocator) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(a, "{{\"protocol\":{d},\"request\":\"files\"}}", .{protocol_version});
+pub const StoreInfo = struct {
+    name: []const u8,
+    lockfile: []const u8,
+};
+
+pub fn filesRequestJson(a: Allocator, stores: []const StoreInfo) Allocator.Error![]u8 {
+    return requestJson(a, "files", null, stores);
 }
 
-pub fn resolveRequestJson(a: Allocator, files: []const InputFile) Allocator.Error![]u8 {
+pub fn resolveRequestJson(a: Allocator, files: []const InputFile, stores: []const StoreInfo) Allocator.Error![]u8 {
+    return requestJson(a, "resolve", files, stores);
+}
+
+fn requestJson(a: Allocator, request: []const u8, files: ?[]const InputFile, stores: []const StoreInfo) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
     var jws: std.json.Stringify = .{ .writer = &out.writer };
-    writeResolveRequest(&jws, files) catch return error.OutOfMemory;
+    writeRequest(&jws, request, files, stores) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn writeResolveRequest(jws: *std.json.Stringify, files: []const InputFile) std.Io.Writer.Error!void {
+fn writeRequest(jws: *std.json.Stringify, request: []const u8, files: ?[]const InputFile, stores: []const StoreInfo) std.Io.Writer.Error!void {
     try jws.beginObject();
     try jws.objectField("protocol");
     try jws.write(protocol_version);
     try jws.objectField("request");
-    try jws.write("resolve");
-    try jws.objectField("files");
-    try jws.beginArray();
-    for (files) |f| {
-        try jws.beginObject();
-        try jws.objectField("path");
-        try jws.write(f.path);
-        try jws.objectField("contents");
-        try jws.write(f.contents);
-        try jws.endObject();
+    try jws.write(request);
+    if (files) |fs| {
+        try jws.objectField("files");
+        try jws.beginArray();
+        for (fs) |f| {
+            try jws.beginObject();
+            try jws.objectField("path");
+            try jws.write(f.path);
+            try jws.objectField("contents");
+            try jws.write(f.contents);
+            try jws.endObject();
+        }
+        try jws.endArray();
     }
-    try jws.endArray();
+    if (stores.len > 0) {
+        try jws.objectField("stores");
+        try jws.beginArray();
+        for (stores) |st| {
+            try jws.beginObject();
+            try jws.objectField("name");
+            try jws.write(st.name);
+            try jws.objectField("lockfile");
+            try jws.write(st.lockfile);
+            try jws.endObject();
+        }
+        try jws.endArray();
+    }
     try jws.endObject();
 }
 
@@ -147,10 +180,26 @@ pub fn parseResolveResponse(
                 .files = files,
                 .provides = try stringArray(a, t.get("provides"), resolver, "provides", diag),
                 .deps = deps,
+                .attrs = try parseAttrs(a, resolver, t.get("attrs"), diag),
             });
         }
     }
     return out.toOwnedSlice(a);
+}
+
+fn parseAttrs(a: Allocator, resolver: []const u8, val: ?std.json.Value, diag: ?*Diagnostic) SyncError![]const Attr {
+    const obj = try object(val orelse return &.{}, resolver, "\"attrs\"", diag);
+    const out = try a.alloc(Attr, obj.count());
+    var it = obj.iterator();
+    var i: usize = 0;
+    while (it.next()) |entry| : (i += 1) {
+        const key = entry.key_ptr.*;
+        if (!validRule(key)) return invalid(diag, resolver, "attr key \"{s}\" is not a bare KDL identifier", .{key});
+        if (containsStr(&reserved_attr_keys, key)) return invalid(diag, resolver, "attr key \"{s}\" is reserved", .{key});
+        const what = try std.fmt.allocPrint(a, "attr \"{s}\"", .{key});
+        out[i] = .{ .key = key, .value = try string(entry.value_ptr.*, resolver, what, diag) };
+    }
+    return out;
 }
 
 fn parseDep(a: Allocator, resolver: []const u8, val: std.json.Value, diag: ?*Diagnostic) SyncError!Dep {
@@ -216,7 +265,7 @@ pub fn plan(a: Allocator, resolved: []const Resolved, diag: ?*Diagnostic) SyncEr
                 if (!containsStr(deps.items, dep_label)) try deps.append(a, dep_label);
             }
             std.mem.sort([]const u8, deps.items, {}, lessStr);
-            try targets.append(a, .{ .rule = r.rule, .name = r.name, .srcs = r.srcs, .globs = r.globs, .files = if (r.files) |f| try sortedUnique(a, f) else null, .deps = deps.items });
+            try targets.append(a, .{ .rule = r.rule, .name = r.name, .srcs = r.srcs, .globs = r.globs, .files = if (r.files) |f| try sortedUnique(a, f) else null, .attrs = r.attrs, .deps = deps.items });
         }
         try packages.append(a, .{ .dir = dir, .targets = targets.items });
     }
@@ -708,7 +757,7 @@ fn writeTarget(w: *std.Io.Writer, dir: []const u8, t: Desired) Allocator.Error!v
 fn writeTargetInner(w: *std.Io.Writer, dir: []const u8, t: Desired) std.Io.Writer.Error!void {
     try w.print("{s} ", .{t.rule});
     try writeString(w, t.name);
-    if (t.srcs.len == 0 and t.globs.len == 0 and t.deps.len == 0) {
+    if (t.srcs.len == 0 and t.globs.len == 0 and t.attrs.len == 0 and t.deps.len == 0) {
         try w.writeByte('\n');
         return;
     }
@@ -727,6 +776,11 @@ fn writeTargetInner(w: *std.Io.Writer, dir: []const u8, t: Desired) std.Io.Write
             }
             try w.writeAll("\n    }");
         }
+        try w.writeByte('\n');
+    }
+    for (t.attrs) |attr| {
+        try w.print("    {s} ", .{attr.key});
+        try writeString(w, attr.value);
         try w.writeByte('\n');
     }
     if (t.deps.len > 0) {
@@ -1085,6 +1139,34 @@ test "rewrite creates missing targets, and a missing BUILD.kdl" {
     _ = try expectRewrite("libs/a", "// Hand-written.\nzig_fmt \"fmt\"", &desired, "// Hand-written.\nzig_fmt \"fmt\"\n\n" ++ created);
 }
 
+test "rewrite writes a created target's attrs and leaves an existing target's alone" {
+    const desired = [_]Desired{
+        .{ .rule = "tf_validate", .name = "validate", .attrs = &.{ .{ .key = "providers", .value = "tf_live" }, .{ .key = "mode", .value = "a \"b\"" } }, .deps = &.{"//infra/live:live"} },
+        .{ .rule = "tf_validate", .name = "bare", .attrs = &.{.{ .key = "providers", .value = "tf_live" }} },
+    };
+    _ = try expectRewrite("infra/live", null, &desired,
+        \\tf_validate "validate" {
+        \\    providers "tf_live"
+        \\    mode "a \"b\""
+        \\    deps ":live"
+        \\}
+        \\tf_validate "bare" {
+        \\    providers "tf_live"
+        \\}
+        \\
+    );
+    const existing =
+        \\tf_validate "validate" {
+        \\    deps ":live"
+        \\}
+        \\tf_validate "bare" {
+        \\    providers "other"
+        \\}
+        \\
+    ;
+    _ = try expectRewrite("infra/live", existing, &desired, existing);
+}
+
 test "rewrite keeps srcs entries that cover owned files, drops the rest and fills the gaps" {
     const src =
         \\ts_library "a" {
@@ -1263,6 +1345,36 @@ test "parseResolveResponse reads files and rejects a path that is not package-re
     for ([_][]const u8{ "../x.ts", "/x.ts", "" }) |bad| {
         const json = try std.fmt.allocPrint(a, "{{\"protocol\":1,\"packages\":[{{\"dir\":\"a\",\"targets\":[{{\"rule\":\"lib\",\"name\":\"a\",\"files\":[\"{s}\"]}}]}}]}}", .{bad});
         try testing.expectError(error.InvalidResolverOutput, parseResolveResponse(a, "r", json, scope, null));
+    }
+}
+
+test "parseResolveResponse reads attrs and rejects a bad key, a reserved key or a value that is not a string" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+    const scope: Scope = .{ .include = &.{"**"} };
+    const ok = try parseResolveResponse(a, "r", "{\"protocol\":1,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\",\"attrs\":{\"providers\":\"tf_live\",\"mode\":\"x\"}}]}]}", scope, &diag);
+    try testing.expectEqual(2, ok[0].attrs.len);
+    try testing.expectEqualStrings("providers", ok[0].attrs[0].key);
+    try testing.expectEqualStrings("tf_live", ok[0].attrs[0].value);
+    try testing.expectEqualStrings("mode", ok[0].attrs[1].key);
+    const without = try parseResolveResponse(a, "r", "{\"protocol\":1,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\"}]}]}", scope, &diag);
+    try testing.expectEqual(0, without[0].attrs.len);
+
+    const cases = [_]struct { attrs: []const u8, msg: []const u8 }{
+        .{ .attrs = "[]", .msg = "\"attrs\" is not an object" },
+        .{ .attrs = "{\"providers\":1}", .msg = "attr \"providers\" is not a string" },
+        .{ .attrs = "{\"a b\":\"x\"}", .msg = "attr key \"a b\" is not a bare KDL identifier" },
+        .{ .attrs = "{\"deps\":\"x\"}", .msg = "attr key \"deps\" is reserved" },
+        .{ .attrs = "{\"glob\":\"x\"}", .msg = "attr key \"glob\" is reserved" },
+    };
+    for (cases) |case| {
+        const json = try std.fmt.allocPrint(a, "{{\"protocol\":1,\"packages\":[{{\"dir\":\"a\",\"targets\":[{{\"rule\":\"lib\",\"name\":\"a\",\"attrs\":{s}}}]}}]}}", .{case.attrs});
+        try testing.expectError(error.InvalidResolverOutput, parseResolveResponse(a, "r", json, scope, &diag));
+        const want = try std.fmt.allocPrint(a, "resolver \"r\" broke protocol 1: {s}", .{case.msg});
+        try testing.expectEqualStrings(want, diag.get().?);
     }
 }
 
@@ -1479,6 +1591,25 @@ test "parseResolveResponse checks the protocol, the scope and the resolver's err
 test "the resolve request carries each file's path and contents" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const json = try resolveRequestJson(arena.allocator(), &.{.{ .path = "a/x.ts", .contents = "import \"b\";\n" }});
+    const json = try resolveRequestJson(arena.allocator(), &.{.{ .path = "a/x.ts", .contents = "import \"b\";\n" }}, &.{});
     try testing.expectEqualStrings("{\"protocol\":1,\"request\":\"resolve\",\"files\":[{\"path\":\"a/x.ts\",\"contents\":\"import \\\"b\\\";\\n\"}]}", json);
+}
+
+test "a request lists the plugin's stores only when it has some" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const stores: []const StoreInfo = &.{
+        .{ .name = "tf_live", .lockfile = "infra/live/.terraform.lock.hcl" },
+        .{ .name = "tf_dns", .lockfile = "infra/dns/.terraform.lock.hcl" },
+    };
+    try testing.expectEqualStrings("{\"protocol\":1,\"request\":\"files\"}", try filesRequestJson(a, &.{}));
+    try testing.expectEqualStrings(
+        "{\"protocol\":1,\"request\":\"files\",\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\"},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\"}]}",
+        try filesRequestJson(a, stores),
+    );
+    try testing.expectEqualStrings(
+        "{\"protocol\":1,\"request\":\"resolve\",\"files\":[],\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\"},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\"}]}",
+        try resolveRequestJson(a, &.{}, stores),
+    );
 }

@@ -268,6 +268,57 @@ test "sync fails without a plugin with a sync capability, and builds every plugi
     try ws.expectFile("libs/a/BUILD.kdl", a_synced);
 }
 
+test "the resolve request lists the stores of the resolver's own plugin" {
+    var ws = try Workspace.init(&.{
+        .{ "libs/a/a.fixture", "" },
+        .{ "apps/x/x.fixture", "" },
+        .{ "tools/t/t.fixture", "" },
+    });
+    defer ws.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+
+    try write(ws.tmp.dir, "WORKSPACE.kdl",
+        \\plugin "fixture" wasm="resolvers/fixture.wasm" {
+        \\    sync { include "libs/**"; }
+        \\    store "s_live" lockfile="libs/a/a.lock"
+        \\    store "s_dns" lockfile="libs/dns/a.lock"
+        \\}
+        \\plugin "other" wasm="resolvers/fixture.wasm" {
+        \\    sync { include "apps/**"; }
+        \\    store "s_other" lockfile="apps/x/x.lock"
+        \\}
+        \\plugin "plain" wasm="resolvers/fixture.wasm" {
+        \\    sync { include "tools/**"; }
+        \\}
+        \\
+    );
+    _ = try ws.sync(.{}, &out.writer, &diag);
+    try ws.expectFile("libs/a/BUILD.kdl", "fixture_lib \"a\" {\n    srcs \"a.fixture\" \"store:s_live:libs/a/a.lock\" \"store:s_dns:libs/dns/a.lock\"\n}\n");
+    try ws.expectFile("apps/x/BUILD.kdl", "fixture_lib \"x\" {\n    srcs \"x.fixture\" \"store:s_other:apps/x/x.lock\"\n}\n");
+    try ws.expectFile("tools/t/BUILD.kdl", "fixture_lib \"t\" {\n    srcs \"t.fixture\"\n}\n");
+}
+
+test "a created target gets the resolver's attrs, and sync leaves them alone afterwards" {
+    var ws = try Workspace.init(&.{.{ "libs/a/a.fixture", "attr providers tf_live\nattr mode strict\n" }});
+    defer ws.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+
+    _ = try ws.sync(.{}, &out.writer, &diag);
+    try ws.expectFile("libs/a/BUILD.kdl", "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n    providers \"tf_live\"\n    mode \"strict\"\n}\n");
+
+    const edited = "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n    providers \"other\"\n}\n";
+    try write(ws.tmp.dir, "libs/a/BUILD.kdl", edited);
+    out.clearRetainingCapacity();
+    try testing.expectEqual(0, (try ws.sync(.{}, &out.writer, &diag)).files);
+    try ws.expectFile("libs/a/BUILD.kdl", edited);
+}
+
 test "a module without sindri_plugin is a sync plugin at protocol 1; one whose sindri_plugin offers no sync or another sync protocol fails sync" {
     const files = standardFiles();
     var ws = try Workspace.init(&files);

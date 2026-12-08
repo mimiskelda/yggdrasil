@@ -6,7 +6,9 @@ const hcl = @import("hcl.zig");
 pub const rule = "terraform_module";
 pub const root_name = "root";
 
-pub const file_globs = [_][]const u8{ "**/BUILD.kdl", "**/*.tf", "**/*.tofu", "**/*.tf.json", "**/*.tofu.json" };
+pub const lock_name = ".terraform.lock.hcl";
+
+pub const file_globs = [_][]const u8{ "**/BUILD.kdl", "**/" ++ lock_name, "**/*.tf", "**/*.tofu", "**/*.tf.json", "**/*.tofu.json" };
 
 const extensions = [_][]const u8{ ".tf", ".tofu", ".tf.json", ".tofu.json" };
 
@@ -20,6 +22,16 @@ pub const Dep = union(enum) {
     target: struct { dir: []const u8, name: []const u8 },
 };
 
+pub const Store = struct {
+    name: []const u8,
+    lockfile: []const u8,
+};
+
+pub const Attr = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
 pub const Package = struct {
     dir: []const u8,
     rule: []const u8 = rule,
@@ -29,18 +41,19 @@ pub const Package = struct {
     files: ?[]const []const u8 = null,
     provides: []const []const u8 = &.{},
     deps: []const Dep,
+    attrs: []const Attr = &.{},
 };
 
 pub const Error = error{InvalidInput} || Allocator.Error;
 
-pub const When = enum { every, offline, root };
+pub const When = enum { every, validate, root };
 
 pub const Companion = struct { rule: []const u8, name: []const u8, when: When };
 
 pub const companions = [_]Companion{
     .{ .rule = "terraform_fmt_check", .name = "fmt-check", .when = .every },
     .{ .rule = "terraform_fmt", .name = "fmt", .when = .every },
-    .{ .rule = "terraform_validate", .name = "validate", .when = .offline },
+    .{ .rule = "terraform_validate", .name = "validate", .when = .validate },
     .{ .rule = "terraform_plan", .name = "plan", .when = .root },
     .{ .rule = "terraform_apply", .name = "apply", .when = .root },
 };
@@ -49,7 +62,9 @@ const set_up_rules = [_][]const u8{ "terraform_fmt_check", "terraform_fmt", "ter
 
 const Target = struct { rule: []const u8, name: []const u8 };
 
-const Offline = enum { unknown, visiting, yes, no };
+const State = enum { unknown, visiting, yes, no };
+
+const Closure = enum { offline, local };
 
 const Module = struct {
     dir: []const u8,
@@ -57,17 +72,22 @@ const Module = struct {
     sources: std.ArrayList(File) = .empty,
     targets: []const Target = &.{},
     calls: []const []const u8 = &.{},
-    self_offline: bool = true,
-    offline: Offline = .unknown,
+    needs_providers: bool = false,
+    non_local_call: bool = false,
+    offline: State = .unknown,
+    local: State = .unknown,
 };
 
-pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]const Package {
+pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message: *[]const u8) Error![]const Package {
     var by_dir: std.StringArrayHashMapUnmanaged(*Module) = .empty;
     var builds: std.StringHashMapUnmanaged(File) = .empty;
+    var locks: std.StringHashMapUnmanaged(void) = .empty;
     for (files) |f| {
         const dir = dirname(f.path);
         if (std.mem.eql(u8, basename(f.path), "BUILD.kdl")) {
             try builds.put(a, dir, f);
+        } else if (std.mem.eql(u8, basename(f.path), lock_name)) {
+            try locks.put(a, dir, {});
         } else if (extensionOf(f.path) != null) {
             const entry = try by_dir.getOrPut(a, dir);
             if (!entry.found_existing) {
@@ -103,20 +123,21 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
                 }
             else
                 try hcl.scan(a, f.contents);
-            if (found.providers.len > 0) m.self_offline = false;
+            if (found.providers.len > 0) m.needs_providers = true;
             for (found.modules) |call| {
                 const dir = (if (call.source) |s| try localModule(a, m.dir, s) else null) orelse {
-                    m.self_offline = false;
+                    m.non_local_call = true;
                     continue;
                 };
                 if (std.mem.eql(u8, dir, m.dir) or !by_dir.contains(dir)) {
-                    m.self_offline = false;
+                    m.non_local_call = true;
                     continue;
                 }
                 try deps.append(a, dir);
                 try called.put(a, dir, {});
             }
         }
+        if (locks.contains(m.dir)) try names.append(a, lock_name);
         m.calls = try sortedUnique(a, deps.items);
         try globs_of.append(a, try sortedUnique(a, globs.items));
         try files_of.append(a, try sortedUnique(a, names.items));
@@ -125,7 +146,8 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
     for (by_dir.values(), globs_of.items, files_of.items) |m, globs, names| {
         var targets: std.ArrayList(Dep) = .empty;
         for (m.calls) |dir| try targets.append(a, .{ .target = .{ .dir = dir, .name = by_dir.get(dir).?.name } });
-        try out.append(a, .{ .dir = m.dir, .name = m.name, .globs = globs, .files = names, .deps = targets.items });
+        const srcs: []const []const u8 = if (locks.contains(m.dir)) &.{lock_name} else &.{};
+        try out.append(a, .{ .dir = m.dir, .name = m.name, .srcs = srcs, .globs = globs, .files = names, .deps = targets.items });
 
         var taken: std.StringHashMapUnmanaged(void) = .empty;
         for (m.targets) |t| try taken.put(a, t.name, {});
@@ -134,18 +156,22 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
             if (contains(&set_up_rules, t.rule)) break true;
         } else false;
         const module_dep = try a.dupe(Dep, &.{.{ .target = .{ .dir = m.dir, .name = m.name } }});
+        const is_offline = closed(&by_dir, m, .offline);
+        const store = if (!is_offline and closed(&by_dir, m, .local)) try storeFor(a, stores, m.dir) else null;
+        const validate_attrs: []const Attr = if (store) |name| try a.dupe(Attr, &.{.{ .key = "providers", .value = name }}) else &.{};
         for (companions) |c| {
             const name = existing(m.targets, c.rule, c.name) orelse name: {
                 const wanted = switch (c.when) {
                     .every => true,
-                    .offline => offline(&by_dir, m),
+                    .validate => is_offline or store != null,
                     .root => !set_up and !called.contains(m.dir),
                 };
                 if (!wanted or taken.contains(c.name)) continue;
                 try taken.put(a, c.name, {});
                 break :name c.name;
             };
-            try out.append(a, .{ .dir = m.dir, .rule = c.rule, .name = name, .deps = module_dep });
+            const attrs: []const Attr = if (c.when == .validate) validate_attrs else &.{};
+            try out.append(a, .{ .dir = m.dir, .rule = c.rule, .name = name, .deps = module_dep, .attrs = attrs });
         }
     }
     std.mem.sort(Package, out.items, {}, struct {
@@ -156,22 +182,29 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
     return out.items;
 }
 
-fn offline(by_dir: *const std.StringArrayHashMapUnmanaged(*Module), m: *Module) bool {
-    switch (m.offline) {
+fn closed(by_dir: *const std.StringArrayHashMapUnmanaged(*Module), m: *Module, comptime which: Closure) bool {
+    const state = &@field(m, @tagName(which));
+    switch (state.*) {
         .yes => return true,
         .no, .visiting => return false,
         .unknown => {},
     }
-    m.offline = .visiting;
-    var ok = m.self_offline;
+    state.* = .visiting;
+    var ok = !m.non_local_call and (which == .local or !m.needs_providers);
     if (ok) for (m.calls) |dir| {
-        if (!offline(by_dir, by_dir.get(dir).?)) {
+        if (!closed(by_dir, by_dir.get(dir).?, which)) {
             ok = false;
             break;
         }
     };
-    m.offline = if (ok) .yes else .no;
+    state.* = if (ok) .yes else .no;
     return ok;
+}
+
+fn storeFor(a: Allocator, stores: []const Store, dir: []const u8) Allocator.Error!?[]const u8 {
+    const lockfile = if (dir.len == 0) lock_name else try std.mem.concat(a, u8, &.{ dir, "/", lock_name });
+    for (stores) |st| if (std.mem.eql(u8, st.lockfile, lockfile)) return st.name;
+    return null;
 }
 
 pub fn localModule(a: Allocator, dir: []const u8, source: []const u8) Allocator.Error!?[]const u8 {

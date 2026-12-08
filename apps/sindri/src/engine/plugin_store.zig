@@ -250,7 +250,7 @@ pub fn isHttpUrl(url: []const u8) bool {
 
 pub fn isSafePath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/') return false;
-    if (std.mem.findAny(u8, path, "\\:\x00") != null) return false;
+    if (std.mem.findAny(u8, path, "\\\x00") != null) return false;
     if (std.mem.eql(u8, path, externals.marker_name) or (std.mem.startsWith(u8, path, externals.marker_name) and path[externals.marker_name.len] == '/')) return false;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |comp| {
@@ -933,7 +933,7 @@ test "checkPlan refuses unsafe, nested and clashing paths and too many file byte
         }
     }.of;
 
-    try checkPlan(a, who, .{ .archives = &.{ ar("a/b"), ar("a/c") }, .files = &.{ file("a/d"), file("e") } }, lock, null);
+    try checkPlan(a, who, .{ .archives = &.{ ar("a/b"), ar("a/c"), ar("127.0.0.1:8443/acme/fake/1.0.0/linux_amd64") }, .files = &.{ file("a/d"), file("e") } }, lock, null);
 
     const Case = struct { plan: Plan, err: anyerror };
     const cases = [_]Case{
@@ -945,7 +945,6 @@ test "checkPlan refuses unsafe, nested and clashing paths and too many file byte
         .{ .plan = .{ .files = &.{file("a\\b")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .archives = &.{ar(".extracted/x")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .files = &.{file(".extracted/x")} }, .err = error.UnsafeStorePath },
-        .{ .plan = .{ .files = &.{file("c:x")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .files = &.{file("a\x00b")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .files = &.{file("..")} }, .err = error.UnsafeStorePath },
         .{ .plan = .{ .files = &.{file(externals.marker_name)} }, .err = error.UnsafeStorePath },

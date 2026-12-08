@@ -16,8 +16,12 @@ fn sorted(a: std.mem.Allocator, unsorted: []const File) ![]const File {
 }
 
 fn run(a: std.mem.Allocator, unsorted: []const File) ![]const resolve.Package {
+    return runWith(a, unsorted, &.{});
+}
+
+fn runWith(a: std.mem.Allocator, unsorted: []const File, stores: []const resolve.Store) ![]const resolve.Package {
     var message: []const u8 = "";
-    return resolve.resolve(a, try sorted(a, unsorted), &message);
+    return resolve.resolve(a, try sorted(a, unsorted), stores, &message);
 }
 
 fn summary(a: std.mem.Allocator, packages: []const resolve.Package) ![]const []const u8 {
@@ -44,16 +48,23 @@ fn expectSummary(files: []const File, expected: []const []const u8) !void {
 }
 
 fn expectTargets(files: []const File, expected: []const []const u8) !void {
+    return expectTargetsWith(files, &.{}, expected);
+}
+
+fn expectTargetsWith(files: []const File, stores: []const resolve.Store, expected: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var out: std.ArrayList([]const u8) = .empty;
-    for (try run(a, files)) |p| {
+    for (try runWith(a, files, stores)) |p| {
         if (std.mem.eql(u8, p.rule, resolve.rule)) continue;
         try testing.expect(p.files == null and p.srcs.len == 0 and p.globs.len == 0 and p.deps.len == 1);
         const d = p.deps[0].target;
         try testing.expectEqualStrings(p.dir, d.dir);
-        try out.append(a, try std.fmt.allocPrint(a, "{s}:{s} {s} -> :{s}", .{ p.dir, p.name, p.rule, d.name }));
+        var line: std.ArrayList(u8) = .empty;
+        try line.print(a, "{s}:{s} {s} -> :{s}", .{ p.dir, p.name, p.rule, d.name });
+        for (p.attrs) |attr| try line.print(a, " {s}={s}", .{ attr.key, attr.value });
+        try out.append(a, line.items);
     }
     try testing.expectEqualDeep(expected, out.items);
 }
@@ -63,7 +74,7 @@ fn expectFailure(files: []const File, expected: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     var message: []const u8 = "";
-    try testing.expectError(error.InvalidInput, resolve.resolve(a, try sorted(a, files), &message));
+    try testing.expectError(error.InvalidInput, resolve.resolve(a, try sorted(a, files), &.{}, &message));
     try testing.expectEqualStrings(expected, message);
 }
 
@@ -140,6 +151,26 @@ test "a directory of only BUILD.kdl or other files is not a module" {
     }, &.{});
 }
 
+test "a module's lock file is in its srcs and files; a lock outside a module is not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = try run(a, &.{
+        .{ .path = "live/.terraform.lock.hcl", .contents = "provider \"registry.opentofu.org/hashicorp/aws\" {}\n" },
+        .{ .path = "live/main.tf", .contents = "module \"m\" { source = \"../m\" }\n" },
+        .{ .path = "m/main.tf", .contents = "" },
+        .{ .path = "stray/.terraform.lock.hcl", .contents = "" },
+    });
+    try testing.expectEqualDeep(&[_][]const u8{
+        "terraform_module live:live globs=*.tf files=.terraform.lock.hcl,main.tf deps=m:m",
+        "terraform_module m:m globs=*.tf files=main.tf deps=",
+    }, try summary(a, packages));
+    for (packages) |p| {
+        const want: []const []const u8 = if (std.mem.eql(u8, p.rule, resolve.rule) and std.mem.eql(u8, p.dir, "live")) &.{".terraform.lock.hcl"} else &.{};
+        try testing.expectEqualDeep(want, p.srcs);
+    }
+}
+
 test "errors name the file" {
     try expectFailure(&.{.{ .path = "a/main.tf.json", .contents = "{" }}, "a/main.tf.json: not valid JSON");
     try expectFailure(&.{ .{ .path = "a/BUILD.kdl", .contents = "x {" }, .{ .path = "a/main.tf", .contents = "" } }, "a/BUILD.kdl: not valid KDL");
@@ -199,6 +230,72 @@ test "validate only for modules that, with the local modules they call, need not
         "uses-aws:fmt terraform_fmt -> :uses-aws",
         "uses-aws:plan terraform_plan -> :uses-aws",
         "uses-aws:apply terraform_apply -> :uses-aws",
+    });
+}
+
+test "validate with providers for a module needing downloaded providers whose own lock a store pins" {
+    try expectTargetsWith(&.{
+        .{ .path = "live/.terraform.lock.hcl", .contents = "" },
+        .{ .path = "live/main.tf", .contents = "module \"net\" { source = \"../net\" }\nresource \"aws_s3_bucket\" \"b\" {}\n" },
+        .{ .path = "net/main.tf", .contents = "resource \"aws_vpc\" \"v\" {}\n" },
+        .{ .path = "unpinned/main.tf", .contents = "resource \"aws_vpc\" \"v\" {}\n" },
+        .{ .path = "remote/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+        .{ .path = "via-remote/main.tf", .contents = "module \"r\" { source = \"../remote\" }\n" },
+        .{ .path = "loop-a/main.tf", .contents = "module \"b\" { source = \"../loop-b\" }\nresource \"aws_vpc\" \"v\" {}\n" },
+        .{ .path = "loop-b/main.tf", .contents = "module \"a\" { source = \"../loop-a\" }\n" },
+        .{ .path = "plain/main.tf", .contents = "" },
+        .{ .path = "main.tf", .contents = "provider \"google\" {}\n" },
+    }, &.{
+        .{ .name = "tf_live", .lockfile = "live/.terraform.lock.hcl" },
+        .{ .name = "tf_remote", .lockfile = "remote/.terraform.lock.hcl" },
+        .{ .name = "tf_via", .lockfile = "via-remote/.terraform.lock.hcl" },
+        .{ .name = "tf_loop", .lockfile = "loop-a/.terraform.lock.hcl" },
+        .{ .name = "tf_plain", .lockfile = "plain/.terraform.lock.hcl" },
+        .{ .name = "tf_root", .lockfile = ".terraform.lock.hcl" },
+        .{ .name = "tf_other", .lockfile = "unpinned/sub/.terraform.lock.hcl" },
+    }, &.{
+        ":fmt-check terraform_fmt_check -> :root",
+        ":fmt terraform_fmt -> :root",
+        ":validate terraform_validate -> :root providers=tf_root",
+        ":plan terraform_plan -> :root",
+        ":apply terraform_apply -> :root",
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live providers=tf_live",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "loop-a:fmt-check terraform_fmt_check -> :loop-a",
+        "loop-a:fmt terraform_fmt -> :loop-a",
+        "loop-b:fmt-check terraform_fmt_check -> :loop-b",
+        "loop-b:fmt terraform_fmt -> :loop-b",
+        "net:fmt-check terraform_fmt_check -> :net",
+        "net:fmt terraform_fmt -> :net",
+        "plain:fmt-check terraform_fmt_check -> :plain",
+        "plain:fmt terraform_fmt -> :plain",
+        "plain:validate terraform_validate -> :plain",
+        "plain:plan terraform_plan -> :plain",
+        "plain:apply terraform_apply -> :plain",
+        "remote:fmt-check terraform_fmt_check -> :remote",
+        "remote:fmt terraform_fmt -> :remote",
+        "unpinned:fmt-check terraform_fmt_check -> :unpinned",
+        "unpinned:fmt terraform_fmt -> :unpinned",
+        "unpinned:plan terraform_plan -> :unpinned",
+        "unpinned:apply terraform_apply -> :unpinned",
+        "via-remote:fmt-check terraform_fmt_check -> :via-remote",
+        "via-remote:fmt terraform_fmt -> :via-remote",
+        "via-remote:plan terraform_plan -> :via-remote",
+        "via-remote:apply terraform_apply -> :via-remote",
+    });
+}
+
+test "an existing validate is returned whether or not a store pins the module" {
+    try expectTargetsWith(&.{
+        .{ .path = "a/BUILD.kdl", .contents = "terraform_module \"a\" {}\nterraform_validate \"check\" {}\n" },
+        .{ .path = "a/main.tf", .contents = "resource \"aws_vpc\" \"v\" {}\n" },
+    }, &.{.{ .name = "tf_a", .lockfile = "a/.terraform.lock.hcl" }}, &.{
+        "a:fmt-check terraform_fmt_check -> :a",
+        "a:fmt terraform_fmt -> :a",
+        "a:check terraform_validate -> :a providers=tf_a",
     });
 }
 
@@ -286,12 +383,17 @@ test "respond: the files and resolve requests" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":1,"files":["**/BUILD.kdl","**/*.tf","**/*.tofu","**/*.tf.json","**/*.tofu.json"]}
+        \\{"protocol":1,"files":["**/BUILD.kdl","**/.terraform.lock.hcl","**/*.tf","**/*.tofu","**/*.tf.json","**/*.tofu.json"]}
     , try root.respond(a, "{\"protocol\":1,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
         \\{"protocol":1,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}
     , try root.respond(a,
         \\{"protocol":1,"request":"resolve","files":[{"path":"a/main.tf","contents":"module \"b\" {\n source = \"../b\"\n}\n"},{"path":"b/main.tf","contents":""}]}
+    ));
+    try testing.expectEqualStrings(
+        \\{"protocol":1,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}],"attrs":{"providers":"tf_a"}},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]}]}
+    , try root.respond(a,
+        \\{"protocol":1,"request":"resolve","files":[{"path":"a/main.tf","contents":"resource \"aws_vpc\" \"v\" {}\n"}],"stores":[{"name":"tf_a","lockfile":"a/.terraform.lock.hcl"}]}
     ));
     try testing.expectEqualStrings(
         \\{"error":"unsupported protocol"}

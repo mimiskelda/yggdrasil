@@ -1,6 +1,6 @@
 # plugin-terraform
 
-The `terraform` resolver for [`sindri sync`](../../../apps/sindri/README.md#sync). It is a Wasm module (resolver protocol v1) that finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan and apply targets next to it. It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md) and [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md); the rules are in [`libs/roc/build-rules`](../../roc/build-rules/README.md#terraform--opentofu).
+The Terraform / OpenTofu [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 1), which finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan and apply targets next to it; and `store` (store protocol 1), which turns a `.terraform.lock.hcl` into an offline provider mirror ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md) and [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md); the rules are in [`libs/roc/build-rules`](../../roc/build-rules/README.md#terraform--opentofu).
 
 ```kdl
 // WORKSPACE.kdl
@@ -30,17 +30,17 @@ To move it to another release, run `sindri pin plugin terraform <version> --from
 
 ## What it reads
 
-`.tf`, `.tofu`, `.tf.json` and `.tofu.json` files (module calls and the providers a module needs), and `BUILD.kdl` files (for the names and kinds of existing targets). Variable files (`.tfvars`), lock files (`.terraform.lock.hcl`) and templates are not read. Sindri never enters hidden directories, so the `.terraform` directory of downloaded modules is never seen.
+`.tf`, `.tofu`, `.tf.json` and `.tofu.json` files (module calls and the providers a module needs), `BUILD.kdl` files (for the names and kinds of existing targets), and `.terraform.lock.hcl` files, only to see that a module has one (below). Variable files (`.tfvars`) and templates are not read. Sindri never enters hidden directories, so the `.terraform` directory of downloaded modules is never seen.
 
 ## Modules and targets
 
 - **A module** is a directory that holds at least one `.tf`, `.tofu`, `.tf.json` or `.tofu.json` file, as Terraform defines it. Subdirectories are modules of their own. Root and child modules are not told apart.
 - **One `terraform_module` per module.** It is the `terraform_module` in that directory's `BUILD.kdl` named after the directory, else the first `terraform_module` there. If there is none, `sync` creates `terraform_module "<directory name>"` (`"root"` at the workspace root) with one `glob` per extension the module uses (`*.tf`, `*.tofu`, `*.tf.json`, `*.tofu.json`). If another rule's target already has that name, `sync` fails with a conflict, as for the other resolvers: add a `terraform_module` with another name to the `BUILD.kdl` and `sync` keeps it.
-- **`sync` keeps its `srcs` in line** with the module's files, as for the other resolvers. A file the module reads that is not Terraform (a `templatefile` template, a policy JSON) is marked `(keep)`: `srcs (keep)"templates/user-data.sh"`.
+- **`sync` keeps its `srcs` in line** with the module's files, as for the other resolvers. A module's own lock file, `.terraform.lock.hcl` in its directory, is one of them, as a literal (`srcs ".terraform.lock.hcl" { glob "*.tf" }`), so the cached actions of its targets see it and run again when it changes; a lock file in a directory with no module files belongs to no target. A file the module reads that is not Terraform (a `templatefile` template, a policy JSON) is marked `(keep)`: `srcs (keep)"templates/user-data.sh"`.
 
 ## Format, validate, plan and apply targets
 
-Next to each `terraform_module` the resolver returns the targets of the [Terraform rules](../../roc/build-rules/README.md#terraform--opentofu), each with only `deps ":<module>"` ([decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md)):
+Next to each `terraform_module` the resolver returns the targets of the [Terraform rules](../../roc/build-rules/README.md#terraform--opentofu), each with only `deps ":<module>"`, and `providers` on a `validate` whose module a store pins (below; [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md)):
 
 ```kdl
 // infra/live/BUILD.kdl, a root module that needs no downloaded provider
@@ -65,14 +65,29 @@ terraform_apply "apply" {
 | Target | Created for | If you delete it |
 |:--|:--|:--|
 | `terraform_fmt_check "fmt-check"`, `terraform_fmt "fmt"` | every module | the next `sync` creates it again |
-| `terraform_validate "validate"` | a module that, with every local module it calls, needs nothing downloaded (below) | created again while that holds |
+| `terraform_validate "validate"` | a module that, with every local module it calls, needs nothing downloaded, or needs only providers that a store pins through the module's own lock file (below) | created again while that holds |
 | `terraform_plan "plan"`, `terraform_apply "apply"` | a root: a module no other module in scope calls, and only when the directory has none of these kinds yet (`terraform_fmt_check`, `terraform_fmt`, `terraform_validate`, `terraform_plan`, `terraform_apply`, `terraform_destroy`) | stays deleted |
 | `terraform_destroy` | never; write it by hand | |
 
 - **Roots.** A module that is called and also applied directly (a shared module with its own `plan`) is not a root: write its `plan` / `apply` by hand and `sync` keeps them. An example or test directory that calls its module (`examples/basic` with `source = "../.."`) is a root and gets `plan` and `apply`; so does a module whose only callers are outside the resolver's `include`. Running them is what changes anything; delete the ones you do not want and they stay deleted, because the module now has its other targets. A module that becomes a root later (its caller removed) gets none; add them by hand.
-- **`validate` and downloads.** `terraform_validate` runs offline and fails for a module that needs a downloaded provider or a remote module (until hoddmimir issue 1058 adds offline providers), so the resolver creates it only for modules that need neither. A module needs a download when it uses a provider other than the built-in `terraform` one, found from: the type of each top-level `resource`, `data` and `ephemeral` block (its prefix up to the first `_`: `aws_s3_bucket` needs `aws`, `terraform_data` needs nothing), each `provider "<name>"` block, each entry of `terraform { required_providers { ... } }` (except `terraform` with no object or with `source = "terraform.io/builtin/terraform"`), and each `data` block inside a `check` block. It also needs one when it calls a module that is not a local module in scope (a registry, git or HTTP `source`, a non-literal one, a path outside the workspace or the `include`), calls itself, sits in a call cycle, or calls a module that needs a download. When 1058 lands, modules whose providers the workspace pins will qualify, and the next `sync` creates their `validate`. A `validate` that exists for a module that later gains a provider stays, and fails in `sindri check`; delete it and it is not created again.
+- **`validate` and downloads.** `terraform_validate` runs offline: it cannot fetch a remote module, and it finds a provider only in a [store](../../../apps/sindri/README.md#store-capability) named by its `providers` attribute. So the resolver creates it for a module that needs nothing downloaded (with only `deps`), and for one whose only downloads are providers when a store of this plugin pins the module's own lock file:
+
+  ```kdl
+  // WORKSPACE.kdl
+  plugin "terraform" wasm="//libs/zig/plugin-terraform:wasm" {
+      sync { include "infra/**" }
+      store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+  }
+  // infra/live/BUILD.kdl
+  terraform_validate "validate" {
+      providers "tf_live"
+      deps ":live"
+  }
+  ```
+
+  The store's `lockfile` must be exactly `<module dir>/.terraform.lock.hcl` (`.terraform.lock.hcl` at the workspace root); Sindri tells the resolver about the plugin's stores in the sync request. A lock covers the whole configuration, so a module whose local child modules need providers is covered by its own lock. A module that needs providers and has no store for its own lock gets no `validate` (a child module is covered only through its callers' locks, which do not validate it on its own), and neither does one that calls a remote module, calls itself or sits in a call cycle, store or not. `providers` is written only when `sync` creates the target; on an existing `validate` it is left as it is, so a store renamed later is changed by hand. A module needs a download when it uses a provider other than the built-in `terraform` one, found from: the type of each top-level `resource`, `data` and `ephemeral` block (its prefix up to the first `_`: `aws_s3_bucket` needs `aws`, `terraform_data` needs nothing), each `provider "<name>"` block, each entry of `terraform { required_providers { ... } }` (except `terraform` with no object or with `source = "terraform.io/builtin/terraform"`), and each `data` block inside a `check` block. It also needs one when it calls a module that is not a local module in scope (a registry, git or HTTP `source`, a non-literal one, a path outside the workspace or the `include`), calls itself, sits in a call cycle, or calls a module that needs a download. A `validate` that exists for a module that later gains a provider stays, and fails in `sindri check` unless it names a store with `providers`: add the attribute by hand, or delete the target and, if a store pins the module's lock, the next `sync` creates it with `providers`; otherwise it is not created again.
 - **Names.** Per kind, the resolver uses the target of that kind named after the default (`fmt-check`, `fmt`, `validate`, `plan`, `apply`), else the first target of that kind in the `BUILD.kdl`, and keeps its `deps` in line (mark a hand-written dep `(keep)`). Only with none does it create one with the default name, and only if no other target there has that name (a `genrule "fmt"`, or the module itself in a directory called `plan`); otherwise it creates none of that kind and `sync` does not fail.
-- **No `toolchain` or `binary`.** The targets use the rules' defaults (`opentofu`, `tofu`). A workspace on HashiCorp Terraform adds `toolchain "terraform"` and `binary "terraform"` to them by hand; `sync` writes only `srcs` and `deps` and leaves other attributes alone. A workspace that replaces `terraform_plan` or `terraform_apply` with a rule of its own under the same name gets the same targets.
+- **No `toolchain` or `binary`.** The targets use the rules' defaults (`opentofu`, `tofu`). A workspace on HashiCorp Terraform adds `toolchain "terraform"` and `binary "terraform"` to them by hand; `sync` keeps only `srcs` and `deps` in line and leaves other attributes alone. A workspace that replaces `terraform_plan` or `terraform_apply` with a rule of its own under the same name gets the same targets.
 - **Wildcards.** `sindri check //...` runs every `fmt-check` and `validate`. `sindri run //...` runs every `fmt` and `plan` (which needs the backend's credentials); `apply` declares `PublishInfo`, so a wildcard skips it.
 
 ### Migrating from 1.0
@@ -112,3 +127,19 @@ An invalid `.tf.json` or `BUILD.kdl` fails `sync` with the file's path; malforme
 - `src/resolve.zig`: modules, targets and deps.
 - `src/root.zig`: the JSON protocol.
 - `src/wasm.zig`: the exports Sindri calls.
+
+## Store
+
+A `store` child of the plugin node turns a lock file into an OpenTofu filesystem mirror, for `terraform_validate`'s `providers` attribute ([decision `2026-12-07-terraform-providers-from-a-plugin-store`](../../../docs/decisions/2026-12-07-terraform-providers-from-a-plugin-store.md)):
+
+```kdl
+plugin "terraform" url="https://github.com/mimiskelda/yggdrasil/releases/download/plugin-terraform-v<version>/plugin-terraform.wasm" sha256="<sha256>" {
+    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+}
+```
+
+- **What it reads.** Each `provider "<host>/<namespace>/<type>"` block of the lock: `version` and its `zh:` and `h1:` hashes. Comments and other attributes are skipped; a malformed lock fails the store with its path and line.
+- **Rounds.** Round 0 fetches each provider host's service discovery document (`https://<host>/.well-known/terraform.json`); round 1 fetches `<providers.v1><namespace>/<type>/<version>/download/<os>/<arch>` for the execution platform (Zig's `macos`/`aarch64` become `darwin`/`arm64`, `x86_64` becomes `amd64`); the reply then lists each provider's zip by `download_url` and `shasum`, unpacked into `<host>/<namespace>/<type>/<version>/<os>_<arch>/`. No host is built in: each comes from the lock. A loopback host (`127.0.0.1[:port]`, `localhost`) is discovered over http, for tests.
+- **Verification.** A `shasum` that is not one of the provider's `zh:` hashes fails: `provider <address> <version>: <lock> has no zh: hash for <os>_<arch>; run `tofu providers lock -platform=<os>_<arch>` (add every platform you build on) and commit the lock`. After Sindri unpacks the zips, the check round computes each provider's `h1:` (Go's dirhash) and fails the same way when the lock lacks it, because OpenTofu needs it to load the provider. Sindri itself refuses any archive whose sha256 the lock does not contain.
+- **Errors.** A registry without the platform (404), a non-200 status, a discovery document without `providers.v1` or a malformed download response fails naming the provider or host and the URL.
+

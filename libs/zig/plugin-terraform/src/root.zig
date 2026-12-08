@@ -2,13 +2,27 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 pub const hcl = @import("hcl.zig");
 pub const resolve = @import("resolve.zig");
+pub const lock = @import("lock.zig");
+pub const store = @import("store.zig");
 
 pub const protocol_version = 1;
+
+pub fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
+    const request = std.json.parseFromSliceLeaky(struct { protocol: i64, request: []const u8 }, a, input, .{ .ignore_unknown_fields = true }) catch
+        return store.failure(a, "malformed plugin request");
+    if (request.protocol != protocol_version) return store.failure(a, "unsupported protocol");
+    if (!std.mem.eql(u8, request.request, "plugin")) return store.failure(a, "unknown request");
+    var out: std.Io.Writer.Allocating = .init(a);
+    var jws: std.json.Stringify = .{ .writer = &out.writer };
+    jws.write(.{ .protocol = protocol_version, .capabilities = .{ .sync = 1, .store = 1 } }) catch return error.OutOfMemory;
+    return out.written();
+}
 
 const Request = struct {
     protocol: i64,
     request: []const u8,
     files: []const resolve.File = &.{},
+    stores: []const resolve.Store = &.{},
 };
 
 pub fn respond(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
@@ -25,7 +39,7 @@ pub fn respond(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, request.request, "resolve")) return failure(a, "unknown request");
 
     var message: []const u8 = "";
-    const packages = resolve.resolve(a, request.files, &message) catch |err| switch (err) {
+    const packages = resolve.resolve(a, request.files, request.stores, &message) catch |err| switch (err) {
         error.InvalidInput => return failure(a, message),
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -71,6 +85,15 @@ fn writePackages(jws: *std.json.Stringify, packages: []const resolve.Package) st
                 .target => |t| try jws.write(.{ .dir = t.dir, .name = t.name }),
             };
             try jws.endArray();
+            if (p.attrs.len > 0) {
+                try jws.objectField("attrs");
+                try jws.beginObject();
+                for (p.attrs) |attr| {
+                    try jws.objectField(attr.key);
+                    try jws.write(attr.value);
+                }
+                try jws.endObject();
+            }
             try jws.endObject();
         }
         try jws.endArray();
@@ -92,4 +115,6 @@ test {
     _ = resolve;
     _ = @import("hcl_test.zig");
     _ = @import("resolve_test.zig");
+    _ = @import("lock_test.zig");
+    _ = @import("store_test.zig");
 }
