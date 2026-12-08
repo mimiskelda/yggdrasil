@@ -250,7 +250,7 @@ test "with a build event log a failed check in a batch saves its output and repo
     defer fx.deinit();
     var stream: Io.Writer.Allocating = .init(fx.gpa);
     defer stream.deinit();
-    var log: build_events.Log = .init(fx.gpa, fx.io, 0, &stream.writer);
+    var log: build_events.Log = .init(fx.io, fx.gpa, 0, &stream.writer);
     defer log.deinit();
     log.start();
     fx.events = &log;
@@ -284,7 +284,7 @@ test "with a build event log a run step with the terminal copies its output ther
     fx.step_output = .{ out, err };
     var stream: Io.Writer.Allocating = .init(fx.gpa);
     defer stream.deinit();
-    var log: build_events.Log = .init(fx.gpa, fx.io, 0, &stream.writer);
+    var log: build_events.Log = .init(fx.io, fx.gpa, 0, &stream.writer);
     defer log.deinit();
     log.start();
     fx.events = &log;
