@@ -284,7 +284,7 @@ test "expandGlob with a literal prefix or a bounded depth finds the same files" 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     for ([_][]const u8{ "libs/rust/a/Cargo.toml", "libs/rust/a/src/Cargo.toml", "libs/rust/b/Cargo.toml", "libs/Cargo.toml", "top.ts", "deep/x.ts", "libs/node_modules/m/Cargo.toml" }) |f| {
-        if (std.fs.path.dirname(f)) |d| try tmp.dir.createDirPath(io, d);
+        if (Io.Dir.path.dirname(f)) |d| try tmp.dir.createDirPath(io, d);
         try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "" });
     }
     try tmp.dir.symLink(io, "deep", "linked", .{ .is_directory = true });

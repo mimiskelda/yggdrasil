@@ -293,8 +293,8 @@ const Sink = struct {
 
     fn writeFile(s: *Sink, rel: []const u8, mode: u32, ctx: anytype, comptime pump: fn (@TypeOf(ctx), *Io.Writer) anyerror!void) !void {
         if (rel.len == 0) return error.ArchiveEntryPathUnsafe;
-        const parent = try s.openDirNoFollow(std.fs.path.dirnamePosix(rel) orelse "");
-        var file = parent.createFile(s.io, std.fs.path.basenamePosix(rel), .{ .exclusive = !s.npm, .permissions = permissionsFor(mode) }) catch |err| return switch (err) {
+        const parent = try s.openDirNoFollow(Io.Dir.path.dirnamePosix(rel) orelse "");
+        var file = parent.createFile(s.io, Io.Dir.path.basenamePosix(rel), .{ .exclusive = !s.npm, .permissions = permissionsFor(mode) }) catch |err| return switch (err) {
             error.PathAlreadyExists => error.ArchiveEntryExists,
             else => err,
         };
@@ -312,8 +312,8 @@ const Sink = struct {
     fn makeSymlink(s: *Sink, rel: []const u8, target: []const u8) !void {
         if (rel.len == 0) return error.ArchiveEntryPathUnsafe;
         try checkSymlinkTarget(rel, target);
-        const parent = try s.openDirNoFollow(std.fs.path.dirnamePosix(rel) orelse "");
-        parent.symLink(s.io, target, std.fs.path.basenamePosix(rel), .{}) catch |err| return switch (err) {
+        const parent = try s.openDirNoFollow(Io.Dir.path.dirnamePosix(rel) orelse "");
+        parent.symLink(s.io, target, Io.Dir.path.basenamePosix(rel), .{}) catch |err| return switch (err) {
             error.PathAlreadyExists => error.ArchiveEntryExists,
             else => err,
         };

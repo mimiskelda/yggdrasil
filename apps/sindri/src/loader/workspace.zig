@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 const kdl = @import("kdl");
 const glob_match = @import("glob_match.zig");
 const tags_mod = @import("target_tags.zig");
@@ -760,7 +761,7 @@ fn parsePluginModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*dia
 
 fn normalizeRulesDir(a: Allocator, raw: []const u8) (error{InvalidWorkspace} || Allocator.Error)![]const u8 {
     if (raw.len == 0) return error.InvalidWorkspace;
-    return std.fs.path.resolvePosix(a, &.{raw});
+    return Io.Dir.path.resolvePosix(a, &.{raw});
 }
 
 fn parseRulesBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!RulesArchive {
@@ -803,7 +804,7 @@ fn parseRulesOverlay(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic
         diagnostic.report(diag, "{s}", .{usage});
         return error.InvalidWorkspace;
     };
-    const dir = if (raw.len == 0) "" else try std.fs.path.resolvePosix(a, &.{raw});
+    const dir = if (raw.len == 0) "" else try Io.Dir.path.resolvePosix(a, &.{raw});
     if (dir.len == 0 or std.mem.eql(u8, dir, ".") or dir[0] == '/' or std.mem.eql(u8, dir, "..") or std.mem.startsWith(u8, dir, "../") or std.mem.findAny(u8, dir, ":\\\x00") != null) {
         diagnostic.report(diag, "WORKSPACE.kdl: rules_overlay \"{f}\" must be a directory inside the workspace, relative to its root", .{std.zig.fmtString(raw)});
         return error.InvalidWorkspace;

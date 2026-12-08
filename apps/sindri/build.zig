@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -193,7 +194,7 @@ fn wasmtimeHeaderExists(b: *std.Build, prefix: []const u8) bool {
                 return path.len == header.len;
             },
         } else |_| {}
-        path = std.fs.path.dirname(path) orelse break;
+        path = Io.Dir.path.dirname(path) orelse break;
     }
     b.dependOnDirectoryMetadata(.{ .cwd_relative = "." });
     return false;

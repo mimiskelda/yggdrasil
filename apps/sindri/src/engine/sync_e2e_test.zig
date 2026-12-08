@@ -1,4 +1,5 @@
 const std = @import("std");
+const Io = std.Io;
 const testing = std.testing;
 const sync_runner = @import("sync_runner.zig");
 const fixture = @import("sync_fixture_resolver");
@@ -68,7 +69,7 @@ const Workspace = struct {
 };
 
 fn write(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
-    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(testing.io, parent);
+    if (Io.Dir.path.dirname(path)) |parent| try dir.createDirPath(testing.io, parent);
     try dir.writeFile(testing.io, .{ .sub_path = path, .data = data });
 }
 

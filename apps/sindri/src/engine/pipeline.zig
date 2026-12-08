@@ -2512,7 +2512,7 @@ fn wrapOverlayCompileDiagnostic(
 }
 
 fn overlayPathsShown(gpa: Allocator, message: []const u8, tree: []const u8, shown: []const u8) Allocator.Error![]u8 {
-    const tree_name = std.fs.path.basenamePosix(tree);
+    const tree_name = Io.Dir.path.basenamePosix(tree);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var rest = message;

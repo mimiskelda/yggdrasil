@@ -655,9 +655,9 @@ test "sindri run: rule sees the externals table and its requested http_archive i
 
     try tmp.dir.createDirPath(io, "payload/bin");
     try tmp.dir.writeFile(io, .{ .sub_path = "payload/bin/tool", .data = "TOOL-PAYLOAD" });
-    const payload_abs = try std.Io.Dir.path.join(gpa, &.{ root, "payload" });
+    const payload_abs = try Io.Dir.path.join(gpa, &.{ root, "payload" });
     defer gpa.free(payload_abs);
-    const archive_abs = try std.Io.Dir.path.join(gpa, &.{ root, "tool.tar.gz" });
+    const archive_abs = try Io.Dir.path.join(gpa, &.{ root, "tool.tar.gz" });
     defer gpa.free(archive_abs);
     const tar = try std.process.run(gpa, io, .{ .argv = &.{ "tar", "-czf", archive_abs, "-C", payload_abs, "bin" } });
     gpa.free(tar.stdout);
