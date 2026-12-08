@@ -436,8 +436,7 @@ function vendorPackage(root: string, dir: string, main: string): void {
   );
 }
 
-test('modules-vendor vendors a git module tree reproducibly, without .git or temporary paths, for validate', { timeout: 15 * 60_000 }, (t) => {
-  const root = workspace(t);
+function gitUpstream(t: TestContext): string {
   const upstream = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-rules-terraform-git-')));
   t.after(() => fs.rmSync(upstream, { recursive: true, force: true }));
   fs.mkdirSync(path.join(upstream, 'sub'));
@@ -453,11 +452,17 @@ test('modules-vendor vendors a git module tree reproducibly, without .git or tem
   git(upstream, ['add', '-A']);
   git(upstream, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'module']);
   git(upstream, ['tag', 'v1.0.0']);
-  vendorPackage(
-    root,
-    'consumer',
-    `module "label" {\n  source = "git::file://${upstream}?ref=v1.0.0"\n  name   = "x"\n}\n\noutput "id" {\n  value = module.label.id\n}\n`,
-  );
+  return upstream;
+}
+
+function gitConsumer(upstream: string, ref: string): string {
+  return `module "label" {\n  source = "git::file://${upstream}?ref=${ref}"\n  name   = "x"\n}\n\noutput "id" {\n  value = module.label.id\n}\n`;
+}
+
+test('modules-vendor vendors a git module tree reproducibly, without .git or temporary paths, for validate', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  const upstream = gitUpstream(t);
+  vendorPackage(root, 'consumer', gitConsumer(upstream, 'v1.0.0'));
 
   const missing = sindri(root, ['build', '//consumer:validate']);
   assert.notEqual(missing.status, 0, missing.output);
@@ -480,20 +485,62 @@ test('modules-vendor vendors a git module tree reproducibly, without .git or tem
     ],
   );
   assert.ok(!manifest.includes('sindri-tf-data') && !manifest.includes('"Dir":"/'), manifest);
+  assert.ok(manifest.endsWith('}\n') && !manifest.endsWith('\n\n'), JSON.stringify(manifest));
+  assert.deepEqual(
+    fs.readdirSync(path.join(root, 'consumer')).filter((name) => name.startsWith('.')),
+    [],
+  );
 
   fs.writeFileSync(path.join(vendored, 'label', 'leftover.tf'), '');
   const second = sindri(root, ['run', '//consumer:modules-vendor']);
   assert.equal(second.status, 0, second.output);
   assert.deepEqual(tree(vendored), listing);
 
+  fs.writeFileSync(path.join(vendored, 'label', 'sentinel.tf'), '');
+  const before = tree(vendored);
   const dry = sindri(root, ['run', '--dry-run', '//consumer:modules-vendor']);
   assert.equal(dry.status, 0, dry.output);
   assert.match(dry.output, /would vendor 2 module\(s\); left unchanged/);
-  assert.deepEqual(tree(vendored), listing);
+  assert.deepEqual(tree(vendored), before);
+  assert.deepEqual(
+    fs.readdirSync(path.join(root, 'consumer')).filter((name) => name.startsWith('.')),
+    [],
+  );
 
   const validate = sindri(root, ['build', '//consumer:validate']);
   assert.equal(validate.status, 0, validate.output);
   assert.match(validate.output, /consumer is valid/);
+});
+
+test('modules-vendor refuses a module tree with a symbolic link and leaves the vendored tree alone', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  const upstream = gitUpstream(t);
+  vendorPackage(root, 'consumer', gitConsumer(upstream, 'v1.0.0'));
+  const vendored = path.join(root, 'consumer', 'terraform_modules');
+  const first = sindri(root, ['run', '//consumer:modules-vendor']);
+  assert.equal(first.status, 0, first.output);
+  const listing = tree(vendored);
+
+  fs.symlinkSync('/etc/hosts', path.join(upstream, 'sub', 'hosts'));
+  git(upstream, ['add', '-A']);
+  git(upstream, ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'link']);
+  git(upstream, ['tag', 'v1.1.0']);
+  fs.writeFileSync(path.join(root, 'consumer', 'main.tf'), gitConsumer(upstream, 'v1.1.0'));
+
+  for (const args of [
+    ['run', '--dry-run', '//consumer:modules-vendor'],
+    ['run', '//consumer:modules-vendor'],
+  ]) {
+    const linked = sindri(root, args);
+    assert.notEqual(linked.status, 0, linked.output);
+    assert.match(linked.output, /consumer\/terraform_modules: left unchanged: the downloaded modules hold symbolic links/);
+    assert.match(linked.output, /^\.\/label\/sub\/hosts$/m);
+    assert.deepEqual(tree(vendored), listing);
+  }
+  assert.deepEqual(
+    fs.readdirSync(path.join(root, 'consumer')).filter((name) => name.startsWith('.')),
+    [],
+  );
 });
 
 test(

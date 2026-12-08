@@ -428,11 +428,50 @@ test "a vendor target's dir names the vendored tree" {
     });
 }
 
-test "a vendor dir that leaves the module fails" {
-    try expectFailure(&.{
-        .{ .path = "a/BUILD.kdl", .contents = "terraform_modules_vendor \"v\" { dir \"../x\" }\n" },
-        .{ .path = "a/main.tf", .contents = "" },
-    }, "a/BUILD.kdl: terraform_modules_vendor dir \"../x\" is not a relative path inside the module");
+test "a vendor dir outside the module, hidden, skipped by Sindri or with other characters fails" {
+    for ([_][]const u8{ "../x", "", "a//b", "a/", "./x", ".vendor", "a/.b", "node_modules", "a/sindri-out", "a b", "it's", "a\\b" }) |dir| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        try expectFailure(&.{
+            .{ .path = "a/BUILD.kdl", .contents = try std.fmt.allocPrint(a, "terraform_modules_vendor \"v\" {{ dir \"{f}\" }}\n", .{std.zig.fmtString(dir)}) },
+            .{ .path = "a/main.tf", .contents = "" },
+        }, try std.fmt.allocPrint(a, "a/BUILD.kdl: terraform_modules_vendor dir \"{s}\" must be a relative path inside the module: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips", .{dir}));
+    }
+}
+
+test "a directory without Terraform files owns no vendored tree" {
+    try expectSummary(&.{
+        .{ .path = "BUILD.kdl", .contents = "genrule \"x\" {}\n" },
+        .{ .path = "terraform_modules/vpc/main.tf", .contents = "" },
+        .{ .path = "infra/BUILD.kdl", .contents = "terraform_modules_vendor \"v\" { dir \"live\" }\n" },
+        .{ .path = "infra/live/main.tf", .contents = "" },
+    }, &.{
+        "terraform_module infra/live:live globs=*.tf files=main.tf deps=",
+        "terraform_module terraform_modules/vpc:vpc globs=*.tf files=main.tf deps=",
+    });
+}
+
+test "validate gets the store of a root whose providers come only from vendored remote modules" {
+    try expectTargetsWith(&.{
+        .{ .path = "live/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+        .{ .path = "live/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+        .{ .path = "bare/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
+        .{ .path = "bare/terraform_modules/modules.json", .contents = "{\"Modules\":[]}" },
+    }, &.{.{ .name = "tf_live", .lockfile = "live/.terraform.lock.hcl" }}, &.{
+        "bare:fmt-check terraform_fmt_check -> :bare",
+        "bare:fmt terraform_fmt -> :bare",
+        "bare:validate terraform_validate -> :bare modules=terraform_modules",
+        "bare:plan terraform_plan -> :bare",
+        "bare:apply terraform_apply -> :bare",
+        "bare:modules-vendor terraform_modules_vendor -> :bare",
+        "live:fmt-check terraform_fmt_check -> :live",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live providers=tf_live modules=terraform_modules",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "live:modules-vendor terraform_modules_vendor -> :live",
+    });
 }
 
 test "files in a vendored tree make no targets, locks or deps" {

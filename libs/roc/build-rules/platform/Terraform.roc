@@ -133,16 +133,25 @@ Terraform :: [].{
 					"${Terraform.in_module(t, dir, "get").rest().shell_line()} >&2",
 					"sindri_m=\"\$TF_DATA_DIR/modules\"",
 					"find \"\$sindri_m\" -name '.*' -prune -exec rm -rf {} +",
-					"sed ${Cmd.shell_quote(rewrite)} \"\$sindri_m/modules.json\" >\"\$sindri_tmp/modules.json\"",
-					"mv \"\$sindri_tmp/modules.json\" \"\$sindri_m/modules.json\"",
+					"sindri_links=\"\$(cd \"\$sindri_m\" && find . -type l)\"",
+					"if [ -n \"\$sindri_links\" ]; then",
+					"  printf '%s: left unchanged: the downloaded modules hold symbolic links, and a vendored link would make Sindri read files outside the tree:\\n%s\\n' ${q} \"\$sindri_links\" >&2",
+					"  exit 1",
+					"fi",
+					"sindri_json=\"\$(sed ${Cmd.shell_quote(rewrite)} \"\$sindri_m/modules.json\")\"",
+					"printf '%s\\n' \"\$sindri_json\" >\"\$sindri_m/modules.json\"",
 					"sindri_n=\"\$(tr '{' '\\n' <\"\$sindri_m/modules.json\" | grep -c ${Cmd.shell_quote("\"Dir\":\"${vendored}/")} || :)\"",
 					"if [ \"\${SINDRI_DRY_RUN:-}\" = 1 ]; then",
 					"  printf '%s: sindri run --dry-run: would vendor %s module(s); left unchanged\\n' ${q} \"\$sindri_n\" >&2",
 					"  exit 0",
 					"fi",
+					"sindri_parent=\"\$(dirname ${q})\"",
+					"mkdir -p \"\$sindri_parent\"",
+					"sindri_stage=\"\$(mktemp -d \"\$sindri_parent/.sindri-vendor.XXXXXX\")\"",
+					"trap 'rm -rf \"\$sindri_tmp\" \"\$sindri_stage\"' EXIT",
+					"mv \"\$sindri_m\" \"\$sindri_stage/modules\"",
 					"rm -rf ${q}",
-					"mkdir -p \"\$(dirname ${q})\"",
-					"mv \"\$sindri_m\" ${q}",
+					"mv \"\$sindri_stage/modules\" ${q}",
 					"printf '%s: vendored %s module(s); commit it\\n' ${q} \"\$sindri_n\"",
 				],
 				[],
@@ -245,7 +254,7 @@ modules_sentence = |dir, vendored| "It takes the module's remote modules from ${
 checked_vendor_dir : Str, Str -> Try(Str, Str)
 checked_vendor_dir = |key, value| {
 	ok_byte = |b| (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '.' or b == '_' or b == '-' or b == '/'
-	ok_part = |part| !part.is_empty() and part != "." and part != ".."
+	ok_part = |part| !part.is_empty() and !part.starts_with(".") and part != "node_modules" and part != "sindri-out"
 	if value.to_utf8().all(ok_byte) and value.split_on("/").all(ok_part) {
 		Ok(value)
 	} else {
@@ -254,7 +263,7 @@ checked_vendor_dir = |key, value| {
 }
 
 vendor_dir_error : Str -> Str
-vendor_dir_error = |key| "attribute '${key}' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty, '.' or '..' components"
+vendor_dir_error = |key| "attribute '${key}' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips"
 
 offline_hint : Str -> Str
 offline_hint = |dir| "${dir}: init failed offline. terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and local modules, and does not download providers or remote modules."

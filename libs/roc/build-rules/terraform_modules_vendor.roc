@@ -29,16 +29,25 @@ expected = |binary, chdir, path, rewrite, marker|
 			"'${binary}' '-chdir=${chdir}' 'get' \"\$@\" >&2",
 			"sindri_m=\"\$TF_DATA_DIR/modules\"",
 			"find \"\$sindri_m\" -name '.*' -prune -exec rm -rf {} +",
-			"sed '${rewrite}' \"\$sindri_m/modules.json\" >\"\$sindri_tmp/modules.json\"",
-			"mv \"\$sindri_tmp/modules.json\" \"\$sindri_m/modules.json\"",
+			"sindri_links=\"\$(cd \"\$sindri_m\" && find . -type l)\"",
+			"if [ -n \"\$sindri_links\" ]; then",
+			"  printf '%s: left unchanged: the downloaded modules hold symbolic links, and a vendored link would make Sindri read files outside the tree:\\n%s\\n' '${path}' \"\$sindri_links\" >&2",
+			"  exit 1",
+			"fi",
+			"sindri_json=\"\$(sed '${rewrite}' \"\$sindri_m/modules.json\")\"",
+			"printf '%s\\n' \"\$sindri_json\" >\"\$sindri_m/modules.json\"",
 			"sindri_n=\"\$(tr '{' '\\n' <\"\$sindri_m/modules.json\" | grep -c '${marker}' || :)\"",
 			"if [ \"\${SINDRI_DRY_RUN:-}\" = 1 ]; then",
 			"  printf '%s: sindri run --dry-run: would vendor %s module(s); left unchanged\\n' '${path}' \"\$sindri_n\" >&2",
 			"  exit 0",
 			"fi",
+			"sindri_parent=\"\$(dirname '${path}')\"",
+			"mkdir -p \"\$sindri_parent\"",
+			"sindri_stage=\"\$(mktemp -d \"\$sindri_parent/.sindri-vendor.XXXXXX\")\"",
+			"trap 'rm -rf \"\$sindri_tmp\" \"\$sindri_stage\"' EXIT",
+			"mv \"\$sindri_m\" \"\$sindri_stage/modules\"",
 			"rm -rf '${path}'",
-			"mkdir -p \"\$(dirname '${path}')\"",
-			"mv \"\$sindri_m\" '${path}'",
+			"mv \"\$sindri_stage/modules\" '${path}'",
 			"printf '%s: vendored %s module(s); commit it\\n' '${path}' \"\$sindri_n\"",
 		],
 		"\n",
@@ -65,9 +74,10 @@ expect
 	}
 
 expect {
-	bad = |value| Err("attribute 'dir' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty, '.' or '..' components, got '${value}'")
-	["", "/abs", "..", "a/../b", "a//b", ".", "a/./b", "a/", "it's"].all(|value| rule(module_input("infra/live", [("dir", String(value))])) == bad(value))
-		and (rule(module_input("infra/live", [("dir", Bool(Bool.True))])) == Err("attribute 'dir' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty, '.' or '..' components"))
+	bad = |value| Err("attribute 'dir' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips, got '${value}'")
+	["", "/abs", "..", "a/../b", "a//b", ".", "a/./b", "a/", "it's", ".vendor", "a/.b", "node_modules", "a/sindri-out/b"].all(|value| rule(module_input("infra/live", [("dir", String(value))])) == bad(value))
+		and (rule(module_input("infra/live", [("dir", Bool(Bool.True))])) == Err("attribute 'dir' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips"))
+		and (rule(module_input("infra/live", [("dir", String("v.1/node_modules_x/sindri-out-2"))])) != bad("v.1/node_modules_x/sindri-out-2"))
 }
 
 expect rule({ ..Rule.blank_input, name: "modules-vendor" }) == Err("deps must include a terraform_module target (it provides TerraformModuleInfo)")

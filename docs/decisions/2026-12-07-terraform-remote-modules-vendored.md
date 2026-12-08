@@ -28,16 +28,18 @@ The owner (through the orchestrator) chose between two pins.
   - it writes the installed tree to `<module>/<dir>` (attribute `dir`, default `terraform_modules`), with every hidden entry (`.git`, `.github`, dotfiles) removed and `modules.json` rewritten to `Dir`s relative to the module.
   - The output is deterministic: a second run with no upstream change gives a byte-identical tree.
   - It carries `PublishInfo`, so `sindri run //...` skips it. A `--dry-run` downloads and reports, but leaves the tree alone.
-  - `dir` may hold only letters, digits, `.`, `_`, `-` and `/`, with no `..`. This keeps the script's quoting and its `modules.json` rewrite simple.
+  - It refuses a downloaded tree that holds a symbolic link: Sindri would read the files it points to, outside the tree.
+  - It replaces the tree by a rename from a staging directory next to it, so a failed copy never leaves the module without its tree.
+  - `dir` may hold only letters, digits, `.`, `_`, `-` and `/`, with no empty component, none starting with `.` and none named `node_modules` or `sindri-out`. This keeps the script's quoting and its `modules.json` rewrite simple, and keeps the tree visible to Sindri's globs, which skip those names.
 - **Validating.** `terraform_validate` takes an optional `modules "<dir>"`. With it, the action copies `<dir>/modules.json` into its `TF_DATA_DIR` and runs `init -get=false`, and network stays blocked.
   - A missing, partial or stale manifest fails with OpenTofu's own error plus one line naming `sindri run //<module>:modules-vendor`.
   - Without `modules`, the action is unchanged byte for byte, so its key is unchanged.
 - **The resolver** (libs/zig/plugin-terraform):
-  - It reads the vendor directory from the module's `terraform_modules_vendor` target (`dir`), and uses the same default.
+  - It reads the vendor directory from the module's `terraform_modules_vendor` target (`dir`), and uses the same default. Only a directory with Terraform files owns a vendor directory.
   - It treats the tree as third-party code: no targets, deps or locks come from inside it.
   - It adds `glob "<dir>/**"` to the module's `srcs` while `<dir>/modules.json` exists.
   - It tells remote calls apart from unresolvable local paths, which still block `validate`.
-  - It creates `validate` with `modules "<dir>"` when the vendored manifest exists and remote calls are the only download left, or remote calls plus providers that a store pins.
+  - It creates `validate` with `modules "<dir>"` when the vendored manifest exists and remote calls are the only download left, or remote calls plus providers that a store pins. A store that pins the module's lock is named with `providers` whenever there are remote calls too, since the vendored modules may need providers the resolver cannot see.
   - It creates `modules-vendor` for a root module whose local call closure has remote calls.
 - **This repository's checks skip the vendored tree.** `terraform_fmt_check` formats the module directory without recursing. The comment ratchet scans no `.tf` file, and sync creates nothing inside the tree.
 - **Plan, apply and destroy are unchanged.** They are networked and use the user's own `.terraform`.

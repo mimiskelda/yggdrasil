@@ -93,15 +93,13 @@ const Module = struct {
 
 pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message: *[]const u8) Error![]const Package {
     var builds: std.StringHashMapUnmanaged(File) = .empty;
-    var dirs: std.StringArrayHashMapUnmanaged(bool) = .empty;
+    var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (files) |f| {
         const dir = dirname(f.path);
         if (std.mem.eql(u8, basename(f.path), "BUILD.kdl")) {
             try builds.put(a, dir, f);
-            const entry = try dirs.getOrPut(a, dir);
-            if (!entry.found_existing) entry.value_ptr.* = false;
         } else if (extensionOf(f.path) != null) {
-            try dirs.put(a, dir, true);
+            try dirs.put(a, dir, {});
         }
     }
 
@@ -111,7 +109,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
     var parsed: std.StringHashMapUnmanaged(Build) = .empty;
     for (order) |dir| {
         if (vendorOwner(&vendor_dirs, dir) != null) continue;
-        const build = try readBuild(a, builds.get(dir), dirs.get(dir).?, message);
+        const build = try readBuild(a, builds.get(dir), message);
         try parsed.put(a, dir, build);
         try vendor_dirs.put(a, try join(a, dir, build.vendor), dir);
     }
@@ -212,7 +210,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
         const local = closure(&by_dir, m, .local);
         const providers = local and closure(&by_dir, m, .providers);
         const remote = local and closure(&by_dir, m, .remote);
-        const store = if (providers) try storeFor(a, stores, m.dir) else null;
+        const store = if (providers or remote) try storeFor(a, stores, m.dir) else null;
         var validate_attrs: std.ArrayList(Attr) = .empty;
         if (store) |name| try validate_attrs.append(a, .{ .key = "providers", .value = name });
         if (remote) try validate_attrs.append(a, .{ .key = "modules", .value = m.vendor });
@@ -289,19 +287,16 @@ pub fn localModule(a: Allocator, dir: []const u8, source: []const u8) Allocator.
     return try std.mem.join(a, "/", parts.items);
 }
 
-fn readBuild(a: Allocator, build: ?File, strict: bool, message: *[]const u8) Error!Build {
+fn readBuild(a: Allocator, build: ?File, message: *[]const u8) Error!Build {
     const f = build orelse return .{};
-    const doc = kdl.parse(a, f.contents) catch {
-        if (strict) return fail(a, message, "{s}: not valid KDL", .{f.path});
-        return .{};
-    };
+    const doc = kdl.parse(a, f.contents) catch return fail(a, message, "{s}: not valid KDL", .{f.path});
     var out: std.ArrayList(Target) = .empty;
     var vendor: ?[]const u8 = null;
     for (doc.nodes) |node| {
         if (vendor == null and std.mem.eql(u8, node.name, vendor_rule)) {
             vendor = default_vendor_dir;
             if (node.findChild("dir")) |child| if (child.args.len > 0) if (child.args[0].asString()) |dir| {
-                if (!isInside(dir)) return fail(a, message, "{s}: {s} dir \"{s}\" is not a relative path inside the module", .{ f.path, vendor_rule, dir });
+                if (!isVendorDir(dir)) return fail(a, message, "{s}: {s} dir \"{s}\" must be a relative path inside the module: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips", .{ f.path, vendor_rule, dir });
                 vendor = dir;
             };
         }
@@ -312,10 +307,11 @@ fn readBuild(a: Allocator, build: ?File, strict: bool, message: *[]const u8) Err
     return .{ .targets = out.items, .vendor = vendor orelse default_vendor_dir };
 }
 
-fn isInside(path: []const u8) bool {
+fn isVendorDir(path: []const u8) bool {
+    for (path) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-/", c) == null) return false;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |p| {
-        if (p.len == 0 or std.mem.eql(u8, p, ".") or std.mem.eql(u8, p, "..")) return false;
+        if (p.len == 0 or p[0] == '.' or std.mem.eql(u8, p, "node_modules") or std.mem.eql(u8, p, "sindri-out")) return false;
     }
     return true;
 }

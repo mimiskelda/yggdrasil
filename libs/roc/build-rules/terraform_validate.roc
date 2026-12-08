@@ -127,9 +127,9 @@ expect {
 }
 
 expect {
-	bad = |value| Err("attribute 'modules' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty, '.' or '..' components, got '${value}'")
-	["", "/abs", "../up", "a/../b", "a//b", "./a", "a/", "a b", "a|b"].all(|value| rule(module_input([("modules", String(value))])) == bad(value))
-		and (rule(module_input([("modules", Bool(Bool.True))])) == Err("attribute 'modules' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty, '.' or '..' components"))
+	bad = |value| Err("attribute 'modules' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips, got '${value}'")
+	["", "/abs", "../up", "a/../b", "a//b", "./a", "a/", "a b", "a|b", ".modules", "a/.b", "node_modules/x", "sindri-out"].all(|value| rule(module_input([("modules", String(value))])) == bad(value))
+		and (rule(module_input([("modules", Bool(Bool.True))])) == Err("attribute 'modules' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips"))
 }
 
 expect rule({ ..Rule.blank_input, name: "validate" }) == Err("deps must include a terraform_module target (it provides TerraformModuleInfo)")
