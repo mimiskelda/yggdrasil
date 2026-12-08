@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.1.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v3.0.0...sindri-v3.1.0) (2026-12-08)
+
+
+### Features
+
+* **sindri:** profile and trace sync's own phases; keep CI checks traces ([#72](https://github.com/mimiskelda/yggdrasil/issues/72)) ([6915f09](https://github.com/mimiskelda/yggdrasil/commit/6915f097cbbd8a9e33755266f9df69e7605e6c00))
+* **sindri:** run the check run steps of one invocation concurrently ([#74](https://github.com/mimiskelda/yggdrasil/issues/74)) ([c044cd0](https://github.com/mimiskelda/yggdrasil/commit/c044cd089fe3bda2669d597b61a01029f1c39479))
+* **sindri:** write a build event stream with --build-event-file ([#77](https://github.com/mimiskelda/yggdrasil/issues/77)) ([afa05cc](https://github.com/mimiskelda/yggdrasil/commit/afa05ccc7e4589007ca2bf13ff4ce9b8fa7e6cbe))
+
 ## [3.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.11.1...sindri-v3.0.0) (2026-12-08)
 
 
