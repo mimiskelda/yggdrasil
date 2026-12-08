@@ -494,17 +494,17 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
     defer book.deinit();
     var i: usize = 0;
     while (i < order.len) {
-        const end = if (opts.run_output != null) try checkBatchEnd(gpa, &state, order, i) else i + 1;
+        const end = if (opts.run_output != null and opts.extra_args.len == 0) try checkBatchEnd(gpa, &state, order, i) else i + 1;
         if (end - i > 1) {
             const stop = try runCheckBatch(io, gpa, opts, &state, &cas, remote_ptr, order[i..end], &book);
             i = end;
             if (stop) break;
             continue;
         }
-        if (opts.progress) |p| p.stop();
         const step = order[i];
         i += 1;
         if (try book.skip(step.label)) continue;
+        if (opts.progress) |p| p.stop();
         const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
         const step_opts = stepOptions(opts, &state, step);
         const t_run = if (opts.trace != null) trace_mod.now(io) else 0;
@@ -652,6 +652,8 @@ const CheckJob = struct {
     prep: ?PreparedRun = null,
     timeout_s: ?u64,
     outcome: ?anyerror!RunResult = null,
+    started_ns: i96 = 0,
+    finished_ns: i96 = 0,
 };
 
 const CheckBatch = struct {
@@ -683,9 +685,9 @@ const CheckBatch = struct {
         const label = job.step.label;
         if (self.opts.progress) |p| p.stepStarted(slot, label);
         defer if (self.opts.progress) |p| p.stepFinished(slot);
-        const t_run = if (self.opts.trace != null) trace_mod.now(self.io) else 0;
+        if (self.opts.trace != null) job.started_ns = trace_mod.now(self.io);
         job.outcome = self.execJob(job);
-        if (self.opts.trace) |t| t.span(label, .run, t_run, trace_mod.now(self.io), .{ .target = label });
+        if (self.opts.trace != null) job.finished_ns = trace_mod.now(self.io);
         const failed = if (job.outcome.?) |r| r.timed_out or r.exit_code != 0 else |_| true;
         if (failed) self.stop.store(true, .release);
     }
@@ -726,6 +728,11 @@ fn runCheckBatch(
     steps: []const RunStep,
     book: *RunBook,
 ) !bool {
+    var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
+    defer ws_dir.close(io);
+    try ws_dir.createDirPath(io, ".sindri/run");
+    var run_parent = try ws_dir.openDir(io, ".sindri/run", .{ .iterate = true });
+    defer run_parent.close(io);
     var jobs: std.ArrayList(CheckJob) = .empty;
     defer {
         for (jobs.items) |*job| {
@@ -742,7 +749,7 @@ fn runCheckBatch(
         try jobs.append(gpa, .{ .step = step, .timeout_s = state.target_timeouts.get(step.label).? });
         const job = &jobs.items[jobs.items.len - 1];
         const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
-        job.prep = try prepareRun(io, gpa, stepOptions(opts, state, step), state, cas, remote_ptr, run_spec);
+        job.prep = try prepareRun(io, gpa, stepOptions(opts, state, step), state, cas, remote_ptr, run_spec, run_parent);
     }
     if (opts.progress) |p| p.setPhase(.run, jobs.items.len);
 
@@ -775,6 +782,9 @@ fn runCheckBatch(
         return err;
     };
 
+    if (opts.trace) |t| for (jobs.items) |job| {
+        if (job.outcome != null) t.span(job.step.label, .run, job.started_ns, job.finished_ns, .{ .target = job.step.label });
+    };
     for (jobs.items) |*job| {
         const outcome = job.outcome orelse continue;
         _ = outcome catch |err| return err;
@@ -785,7 +795,7 @@ fn runCheckBatch(
         const res = outcome catch unreachable;
         if (try book.record(job.step.label, res, job.timeout_s)) return true;
     }
-    return !opts.keep_going and batch.stop.load(.acquire);
+    return false;
 }
 
 const RunBlocked = struct {
@@ -1210,7 +1220,12 @@ fn runOne(
     timeout_s: ?u64,
     spool: bool,
 ) !process_group.CapturedResult {
-    var prep = try prepareRun(io, gpa, opts, state, cas, remote_ptr, run_spec);
+    var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
+    defer ws_dir.close(io);
+    try ws_dir.createDirPath(io, ".sindri/run");
+    var run_parent = try ws_dir.openDir(io, ".sindri/run", .{ .iterate = true });
+    defer run_parent.close(io);
+    var prep = try prepareRun(io, gpa, opts, state, cas, remote_ptr, run_spec, run_parent);
     defer prep.deinit(io, gpa);
     return prep.exec(io, gpa, if (opts.capture_output) .capture else .inherit, timeout_s, spool);
 }
@@ -1244,7 +1259,6 @@ const PreparedRun = struct {
         self.env.deinit();
         gpa.free(self.run_abs);
         executor_mod.cleanupSandboxDir(io, self.run_parent, self.name());
-        self.run_parent.close(io);
         self.* = undefined;
     }
 };
@@ -1257,6 +1271,7 @@ fn prepareRun(
     cas: *LocalCas,
     remote_ptr: ?*remote_exec.RemoteExecutor,
     run_spec: ir.RunSpec,
+    run_parent: Io.Dir,
 ) !PreparedRun {
     if (remote_ptr) |re| {
         const run_ids = try state.depsets.flatten(gpa, run_spec.input_depset);
@@ -1273,12 +1288,6 @@ fn prepareRun(
     var run_tree = try state.artifacts.buildMerkleTreeForDepset(gpa, &state.depsets, run_spec.input_depset);
     defer run_tree.deinit();
     const run_root_digest = try run_tree.storeInto(io, cas);
-
-    var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
-    defer ws_dir.close(io);
-    try ws_dir.createDirPath(io, ".sindri/run");
-    var run_parent = try ws_dir.openDir(io, ".sindri/run", .{ .iterate = true });
-    errdefer run_parent.close(io);
 
     var name_buf: [64]u8 = undefined;
     const run_dir_name = LocalCas.nextTempName("run", &name_buf);

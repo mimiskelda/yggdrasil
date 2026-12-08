@@ -119,12 +119,12 @@ test "check run steps run at the same time and each prints its output whole when
 
 test "checks whose rule declares WorkspaceInfo run one at a time, alongside the other checks" {
     var fx: Fixture = undefined;
-    const exclusive = "mkdir \"$W/lock\" || exit 8; touch \"$W/held\"; sleep 0.3; rmdir \"$W/lock\"";
+    const exclusive = "mkdir \"$W/lock\" || exit 8; sleep 0.3; rmdir \"$W/lock\"";
     try fx.init(&.{
         .{ .name = "w1", .rule = "workspace_check", .script = exclusive },
         .{ .name = "w2", .rule = "workspace_check", .script = exclusive },
         .{ .name = "w3", .rule = "workspace_check", .script = exclusive },
-        .{ .name = "other", .rule = "check_run", .script = waitFor("held") ++ "; [ -d \"$W/lock\" ] || exit 7" },
+        .{ .name = "other", .rule = "check_run", .script = waitFor("lock") },
     });
     defer fx.deinit();
 
@@ -148,6 +148,23 @@ test "without --keep-going a failed check starts no further check and its exit c
     const log = try fx.log();
     defer fx.gpa.free(log);
     try std.testing.expectEqualStrings("fail\n", log);
+}
+
+test "without --keep-going the first failed check in run order decides the exit code, not the first to fail" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .name = "a_slow", .rule = "check_run", .script = "sleep 0.5; exit 5" },
+        .{ .name = "b_fast", .rule = "check_run", .script = "exit 7" },
+        .{ .name = "c_never", .rule = "check_run", .script = "echo never >> \"$W/run.log\"" },
+    });
+    defer fx.deinit();
+
+    var sum = try fx.run(&.{ "//c:a_slow", "//c:b_fast", "//c:c_never" }, 2, false);
+    defer sum.deinit();
+    try std.testing.expectEqual(@as(i32, 5), sum.exit_code);
+    const log = try fx.log();
+    defer fx.gpa.free(log);
+    try std.testing.expectEqualStrings("", log);
 }
 
 test "with --keep-going every check runs and the summary names the failed ones" {
