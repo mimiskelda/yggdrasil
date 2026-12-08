@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
 const fs_mod = @import("../loader/fs.zig");
+const le_codec = @import("le_codec.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const LocalCas = local_cas.LocalCas;
@@ -67,21 +68,19 @@ pub fn serializeDirectoryNode(allocator: Allocator, node: DirectoryNode) Allocat
     errdefer out.deinit(allocator);
 
     try out.appendSlice(allocator, magic);
-    try appendU32Le(&out, allocator, @intCast(node.files.len));
+    try le_codec.appendInt(u32, &out, allocator, @intCast(node.files.len));
     for (node.files) |f| {
-        try appendU32Le(&out, allocator, @intCast(f.name.len));
+        try le_codec.appendInt(u32, &out, allocator, @intCast(f.name.len));
         try out.appendSlice(allocator, f.name);
-        try out.appendSlice(allocator, &f.digest.hash);
-        try appendU64Le(&out, allocator, f.digest.size_bytes);
+        try le_codec.appendDigest(&out, allocator, f.digest);
         try out.append(allocator, if (f.is_executable) 1 else 0);
     }
 
-    try appendU32Le(&out, allocator, @intCast(node.directories.len));
+    try le_codec.appendInt(u32, &out, allocator, @intCast(node.directories.len));
     for (node.directories) |d| {
-        try appendU32Le(&out, allocator, @intCast(d.name.len));
+        try le_codec.appendInt(u32, &out, allocator, @intCast(d.name.len));
         try out.appendSlice(allocator, d.name);
-        try out.appendSlice(allocator, &d.digest.hash);
-        try appendU64Le(&out, allocator, d.digest.size_bytes);
+        try le_codec.appendDigest(&out, allocator, d.digest);
     }
 
     return try out.toOwnedSlice(allocator);
@@ -91,51 +90,49 @@ const min_file_entry_len = 4 + 32 + 8 + 1;
 const min_dir_entry_len = 4 + 32 + 8;
 
 pub fn deserializeDirectoryNode(allocator: Allocator, bytes: []const u8) MerkleError!DirectoryNode {
+    return decodeDirectoryNode(allocator, bytes) catch |err| switch (err) {
+        error.Truncated => error.InvalidDirectoryBlob,
+        else => |e| e,
+    };
+}
+
+fn decodeDirectoryNode(allocator: Allocator, bytes: []const u8) (MerkleError || le_codec.Error)!DirectoryNode {
     if (bytes.len < magic.len or !std.mem.eql(u8, bytes[0..magic.len], magic)) {
         return error.InvalidDirectoryBlob;
     }
-    var pos: usize = magic.len;
+    var r: le_codec.Reader = .{ .bytes = bytes, .pos = magic.len };
 
-    const file_count = try readU32Le(bytes, &pos);
-    if (file_count > (bytes.len - pos) / min_file_entry_len) return error.InvalidDirectoryBlob;
+    const file_count = try r.int(u32);
+    if (file_count > r.remaining() / min_file_entry_len) return error.InvalidDirectoryBlob;
     const files = try allocator.alloc(FileNode, file_count);
     errdefer allocator.free(files);
 
     for (files) |*f| {
-        const name_len = try readU32Le(bytes, &pos);
-        const name = try readSlice(bytes, &pos, name_len);
-        const hash_slice = try readSlice(bytes, &pos, 32);
-        var hash: [32]u8 = undefined;
-        @memcpy(&hash, hash_slice);
-        const size_bytes = try readU64Le(bytes, &pos);
-        const exec_byte = (try readSlice(bytes, &pos, 1))[0];
+        const name = try r.slice(try r.int(u32));
+        const digest = try r.digest();
+        const exec_byte = (try r.slice(1))[0];
         if (exec_byte > 1) return error.InvalidDirectoryBlob;
         f.* = .{
             .name = name,
-            .digest = .{ .hash = hash, .size_bytes = size_bytes },
+            .digest = digest,
             .is_executable = exec_byte == 1,
         };
     }
 
-    const dir_count = try readU32Le(bytes, &pos);
-    if (dir_count > (bytes.len - pos) / min_dir_entry_len) return error.InvalidDirectoryBlob;
+    const dir_count = try r.int(u32);
+    if (dir_count > r.remaining() / min_dir_entry_len) return error.InvalidDirectoryBlob;
     const dirs = try allocator.alloc(DirectoryEntry, dir_count);
     errdefer allocator.free(dirs);
 
     for (dirs) |*d| {
-        const name_len = try readU32Le(bytes, &pos);
-        const name = try readSlice(bytes, &pos, name_len);
-        const hash_slice = try readSlice(bytes, &pos, 32);
-        var hash: [32]u8 = undefined;
-        @memcpy(&hash, hash_slice);
-        const size_bytes = try readU64Le(bytes, &pos);
+        const name = try r.slice(try r.int(u32));
         d.* = .{
             .name = name,
-            .digest = .{ .hash = hash, .size_bytes = size_bytes },
+            .digest = try r.digest(),
         };
     }
 
-    if (pos != bytes.len) return error.InvalidDirectoryBlob;
+    if (r.pos != bytes.len) return error.InvalidDirectoryBlob;
 
     return .{
         .files = files,
@@ -263,35 +260,6 @@ fn finalizeDir(
     return digest;
 }
 
-fn appendU32Le(list: *std.ArrayList(u8), allocator: Allocator, value: u32) Allocator.Error!void {
-    var buf: [4]u8 = undefined;
-    std.mem.writeInt(u32, &buf, value, .little);
-    try list.appendSlice(allocator, &buf);
-}
-
-fn appendU64Le(list: *std.ArrayList(u8), allocator: Allocator, value: u64) Allocator.Error!void {
-    var buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &buf, value, .little);
-    try list.appendSlice(allocator, &buf);
-}
-
-fn readSlice(bytes: []const u8, pos: *usize, len: usize) MerkleError![]const u8 {
-    if (bytes.len - pos.* < len) return error.InvalidDirectoryBlob;
-    const s = bytes[pos.* .. pos.* + len];
-    pos.* += len;
-    return s;
-}
-
-fn readU32Le(bytes: []const u8, pos: *usize) MerkleError!u32 {
-    const s = try readSlice(bytes, pos, 4);
-    return std.mem.readInt(u32, s[0..4], .little);
-}
-
-fn readU64Le(bytes: []const u8, pos: *usize) MerkleError!u64 {
-    const s = try readSlice(bytes, pos, 8);
-    return std.mem.readInt(u64, s[0..8], .little);
-}
-
 test "Merkle root digest is identical regardless of input insertion order" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -401,8 +369,8 @@ test "deserializeDirectoryNode rejects entry counts the blob is too short to hol
         var blob: std.ArrayList(u8) = .empty;
         defer blob.deinit(gpa);
         try blob.appendSlice(gpa, magic);
-        try appendU32Le(&blob, gpa, c[0]);
-        try appendU32Le(&blob, gpa, c[1]);
+        try le_codec.appendInt(u32, &blob, gpa, c[0]);
+        try le_codec.appendInt(u32, &blob, gpa, c[1]);
         try std.testing.expectError(error.InvalidDirectoryBlob, deserializeDirectoryNode(gpa, blob.items));
     }
 }

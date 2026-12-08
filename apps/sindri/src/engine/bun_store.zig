@@ -120,11 +120,7 @@ fn installPackage(s: *const Shared, job: *Job) !void {
 fn lookupIndex(s: *const Shared, index_rel: []const u8) ?Digest {
     var buf: [128]u8 = undefined;
     const line = s.store_root.readFile(s.io, index_rel, &buf) catch return null;
-    const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    const sp = std.mem.findScalar(u8, trimmed, ' ') orelse return null;
-    const hash = Digest.parseHexHash(trimmed[0..sp]) catch return null;
-    const size = std.fmt.parseInt(u64, trimmed[sp + 1 ..], 10) catch return null;
-    return .{ .hash = hash, .size_bytes = size };
+    return Digest.parseLine(line);
 }
 
 fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8, failure: *fetch_mod.Failure) !Io.File {
@@ -142,8 +138,8 @@ fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8,
     };
     errdefer pinned.file.close(s.io);
     const d = pinned.digest;
-    var line_buf: [96]u8 = undefined;
-    const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ &d.toHex(), d.size_bytes });
+    var line_buf: [Digest.line_max_len]u8 = undefined;
+    const line = d.formatLine(&line_buf);
     try local_cas.LocalCas.writeFileAtomic(s.io, s.store_root, index_dir ++ "/.tmp", s.store_root, index_rel, line, .{});
     return pinned.file;
 }
@@ -322,9 +318,9 @@ test "install downloads a tarball again when its cached blob fails the integrity
     Sha512.hash(real, &h, .{});
     var index_buf: [index_dir.len + 1 + 128]u8 = undefined;
     const index_rel = try std.fmt.bufPrint(&index_buf, index_dir ++ "/{s}", .{&std.fmt.bytesToHex(h, .lower)});
-    var line_buf: [96]u8 = undefined;
+    var line_buf: [Digest.line_max_len]u8 = undefined;
     try ws.store.createDirPath(io, index_dir);
-    try ws.store.writeFile(io, .{ .sub_path = index_rel, .data = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ &digest.toHex(), digest.size_bytes }) });
+    try ws.store.writeFile(io, .{ .sub_path = index_rel, .data = digest.formatLine(&line_buf) });
 
     var reg: TestRegistry = .{ .server = server, .io = io, .requests = 1, .routes = &.{.{ .path = "/a/-/a-1.0.0.tgz", .body = real }} };
     {

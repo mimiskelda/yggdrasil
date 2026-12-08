@@ -48,6 +48,7 @@ pub const cas = struct {
     const local_cas = @import("cas/local_cas.zig");
     const source_cache = @import("cas/source_cache.zig");
     const merkle = @import("cas/merkle.zig");
+    const le_codec = @import("cas/le_codec.zig");
     const fetch = @import("cas/fetch.zig");
     const action_cache = @import("cas/action_cache.zig");
     pub const store_dir = @import("cas/store_dir.zig");
@@ -88,6 +89,7 @@ test {
     _ = cas.local_cas;
     _ = cas.source_cache;
     _ = cas.merkle;
+    _ = cas.le_codec;
     _ = cas.fetch;
     _ = depset;
     _ = ir;

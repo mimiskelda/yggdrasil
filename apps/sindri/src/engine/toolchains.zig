@@ -680,7 +680,7 @@ pub const Set = struct {
 
         if (store.readFileAlloc(io, cache_rel, self.gpa, .limited(256))) |cached| {
             defer self.gpa.free(cached);
-            if (parseDigestLine(std.mem.trim(u8, cached, " \t\r\n"))) |d| {
+            if (Digest.parseLine(cached)) |d| {
                 if (cas.contains(io, d)) {
                     self.trees[i] = d;
                     return d;
@@ -691,20 +691,13 @@ pub const Set = struct {
         var dir = try store.openDir(io, r.dir_rel, .{ .iterate = true });
         defer dir.close(io);
         const d = try ingestTree(io, self.gpa, cas, dir, r.spec.name, diag);
-        var line_buf: [96]u8 = undefined;
-        const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ &d.toHex(), d.size_bytes });
+        var line_buf: [Digest.line_max_len]u8 = undefined;
+        const line = d.formatLine(&line_buf);
         local_cas.LocalCas.writeFileAtomic(io, cas.tmp_dir, "tree", store, cache_rel, line, .{}) catch {};
         self.trees[i] = d;
         return d;
     }
 };
-
-fn parseDigestLine(line: []const u8) ?Digest {
-    const sp = std.mem.findScalar(u8, line, ' ') orelse return null;
-    const hash = Digest.parseHexHash(line[0..sp]) catch return null;
-    const size = std.fmt.parseInt(u64, line[sp + 1 ..], 10) catch return null;
-    return .{ .hash = hash, .size_bytes = size };
-}
 
 fn ingestTree(io: Io, gpa: Allocator, cas: *local_cas.LocalCas, dir: Io.Dir, name: []const u8, diag: ?*Diagnostic) !Digest {
     var walker = try dir.walk(gpa);
