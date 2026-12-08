@@ -5,9 +5,16 @@ const Allocator = std.mem.Allocator;
 const posix = std.posix;
 const Stream = @import("captured_stream.zig").Stream;
 
-pub const Stdio = enum {
+pub const Stdio = union(enum) {
     capture,
     inherit,
+    tee: Tee,
+};
+
+pub const Tee = struct {
+    stdout: Io.File,
+    stderr: Io.File,
+    log: Io.File,
 };
 
 pub const Options = struct {
@@ -62,8 +69,20 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Result {
 
 pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !CapturedResult {
     const own_group = supported and opts.timeout_s != null and
-        !(opts.stdio == .inherit and (Io.File.stdin().isTty(io) catch false));
+        !(opts.stdio != .capture and (Io.File.stdin().isTty(io) catch false));
     const capture = opts.stdio == .capture;
+    const tee: ?Tee = if (opts.stdio == .tee) opts.stdio.tee else null;
+
+    var merged: ?[2]posix.fd_t = null;
+    if (tee) |t| if (sameFile(io, t.stdout, t.stderr)) {
+        merged = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
+            if (opts.inherit_fd) |fd| closeFd(fd);
+            return err;
+        };
+    };
+    defer if (merged) |fds| closeFd(fds[0]);
+    const merged_write: std.process.SpawnOptions.StdIo = if (merged) |fds| .{ .file = .{ .handle = fds[1], .flags = .{ .nonblocking = false } } } else .pipe;
+    const out_stdio: std.process.SpawnOptions.StdIo = if (capture) .pipe else if (tee != null) merged_write else .inherit;
 
     const inherit_buf: [1]Io.File = .{.{ .handle = opts.inherit_fd orelse -1, .flags = .{ .nonblocking = true } }};
     const inherit: []const Io.File = if (opts.inherit_fd != null) &inherit_buf else &.{};
@@ -72,15 +91,17 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
         .cwd = .{ .path = opts.cwd },
         .environ_map = opts.environ_map,
         .stdin = if (capture) .ignore else .inherit,
-        .stdout = if (capture) .pipe else .inherit,
-        .stderr = if (capture) .pipe else .inherit,
+        .stdout = out_stdio,
+        .stderr = out_stdio,
         .pgid = if (own_group) 0 else null,
         .inherit_files = inherit,
     }) catch |err| {
         if (opts.inherit_fd) |fd| closeFd(fd);
+        if (merged) |fds| closeFd(fds[1]);
         return err;
     };
     if (opts.inherit_fd) |fd| closeFd(fd);
+    if (merged) |fds| closeFd(fds[1]);
     const pid = child.id.?;
     var slot: ?usize = if (own_group) register(pid) else null;
     var reaped = false;
@@ -109,6 +130,18 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
         try drain(io, &.{ child.stdout.?, child.stderr.? }, &sinks);
         stdout = try sinks[0].finish();
         stderr = try sinks[1].finish();
+    } else if (tee) |t| {
+        var log: TeeLog = .{ .file = t.log };
+        if (merged) |fds| {
+            var sinks: [1]TeeSink = .{.{ .io = io, .out = t.stdout, .log = &log }};
+            try drain(io, &.{.{ .handle = fds[0], .flags = .{ .nonblocking = false } }}, &sinks);
+        } else {
+            var sinks: [2]TeeSink = .{
+                .{ .io = io, .out = t.stdout, .log = &log },
+                .{ .io = io, .out = t.stderr, .log = &log },
+            };
+            try drain(io, &.{ child.stdout.?, child.stderr.? }, &sinks);
+        }
     }
 
     if (watchdog) |*w| {
@@ -123,6 +156,44 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     reaped = true;
     return .{ .term = term, .stdout = stdout, .stderr = stderr, .timed_out = timed_out.load(.acquire) };
 }
+
+fn sameFile(io: Io, a: Io.File, b: Io.File) bool {
+    if (a.handle == b.handle) return true;
+    const sa = a.stat(io) catch return false;
+    const sb = b.stat(io) catch return false;
+    return sa.inode == sb.inode and sa.kind == sb.kind and sa.ctime.nanoseconds == sb.ctime.nanoseconds;
+}
+
+const TeeLog = struct {
+    file: Io.File,
+    written: u64 = 0,
+    ok: bool = true,
+};
+
+const TeeSink = struct {
+    io: Io,
+    out: Io.File,
+    log: *TeeLog,
+    buf: [16 * 1024]u8 = undefined,
+    out_ok: bool = true,
+
+    fn free(s: *TeeSink) ![]u8 {
+        return &s.buf;
+    }
+
+    fn commit(s: *TeeSink, n: usize) !void {
+        const chunk = s.buf[0..n];
+        if (s.out_ok) s.out.writeStreamingAll(s.io, chunk) catch {
+            s.out_ok = false;
+        };
+        if (!s.log.ok) return;
+        s.log.file.writePositionalAll(s.io, chunk, s.log.written) catch {
+            s.log.ok = false;
+            return;
+        };
+        s.log.written += n;
+    }
+};
 
 fn waitExited(io: Io, pid: posix.pid_t) !void {
     if (!supported) return;
@@ -142,7 +213,7 @@ const W_EXITED = 4;
 const W_NOWAIT = if (builtin.os.tag.isDarwin()) 0x20 else 0x01000000;
 extern "c" fn waitid(idtype: c_int, id: posix.pid_t, infop: *std.c.siginfo_t, options: c_int) c_int;
 
-fn drain(io: Io, files: []const Io.File, sinks: []Sink) !void {
+fn drain(io: Io, files: []const Io.File, sinks: anytype) !void {
     std.debug.assert(files.len == sinks.len and files.len <= 2);
     var storage: [2]Io.Operation.Storage = undefined;
     var vecs: [2][1][]u8 = undefined;
@@ -527,6 +598,113 @@ test "runCaptured keeps a stream of exactly the memory limit in memory and spool
     try std.testing.expectEqual(@as(u64, 64), res.stdout.len());
     try std.testing.expect(res.stderr == .file);
     try std.testing.expect(res.stderr.file.digest.eql(.fromBytes(&@as([65]u8, @splat(0)))));
+}
+
+test "runCaptured with tee copies each stream to its own file as it runs and both to the log" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    const out = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer out.close(io);
+    const err = try tmp.dir.createFile(io, "err", .{ .read = true });
+    defer err.close(io);
+    const log = try tmp.dir.createFile(io, "log", .{ .read = true });
+    defer log.close(io);
+
+    var res = try runCaptured(io, gpa, .{
+        .argv = &.{ "/bin/sh", "-c", "echo to-out; echo to-err >&2; exit 4" },
+        .cwd = "/",
+        .environ_map = &env,
+        .stdio = .{ .tee = .{ .stdout = out, .stderr = err, .log = log } },
+    }, null);
+    defer res.deinit(io, gpa);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 4 }, res.term);
+    try std.testing.expectEqual(@as(u64, 0), res.stdout.len() + res.stderr.len());
+    const out_text = try tmp.dir.readFileAlloc(io, "out", gpa, .limited(64));
+    defer gpa.free(out_text);
+    try std.testing.expectEqualStrings("to-out\n", out_text);
+    const err_text = try tmp.dir.readFileAlloc(io, "err", gpa, .limited(64));
+    defer gpa.free(err_text);
+    try std.testing.expectEqualStrings("to-err\n", err_text);
+    const log_text = try tmp.dir.readFileAlloc(io, "log", gpa, .limited(64));
+    defer gpa.free(log_text);
+    try std.testing.expectEqual(@as(usize, 14), log_text.len);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "to-out\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "to-err\n") != null);
+}
+
+test "runCaptured with tee keeps the order of stdout and stderr when both go to the same file" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    const both = try tmp.dir.createFile(io, "both", .{ .read = true });
+    defer both.close(io);
+    const dup_fd = std.c.dup(both.handle);
+    try std.testing.expect(dup_fd >= 0);
+    const both_again: Io.File = .{ .handle = dup_fd, .flags = .{ .nonblocking = false } };
+    defer both_again.close(io);
+    const log = try tmp.dir.createFile(io, "log", .{ .read = true });
+    defer log.close(io);
+
+    const script = "for i in 1 2 3 4 5 6 7 8; do echo out-$i; echo err-$i >&2; done";
+    var res = try runCaptured(io, gpa, .{
+        .argv = &.{ "/bin/sh", "-c", script },
+        .cwd = "/",
+        .environ_map = &env,
+        .stdio = .{ .tee = .{ .stdout = both, .stderr = both_again, .log = log } },
+    }, null);
+    defer res.deinit(io, gpa);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    var expected: Io.Writer.Allocating = .init(gpa);
+    defer expected.deinit();
+    for (1..9) |i| try expected.writer.print("out-{d}\nerr-{d}\n", .{ i, i });
+    for ([_][]const u8{ "both", "log" }) |name| {
+        const text = try tmp.dir.readFileAlloc(io, name, gpa, .limited(1024));
+        defer gpa.free(text);
+        try std.testing.expectEqualStrings(expected.written(), text);
+    }
+}
+
+test "runCaptured with tee copies tens of MiB in bounded memory" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    const out = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer out.close(io);
+    const err = try tmp.dir.createFile(io, "err", .{ .read = true });
+    defer err.close(io);
+    const log = try tmp.dir.createFile(io, "log", .{ .read = true });
+    defer log.close(io);
+
+    var peak: PeakAllocator = .{ .child = std.testing.allocator };
+    const gpa = peak.allocator();
+    var res = try runCaptured(io, gpa, .{
+        .argv = &.{ "/bin/sh", "-c", "(yes out | head -c 20971520) & (yes err | head -c 20971520 >&2) & wait" },
+        .cwd = "/",
+        .environ_map = &env,
+        .timeout_s = 120,
+        .stdio = .{ .tee = .{ .stdout = out, .stderr = err, .log = log } },
+    }, null);
+    defer res.deinit(io, gpa);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    try std.testing.expect(peak.peak < 4 * default_memory_limit);
+    try std.testing.expectEqual(@as(u64, 20971520), (try out.stat(io)).size);
+    try std.testing.expectEqual(@as(u64, 20971520), (try err.stat(io)).size);
+    try std.testing.expectEqual(@as(u64, 2 * 20971520), (try log.stat(io)).size);
 }
 
 fn repeatedDigest(line: []const u8, size: u64) @import("../cas/digest.zig").Digest {

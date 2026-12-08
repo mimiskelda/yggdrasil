@@ -513,6 +513,8 @@ Check run steps run concurrently ([decision 2026-12-07-sindri-concurrent-check-r
 - Without `-k`, a failed or timed-out check starts no further check; the checks already running finish and print their output. The exit code is that of the first failed check in the order above, and a timed-out one fails the run as a timed-out run target does. With `-k` every check runs.
 - Each check keeps its own `timeout`.
 
+With `--build-event-file`, Sindri saves the output of a failed or timed-out run step to `.sindri/logs/<target>=run.log` and names it in the step's `run_step_finished` event ([decision 2026-12-07-sindri-run-and-check-step-logs](../../docs/decisions/2026-12-07-sindri-run-and-check-step-logs.md)). A check in a batch saves the output it captured. A step with the terminal does so only when neither stdout nor stderr is a terminal (CI, a redirect): its output then goes through pipes that Sindri copies, as it arrives, to its own stdout and stderr and to the log, one pipe for both when they are the same file, so the order is kept; the log is deleted when the step succeeds. With a terminal the step keeps it and no log is saved.
+
 ### Keep going
 
 By default the first failed action stops the build, and the first non-zero exit stops `sindri run`. With `-k` (`--keep-going`, as in Bazel and Buck2), `build` and `run` keep going ([decision 0097](../../docs/decisions/0097-sindri-keep-going.md)):

@@ -132,7 +132,7 @@ The run step has ended.
 | `exit_code` | `integer?` | Its exit status (negative: killed by that signal); null when it timed out. |
 | `timed_out` | `boolean` | Whether it was killed for exceeding its timeout. |
 | `duration_ms` | `integer` | Wall time. |
-| `log` | `string?` | Absolute path of the log Sindri saved its output to, or null: set for every failed attempt of a test's run step under `sindri test`, null under `sindri run` and `sindri check`. |
+| `log` | `string?` | Absolute path of the log Sindri saved its output to, or null: set for every failed attempt of a test's run step under `sindri test`, and for a failed or timed-out run step under `sindri run` and `sindri check` (`.sindri/logs/<target>=run.log`), except one that had a terminal as its stdout or stderr. |
 
 ### `run_step_skipped`
 
@@ -209,4 +209,4 @@ Last event of a command that finished.
 
 ## Golden streams
 
-`src/engine/build_events_e2e_test.zig` builds a small fixture (a cache miss, a failing action and its skipped dependent, a cache hit, passing and failing tests with a retried action and run step, a skipped run step, and `sindri run -k` with a failing and a skipped run step) and compares the streams, with times and the workspace path normalized, to `src/engine/testdata/build_events/*.ndjson`. `docs/build-events.test.ts` (`//apps/sindri:build-events-test`) checks those streams against the tables in this file: every event and field documented, every documented field present with its type, `seq` without gaps, `invocation_started` first and `invocation_finished` last, and every documented event but `sync_result` present in some stream. A change to the events updates the code, the golden streams and this file together.
+`src/engine/build_events_e2e_test.zig` builds a small fixture (a cache miss, a failing action and its skipped dependent, a cache hit, passing and failing tests with a retried action and run step, a skipped run step, and `sindri run -k` with a failing run step and its log, and a skipped one) and compares the streams, with times and the workspace path normalized, to `src/engine/testdata/build_events/*.ndjson`. `docs/build-events.test.ts` (`//apps/sindri:build-events-test`) checks those streams against the tables in this file: every event and field documented, every documented field present with its type, `seq` without gaps, `invocation_started` first and `invocation_finished` last, and every documented event but `sync_result` present in some stream. A change to the events updates the code, the golden streams and this file together.
