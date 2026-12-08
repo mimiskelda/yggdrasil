@@ -1110,7 +1110,7 @@ const ResolverBuilder = struct {
 
     fn build(ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*sindri.Diagnostic) anyerror![]const []const u8 {
         const self: *ResolverBuilder = @ptrCast(@alignCast(ctx));
-        var summary = try sindri.pipeline.buildTarget(self.io, self.gpa, .{
+        return sindri.pipeline.buildWasmModules(self.io, self.gpa, a, .{
             .workspace_root = self.workspace_root,
             .store_root = self.store_root,
             .rules = self.rules,
@@ -1125,36 +1125,6 @@ const ResolverBuilder = struct {
             .trace = self.trace,
             .build_events = self.build_events,
         });
-        defer summary.deinit();
-        const paths = try a.alloc([]const u8, labels.len);
-        for (labels, paths) |label, *path| {
-            const canonical = try sindri.label.Label.parseCanonical(label);
-            const root = for (summary.root_labels, 0..) |root_label, i| {
-                if (canonical.eql(try sindri.label.Label.parseCanonical(root_label))) break i;
-            } else {
-                sindri.diagnostic.report(diag, "{s} was not built", .{label});
-                return error.ResolverModuleMissing;
-            };
-            path.* = try wasmOutput(a, label, summary.root_outputs[root], diag);
-        }
-        return paths;
-    }
-
-    fn wasmOutput(a: Allocator, label: []const u8, outputs: []const []const u8, diag: ?*sindri.Diagnostic) ![]const u8 {
-        var wasm: ?[]const u8 = null;
-        for (outputs) |out| {
-            if (!std.mem.endsWith(u8, out, ".wasm")) continue;
-            if (wasm != null) {
-                sindri.diagnostic.report(diag, "{s} has more than one .wasm output", .{label});
-                return error.ResolverModuleMissing;
-            }
-            wasm = out;
-        }
-        const out = wasm orelse {
-            sindri.diagnostic.report(diag, "{s} has no .wasm output", .{label});
-            return error.ResolverModuleMissing;
-        };
-        return std.fmt.allocPrint(a, "sindri-out/{s}", .{out});
     }
 };
 

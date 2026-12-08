@@ -465,10 +465,7 @@ const Fill = struct {
         const source: plugin.ModuleSource = switch (spec.module) {
             .path => |path| .{ .path = .{ .path = path, .sha256 = spec.module_sha256 } },
             .http => |pin| .{ .http = pin },
-            .label => |label| {
-                f.who().report(f.diag, "the plugin module is the label {s}; a store needs its plugin pinned by url=/sha256= or a workspace file path", .{label});
-                return error.PluginModuleUnsupported;
-            },
+            .label => return error.PluginModuleUnsupported,
         };
         return plugin.loadModule(f.io, a, ws_dir, f.cas, engine, f.who().loader(), source, f.diag);
     }
