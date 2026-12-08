@@ -1,6 +1,0 @@
-{"v":1,"seq":0,"time_ms":0,"event":"invocation_started","command":"build","args":["build","//lib:gen"],"cwd":"/workspace","workspace":"/workspace","start_unix_ms":0,"sindri":{"executable_sha256":null}}
-{"v":1,"seq":1,"time_ms":0,"event":"targets_selected","targets":["//lib:gen"]}
-{"v":1,"seq":2,"time_ms":0,"event":"actions_planned","count":1}
-{"v":1,"seq":3,"time_ms":0,"event":"action_started","action":"//lib:gen#0","target":"//lib:gen"}
-{"v":1,"seq":4,"time_ms":0,"event":"action_finished","action":"//lib:gen#0","target":"//lib:gen","outcome":"cached","attempt":1,"cache":"local","executed":null,"duration_ms":0,"exit_code":0,"signal":null,"stdout":{"hash":"9f5936ff15d3a2ba7d3d8f21858338a6c1e2adc9fe34c685c7de5b4a00caa29a","size":10},"stderr":{"hash":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","size":0},"log":null}
-{"v":1,"seq":5,"time_ms":0,"event":"invocation_finished","exit_code":0,"error":null,"duration_ms":0,"actions":{"total":1,"cached":1,"executed":0,"failed":0,"skipped":0,"incompatible":0}}

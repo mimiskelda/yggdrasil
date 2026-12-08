@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-07
+- Supersedes: [2026-12-07-sindri-build-event-stream](2026-12-07-sindri-build-event-stream.md) (its rule that the schema is experimental until a first consumer exists)
 
 ## Context
 

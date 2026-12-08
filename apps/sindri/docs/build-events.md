@@ -132,7 +132,7 @@ The run step has ended.
 | `exit_code` | `integer?` | Its exit status (negative: killed by that signal); null when it timed out. |
 | `timed_out` | `boolean` | Whether it was killed for exceeding its timeout. |
 | `duration_ms` | `integer` | Wall time. |
-| `log` | `string?` | Absolute path of the log Sindri saved its output to, or null: every failed attempt of a test's run step, and a large failed output of another run step. |
+| `log` | `string?` | Absolute path of the log Sindri saved its output to, or null: set for every failed attempt of a test's run step under `sindri test`, null under `sindri run` and `sindri check`. |
 
 ### `run_step_skipped`
 

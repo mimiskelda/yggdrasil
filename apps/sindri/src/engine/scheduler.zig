@@ -1189,8 +1189,8 @@ test "without keep_going an action that fails after the first failure still save
         }
     };
     const nodes = [_]ScheduledAction{
+        .{ .id = "//b:second#0", .action = sh.action("sleep 1; echo broken-second >&2; exit 4", empty, "out/second.txt"), .depends_on = &.{} },
         .{ .id = "//a:first#0", .action = sh.action("echo broken-first >&2; exit 3", empty, "out/first.txt"), .depends_on = &.{} },
-        .{ .id = "//b:second#0", .action = sh.action("sleep 0.5; echo broken-second >&2; exit 4", empty, "out/second.txt"), .depends_on = &.{} },
     };
 
     var diag = diagnostic.Diagnostic.init(gpa);

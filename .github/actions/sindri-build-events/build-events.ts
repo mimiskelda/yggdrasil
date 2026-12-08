@@ -24,7 +24,7 @@ export type Failure = {
   log: string | null;
 };
 
-export type Flaky = { target: string; logs: string[] };
+export type Flaky = { target: string; attempts: number; logs: string[] };
 
 export type Finished = {
   exitCode: number;
@@ -46,6 +46,7 @@ export type Report = {
   failures: Failure[];
   flaky: Flaky[];
   skipped: number;
+  unsupported: number | null;
 };
 
 export type Location = { file: string; line: number | null };
@@ -59,6 +60,7 @@ export const MAX_ANNOTATIONS = 10;
 const TAIL_LINES = 30;
 const TAIL_CHARS = 4000;
 const SUMMARY_DETAILS = 20;
+const ANSI_ESCAPE = new RegExp(`${String.fromCharCode(27)}\\[[0-?]*[ -/]*[@-~]`, 'g');
 
 export function parseStream(text: string): Stream {
   const lines = text.split('\n');
@@ -73,13 +75,14 @@ export function parseStream(text: string): Stream {
       stream.malformed.push(i + 1);
       continue;
     }
+    const v = typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>).v : undefined;
+    if (typeof v === 'number' && !SUPPORTED_VERSIONS.includes(v)) {
+      stream.unsupported = v;
+      return stream;
+    }
     if (!isEvent(value)) {
       stream.malformed.push(i + 1);
       continue;
-    }
-    if (!SUPPORTED_VERSIONS.includes(value.v)) {
-      stream.unsupported = value.v;
-      return stream;
     }
     stream.events.push(value);
   }
@@ -109,6 +112,7 @@ export function analyze(name: string, stream: Stream): Report {
     failures: [],
     flaky: [],
     skipped: 0,
+    unsupported: stream.unsupported,
   };
   const failedActions: Failure[] = [];
   const lastRunStep = new Map<string, Event>();
@@ -171,31 +175,32 @@ export function analyze(name: string, stream: Stream): Report {
     }
   }
 
-  const failingTests = new Set<string>();
+  const folded = new Set<Failure>();
   for (const [target, t] of tests) {
     const status = str(t, 'status');
+    const priorAttempts = Array.isArray(t.attempt_logs) ? t.attempt_logs.length : 0;
     const attemptLogs = Array.isArray(t.attempt_logs) ? t.attempt_logs.filter((l): l is string => typeof l === 'string') : [];
     if (status === 'flaky') {
-      report.flaky.push({ target, logs: attemptLogs });
+      report.flaky.push({ target, attempts: priorAttempts + 1, logs: attemptLogs });
       continue;
     }
     if (status !== 'failed' && status !== 'timed_out') continue;
-    failingTests.add(target);
     const step = lastRunStep.get(target);
-    const action = failedActions.find((a) => a.target === target);
-    const stepExit = step ? num(step, 'exit_code') : null;
+    const action = step ? undefined : failedActions.find((a) => a.target === target);
+    if (action) folded.add(action);
+    const rawExit = num(t, 'exit_code') ?? (step ? num(step, 'exit_code') : null);
     report.failures.push({
       kind: 'test',
       target,
       action: action?.action ?? null,
-      timedOut: status === 'timed_out' || (!step && action?.timedOut === true),
-      exitCode: num(t, 'exit_code') ?? (step ? null : (action?.exitCode ?? null)),
-      signal: stepExit !== null && stepExit < 0 ? -stepExit : step ? null : (action?.signal ?? null),
-      attempts: attemptLogs.length + 1,
+      timedOut: status === 'timed_out' || action?.timedOut === true,
+      exitCode: rawExit !== null ? (rawExit >= 0 ? rawExit : null) : (action?.exitCode ?? null),
+      signal: rawExit !== null ? (rawExit < 0 ? -rawExit : null) : (action?.signal ?? null),
+      attempts: action ? action.attempts : priorAttempts + 1,
       log: str(t, 'log') ?? (step ? str(step, 'log') : null) ?? action?.log ?? null,
     });
   }
-  for (const a of failedActions) if (!failingTests.has(a.target)) report.failures.push(a);
+  for (const a of failedActions) if (!folded.has(a)) report.failures.push(a);
   for (const [target, step] of lastRunStep) {
     if (tests.has(target)) continue;
     const exit = num(step, 'exit_code');
@@ -234,7 +239,7 @@ export function failureTitle(f: Failure): string {
 }
 
 export function stripAnsi(text: string): string {
-  return text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  return text.replace(ANSI_ESCAPE, '');
 }
 
 export function tailOf(text: string): string {
@@ -256,15 +261,25 @@ function failureMessage(report: Report, f: Failure, io: Io): string {
 export type Annotation = { level: 'error' | 'warning'; title: string; message: string; location: Location | null };
 
 export function annotationsFor(reports: Report[], io: Io): Annotation[] {
+  const unsupported: Annotation[] = [];
   const out: Annotation[] = [];
   for (const report of reports) {
+    if (report.unsupported !== null) {
+      unsupported.push({
+        level: 'error',
+        title: 'Unsupported Sindri build event schema',
+        message: `${report.name} uses schema version ${report.unsupported}; this action reads version ${SUPPORTED_VERSIONS.join(', ')}. Update the sindri-build-events action to the Sindri release that wrote it.`,
+        location: null,
+      });
+      continue;
+    }
     for (const f of report.failures) {
       out.push({ level: 'error', title: failureTitle(f), message: failureMessage(report, f, io), location: io.locate(f.target, report.workspace) });
     }
     for (const f of report.flaky) {
       const first = f.logs[0];
       const tail = first ? io.tail(first) : null;
-      const message = [`Test ${f.target} passed only after ${f.logs.length + 1} attempts in \`${invocation(report)}\`.`];
+      const message = [`Test ${f.target} passed only after ${f.attempts} attempts in \`${invocation(report)}\`.`];
       if (first && tail !== null) message.push(`Last lines of ${first}:`, tail);
       out.push({ level: 'warning', title: `Test ${f.target} is flaky`, message: message.join('\n'), location: io.locate(f.target, report.workspace) });
     }
@@ -272,7 +287,7 @@ export function annotationsFor(reports: Report[], io: Io): Annotation[] {
       out.push({
         level: 'error',
         title: `${invocation(report)} did not finish`,
-        message: `Sindri wrote no invocation_finished event: it crashed, was killed or the job was cancelled. The last event was #${report.lastSeq} at ${(report.lastTimeMs / 1000).toFixed(1)} s.`,
+        message: `Sindri wrote no invocation_finished event: it crashed, was killed or the job was cancelled. ${report.lastSeq >= 0 ? `The last event was #${report.lastSeq} at ${(report.lastTimeMs / 1000).toFixed(1)} s.` : 'No complete event was written.'}`,
         location: null,
       });
     } else if (report.finished.exitCode !== 0 && report.failures.length === 0) {
@@ -285,7 +300,7 @@ export function annotationsFor(reports: Report[], io: Io): Annotation[] {
       });
     }
   }
-  return out;
+  return [...unsupported, ...out];
 }
 
 export function escapeData(s: string): string {
@@ -330,6 +345,7 @@ function cell(s: string): string {
 }
 
 function result(report: Report): string {
+  if (report.unsupported !== null) return `unsupported schema version ${report.unsupported}`;
   if (!report.finished) return 'did not finish';
   const f = report.finished;
   if (f.exitCode === 0) return 'passed';
@@ -354,7 +370,7 @@ export function summaryMarkdown(reports: Report[], io: Io): string {
   lines.push('');
   const problems = reports.flatMap((r) => [
     ...r.failures.map((f) => ({ r, title: failureTitle(f), log: f.log })),
-    ...r.flaky.map((f) => ({ r, title: `Test ${f.target} is flaky (${f.logs.length + 1} attempts)`, log: f.logs[0] ?? null })),
+    ...r.flaky.map((f) => ({ r, title: `Test ${f.target} is flaky (${f.attempts} attempts)`, log: f.logs[0] ?? null })),
   ]);
   for (const [i, p] of problems.entries()) {
     if (i === SUMMARY_DETAILS) {
@@ -379,7 +395,7 @@ export function streamFiles(target: string): string[] {
   return fs
     .readdirSync(target)
     .filter((f) => f.endsWith('.ndjson'))
-    .sort()
+    .toSorted()
     .map((f) => path.join(target, f));
 }
 
@@ -414,7 +430,7 @@ export function fileIo(root: string): Io {
         return null;
       }
       const name = JSON.stringify(m[2] ?? '');
-      const index = text.split('\n').findIndex((line) => new RegExp(`^\\s*[\\w-]+\\s+${escapeRegExp(name)}`).test(line));
+      const index = text.split('\n').findIndex((line) => new RegExp(`^[\\w-]+\\s+${escapeRegExp(name)}(?:\\s|\\{|$)`).test(line));
       return { file: file.split(path.sep).join('/'), line: index >= 0 ? index + 1 : null };
     },
   };
@@ -430,30 +446,12 @@ export function main(argv = process.argv.slice(2), env = process.env, out = (s: 
     return 2;
   }
   const io = fileIo(env.GITHUB_WORKSPACE ?? process.cwd());
-  const reports: Report[] = [];
-  let status = 0;
-  for (const file of argv.flatMap(streamFiles)) {
-    const name = path.basename(file, '.ndjson');
-    const stream = parseStream(fs.readFileSync(file, 'utf8'));
-    if (stream.unsupported !== null) {
-      out(
-        workflowCommand({
-          level: 'error',
-          title: 'Unsupported Sindri build event schema',
-          message: `${file} uses schema version ${stream.unsupported}; this action reads version ${SUPPORTED_VERSIONS.join(', ')}. Update the sindri-build-events action to the Sindri release that wrote it.`,
-          location: null,
-        }),
-      );
-      status = 1;
-      continue;
-    }
-    reports.push(analyze(name, stream));
-  }
+  const reports = argv.flatMap(streamFiles).map((file) => analyze(path.basename(file, '.ndjson'), parseStream(fs.readFileSync(file, 'utf8'))));
   for (const line of workflowCommands(annotationsFor(reports, io))) out(line);
   const markdown = summaryMarkdown(reports, io);
   if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `${markdown}\n`);
   else out(markdown);
-  return status;
+  return reports.some((r) => r.unsupported !== null) ? 1 : 0;
 }
 
 if (import.meta.main) process.exit(main());
