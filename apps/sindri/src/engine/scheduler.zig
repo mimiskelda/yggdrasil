@@ -203,46 +203,91 @@ pub const SchedulerOptions = struct {
     incompatible: []const usize = &.{},
 };
 
-pub fn validateAcyclic(allocator: Allocator, nodes: []const ScheduledAction) !void {
-    const n = nodes.len;
-    const in_degree = try allocator.alloc(usize, n);
-    defer allocator.free(in_degree);
-    @memset(in_degree, 0);
+const ReadyQueue = struct {
+    items: []usize,
+    head: usize = 0,
+    tail: usize = 0,
 
-    var dependents = try allocator.alloc(std.ArrayList(usize), n);
-    defer {
-        for (dependents) |*d| d.deinit(allocator);
-        allocator.free(dependents);
+    fn len(self: *const ReadyQueue) usize {
+        return self.tail - self.head;
     }
-    for (dependents) |*d| d.* = .empty;
 
-    for (nodes, 0..) |node, idx| {
-        for (node.depends_on) |dep| {
-            if (dep >= n or dep == idx) return error.InvalidDependencyIndex;
-            in_degree[idx] += 1;
-            try dependents[dep].append(allocator, idx);
+    fn push(self: *ReadyQueue, idx: usize) void {
+        self.items[self.tail] = idx;
+        self.tail += 1;
+    }
+
+    fn pop(self: *ReadyQueue) usize {
+        const idx = self.items[self.head];
+        self.head += 1;
+        return idx;
+    }
+};
+
+pub const Graph = struct {
+    offsets: []usize,
+    edges: []usize,
+    in_degree: []usize,
+
+    pub fn init(allocator: Allocator, nodes: []const ScheduledAction) !Graph {
+        const n = nodes.len;
+        const in_degree = try allocator.alloc(usize, n);
+        errdefer allocator.free(in_degree);
+        @memset(in_degree, 0);
+        const offsets = try allocator.alloc(usize, n + 1);
+        errdefer allocator.free(offsets);
+        @memset(offsets, 0);
+
+        for (nodes, 0..) |node, idx| {
+            for (node.depends_on) |dep| {
+                if (dep >= n or dep == idx) return error.InvalidDependencyIndex;
+                in_degree[idx] += 1;
+                offsets[dep + 1] += 1;
+            }
         }
-    }
+        for (1..n + 1) |i| offsets[i] += offsets[i - 1];
 
-    var queue: std.ArrayList(usize) = .empty;
-    defer queue.deinit(allocator);
-    for (in_degree, 0..) |deg, idx| {
-        if (deg == 0) try queue.append(allocator, idx);
-    }
-
-    var visited: usize = 0;
-    var head: usize = 0;
-    while (head < queue.items.len) : (head += 1) {
-        const cur = queue.items[head];
-        visited += 1;
-        for (dependents[cur].items) |child| {
-            in_degree[child] -= 1;
-            if (in_degree[child] == 0) try queue.append(allocator, child);
+        const edges = try allocator.alloc(usize, offsets[n]);
+        for (nodes, 0..) |node, idx| {
+            for (node.depends_on) |dep| {
+                edges[offsets[dep]] = idx;
+                offsets[dep] += 1;
+            }
         }
+        var i = n;
+        while (i > 0) : (i -= 1) offsets[i] = offsets[i - 1];
+        offsets[0] = 0;
+
+        return .{ .offsets = offsets, .edges = edges, .in_degree = in_degree };
     }
 
-    if (visited != n) return error.ActionCycle;
-}
+    pub fn deinit(self: *Graph, allocator: Allocator) void {
+        allocator.free(self.offsets);
+        allocator.free(self.edges);
+        allocator.free(self.in_degree);
+    }
+
+    pub fn dependents(self: *const Graph, idx: usize) []const usize {
+        return self.edges[self.offsets[idx]..self.offsets[idx + 1]];
+    }
+
+    pub fn checkAcyclic(self: *const Graph, allocator: Allocator) !void {
+        const in_degree = try allocator.dupe(usize, self.in_degree);
+        defer allocator.free(in_degree);
+        var queue: ReadyQueue = .{ .items = try allocator.alloc(usize, in_degree.len) };
+        defer allocator.free(queue.items);
+        for (in_degree, 0..) |deg, idx| {
+            if (deg == 0) queue.push(idx);
+        }
+        while (queue.len() > 0) {
+            for (self.dependents(queue.pop())) |child| {
+                in_degree[child] -= 1;
+                if (in_degree[child] == 0) queue.push(child);
+            }
+        }
+        if (queue.tail != in_degree.len) return error.ActionCycle;
+    }
+};
 
 pub const Scheduler = struct {
     allocator: Allocator,
@@ -274,7 +319,9 @@ pub const Scheduler = struct {
         depsets: *const DepsetStore,
         artifacts: *ArtifactRegistry,
     ) !ScheduleReport {
-        try validateAcyclic(self.allocator, nodes);
+        var graph = try Graph.init(self.allocator, nodes);
+        defer graph.deinit(self.allocator);
+        try graph.checkAcyclic(self.allocator);
 
         const n = nodes.len;
         const results = try self.allocator.alloc(?ActionResult, n);
@@ -302,23 +349,8 @@ pub const Scheduler = struct {
             };
         }
 
-        const in_degree = try self.allocator.alloc(usize, n);
-        defer self.allocator.free(in_degree);
-        @memset(in_degree, 0);
-
-        var dependents = try self.allocator.alloc(std.ArrayList(usize), n);
-        defer {
-            for (dependents) |*d| d.deinit(self.allocator);
-            self.allocator.free(dependents);
-        }
-        for (dependents) |*d| d.* = .empty;
-
-        for (nodes, 0..) |node, idx| {
-            for (node.depends_on) |dep| {
-                in_degree[idx] += 1;
-                try dependents[dep].append(self.allocator, idx);
-            }
-        }
+        const ready = try self.allocator.alloc(usize, n);
+        defer self.allocator.free(ready);
 
         const max_jobs = blk: {
             if (self.options.max_jobs) |j| break :blk @max(@as(usize, 1), j);
@@ -349,19 +381,17 @@ pub const Scheduler = struct {
             .nodes = nodes,
             .depsets = depsets,
             .artifacts = artifacts,
-            .dependents = dependents,
-            .in_degree = in_degree,
+            .graph = &graph,
             .results = results,
             .outcomes = outcomes,
             .failed_attempts = failed_attempts,
             .reports = reports,
             .max_jobs = max_jobs,
             .ready_at = ready_at,
-            .ready = .empty,
+            .ready = .{ .items = ready },
             .free_slots = .empty,
             .stats = .{ .total_actions = n },
         };
-        defer state.ready.deinit(self.allocator);
         defer state.free_slots.deinit(self.allocator);
         try state.free_slots.ensureTotalCapacity(self.allocator, @min(max_jobs, n));
         var slot = @min(max_jobs, n);
@@ -381,9 +411,9 @@ pub const Scheduler = struct {
         if (state.first_error) |err| return err;
 
         const t_seed = if (ready_at.len > 0) trace_mod.now(io) else 0;
-        for (in_degree, 0..) |deg, idx| {
+        for (graph.in_degree, 0..) |deg, idx| {
             if (deg == 0 and outcomes[idx] != .incompatible) {
-                try state.ready.append(self.allocator, idx);
+                state.ready.push(idx);
                 if (ready_at.len > 0) ready_at[idx] = t_seed;
             }
         }
@@ -394,20 +424,20 @@ pub const Scheduler = struct {
         while (true) {
             try state.mutex.lock(pool_io);
             while (state.first_error == null and
-                (state.ready.items.len == 0 or state.in_flight >= state.max_jobs) and
+                (state.ready.len() == 0 or state.in_flight >= state.max_jobs) and
                 (state.completed < n))
             {
-                if (state.in_flight == 0 and state.ready.items.len == 0) break;
+                if (state.in_flight == 0 and state.ready.len() == 0) break;
                 try state.cond.wait(pool_io, &state.mutex);
             }
 
-            if (state.first_error != null or state.completed == n or state.ready.items.len == 0) {
+            if (state.first_error != null or state.completed == n or state.ready.len() == 0) {
                 if (state.first_error == null and state.completed < n) state.first_error = error.ActionCycle;
                 state.mutex.unlock(pool_io);
                 break;
             }
 
-            const next_idx = state.ready.orderedRemove(0);
+            const next_idx = state.ready.pop();
             state.in_flight += 1;
             const next_slot = state.free_slots.pop().?;
             events.emit(self.options.events, .{ .started = .{ .slot = next_slot, .label = nodes[next_idx].id } });
@@ -441,8 +471,7 @@ const SharedState = struct {
     nodes: []const ScheduledAction,
     depsets: *const DepsetStore,
     artifacts: *ArtifactRegistry,
-    dependents: []const std.ArrayList(usize),
-    in_degree: []usize,
+    graph: *Graph,
     results: []?ActionResult,
     outcomes: []Outcome,
     failed_attempts: [][]FailedAttempt,
@@ -453,7 +482,7 @@ const SharedState = struct {
     mutex: Io.Mutex = .init,
     output_mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
-    ready: std.ArrayList(usize),
+    ready: ReadyQueue,
     free_slots: std.ArrayList(usize),
     in_flight: usize = 0,
     completed: usize = 0,
@@ -528,12 +557,10 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
         }
 
         state.completed += 1;
-        for (state.dependents[idx].items) |child| {
-            state.in_degree[child] -= 1;
-            if (state.in_degree[child] == 0 and state.outcomes[child] != .incompatible) {
-                state.ready.append(alloc, child) catch |err| {
-                    if (state.first_error == null) state.first_error = err;
-                };
+        for (state.graph.dependents(idx)) |child| {
+            state.graph.in_degree[child] -= 1;
+            if (state.graph.in_degree[child] == 0 and state.outcomes[child] != .incompatible) {
+                state.ready.push(child);
                 if (tracing) state.ready_at[child] = t_end;
             }
         }
@@ -619,7 +646,7 @@ fn markDependents(state: *SharedState, idx: usize, comptime outcome: Outcome) vo
         return;
     };
     while (stack.pop()) |cur| {
-        for (state.dependents[cur].items) |child| {
+        for (state.graph.dependents(cur)) |child| {
             if (state.outcomes[child] == .skipped or state.outcomes[child] == .incompatible) continue;
             state.outcomes[child] = outcome;
             events.emit(state.scheduler.options.events, .{ .finished = .{ .slot = null, .outcome = outcome } });
@@ -1171,7 +1198,7 @@ test "incompatible actions and their dependents end incompatible without running
     try std.testing.expect(rep2.results[1] == null);
 }
 
-test "validateAcyclic rejects action cycles" {
+test "the scheduler graph lists each action's dependents in action order and rejects cycles and invalid indexes" {
     const gpa = std.testing.allocator;
     const dummy: Action = .{
         .argv = &.{"/bin/true"},
@@ -1180,11 +1207,37 @@ test "validateAcyclic rejects action cycles" {
         .outputs = &.{},
         .platform_properties = &.{},
     };
-    const cyclic = [_]ScheduledAction{
-        .{ .id = "a", .action = dummy, .depends_on = &.{1} },
-        .{ .id = "b", .action = dummy, .depends_on = &.{0} },
+    const dag = [_]ScheduledAction{
+        .{ .id = "a", .action = dummy, .depends_on = &.{} },
+        .{ .id = "b", .action = dummy, .depends_on = &.{} },
+        .{ .id = "c", .action = dummy, .depends_on = &.{ 1, 0 } },
+        .{ .id = "d", .action = dummy, .depends_on = &.{} },
+        .{ .id = "e", .action = dummy, .depends_on = &.{ 0, 2 } },
+        .{ .id = "f", .action = dummy, .depends_on = &.{0} },
     };
-    try std.testing.expectError(error.ActionCycle, validateAcyclic(gpa, &cyclic));
+    var graph = try Graph.init(gpa, &dag);
+    defer graph.deinit(gpa);
+    try graph.checkAcyclic(gpa);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 4, 5 }, graph.dependents(0));
+    try std.testing.expectEqualSlices(usize, &.{2}, graph.dependents(1));
+    try std.testing.expectEqualSlices(usize, &.{4}, graph.dependents(2));
+    try std.testing.expectEqualSlices(usize, &.{}, graph.dependents(3));
+    try std.testing.expectEqualSlices(usize, &.{}, graph.dependents(5));
+    try std.testing.expectEqualSlices(usize, &.{ 0, 0, 2, 0, 2, 1 }, graph.in_degree);
+
+    const cyclic = [_]ScheduledAction{
+        .{ .id = "a", .action = dummy, .depends_on = &.{} },
+        .{ .id = "b", .action = dummy, .depends_on = &.{ 0, 2 } },
+        .{ .id = "c", .action = dummy, .depends_on = &.{1} },
+    };
+    var cyclic_graph = try Graph.init(gpa, &cyclic);
+    defer cyclic_graph.deinit(gpa);
+    try std.testing.expectError(error.ActionCycle, cyclic_graph.checkAcyclic(gpa));
+
+    const self_loop = [_]ScheduledAction{.{ .id = "a", .action = dummy, .depends_on = &.{0} }};
+    try std.testing.expectError(error.InvalidDependencyIndex, Graph.init(gpa, &self_loop));
+    const out_of_range = [_]ScheduledAction{.{ .id = "a", .action = dummy, .depends_on = &.{1} }};
+    try std.testing.expectError(error.InvalidDependencyIndex, Graph.init(gpa, &out_of_range));
 }
 
 test "writeActionOutput labels the block, ends each stream with a newline and skips empty ones" {
