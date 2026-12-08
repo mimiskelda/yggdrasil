@@ -199,7 +199,7 @@ pub fn gc(io: Io, gpa: Allocator, store: Io.Dir, max_bytes: u64) !GcResult {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var result: GcResult = .{ .leftovers = try removeLeftovers(io, store) };
+    var result: GcResult = .{ .leftovers = try removeLeftovers(io, gpa, store) };
     const entries = try collect(io, arena, store);
     var total: u64 = 0;
     for (entries) |e| total += e.bytes;
@@ -220,15 +220,15 @@ pub fn gc(io: Io, gpa: Allocator, store: Io.Dir, max_bytes: u64) !GcResult {
         result.freed_bytes += e.bytes;
         total -= e.bytes;
     }
-    if (deleted_blob) try deleteTreeFiles(io, store);
+    if (deleted_blob) try deleteTreeFiles(io, gpa, store);
     result.left_bytes = total;
     return result;
 }
 
-fn deleteTreeFiles(io: Io, store: Io.Dir) !void {
+fn deleteTreeFiles(io: Io, gpa: Allocator, store: Io.Dir) !void {
     var dir = store.openDir(io, "toolchains", .{ .iterate = true }) catch return;
     defer dir.close(io);
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();
@@ -238,14 +238,14 @@ fn deleteTreeFiles(io: Io, store: Io.Dir) !void {
     for (names.items) |name| dir.deleteFile(io, name) catch {};
 }
 
-fn removeLeftovers(io: Io, store: Io.Dir) !usize {
+fn removeLeftovers(io: Io, gpa: Allocator, store: Io.Dir) !usize {
     var removed: usize = 0;
     for ([_][]const u8{ "cas/tmp", "toolchains", "rules", "cache/eval", "cache/bun-packages" }) |sub| {
         var dir = store.openDir(io, sub, .{ .iterate = true }) catch continue;
         defer dir.close(io);
         const everything = std.mem.eql(u8, sub, "cas/tmp");
         var names: std.ArrayList([]const u8) = .empty;
-        var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         var it = dir.iterate();
