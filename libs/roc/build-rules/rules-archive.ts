@@ -13,12 +13,15 @@ export const HOST_BUILD_FLAGS = ['-target', 'wasm32-freestanding', '-O', 'Releas
 
 export type Entry = { path: string; mode: 0o644 | 0o755; data: Uint8Array };
 
+export const ZIG_RULE_LIBRARY = 'sindri-rule';
+
 export function isPackaged(rel: string): boolean {
   const parts = rel.split('/');
   if (parts.some((p) => p.startsWith('.'))) return false;
   if (/\.test\.[^/]+$/.test(rel)) return false;
-  if (parts.length === 1) return rel === 'README.md' || rel.endsWith('.roc');
+  if (parts.length === 1) return rel === 'README.md' || rel.endsWith('.roc') || rel.endsWith('.zig');
   if (parts[0] === 'platform') return parts.length === 2 && rel.endsWith('.roc');
+  if (parts[0] === ZIG_RULE_LIBRARY) return parts.length === 3 && parts[1] === 'src' && rel.endsWith('.zig');
   return parts[0] === 'scripts';
 }
 
@@ -31,7 +34,8 @@ function walk(root: string, rel = ''): string[] {
   for (const dirent of fs.readdirSync(path.join(root, rel), { withFileTypes: true })) {
     if (dirent.name.startsWith('.')) continue;
     const child = rel ? `${rel}/${dirent.name}` : dirent.name;
-    if (dirent.isDirectory()) out.push(...walk(root, child));
+    if (dirent.isDirectory() || (child === ZIG_RULE_LIBRARY && dirent.isSymbolicLink() && fs.statSync(path.join(root, child)).isDirectory()))
+      out.push(...walk(root, child));
     else if (dirent.isFile()) out.push(child);
     else if (isPackaged(child)) throw new Error(`${child} in ${root} is not a regular file`);
   }
@@ -40,14 +44,19 @@ function walk(root: string, rel = ''): string[] {
 
 const byPath = (a: { path: string }, b: { path: string }) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 
-export function readSources(rulesDir: string): Entry[] {
-  return walk(rulesDir)
-    .filter(isPackaged)
-    .map((rel) => {
-      const abs = path.join(rulesDir, rel);
-      return { path: rel, mode: normalizedMode(fs.statSync(abs).mode), data: fs.readFileSync(abs) };
-    })
-    .toSorted(byPath);
+function entry(root: string, rel: string, as = rel): Entry {
+  const abs = path.join(root, rel);
+  return { path: as, mode: normalizedMode(fs.statSync(abs).mode), data: fs.readFileSync(abs) };
+}
+
+export function readSources(rulesDir: string, zigLibrary?: string): Entry[] {
+  const own = walk(rulesDir).filter((rel) => isPackaged(rel) && !(zigLibrary && rel.startsWith(`${ZIG_RULE_LIBRARY}/`)));
+  const library = zigLibrary
+    ? walk(zigLibrary)
+        .map((rel) => ({ rel, as: `${ZIG_RULE_LIBRARY}/${rel}` }))
+        .filter(({ as }) => isPackaged(as))
+    : [];
+  return [...own.map((rel) => entry(rulesDir, rel)), ...library.map(({ rel, as }) => entry(zigLibrary!, rel, as))].toSorted(byPath);
 }
 
 function lenPrefixed(bytes: Uint8Array): Uint8Array[] {
@@ -188,13 +197,13 @@ function parseArgs(argv: string[]): { command: string; flags: Map<string, string
 }
 
 const USAGE = `usage:
-  rules-archive.ts hash --zig-version <version> [--rules <dir>]
-  rules-archive.ts pack --out <file.tar.gz> [--rules <dir>] [--zig <zig>] [--hash-out <file>]`;
+  rules-archive.ts hash --zig-version <version> [--rules <dir>] [--zig-library <dir>]
+  rules-archive.ts pack --out <file.tar.gz> [--rules <dir>] [--zig-library <dir>] [--zig <zig>] [--hash-out <file>]`;
 
 export function main(argv: string[]): number {
   const { command, flags } = parseArgs(argv);
   const rulesDir = flags.get('rules') ?? import.meta.dirname;
-  const sources = () => readSources(rulesDir);
+  const sources = () => readSources(rulesDir, flags.get('zig-library'));
   const hostSource = () => fs.readFileSync(path.join(rulesDir, HOST_SOURCE));
   if (command === 'hash') {
     const version = flags.get('zig-version');

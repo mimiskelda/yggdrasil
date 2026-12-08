@@ -1,6 +1,6 @@
 # Sindri Roc Build Rules
 
-Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.roc` to Wasm with the mise-pinned `roc` and evaluates it in Wasmtime. `WORKSPACE.kdl` sets `rules_dir "libs/roc/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here, or [pin a published archive](#pinning-the-published-archive) of this directory, as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.roc` file, the build fails with an error that names the rule and the directory searched.
+Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.roc` to Wasm with the mise-pinned `roc`, or `<rules_dir>/<rule>.zig` with the mise-pinned `zig`, and evaluates it in Wasmtime. The rules are moving from Roc to Zig one family at a time ([decision](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)); `genrule`, `concat_files`, `run_binary`, `run_test` and `smoke_test` are Zig, the rest still Roc. A rule is one or the other: both files for one rule fail the load. `WORKSPACE.kdl` sets `rules_dir "libs/roc/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here, or [pin a published archive](#pinning-the-published-archive) of this directory, as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.roc` file, the build fails with an error that names the rule and the directory searched.
 
 Rules are pure functions with no I/O. They receive the resolved target as data and return actions, an optional run spec, providers, and the depsets those refer to.
 
@@ -102,11 +102,11 @@ The mount's contract, which a rules archive keeps too:
 
 Generic rules:
 
-- `genrule.roc`: Runs `cmd` with `/bin/sh -c` over `srcs` and the files of `deps` to produce `outs` (or `out`). The rule qualifies output paths with the package path. `PATH=/usr/bin:/bin` can be overridden or extended by `env "K=V"` entries, and `toolchains` (a name or a list) puts pinned toolchains ahead of it on `PATH` (see [Toolchains](#toolchains)).
-- `concat_files.roc`: Concatenates the files of `deps` and its own `srcs` into `out`. Duplicates are dropped and the first occurrence wins. `out` defaults to `<name>.concat`.
-- `run_binary.roc`: Runs `entrypoint` (a string or a list of strings, required, non-empty) over `srcs` and the files of `deps`. Only the host variables named in `pass_through_env` are passed; names and `PREFIX*` patterns both work.
-- `run_test.roc`: `run_binary` (same attributes) as a test: it passes when `entrypoint` exits 0. For checks of build outputs no other test rule covers (`//:rust-toolchain-check`, `//libs/rust/cross-fixture:check-linux`). Exposes `TestInfo`.
-- `smoke_test.roc`: Runs the executable from a dep's `ExecutableInfo` (for example a `bun_compile` target) once with `args`, in a fresh empty home with only `PATH=/usr/bin:/bin`, and checks `exit_code` (default `0`) and at most one of `expected_output` (exact), `output_matches` (`grep -E`) or `expected_output_from` (a package-relative JSON file and field, default `version`). Runnable; `sindri run` runs the dep target first. `expected_output_from` reads the file with the pinned `bun` toolchain. Exposes `TestInfo`. Its shell is a `Script` step (`script_lines`) that gets the executable and the check as quoted variables and defines `smoke_run`, then a `Run` of `smoke_run` with `args` as typed arguments; `smoke_test.test.mjs` runs that step as it renders.
+- `genrule.zig`: Runs `cmd` with `/bin/sh -c` over `srcs` and the files of `deps` to produce `outs` (or `out`). The rule qualifies output paths with the package path. `PATH=/usr/bin:/bin` can be overridden or extended by `env "K=V"` entries, and `toolchains` (a name or a list) puts pinned toolchains ahead of it on `PATH` (see [Toolchains](#toolchains)).
+- `concat_files.zig`: Concatenates the files of `deps` and its own `srcs` into `out`. Duplicates are dropped and the first occurrence wins. `out` defaults to `<name>.concat`.
+- `run_binary.zig`: Runs `entrypoint` (a string or a list of strings, required, non-empty) over `srcs` and the files of `deps`. Only the host variables named in `pass_through_env` are passed; names and `PREFIX*` patterns both work.
+- `run_test.zig`: `run_binary` (same attributes) as a test: it passes when `entrypoint` exits 0. For checks of build outputs no other test rule covers (`//:rust-toolchain-check`, `//libs/rust/cross-fixture:check-linux`). Exposes `TestInfo`.
+- `smoke_test.zig`: Runs the executable from a dep's `ExecutableInfo` (for example a `bun_compile` target) once with `args`, in a fresh empty home with only `PATH=/usr/bin:/bin`, and checks `exit_code` (default `0`) and at most one of `expected_output` (exact), `output_matches` (`grep -E`) or `expected_output_from` (a package-relative JSON file and field, default `version`). Runnable; `sindri run` runs the dep target first. `expected_output_from` reads the file with the pinned `bun` toolchain. Exposes `TestInfo`. Its shell is a `Script` step (`script_lines`) that gets the executable and the check as quoted variables and defines `smoke_run`, then a `Run` of `smoke_run` with `args` as typed arguments; `smoke_test.test.mjs` runs that step as it renders.
 - `release_asset.roc`: Stages the executable from its deps' `ExecutableInfo` (typically `smoke_test` targets) as `<out_dir>/<asset_name>-<os>-<arch>` plus a `.sha256` sidecar (`out_dir` defaults to `dist/release-assets`), after checking that its format and CPU match `os` and `arch` (`x64` or `arm64`): an ELF `e_machine` for `linux`, a Mach-O `cputype` for `darwin` (a universal binary needs a slice for `arch`). Set `os` and `arch` with `select` so `sindri run --os/--arch` picks them. With `version_from` (a package-relative JSON file and optionally a field, default `version`, read with the `bun` toolchain) the asset embeds that version: the step fails when the field is missing or empty and writes it to `<asset>.version`, which `github_release_asset` binds the release version to. Exposes `ReleaseAssetInfo` (`path`, `version_file`) and re-exports `ExecutableInfo`. Runnable; `sindri run` runs the dep targets first (each once). Its shell is `Script` steps with the asset as quoted variables: the format check (`check_lines`), the version (`version_lines`, only with `version_from`) and the staging (`stage_lines`); `release_asset.test.mjs` runs them as the run step renders them.
 - `github_release_asset.roc`: Uploads the asset of its `release_asset` dep (exactly one, found through `ReleaseAssetInfo`) and its `.sha256` to one existing GitHub release with `gh release upload`, then checks the release lists both. `sindri run` builds and validates the asset first; the run step only checks the asset against its `.sha256` and uploads it. The release is passed in after `--`, never computed: `--tag <tag>` (required; the release must exist, the rule never creates or edits one), `--version <version>` (the tag must end with `-v<version>`, and an asset with a `.version` requires it and must match), `--clobber` and `--dry-run`. `sindri run --dry-run` (`SINDRI_DRY_RUN=1`) runs every check that needs no network and prints the upload without calling `gh`. `gh` comes from the host `PATH`; `GH_TOKEN`, `GITHUB_TOKEN`, `GH_REPO` and `GH_HOST` pass through. Declares `PublishInfo` and re-exports `ReleaseAssetInfo`.
 - `ts_library.roc`, `zig_library.roc`, `zig_binary.roc`: Source groups. They have no actions and expose `srcs` plus the files of `deps` as `DefaultInfo.files`.
@@ -526,11 +526,43 @@ Platform modules:
 
 `apps/sindri/src/roc_host/wasm_host.zig` documents the wire protocol between Sindri and the rules: the input and output JSON, and the Wasm imports and exports.
 
-These rules declare the protocol version they speak as `Rule.protocol_version` (`protocol_version = 3` in `platform/Rule.roc`). Sindri reads that line as text before it reads or evaluates any rule, and refuses rules whose version it does not speak, naming both versions ([Sindri README, Rule protocol](../../../apps/sindri/README.md#rule-protocol)). Keep it a plain integer literal on its own line. Bump it, together with the range Sindri accepts (`apps/sindri/src/loader/rule_protocol.zig`), when the Wasm imports or exports, the input fields Sindri sends or the output fields it reads change shape or meaning. Adding a rule, editing a platform module's internals or changing a script does not bump it.
+These rules declare the protocol version they speak as `Rule.protocol_version` (`protocol_version = 4` in `platform/Rule.roc`, and the same number as `pub const protocol_version = 4;` in `sindri-rule/src/protocol.zig` for the Zig rules). Sindri reads that line as text before it reads or evaluates any rule, and refuses rules whose version it does not speak, naming both versions ([Sindri README, Rule protocol](../../../apps/sindri/README.md#rule-protocol)). Keep it a plain integer literal on its own line. Bump it, together with the range Sindri accepts (`apps/sindri/src/loader/rule_protocol.zig`), when the Wasm imports or exports, the input fields Sindri sends or the output fields it reads change shape or meaning. Adding a rule, editing a platform module's internals or changing a script does not bump it.
 
 A field on a protocol record costs no measurable Wasm. The first `List.concat` over strings, records or tag unions that a rule can reach costs about 12 KB of Wasm per rule (Roc inlines the element reference counting into the builtin), so `Rule.roc`, which every rule links, encodes optional keys with `append` ([decision 0208](../../../docs/decisions/0208-rule-encoder-avoids-list-concat.md)).
 
 Compiled rules are cached under `.sindri/cache/rules`. The cache key covers the rule source, every file in this directory, and `roc version`. Sindri compiles each rule's Wasm to native code once per run and keeps the result under `.sindri/cache/modules`. Rule evaluations are memoized under `.sindri/cache/eval`, keyed on the rule and what it can observe in its input (labels, paths, attrs and provider values, not Sindri's internal ids), so a memoized evaluation is reused by any build that reaches the same target with the same inputs.
+
+## Writing a rule in Zig
+
+A Zig rule is `<rule>.zig` against the rule library [`libs/zig/sindri-rule`](../../zig/sindri-rule/README.md), which this directory reaches through the `sindri-rule` symlink:
+
+```zig
+const std = @import("std");
+const sr = @import("sindri_rule");
+
+pub const declared_providers = .{"DefaultInfo"};
+
+pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
+    const entrypoint = try sr.attr.stringList(ctx, input, "entrypoint");
+    return sr.target.runTarget(ctx, input, .{ .entrypoint = entrypoint, .pass_through_env = &.{"PATH"} });
+}
+```
+
+- `declared_providers` is a tuple of string literals in a declaration starting a line; Sindri reads it as text, as for Roc. The library modules mirror the platform's: `sr.attr` (`Attr`), `sr.target` (`Target`), `sr.cmd` (`Cmd`), `sr.action` (`Action`; `sr.action.scriptLines` turns a `\\` multiline literal into `Script` lines), `sr.exec` (`Exec`), `sr.toolchain` (`Toolchain`). A family's own helpers go into the library as `src/<family>.zig`.
+- `ctx.fail("...", .{...})` is Roc's `Err(...)`; allocate from `ctx.arena` (`ctx.list`, `ctx.concat`, `ctx.print`).
+- A rule imports `std` and `sindri_rule` only, never another rule; tests are `test` blocks in the rule file (`sr.testing.Fixture`), run by `./sindri run //libs/roc/build-rules/zig-tests:test`.
+- The library's `protocol_version` (`sindri-rule/src/protocol.zig`) is read as text like `platform/Rule.roc`'s; keep both equal.
+
+### Porting a Roc rule
+
+A port must give byte-identical output for every input, errors included:
+
+1. Write `<rule>.zig` next to `<rule>.roc`, translating the rule and its `expect`s into `test` blocks with the same messages.
+2. Add inputs to `testdata/parity/<rule>/*.json`: one per `expect` case (the wire JSON Sindri sends: `label`, `package`, `name`, `rule`, `srcs`, `src_artifact_ids`, `deps`, `attrs`, `externals`, `depset_files`), plus edge cases (escapes, root package, every error path).
+3. Run `bun libs/roc/build-rules/rule-parity.ts <rule>...` until every fixture is byte-identical; `--measure` prints lines, cold compile time, Wasm size and evaluation time for the pull request. Real inputs make the best fixtures: a target of the rule in this repository gives one (the wire JSON is what `RuleEngine.evaluateRule` passes to the module).
+4. Run it with `--golden` to record the Roc rule's output beside each input as `<fixture>.out`. `//libs/roc/build-rules/zig-tests:test` checks the Zig rule against those outputs on every run, without `roc`.
+5. Delete `<rule>.roc` (a rule in both languages fails the load), point any `ruleLines('<rule>.roc', ...)` test at the `.zig`, and run the parity tool again: it now compiles the Roc rule from `origin/main` (`--ref` picks another revision).
+6. Run `//libs/roc/build-rules/zig-tests:test`, `:zig-fmt-check` and the rule's existing tests; mark the commit breaking for the rules release only if behaviour changed.
 
 ## Overlay rules
 
@@ -579,9 +611,12 @@ rule = |input| {
 This package's `BUILD.kdl` checks the rules themselves; the local suite (`bun scripts/validate.ts`) and CI run the check targets:
 
 ```sh
-./sindri run //libs/roc/build-rules:check       # roc check every rule and platform module
-./sindri run //libs/roc/build-rules:fmt-check   # roc fmt --check
-./sindri run //libs/roc/build-rules:fmt         # roc fmt (rewrites files)
+./sindri run //libs/roc/build-rules:check            # roc check every rule and platform module
+./sindri run //libs/roc/build-rules:fmt-check        # roc fmt --check
+./sindri run //libs/roc/build-rules:fmt              # roc fmt (rewrites files)
+./sindri run //libs/roc/build-rules/zig-tests:test   # the test blocks of every Zig rule
+./sindri run //libs/roc/build-rules:zig-fmt-check    # zig fmt --check of the Zig rules (:zig-fmt rewrites)
+bun libs/roc/build-rules/rule-parity.ts genrule      # a Zig rule's output against its Roc original
 ```
 
 The unit tests (`expect`s) and a Wasm build still run by hand, with the mise-pinned `roc` (`mise exec -- roc ...`):
@@ -589,7 +624,7 @@ The unit tests (`expect`s) and a Wasm build still run by hand, with the mise-pin
 ```sh
 cd libs/roc/build-rules
 for f in platform/JsonValue.roc platform/Rule.roc platform/Attr.roc platform/Target.roc platform/Cmd.roc platform/Action.roc platform/Bun.roc platform/Toolchain.roc platform/Exec.roc platform/Npm.roc platform/Release.roc platform/Buf.roc platform/Rust.roc platform/Zig.roc platform/Terraform.roc; do roc test "$f"; done
-for f in genrule concat_files run_binary run_test bun_install bun_test bun_fmt bun_fmt_check bun_lint bun_check bun_fmt_check_workspace bun_lint_workspace bun_check_workspace bun_run bun_deploy bun_serve bun_build bun_compile smoke_test release_asset github_release_asset npm_package npm_publish zig_test zig_cache zig_install zig_compile zig_fmt zig_fmt_check rust_library rust_binary rust_test rust_clippy rust_fmt rust_fmt_check rust_static_library rust_deps cargo_lockfile zig_cc_runtime roc_format roc_format_check roc_check release_config release_config_check buf_lint buf_generate buf_generate_check buf_breaking terraform_module terraform_fmt terraform_fmt_check terraform_validate terraform_plan terraform_apply terraform_destroy terraform_modules_vendor; do roc test "$f.roc"; done
+for f in bun_install bun_test bun_fmt bun_fmt_check bun_lint bun_check bun_fmt_check_workspace bun_lint_workspace bun_check_workspace bun_run bun_deploy bun_serve bun_build bun_compile release_asset github_release_asset npm_package npm_publish zig_test zig_cache zig_install zig_compile zig_fmt zig_fmt_check rust_library rust_binary rust_test rust_clippy rust_fmt rust_fmt_check rust_static_library rust_deps cargo_lockfile zig_cc_runtime roc_format roc_format_check roc_check release_config release_config_check buf_lint buf_generate buf_generate_check buf_breaking terraform_module terraform_fmt terraform_fmt_check terraform_validate terraform_plan terraform_apply terraform_destroy terraform_modules_vendor; do roc test "$f.roc"; done
 # Tests that run rule scripts (from the repo root): ./sindri run //:test-build-rules
 # Build one rule to Wasm, as Sindri does (needs platform/targets/wasm32/host.wasm; any ./sindri run builds it)
 roc build --target=wasm32 --output=/tmp/bun_lint.wasm bun_lint.roc

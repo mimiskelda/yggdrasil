@@ -732,6 +732,22 @@ fn resolveRocBin(env: *const std.process.Environ.Map) []const u8 {
     return "roc";
 }
 
+fn resolveZigBin(env: *const std.process.Environ.Map) []const u8 {
+    if (env.get("SINDRI_ZIG")) |v| {
+        if (v.len > 0) return v;
+    }
+    return "zig";
+}
+
+const RuleBins = struct {
+    roc: []const u8 = "roc",
+    zig: []const u8 = "zig",
+
+    fn resolve(env: *const std.process.Environ.Map) RuleBins {
+        return .{ .roc = resolveRocBin(env), .zig = resolveZigBin(env) };
+    }
+};
+
 fn printError(io: Io, writer: *Io.Writer, err: anyerror, diag: *const sindri.Diagnostic) !void {
     try writer.writeAll("error: ");
     try sindri.diagnostic.writeMessage(io, writer, diag.get() orelse @errorName(err));
@@ -816,7 +832,7 @@ fn runBuild(
     gpa: Allocator,
     args: CliArgs,
     env: *const std.process.Environ.Map,
-    roc_bin: []const u8,
+    bins: RuleBins,
     diag: *sindri.Diagnostic,
     stdout_writer: *Io.Writer,
     stderr_writer: *Io.Writer,
@@ -846,7 +862,8 @@ fn runBuild(
         .preloaded_graph = ctx.preloaded(),
         .config = &ctx.cfg,
         .max_jobs = args.jobs,
-        .roc_bin = roc_bin,
+        .roc_bin = bins.roc,
+        .zig_bin = bins.zig,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
         .action_output = if (args.no_action_output) null else shared_stderr,
@@ -903,7 +920,7 @@ fn runRun(
     gpa: Allocator,
     args: CliArgs,
     host_env: *const std.process.Environ.Map,
-    roc_bin: []const u8,
+    bins: RuleBins,
     diag: *sindri.Diagnostic,
     stderr_writer: *Io.Writer,
     shared_stderr: *Io.Writer,
@@ -939,7 +956,8 @@ fn runRun(
         .extra_args = args.run_args,
         .host_env = host_env,
         .max_jobs = args.jobs,
-        .roc_bin = roc_bin,
+        .roc_bin = bins.roc,
+        .zig_bin = bins.zig,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
         .action_output = if (args.no_action_output) null else shared_stderr,
@@ -961,7 +979,7 @@ fn runTest(
     gpa: Allocator,
     args: CliArgs,
     host_env: *const std.process.Environ.Map,
-    roc_bin: []const u8,
+    bins: RuleBins,
     diag: *sindri.Diagnostic,
     stderr_writer: *Io.Writer,
     shared_stderr: *Io.Writer,
@@ -992,7 +1010,8 @@ fn runTest(
         .extra_args = args.run_args,
         .host_env = host_env,
         .max_jobs = args.jobs,
-        .roc_bin = roc_bin,
+        .roc_bin = bins.roc,
+        .zig_bin = bins.zig,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
         .remote = try remoteConfig(args, host_env, diag),
@@ -1012,7 +1031,7 @@ fn runSync(
     gpa: Allocator,
     args: CliArgs,
     env: *const std.process.Environ.Map,
-    roc_bin: []const u8,
+    bins: RuleBins,
     diag: *sindri.Diagnostic,
     stdout_writer: *Io.Writer,
     shared_stderr: *Io.Writer,
@@ -1057,7 +1076,7 @@ fn runSync(
         .rules = &rules,
         .cfg = &cfg,
         .jobs = args.jobs,
-        .roc_bin = roc_bin,
+        .bins = bins,
         .warn_writer = shared_stderr,
         .remote = try remoteConfig(args, env, diag),
         .profile = .{ .capture = &build_profile },
@@ -1103,7 +1122,7 @@ const ResolverBuilder = struct {
     rules: *sindri.rules_source.Resolver,
     cfg: *const sindri.BuildConfig,
     jobs: ?usize,
-    roc_bin: []const u8,
+    bins: RuleBins,
     warn_writer: *Io.Writer,
     remote: sindri.pipeline.RemoteConfig,
     profile: sindri.profile.Sink,
@@ -1123,7 +1142,8 @@ const ResolverBuilder = struct {
             .target_labels = labels,
             .config = self.cfg,
             .max_jobs = self.jobs,
-            .roc_bin = self.roc_bin,
+            .roc_bin = self.bins.roc,
+            .zig_bin = self.bins.zig,
             .diagnostic = diag,
             .warn_writer = self.warn_writer,
             .remote = self.remote,
@@ -1362,7 +1382,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
         break :blk &tree;
     } else null;
 
-    const roc_bin = resolveRocBin(env);
+    const bins = RuleBins.resolve(env);
     var diag = sindri.Diagnostic.init(gpa);
     defer diag.deinit();
 
@@ -1404,7 +1424,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             break :blk 0;
         },
         .build => blk: {
-            var summary = runBuild(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
+            var summary = runBuild(io, gpa, parsed, env, bins, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
                 failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
@@ -1413,7 +1433,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             break :blk 0;
         },
         .run, .check => blk: {
-            const maybe_summary = runRun(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, false, profile, trace_ptr, events_ptr, progress) catch |err| {
+            const maybe_summary = runRun(io, gpa, parsed, env, bins, &diag, stderr_writer, shared_stderr, false, profile, trace_ptr, events_ptr, progress) catch |err| {
                 failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
@@ -1430,7 +1450,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             break :blk if (summary.exit_code > 0 and summary.exit_code <= 255) @intCast(summary.exit_code) else 1;
         },
         .@"test" => blk: {
-            const maybe_summary = runTest(io, gpa, parsed, env, roc_bin, &diag, stderr_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
+            const maybe_summary = runTest(io, gpa, parsed, env, bins, &diag, stderr_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
                 failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
@@ -1449,7 +1469,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             break :blk if (summary.failed()) 1 else 0;
         },
         .sync => blk: {
-            const summary = runSync(io, gpa, parsed, env, roc_bin, &diag, stdout_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
+            const summary = runSync(io, gpa, parsed, env, bins, &diag, stdout_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
                 failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
@@ -1597,8 +1617,9 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  skipped; the exit code is non-zero. Without it, the first failure stops everything.
         \\
         \\All rules (build): --all-rules compiles every rule in the rules root (each top-level
-        \\  <name>.roc) besides the selected targets' rules, fetching them from the remote cache
-        \\  first and uploading the ones it compiles; a rule that fails to compile fails the build.
+        \\  <name>.roc or <name>.zig) besides the selected targets' rules, fetching them from the
+        \\  remote cache first and uploading the ones it compiles; a rule that fails to compile
+        \\  fails the build.
         \\  No selector is needed: `sindri build --all-rules` compiles the rules and builds nothing.
         \\
         \\Rules (query): --rules lists every rule with its source, one per line: the rule, then
@@ -2216,6 +2237,17 @@ test "remoteConfig: SINDRI_REQUIRE_SANDBOX set to anything but empty or 0 requir
     }
 }
 
+test "resolveZigBin prefers a non-empty SINDRI_ZIG over PATH zig" {
+    const gpa = std.testing.allocator;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try std.testing.expectEqualStrings("zig", resolveZigBin(&env));
+    try env.put("SINDRI_ZIG", "");
+    try std.testing.expectEqualStrings("zig", resolveZigBin(&env));
+    try env.put("SINDRI_ZIG", "/opt/zig/zig");
+    try std.testing.expectEqualStrings("/opt/zig/zig", RuleBins.resolve(&env).zig);
+}
+
 test "resolveRocBin prefers a non-empty SINDRI_ROC over PATH roc" {
     const gpa = std.testing.allocator;
     var env = std.process.Environ.Map.init(gpa);
@@ -2316,7 +2348,7 @@ test "query succeeds on a graph with a visibility violation for every output and
     defer out.deinit();
     var args = try parseArgs(gpa, &.{ "sindri", "build", "--cwd", root, "--affected=HEAD", "//libs/..." });
     defer args.deinit(gpa);
-    try std.testing.expectError(error.VisibilityViolation, runBuild(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, &out.writer, .{}, null, null, null));
+    try std.testing.expectError(error.VisibilityViolation, runBuild(io, gpa, args, &env, .{}, &diag, &out.writer, &out.writer, &out.writer, .{}, null, null, null));
 }
 
 test "pattern and expression queries print the same --affected notes on stderr" {
@@ -2423,7 +2455,7 @@ test "build writes the empty-selection message to stderr and nothing to stdout" 
     defer stdout.deinit();
     var stderr: Io.Writer.Allocating = .init(gpa);
     defer stderr.deinit();
-    try std.testing.expectEqual(null, try runBuild(io, gpa, args, &env, "roc", &diag, &stdout.writer, &stderr.writer, &stderr.writer, .{}, null, null, null));
+    try std.testing.expectEqual(null, try runBuild(io, gpa, args, &env, .{}, &diag, &stdout.writer, &stderr.writer, &stderr.writer, .{}, null, null, null));
     try std.testing.expectEqualStrings("", stdout.written());
     try std.testing.expectEqualStrings("no targets selected; nothing to build\n", stderr.written());
 }
@@ -2561,8 +2593,8 @@ test "build and run write a profile JSON when --allow-empty lets an empty select
         const profile: sindri.profile.Sink = .{ .json = &json.writer, .command = command };
 
         switch (args.command) {
-            .build => try std.testing.expectEqual(null, try runBuild(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, &out.writer, profile, null, null, null)),
-            .run => try std.testing.expectEqual(null, try runRun(io, gpa, args, &env, "roc", &diag, &out.writer, &out.writer, false, profile, null, null, null)),
+            .build => try std.testing.expectEqual(null, try runBuild(io, gpa, args, &env, .{}, &diag, &out.writer, &out.writer, &out.writer, profile, null, null, null)),
+            .run => try std.testing.expectEqual(null, try runRun(io, gpa, args, &env, .{}, &diag, &out.writer, &out.writer, false, profile, null, null, null)),
             else => unreachable,
         }
 

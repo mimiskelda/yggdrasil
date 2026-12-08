@@ -15,15 +15,30 @@ const sources: Entry[] = [
   { path: 'README.md', mode: 0o644, data: text('# rules\n') },
 ];
 
-test('the archive carries the rules, the platform, its scripts, the README and the host object only', () => {
-  const packaged = ['genrule.roc', 'README.md', 'platform/Rule.roc', 'scripts/buf-generate.ts', 'scripts/nested/helper.ts'];
+test('the archive carries the Roc and Zig rules, the platform, the Zig rule library sources, the scripts, the README and the host object only', () => {
+  const packaged = [
+    'genrule.roc',
+    'concat_files.zig',
+    'README.md',
+    'platform/Rule.roc',
+    'sindri-rule/src/root.zig',
+    'sindri-rule/src/protocol.zig',
+    'scripts/buf-generate.ts',
+    'scripts/nested/helper.ts',
+  ];
   const left = [
     'CHANGELOG.md',
     'BUILD.kdl',
     'release-please.json',
     'tsconfig.json',
     'rules-archive.ts',
+    'rule-parity.ts',
     'rule-script.mjs',
+    'testdata/parity/genrule/copy.json',
+    'zig-tests/build.zig',
+    'sindri-rule/build.zig',
+    'sindri-rule/README.md',
+    'sindri-rule/src/testdata/x.zig',
     'consumer.test.ts',
     'zig.test.mjs',
     'platform/host.zig',
@@ -90,15 +105,21 @@ test('readSources hashes a checkout without building and ignores what the archiv
     write('platform/host.zig', 'const x = 1;\n');
     write('scripts/run.ts', 'x\n', 0o755);
     write('README.md', '# r\n');
+    write('lib/src/root.zig', 'pub const protocol_version = 3;\n');
+    write('lib/build.zig', 'x\n');
+    fs.symlinkSync('lib', path.join(dir, 'sindri-rule'));
+    write('concat_files.zig', 'const x = 1;\n');
     const hash = () => contentHash(readSources(dir), fs.readFileSync(path.join(dir, 'platform/host.zig')), '0.17.1');
     const before = hash();
     assert.deepEqual(
       readSources(dir).map((e) => [e.path, e.mode]),
       [
         ['README.md', 0o644],
+        ['concat_files.zig', 0o644],
         ['genrule.roc', 0o644],
         ['platform/Rule.roc', 0o644],
         ['scripts/run.ts', 0o755],
+        ['sindri-rule/src/root.zig', 0o644],
       ],
     );
     write('CHANGELOG.md', '## 1.0.0\n');
@@ -106,8 +127,38 @@ test('readSources hashes a checkout without building and ignores what the archiv
     write('platform/targets/wasm32/host.wasm', 'wasm');
     write('BUILD.kdl', 'x\n');
     assert.equal(hash(), before);
+    write('lib/build.zig', 'y\n');
+    assert.equal(hash(), before);
+    write('lib/src/root.zig', 'pub const protocol_version = 4;\n');
+    const libraryChanged = hash();
+    assert.notEqual(libraryChanged, before);
     write('scripts/run.ts', 'y\n', 0o755);
-    assert.notEqual(hash(), before);
+    assert.notEqual(hash(), libraryChanged);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('readSources takes the Zig rule library from --zig-library instead of the sindri-rule link', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-archive-lib-'));
+  try {
+    const write = (rel: string, data: string) => {
+      fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+      fs.writeFileSync(path.join(dir, rel), data);
+    };
+    write('rules/genrule.zig', 'const x = 1;\n');
+    write('stale/src/root.zig', 'stale\n');
+    fs.symlinkSync('../stale', path.join(dir, 'rules', 'sindri-rule'));
+    write('lib/src/root.zig', 'fresh\n');
+    write('lib/BUILD.kdl', 'x\n');
+    const entries = readSources(path.join(dir, 'rules'), path.join(dir, 'lib'));
+    assert.deepEqual(
+      entries.map((e) => [e.path, e.data.toString()]),
+      [
+        ['genrule.zig', 'const x = 1;\n'],
+        ['sindri-rule/src/root.zig', 'fresh\n'],
+      ],
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

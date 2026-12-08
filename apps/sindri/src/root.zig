@@ -9,6 +9,7 @@ const build_file = @import("loader/build_file.zig");
 const tags = @import("loader/target_tags.zig");
 pub const rule_decl = @import("loader/rule_decl.zig");
 const rule_protocol = @import("loader/rule_protocol.zig");
+const rule_file = @import("loader/rule_file.zig");
 pub const graph = @import("engine/graph.zig");
 const ir = @import("engine/ir.zig");
 const executor = @import("engine/executor.zig");
@@ -84,6 +85,7 @@ test {
     _ = tags;
     _ = rule_decl;
     _ = rule_protocol;
+    _ = rule_file;
     _ = execution_platform;
     _ = rule_decls;
     _ = graph;

@@ -34,6 +34,7 @@ const diagnostic = @import("diagnostic.zig");
 const rule_decl = @import("../loader/rule_decl.zig");
 const rule_decls = @import("rule_decls.zig");
 const rules_source = @import("rules_source.zig");
+const rule_file = @import("../loader/rule_file.zig");
 const process_group = @import("process_group.zig");
 const Stream = @import("captured_stream.zig").Stream;
 const timeout_mod = @import("../loader/timeout.zig");
@@ -176,6 +177,7 @@ pub const BuildOptions = struct {
     preloaded_graph: ?*const graph_mod.ResolvedGraph = null,
     max_jobs: ?usize = null,
     roc_bin: []const u8 = "roc",
+    zig_bin: []const u8 = "zig",
     rule_compiler: ?rule_cache.RuleCompiler = null,
     diagnostic: ?*Diagnostic = null,
     warn_writer: ?*Io.Writer = null,
@@ -226,6 +228,7 @@ pub const RunOptions = struct {
     host_env: *const std.process.Environ.Map,
     max_jobs: ?usize = null,
     roc_bin: []const u8 = "roc",
+    zig_bin: []const u8 = "zig",
     rule_compiler: ?rule_cache.RuleCompiler = null,
     diagnostic: ?*Diagnostic = null,
     warn_writer: ?*Io.Writer = null,
@@ -439,6 +442,7 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         .preloaded_graph = opts.preloaded_graph,
         .max_jobs = opts.max_jobs,
         .roc_bin = opts.roc_bin,
+        .zig_bin = opts.zig_bin,
         .rule_compiler = opts.rule_compiler,
         .diagnostic = opts.diagnostic,
         .warn_writer = opts.warn_writer,
@@ -912,6 +916,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         .preloaded_graph = opts.preloaded_graph,
         .max_jobs = opts.max_jobs,
         .roc_bin = opts.roc_bin,
+        .zig_bin = opts.zig_bin,
         .rule_compiler = opts.rule_compiler,
         .diagnostic = opts.diagnostic,
         .warn_writer = opts.warn_writer,
@@ -1619,6 +1624,7 @@ fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
         .config = opts.config,
         .max_jobs = opts.max_jobs,
         .roc_bin = opts.roc_bin,
+        .zig_bin = opts.zig_bin,
         .rule_compiler = opts.rule_compiler,
         .diagnostic = opts.diagnostic,
         .warn_writer = opts.warn_writer,
@@ -1814,7 +1820,7 @@ fn executeHermeticPhase(
     const rules_root = try (opts.rules orelse &own_rules).root(io, ws_config, opts.diagnostic) orelse {
         diagnostic.report(
             opts.diagnostic,
-            "WORKSPACE.kdl names no rules source; add a top-level `rules_dir \"<path>\"` node (the directory containing <rule>.roc files, relative to the workspace root or absolute) or a `rules {{ http_archive url=\"<url>\" sha256=\"<sha256>\" }}` block to {s}",
+            "WORKSPACE.kdl names no rules source; add a top-level `rules_dir \"<path>\"` node (the directory containing <rule>.roc and <rule>.zig files, relative to the workspace root or absolute) or a `rules {{ http_archive url=\"<url>\" sha256=\"<sha256>\" }}` block to {s}",
             .{ws_path},
         );
         return error.MissingRulesDir;
@@ -1847,8 +1853,11 @@ fn executeHermeticPhase(
     engine.compiler = opts.rule_compiler;
     if (maybe_caching) |*c| engine.remote = remoteRules(c);
     engine.roc_bin = opts.roc_bin;
+    engine.zig_bin = opts.zig_bin;
     engine.max_jobs = opts.max_jobs;
-    engine.context_digest = try computeRuleContextDigest(io, gpa, opts, rules_root, rules_dir_abs);
+    const contexts = try computeRuleContextDigests(io, gpa, opts, rules_root, rules_dir_abs);
+    engine.context_digest = contexts.roc;
+    engine.zig_context_digest = contexts.zig;
     var overlay_tree: ?[]u8 = null;
     defer if (overlay_tree) |t| gpa.free(t);
     if (rules_root.overlay) |overlay| {
@@ -1857,9 +1866,10 @@ fn executeHermeticPhase(
             return err;
         };
         engine.overlay_root = overlay_tree;
-        engine.overlay_context_digest = try rules_source.overlayContextDigest(io, gpa, overlay, engine.context_digest);
+        engine.overlay_context_digest = try rules_source.overlayContextDigest(io, gpa, overlay, .roc, engine.context_digest);
+        engine.zig_overlay_context_digest = try rules_source.overlayContextDigest(io, gpa, overlay, .zig, engine.zig_context_digest);
     }
-    const rule_paths_of: RulePaths = .{ .ws_root = opts.workspace_root, .rules_dir = rules_dir, .overlay = rules_root.overlay, .overlay_tree = overlay_tree };
+    const rule_paths_of: RulePaths = .{ .ws_root = opts.workspace_root, .rules_dir = rules_dir, .overlay = rules_root.overlay, .overlay_tree = overlay_tree, .base_rules = rules_root.base_rules };
 
     const external_dirs = try externals_mod.buildExternalDirs(a, ws_config);
     const target_platform: toolchains_mod.Platform = .{ .os = opts.config.os, .arch = opts.config.arch };
@@ -2081,8 +2091,8 @@ fn executeHermeticPhase(
         try engine.compileRules(rule_paths);
         if (opts.all_rules) {
             for (rule_paths) |path| _ = engine.compileRule(path, opts.diagnostic) catch |err| {
-                if (err == error.RocCompileFailed) if (rule_paths_of.overlayRuleOfPath(path)) |rule|
-                    try wrapOverlayCompileDiagnostic(gpa, opts.diagnostic, rule_paths_of, rules_root.origin, decls.protocol, rule, null);
+                if (isCompileFailure(err)) if (rule_paths_of.overlayRuleOfPath(path)) |rule|
+                    try wrapOverlayCompileDiagnostic(gpa, opts.diagnostic, rule_paths_of, rules_root.origin, &decls, rule, null);
                 return err;
             };
             rules_compiled = rule_paths.len;
@@ -2320,26 +2330,54 @@ fn remoteRules(caching: *caching_exec.CachingExecutor) rule_cache.RemoteRules {
     return .{ .ctx = caching, .fetchFn = Adapter.fetch, .storeFn = Adapter.store };
 }
 
-fn computeRuleContextDigest(
+const RuleContexts = struct { roc: [32]u8 = @splat(0), zig: [32]u8 = @splat(0) };
+
+fn computeRuleContextDigests(
     io: Io,
     gpa: Allocator,
     opts: BuildOptions,
     rules_root: rules_source.Root,
     rules_dir_abs: []const u8,
-) ![32]u8 {
-    const roc_version = if (opts.rule_compiler != null)
-        try gpa.dupe(u8, "")
-    else
-        try rule_cache.queryRocVersion(io, gpa, opts.roc_bin, opts.diagnostic);
-    defer gpa.free(roc_version);
+) !RuleContexts {
+    const zig_rules = rules_root.uses(.zig);
+    var out: RuleContexts = .{};
+    if (rules_root.uses(.roc) or !zig_rules) {
+        const roc_version = if (opts.rule_compiler != null)
+            try gpa.dupe(u8, "")
+        else
+            try rule_cache.queryRocVersion(io, gpa, opts.roc_bin, opts.diagnostic);
+        defer gpa.free(roc_version);
+        out.roc = rule_cache.computeRulesContextDigest(io, gpa, rules_dir_abs, roc_version) catch |err|
+            return missingRulesDir(opts.diagnostic, rules_root, rules_dir_abs, err);
+    }
+    if (zig_rules) {
+        const zig_version = if (opts.rule_compiler != null)
+            try gpa.dupe(u8, "")
+        else
+            try rule_cache.queryZigVersion(io, gpa, opts.zig_bin, opts.diagnostic);
+        defer gpa.free(zig_version);
+        out.zig = rule_cache.computeZigRulesContextDigest(io, gpa, rules_dir_abs, zig_version) catch |err|
+            return missingRulesDir(opts.diagnostic, rules_root, rules_dir_abs, err);
+    }
+    return out;
+}
 
-    return rule_cache.computeRulesContextDigest(io, gpa, rules_dir_abs, roc_version) catch |err| switch (err) {
+fn missingRulesDir(diag: ?*Diagnostic, rules_root: rules_source.Root, rules_dir_abs: []const u8, err: anyerror) anyerror {
+    switch (err) {
         error.FileNotFound, error.NotDir => {
-            diagnostic.report(opts.diagnostic, "rules directory '{s}' ({s}) is not a directory ({s})", .{ rules_root.dir, rules_root.origin, rules_dir_abs });
+            diagnostic.report(diag, "rules directory '{s}' ({s}) is not a directory ({s})", .{ rules_root.dir, rules_root.origin, rules_dir_abs });
             return error.MissingRulesDir;
         },
         else => return err,
-    };
+    }
+}
+
+fn isCompileFailure(err: anyerror) bool {
+    return err == error.RocCompileFailed or err == error.ZigCompileFailed;
+}
+
+fn isCompilerMissing(err: anyerror) bool {
+    return err == error.RocNotFound or err == error.ZigNotFound;
 }
 
 fn usedRulePaths(
@@ -2380,24 +2418,11 @@ fn withAllRules(
     defer dir.close(io);
     var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (used) |path| try paths.put(a, path, {});
-    for (try listRuleNames(io, a, dir)) |rule| try paths.put(a, try paths_of.abs(a, rule), {});
+    for (try rule_file.list(io, a, dir)) |entry| try paths.put(a, try paths_of.absOf(a, entry.name, entry.lang), {});
     if (paths_of.overlay) |o| for (o.rules) |rule| try paths.put(a, try paths_of.abs(a, rule), {});
     const sorted = try a.dupe([]const u8, paths.keys());
     std.mem.sort([]const u8, sorted, {}, fs_mod.lessThanStr);
     return sorted;
-}
-
-pub fn listRuleNames(io: Io, a: Allocator, rules_dir: Io.Dir) ![]const []const u8 {
-    var names: std.ArrayList([]const u8) = .empty;
-    var it = rules_dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (std.mem.startsWith(u8, entry.name, ".")) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".roc")) continue;
-        try names.append(a, try a.dupe(u8, entry.name[0 .. entry.name.len - ".roc".len]));
-    }
-    std.mem.sort([]const u8, names.items, {}, fs_mod.lessThanStr);
-    return names.items;
 }
 
 const RulePaths = struct {
@@ -2405,30 +2430,39 @@ const RulePaths = struct {
     rules_dir: []const u8,
     overlay: ?rules_source.Overlay = null,
     overlay_tree: ?[]const u8 = null,
+    base_rules: []const rule_file.Entry = &.{},
 
     fn overlayRule(self: RulePaths, rule: []const u8) bool {
         const o = self.overlay orelse return false;
         return self.overlay_tree != null and o.has(rule);
     }
 
+    fn langOf(self: RulePaths, rule: []const u8) rule_file.Lang {
+        if (self.overlayRule(rule)) return self.overlay.?.langOf(rule);
+        return rule_file.langOf(self.base_rules, rule) orelse .roc;
+    }
+
     fn overlayRuleOfPath(self: RulePaths, path: []const u8) ?[]const u8 {
         const tree = self.overlay_tree orelse return null;
         if (path.len <= tree.len + 1 or !std.mem.startsWith(u8, path, tree) or path[tree.len] != '/') return null;
-        const name = path[tree.len + 1 ..];
-        if (!std.mem.endsWith(u8, name, ".roc")) return null;
-        return name[0 .. name.len - ".roc".len];
+        const file = rule_file.split(path[tree.len + 1 ..]) orelse return null;
+        return file.name;
     }
 
     fn abs(self: RulePaths, a: Allocator, rule: []const u8) Allocator.Error![]u8 {
-        if (self.overlayRule(rule)) return std.fmt.allocPrint(a, "{s}/{s}.roc", .{ self.overlay_tree.?, rule });
-        const rel = try ruleSourceRel(a, self.rules_dir, rule);
+        return self.absOf(a, rule, self.langOf(rule));
+    }
+
+    fn absOf(self: RulePaths, a: Allocator, rule: []const u8, lang: rule_file.Lang) Allocator.Error![]u8 {
+        if (self.overlayRule(rule)) return std.fmt.allocPrint(a, "{s}/{s}{s}", .{ self.overlay_tree.?, rule, self.overlay.?.langOf(rule).extension() });
+        const rel = try ruleSourceRel(a, self.rules_dir, rule, lang);
         defer a.free(rel);
         return Io.Dir.path.resolve(a, &.{ self.ws_root, rel });
     }
 };
 
-pub fn ruleSourceRel(allocator: Allocator, rules_dir: []const u8, rule: []const u8) Allocator.Error![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/{s}.roc", .{ rules_dir, rule });
+pub fn ruleSourceRel(allocator: Allocator, rules_dir: []const u8, rule: []const u8, lang: rule_file.Lang) Allocator.Error![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ rules_dir, rule, lang.extension() });
 }
 
 fn collectDepDepsetIds(allocator: Allocator, deps: []const wasm_host.DepProviders) ![]DepsetId {
@@ -2500,12 +2534,12 @@ fn evaluateTargetRule(
     src_ids: []const ArtifactId,
     dep_providers: []const wasm_host.DepProviders,
 ) !ir.RuleOutput {
-    const roc_rel = try ruleSourceRel(ctx.gpa, ctx.rules_dir, target.rule);
-    defer ctx.gpa.free(roc_rel);
-    const roc_abs = try ctx.rule_paths.abs(ctx.gpa, target.rule);
-    defer ctx.gpa.free(roc_abs);
-    Io.Dir.accessAbsolute(ctx.io, roc_abs, .{}) catch {
-        const shown = if (std.mem.startsWith(u8, ctx.rules_dir, "..")) roc_abs else roc_rel;
+    const source_rel = try ruleSourceRel(ctx.gpa, ctx.rules_dir, target.rule, ctx.rule_paths.langOf(target.rule));
+    defer ctx.gpa.free(source_rel);
+    const source_abs = try ctx.rule_paths.abs(ctx.gpa, target.rule);
+    defer ctx.gpa.free(source_abs);
+    Io.Dir.accessAbsolute(ctx.io, source_abs, .{}) catch {
+        const shown = if (std.mem.startsWith(u8, ctx.rules_dir, "..")) source_abs else source_rel;
         diagnostic.report(
             ctx.diag,
             "no rule '{s}' for target {s}: {s} not found ({s}: {s})",
@@ -2522,10 +2556,10 @@ fn evaluateTargetRule(
     ctx.prof.depset_files += t_compile - t_depsets;
     if (ctx.trace) |t| t.span("depset_files", .target, t_depsets, t_compile, .{ .target = target.label });
 
-    const wasm_digest = ctx.engine.compileRule(roc_abs, ctx.diag) catch |err| {
-        if (err == error.RocCompileFailed and ctx.rule_paths.overlayRule(target.rule)) {
-            try wrapOverlayCompileDiagnostic(ctx.gpa, ctx.diag, ctx.rule_paths, ctx.rules_origin, ctx.decls.protocol, target.rule, target.label);
-        } else if (err != error.RocNotFound) wrapRuleDiagnostic(ctx.diag, err, target);
+    const wasm_digest = ctx.engine.compileRule(source_abs, ctx.diag) catch |err| {
+        if (isCompileFailure(err) and ctx.rule_paths.overlayRule(target.rule)) {
+            try wrapOverlayCompileDiagnostic(ctx.gpa, ctx.diag, ctx.rule_paths, ctx.rules_origin, ctx.decls, target.rule, target.label);
+        } else if (!isCompilerMissing(err)) wrapRuleDiagnostic(ctx.diag, err, target);
         return err;
     };
     const t_eval = trace_mod.now(ctx.io);
@@ -2562,19 +2596,31 @@ fn wrapOverlayCompileDiagnostic(
     diag: ?*Diagnostic,
     paths_of: RulePaths,
     origin: []const u8,
-    protocol: ?u32,
+    decls: *const rule_decls.Cache,
     rule: []const u8,
     label: ?[]const u8,
 ) Allocator.Error!void {
     const d = diag orelse return;
     const overlay = paths_of.overlay.?;
-    const inner = try overlayPathsShown(gpa, d.get() orelse "roc failed", paths_of.overlay_tree.?, overlay.dir);
+    const lang = overlay.langOf(rule);
+    const protocol = switch (lang) {
+        .roc => decls.protocol,
+        .zig => decls.zig_protocol,
+    };
+    const against = switch (lang) {
+        .roc => "the platform",
+        .zig => "the Zig rule library",
+    };
+    const inner = try overlayPathsShown(gpa, d.get() orelse switch (lang) {
+        .roc => "roc failed",
+        .zig => "zig failed",
+    }, paths_of.overlay_tree.?, overlay.dir);
     defer gpa.free(inner);
     var protocol_buf: [32]u8 = undefined;
     const speaks = if (protocol) |p| std.fmt.bufPrint(&protocol_buf, ", rule protocol {d}", .{p}) catch "" else "";
     var for_buf: [512]u8 = undefined;
     const for_label = if (label) |l| std.fmt.bufPrint(&for_buf, " for {s}", .{l}) catch "" else "";
-    d.set("overlay rule '{s}' ({s}/{s}.roc){s} does not compile against the platform of the base rules ({s}{s}): update the overlay rule for the base, or pin base rules it supports\n{s}", .{ rule, overlay.dir, rule, for_label, origin, speaks, inner });
+    d.set("overlay rule '{s}' ({s}/{s}{s}){s} does not compile against {s} of the base rules ({s}{s}): update the overlay rule for the base, or pin base rules it supports\n{s}", .{ rule, overlay.dir, rule, lang.extension(), for_label, against, origin, speaks, inner });
 }
 
 fn overlayPathsShown(gpa: Allocator, message: []const u8, tree: []const u8, shown: []const u8) Allocator.Error![]u8 {
@@ -2772,18 +2818,38 @@ test "analysis gives every action and the run spec the target's runs_on, else th
     try std.testing.expectEqual(ir.Exec.any, overridden.run_spec.?.exec);
 }
 
-test "listRuleNames lists the top-level .roc rules sorted, skipping platform modules, dot-files and other files" {
+test "computeRuleContextDigests asks zig for its version only when the rules use Zig, and roc only when they use Roc or nothing" {
+    const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "platform");
-    try tmp.dir.createDirPath(io, "scripts.roc");
-    for ([_][]const u8{ "zig_test.roc", "genrule.roc", "bun_build.roc", "platform/Rule.roc", ".hidden.roc", "README.md", "rule.roc.bak", "scripts.roc/x.roc" }) |name| {
-        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    try tmp.dir.createDirPath(io, "rules");
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake-tool", .data = "#!/bin/sh\necho 1.0\n", .flags = .{ .permissions = .executable_file } });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const rules_abs = try Io.Dir.path.join(gpa, &.{ root, "rules" });
+    defer gpa.free(rules_abs);
+    const fake = try Io.Dir.path.join(gpa, &.{ root, "fake-tool" });
+    defer gpa.free(fake);
+    const missing = "/nonexistent/sindri-test/tool";
+    const roc_only: []const rule_file.Entry = &.{.{ .name = "lib", .lang = .roc }};
+    const zig_only: []const rule_file.Entry = &.{.{ .name = "genrule", .lang = .zig }};
+    const mixed: []const rule_file.Entry = &.{ .{ .name = "genrule", .lang = .zig }, .{ .name = "lib", .lang = .roc } };
+    const Case = struct { rules: []const rule_file.Entry, roc: []const u8, zig: []const u8, want: ?anyerror };
+    const cases = [_]Case{
+        .{ .rules = roc_only, .roc = fake, .zig = missing, .want = null },
+        .{ .rules = &.{}, .roc = fake, .zig = missing, .want = null },
+        .{ .rules = &.{}, .roc = missing, .zig = fake, .want = error.RocNotFound },
+        .{ .rules = zig_only, .roc = missing, .zig = fake, .want = null },
+        .{ .rules = zig_only, .roc = fake, .zig = missing, .want = error.ZigNotFound },
+        .{ .rules = mixed, .roc = fake, .zig = missing, .want = error.ZigNotFound },
+        .{ .rules = mixed, .roc = missing, .zig = fake, .want = error.RocNotFound },
+    };
+    for (cases) |c| {
+        var diag = Diagnostic.init(gpa);
+        defer diag.deinit();
+        const opts: BuildOptions = .{ .workspace_root = root, .target_labels = &.{}, .config = undefined, .roc_bin = c.roc, .zig_bin = c.zig, .diagnostic = &diag };
+        const got = computeRuleContextDigests(io, gpa, opts, .{ .dir = "rules", .origin = "test", .base_rules = c.rules }, rules_abs);
+        if (c.want) |e| try std.testing.expectError(e, got) else _ = try got;
     }
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const names = try listRuleNames(io, arena.allocator(), tmp.dir);
-    try std.testing.expectEqual(@as(usize, 3), names.len);
-    for ([_][]const u8{ "bun_build", "genrule", "zig_test" }, names) |want, got| try std.testing.expectEqualStrings(want, got);
 }

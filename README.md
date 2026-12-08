@@ -1,6 +1,6 @@
 # yggdrasil
 
-mimiskelda's public polyglot monorepo, managed with Sindri (`./sindri`). Projects move here from hoddmimir, a private monorepo, one at a time. The first is Sindri, a hermetic build system written in Zig with declarative KDL build files and pure Roc build rules, with its build rules and the libraries it is built from.
+mimiskelda's public polyglot monorepo, managed with Sindri (`./sindri`). Projects move here from hoddmimir, a private monorepo, one at a time. The first is Sindri, a hermetic build system written in Zig with declarative KDL build files and pure build rules (Roc, moving to Zig), with its build rules and the libraries it is built from.
 
 ## Applications
 
@@ -18,6 +18,7 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 
 - [curl](libs/zig/curl/README.md)
 - [KDL](libs/zig/kdl/README.md)
+- [Sindri rule library](libs/zig/sindri-rule/README.md)
 - [Sindri Rust plugin](libs/zig/plugin-rust/README.md)
 - [Sindri Terraform / OpenTofu plugin](libs/zig/plugin-terraform/README.md)
 - [Sindri TypeScript plugin](libs/zig/plugin-typescript/README.md)

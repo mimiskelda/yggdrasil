@@ -231,3 +231,95 @@ test "2-level libs -> apps concat_files rule via Wasmtime, declared depsets, and
     try std.testing.expectEqual(paths1.len, paths2.len);
     for (paths1, paths2) |p1, p2| try std.testing.expectEqualStrings(p1, p2);
 }
+
+fn findRepoFile(io: Io, gpa: Allocator, rel: []const u8) !?[]u8 {
+    const start = try Io.Dir.cwd().realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(start);
+    var dir: []u8 = try gpa.dupe(u8, start);
+    while (true) {
+        const candidate = try Io.Dir.path.join(gpa, &.{ dir, rel });
+        if (Io.Dir.accessAbsolute(io, candidate, .{})) |_| {
+            gpa.free(dir);
+            return candidate;
+        } else |_| gpa.free(candidate);
+        const parent = Io.Dir.path.dirname(dir) orelse break;
+        if (parent.len == dir.len) break;
+        const next = try gpa.dupe(u8, parent);
+        gpa.free(dir);
+        dir = next;
+    }
+    gpa.free(dir);
+    return null;
+}
+
+test "the real genrule.zig compiles with zig and evaluates to its action and DefaultInfo" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const genrule_path = try findRepoFile(io, gpa, "libs/roc/build-rules/genrule.zig") orelse return error.SkipZigTest;
+    defer gpa.free(genrule_path);
+    const entry_path = try findRepoFile(io, gpa, "libs/zig/sindri-rule/src/entry.zig") orelse return error.SkipZigTest;
+    defer gpa.free(entry_path);
+    const library = Io.Dir.path.dirname(Io.Dir.path.dirname(entry_path).?).?;
+    const zig_bin = std.c.getenv("SINDRI_ZIG");
+    const zig: []const u8 = if (zig_bin) |z| (if (std.mem.span(z).len > 0) std.mem.span(z) else "zig") else "zig";
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const genrule_source = try Io.Dir.cwd().readFileAlloc(io, genrule_path, gpa, .limited(1 << 20));
+    defer gpa.free(genrule_source);
+    try tmp.dir.createDirPath(io, "rules");
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/genrule.zig", .data = genrule_source });
+    try tmp.dir.symLink(io, library, "rules/sindri-rule", .{ .is_directory = true });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "rules/genrule.zig" });
+    defer gpa.free(rule_path);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var host = try WasmHost.init(gpa);
+    defer host.deinit();
+    var engine = try RuleEngine.init(io, gpa, &cas, &host);
+    defer engine.deinit();
+    engine.zig_bin = zig;
+
+    var diag = @import("../engine/diagnostic.zig").Diagnostic.init(gpa);
+    defer diag.deinit();
+    const wasm = engine.compileRule(rule_path, &diag) catch |err| switch (err) {
+        error.ZigNotFound => return error.SkipZigTest,
+        else => {
+            std.debug.print("{s}\n", .{diag.get() orelse @errorName(err)});
+            return err;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 1), engine.stats.compile_misses);
+    try std.testing.expectEqual(wasm, try engine.compileRule(rule_path, &diag));
+
+    var stores = Stores.init(gpa);
+    defer stores.deinit();
+    const outs = [_]build_file.AttrValue{.{ .string = "out.txt" }};
+    var out = engine.evaluateRule(wasm, .{
+        .label = "//apps/demo:gen",
+        .package = "apps/demo",
+        .name = "gen",
+        .rule = "genrule",
+        .srcs = &.{},
+        .src_artifact_ids = &.{},
+        .deps = &.{},
+        .attrs = &.{
+            .{ .key = "cmd", .value = .{ .string = "echo hi > $0" } },
+            .{ .key = "outs", .value = .{ .list = &outs } },
+        },
+    }, &stores.depsets, &stores.artifacts, &diag) catch |err| {
+        std.debug.print("{s}\n", .{diag.get() orelse @errorName(err)});
+        return err;
+    };
+    defer out.deinit();
+    try std.testing.expectEqual(@as(usize, 1), out.actions.len);
+    const action = out.actions[0];
+    try std.testing.expectEqual(@as(usize, 3), action.argv.len);
+    try std.testing.expectEqualStrings("echo hi > $0", action.argv[2]);
+    try std.testing.expectEqual(@as(usize, 1), action.outputs.len);
+    try std.testing.expectEqualStrings("apps/demo/out.txt", action.outputs[0]);
+    try std.testing.expectEqual(@as(usize, 1), out.providers.len);
+    try std.testing.expectEqualStrings("DefaultInfo", out.providers[0].name);
+}
