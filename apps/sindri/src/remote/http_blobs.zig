@@ -58,15 +58,6 @@ pub fn getResult(http_status: i64) BlobError!void {
     };
 }
 
-pub fn headResult(http_status: i64) BlobError!bool {
-    if (commonError(http_status)) |err| return err;
-    return switch (http_status) {
-        200 => true,
-        404 => false,
-        else => error.RemoteHttpFailed,
-    };
-}
-
 pub const Download = struct {
     io: Io,
     file: Io.File,
@@ -195,13 +186,6 @@ pub const HttpBlobClient = struct {
         const status = req.perform() catch |err| return ctx.err orelse err;
         if (ctx.err) |err| return err;
         return getResult(status);
-    }
-
-    pub fn contains(self: *const HttpBlobClient, digest: CasDigest) BlobError!bool {
-        var req = try self.begin(digest);
-        defer req.deinit(self.allocator);
-        _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_NOBODY, @as(c_long, 1));
-        return headResult(try req.perform());
     }
 
     fn begin(self: *const HttpBlobClient, digest: CasDigest) BlobError!Request {
@@ -343,16 +327,11 @@ test "HTTP blob statuses map to the contract's outcomes" {
     try std.testing.expectError(error.RemoteHttpFailed, putResult(500));
     try std.testing.expectError(error.RemoteRateLimited, putResult(429));
     try std.testing.expectError(error.RemoteRateLimited, getResult(429));
-    try std.testing.expectError(error.RemoteRateLimited, headResult(429));
 
     try getResult(200);
     try std.testing.expectError(error.RemoteBlobMissing, getResult(404));
     try std.testing.expectError(error.RemoteUnauthenticated, getResult(401));
     try std.testing.expectError(error.RemoteHttpFailed, getResult(502));
-
-    try std.testing.expect(try headResult(200));
-    try std.testing.expect(!try headResult(404));
-    try std.testing.expectError(error.RemoteUnauthenticated, headResult(401));
 }
 
 test "Download verifies the bytes it wrote and refuses more than the digest's size" {

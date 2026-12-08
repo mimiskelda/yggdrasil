@@ -98,7 +98,7 @@ pub const Entry = struct {
     last_used: i96,
 };
 
-pub fn lruOrder(gpa: Allocator, entries: []const Entry) ![]usize {
+fn lruOrder(gpa: Allocator, entries: []const Entry) ![]usize {
     const order = try gpa.alloc(usize, entries.len);
     for (order, 0..) |*o, i| o.* = i;
     std.mem.sort(usize, order, entries, struct {
@@ -108,21 +108,6 @@ pub fn lruOrder(gpa: Allocator, entries: []const Entry) ![]usize {
         }
     }.lessThan);
     return order;
-}
-
-pub fn planEviction(gpa: Allocator, entries: []const Entry, max_bytes: u64) ![]usize {
-    var total: u64 = 0;
-    for (entries) |e| total += e.bytes;
-    const order = try lruOrder(gpa, entries);
-    defer gpa.free(order);
-    var out: std.ArrayList(usize) = .empty;
-    errdefer out.deinit(gpa);
-    for (order) |i| {
-        if (total <= max_bytes) break;
-        try out.append(gpa, i);
-        total -= entries[i].bytes;
-    }
-    return out.toOwnedSlice(gpa);
 }
 
 pub fn collect(io: Io, arena: Allocator, store: Io.Dir) ![]Entry {
@@ -316,28 +301,17 @@ test "resolve: override, CI, XDG, HOME, then the workspace" {
     }
 }
 
-test "planEviction deletes least recently used entries until the rest fits" {
+test "lruOrder puts the least recently used entry first and breaks ties by path" {
     const gpa = testing.allocator;
     const entries = [_]Entry{
         .{ .area = .blobs, .path = "cas/blobs/new", .bytes = 40, .last_used = 300 },
         .{ .area = .toolchains, .path = "toolchains/old", .bytes = 50, .last_used = 100 },
         .{ .area = .action_cache, .path = "cas/ac/mid", .bytes = 30, .last_used = 200 },
+        .{ .area = .action_cache, .path = "cas/ac/also-mid", .bytes = 10, .last_used = 200 },
     };
-    {
-        const v = try planEviction(gpa, &entries, 120);
-        defer gpa.free(v);
-        try testing.expectEqual(@as(usize, 0), v.len);
-    }
-    {
-        const v = try planEviction(gpa, &entries, 70);
-        defer gpa.free(v);
-        try testing.expectEqualSlices(usize, &.{1}, v);
-    }
-    {
-        const v = try planEviction(gpa, &entries, 39);
-        defer gpa.free(v);
-        try testing.expectEqualSlices(usize, &.{ 1, 2, 0 }, v);
-    }
+    const order = try lruOrder(gpa, &entries);
+    defer gpa.free(order);
+    try testing.expectEqualSlices(usize, &.{ 1, 3, 2, 0 }, order);
 }
 
 test "gc removes leftovers and evicts until the store fits; a later read is a miss, not an error" {

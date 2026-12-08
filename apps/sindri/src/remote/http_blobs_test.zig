@@ -259,7 +259,7 @@ test "HttpBlobClient round-trips a 24 MiB blob through CacheClient without buffe
     const blob_size: u64 = 24 * 1024 * 1024 + 12_345;
 
     var peak: PeakAllocator = .{ .child = gpa };
-    const plan = [_]BlobStub.Reply{ .store, .store, .store };
+    const plan = [_]BlobStub.Reply{ .store, .store };
     var seen: [plan.len]BlobStub.Seen = @splat(.{});
     var h: Harness = undefined;
     try h.start(peak.allocator(), &plan, &seen);
@@ -292,7 +292,6 @@ test "HttpBlobClient round-trips a 24 MiB blob through CacheClient without buffe
     defer client.deinit();
 
     try client.uploadBlobs(io, peak.allocator(), &local.cas, &.{}, &.{digest});
-    try std.testing.expect(try h.http.contains(digest));
 
     var fresh: TestCas = undefined;
     try fresh.init(gpa);
@@ -312,7 +311,7 @@ test "HttpBlobClient round-trips a 24 MiB blob through CacheClient without buffe
 
     var target_buf: [128]u8 = undefined;
     const target = try expectedTarget(&target_buf, digest);
-    const methods = [_]std.http.Method{ .PUT, .HEAD, .GET };
+    const methods = [_]std.http.Method{ .PUT, .GET };
     for (seen, methods) |s, method| {
         try std.testing.expectEqual(method, s.method.?);
         try std.testing.expectEqualStrings(target, s.targetSlice());
@@ -364,8 +363,6 @@ test "HttpBlobClient maps refusals and absent blobs to their errors" {
         .{ .status = .payload_too_large },
         .{ .status = .unauthorized },
         .{ .status = .not_found },
-        .{ .status = .not_found },
-        .{ .status = .unauthorized },
     };
     var seen: [plan.len]BlobStub.Seen = @splat(.{});
     var h: Harness = undefined;
@@ -393,11 +390,9 @@ test "HttpBlobClient maps refusals and absent blobs to their errors" {
     try std.testing.expect(!fresh.cas.contains(io, digest));
     try std.testing.expectEqual(@as(usize, 0), try fresh.cas.tmpCount(io));
 
-    try std.testing.expect(!try h.http.contains(digest));
-    try std.testing.expectError(error.RemoteUnauthenticated, h.http.contains(digest));
     h.join();
 
-    const methods = [_]std.http.Method{ .PUT, .PUT, .PUT, .GET, .HEAD, .HEAD };
+    const methods = [_]std.http.Method{ .PUT, .PUT, .PUT, .GET };
     for (seen, methods) |s, method| try std.testing.expectEqual(method, s.method.?);
     for (seen[0..3]) |s| try std.testing.expectEqual(@as(u64, blob.len), s.body_len);
     try std.testing.expectEqual(@as(usize, 0), client.stats.blobsUploaded());
@@ -414,15 +409,22 @@ test "HttpBlobClient reuses the connection an earlier request left open" {
     defer server.deinit(io);
     const endpoint = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
     defer gpa.free(endpoint);
-    var stub: curl_pool.KeepAliveStub = .{ .server = server, .io = io, .body = "", .requests = 2 };
+    var stub: curl_pool.KeepAliveStub = .{ .server = server, .io = io, .body = "blob", .requests = 2 };
     try stub.start();
     errdefer stub.abort();
 
     var client = try HttpBlobClient.init(gpa, endpoint, .{ .bearer_token = token, .connect_timeout_ms = 5_000, .low_speed_time_s = 5 });
     defer client.deinit();
     const digest = CasDigest.fromBytes("blob");
-    try std.testing.expect(try client.contains(digest));
-    try std.testing.expect(try client.contains(digest));
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (0..2) |_| {
+        const file = try tmp.dir.createFile(io, "blob", .{ .read = true });
+        defer file.close(io);
+        var dl = http_blobs.Download.init(io, file, digest);
+        try client.get(digest, &dl);
+        try std.testing.expect(dl.verified());
+    }
     stub.join();
     try std.testing.expectEqualSlices(bool, &.{ true, true }, stub.authorized[0..2]);
 }

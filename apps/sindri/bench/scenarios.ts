@@ -10,7 +10,7 @@ export type ScenarioName =
   | 'rule-change-analysis'
   | 'launcher-startup';
 
-export type Prepare = 'clear-caches' | 'none' | 'edit-source' | 'invalidate-rules';
+type Prepare = 'clear-caches' | 'none' | 'edit-source' | 'invalidate-rules';
 
 export interface Scenario {
   name: ScenarioName;
@@ -119,7 +119,7 @@ export const scenarios: readonly Scenario[] = [
   },
 ];
 
-export function scenarioNames(): ScenarioName[] {
+function scenarioNames(): ScenarioName[] {
   return scenarios.map((s) => s.name);
 }
 
@@ -138,14 +138,14 @@ export function editedSource(path: string, run: number): string {
   return `${path} edit ${run}\n`;
 }
 
-export interface Spread {
+interface Spread {
   median: number;
   min: number;
   max: number;
   mad: number;
 }
 
-export interface SampleSummary extends Spread {
+interface SampleSummary extends Spread {
   samples: number[];
 }
 
@@ -235,7 +235,7 @@ export function aggregateScenario(scenario: Scenario, runs: readonly RunSample[]
   };
 }
 
-export const resultVersion = 1;
+const resultVersion = 1;
 
 export interface BenchResult {
   version: number;

@@ -130,17 +130,6 @@ pub fn stripComponents(rel: []const u8, n: u32) ?[]const u8 {
     return if (rest.len == 0) null else rest;
 }
 
-pub fn extract(
-    io: Io,
-    gpa: Allocator,
-    file_reader: *Io.File.Reader,
-    format: Format,
-    dest: Io.Dir,
-    report: ?*EntryReport,
-) !void {
-    return extractWith(io, gpa, file_reader, format, dest, report, .{});
-}
-
 pub fn extractWith(
     io: Io,
     gpa: Allocator,
@@ -581,7 +570,7 @@ fn extractBytes(tmp: *testing.TmpDir, bytes: []const u8, format: Format, report:
     try tmp.dir.createDirPath(io, "out");
     var out = try tmp.dir.openDir(io, "out", .{});
     defer out.close(io);
-    try extract(io, testing.allocator, &fr, format, out, report);
+    try extractWith(io, testing.allocator, &fr, format, out, report, .{});
 }
 
 fn isExecutable(dir: Io.Dir, sub_path: []const u8) !bool {
@@ -755,7 +744,7 @@ test "extract reports the archive file's underlying read error for every format"
         try tmp.dir.createDirPath(io, "out");
         var out = try tmp.dir.openDir(io, "out", .{});
         defer out.close(io);
-        const err = if (extract(io, gpa, &fr, format, out, null)) error.Unexpected else |e| e;
+        const err = if (extractWith(io, gpa, &fr, format, out, null, .{})) error.Unexpected else |e| e;
         testing.expectEqual(error.NotOpenForReading, err) catch |e| {
             std.debug.print("{t}: {t}\n", .{ format, err });
             return e;
