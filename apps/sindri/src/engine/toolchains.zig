@@ -693,11 +693,7 @@ pub const Set = struct {
         const d = try ingestTree(io, self.gpa, cas, dir, r.spec.name, diag);
         var line_buf: [96]u8 = undefined;
         const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ &d.toHex(), d.size_bytes });
-        var tmp_buf: [64]u8 = undefined;
-        const tmp_name = local_cas.LocalCas.nextTempName("tree", &tmp_buf);
-        if (cas.tmp_dir.writeFile(io, .{ .sub_path = tmp_name, .data = line })) |_| {
-            Io.Dir.rename(cas.tmp_dir, tmp_name, store, cache_rel, io) catch cas.tmp_dir.deleteFile(io, tmp_name) catch {};
-        } else |_| {}
+        local_cas.LocalCas.writeFileAtomic(io, cas.tmp_dir, "tree", store, cache_rel, line, .{}) catch {};
         self.trees[i] = d;
         return d;
     }

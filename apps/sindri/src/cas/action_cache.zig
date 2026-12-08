@@ -366,24 +366,8 @@ pub const ActionCache = struct {
         const bytes = try serializeActionResult(self.allocator, result);
         defer self.allocator.free(bytes);
 
-        var tmp_name_buf: [64]u8 = undefined;
-        const tmp_name = LocalCas.nextTempName("ac", &tmp_name_buf);
-
-        var file = try self.tmp_dir.createFile(io, tmp_name, .{ .truncate = true });
-        var cleanup_tmp = true;
-        errdefer if (cleanup_tmp) self.tmp_dir.deleteFile(io, tmp_name) catch {};
-
-        {
-            defer file.close(io);
-            var write_buf: [4096]u8 = undefined;
-            var writer = file.writer(io, &write_buf);
-            try writer.interface.writeAll(bytes);
-            try writer.interface.flush();
-        }
-
         const hex = action_digest.toHex();
-        try Io.Dir.rename(self.tmp_dir, tmp_name, self.ac_dir, &hex, io);
-        cleanup_tmp = false;
+        try LocalCas.writeFileAtomic(io, self.tmp_dir, "ac", self.ac_dir, &hex, bytes, .{});
     }
 };
 

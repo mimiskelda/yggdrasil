@@ -144,14 +144,7 @@ fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8,
     const d = pinned.digest;
     var line_buf: [96]u8 = undefined;
     const line = try std.fmt.bufPrint(&line_buf, "{s} {d}\n", .{ &d.toHex(), d.size_bytes });
-    var tmp_buf: [64]u8 = undefined;
-    const tmp_rel = try std.fmt.allocPrint(s.gpa, index_dir ++ "/{s}", .{local_cas.LocalCas.nextTempName(".tmp", &tmp_buf)});
-    defer s.gpa.free(tmp_rel);
-    try s.store_root.writeFile(s.io, .{ .sub_path = tmp_rel, .data = line });
-    Io.Dir.rename(s.store_root, tmp_rel, s.store_root, index_rel, s.io) catch |err| {
-        s.store_root.deleteFile(s.io, tmp_rel) catch {};
-        return err;
-    };
+    try local_cas.LocalCas.writeFileAtomic(s.io, s.store_root, index_dir ++ "/.tmp", s.store_root, index_rel, line, .{});
     return pinned.file;
 }
 

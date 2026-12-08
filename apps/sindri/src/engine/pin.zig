@@ -261,17 +261,7 @@ fn replaceWorkspace(io: Io, a: Allocator, root: Io.Dir, expected: []const u8, te
         diagnostic.report(diag, "{s} changed while the pin was downloading; it is unchanged, run the command again", .{fs_mod.workspace_filename});
         return error.WorkspaceChanged;
     }
-    var name_buf: [64]u8 = undefined;
-    const tmp = try std.fmt.allocPrint(a, "{s}.{s}", .{ fs_mod.workspace_filename, local_cas.LocalCas.nextTempName("pin", &name_buf) });
-    var file = try root.createFile(io, tmp, .{ .exclusive = true });
-    var keep = false;
-    defer if (!keep) root.deleteFile(io, tmp) catch {};
-    {
-        defer file.close(io);
-        try file.writeStreamingAll(io, text);
-    }
-    try root.rename(tmp, root, fs_mod.workspace_filename, io);
-    keep = true;
+    try local_cas.LocalCas.writeFileAtomic(io, root, fs_mod.workspace_filename ++ ".pin", root, fs_mod.workspace_filename, text, .{ .exclusive = true });
 }
 
 pub const Options = struct {

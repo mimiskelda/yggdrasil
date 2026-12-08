@@ -260,13 +260,7 @@ pub const SourceCache = struct {
         var dir = try ws_dir.openDir(io, cache_dir, .{});
         defer dir.close(io);
 
-        var tmp_name_buf: [64]u8 = undefined;
-        const tmp_name = LocalCas.nextTempName("." ++ cache_file ++ ".tmp", &tmp_name_buf);
-        var renamed = false;
-        defer if (!renamed) dir.deleteFile(io, tmp_name) catch {};
-        try dir.writeFile(io, .{ .sub_path = tmp_name, .data = bytes });
-        try Io.Dir.rename(dir, tmp_name, dir, cache_file, io);
-        renamed = true;
+        try LocalCas.writeFileAtomic(io, dir, "." ++ cache_file ++ ".tmp", dir, cache_file, bytes, .{});
         self.dirty = false;
     }
 };
