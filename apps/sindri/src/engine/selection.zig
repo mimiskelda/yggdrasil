@@ -112,7 +112,7 @@ pub fn select(
     errdefer if (!arena_owned_by_result) arena.deinit();
     const a = arena.allocator();
 
-    const ws_source = try readWorkspaceFile(io, a, workspace_root, fs_mod.workspace_filename);
+    const ws_source = try readWorkspaceFile(io, a, workspace_root, fs_mod.workspace_filename, fs_mod.max_kdl_bytes);
     var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
     defer ws_config.deinit();
     var own_rules = rules_source.Resolver.init(gpa, workspace_root, null, null);
@@ -352,7 +352,7 @@ fn narrowToAffected(
         for (changed) |cf| {
             if (!std.mem.eql(u8, cf.path, fs_mod.workspace_filename)) continue;
             const old = try gitShowOptional(io, s, workspace_root, merge_base, fs_mod.workspace_filename);
-            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, s, workspace_root, fs_mod.workspace_filename);
+            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, s, workspace_root, fs_mod.workspace_filename, fs_mod.max_kdl_bytes);
             if (try affected_mod.workspaceChangedIgnoringTags(s, old, new)) global_input = cf.path;
         }
     }
@@ -368,7 +368,7 @@ fn narrowToAffected(
                 const cf = findChange(changed, path) orelse continue;
                 if (containsBunInput(bun_inputs.items, path)) continue;
                 const old = try gitShowOptional(io, s, workspace_root, merge_base, path);
-                const new: ?[]const u8 = if (cf.kind == .deleted) null else try readWorkspaceFile(io, s, workspace_root, path);
+                const new: ?[]const u8 = if (cf.kind == .deleted) null else try readWorkspaceFile(io, s, workspace_root, path, 16 * 1024 * 1024);
                 const change = if (i == 0)
                     try affected_mod.diffBunLockfile(s, old, new)
                 else
@@ -737,9 +737,9 @@ fn hasBuildFile(io: Io, a: Allocator, root_dir: Io.Dir, pkg: []const u8) !bool {
     return true;
 }
 
-fn readWorkspaceFile(io: Io, a: Allocator, ws_root: []const u8, rel: []const u8) ![]const u8 {
+fn readWorkspaceFile(io: Io, a: Allocator, ws_root: []const u8, rel: []const u8, limit: usize) ![]const u8 {
     const path = try Io.Dir.path.join(a, &.{ ws_root, rel });
-    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
+    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit));
 }
 
 fn readBuildFile(io: Io, a: Allocator, ws_root: []const u8, pkg: []const u8) ![]const u8 {
