@@ -260,6 +260,10 @@ fn writeOutput(w: *Stringify, out: protocol.Output) Stringify.Error!void {
         try w.objectField("toolchains");
         try w.write(r.toolchains);
         try writeExec(w, r.exec);
+        if (r.locks.len > 0) {
+            try w.objectField("locks");
+            try w.write(r.locks);
+        }
         try w.endObject();
     } else try w.write(null);
     try w.objectField("providers");
@@ -406,6 +410,12 @@ test "the encoder writes the protocol's field order, omits exec for any and esca
             "\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":0}},{\"key\":\"outputs\",\"value\":{\"type\":\"string_list\",\"value\":[\"pkg/out.txt\"]}},{\"key\":\"n\",\"value\":{\"type\":\"integer\",\"value\":-4}},{\"key\":\"ok\",\"value\":{\"type\":\"boolean\",\"value\":false}},{\"key\":\"s\",\"value\":{\"type\":\"string\",\"value\":\"é/\"}}]}]," ++
             "\"externals\":[]}",
         json,
+    );
+    const locked = try encodeOutput(gpa, .{ .run_spec = .{ .entrypoint = &.{"sh"}, .locks = &.{ "bun-install", "workspace" } } });
+    defer gpa.free(locked);
+    try std.testing.expectEqualStrings(
+        "{\"depsets\":[],\"actions\":[],\"run_spec\":{\"entrypoint\":[\"sh\"],\"pass_through_env\":[],\"input_depset\":0,\"toolchains\":[],\"locks\":[\"bun-install\",\"workspace\"]},\"providers\":[],\"externals\":[]}",
+        locked,
     );
     const empty = try encodeOutput(gpa, .{});
     defer gpa.free(empty);

@@ -61,6 +61,7 @@ pub const RunSpec = struct {
     input_depset: u64 = 0,
     toolchains: []const []const u8 = &.{},
     exec: Exec = .any,
+    locks: []const []const u8 = &.{},
 };
 
 pub const Output = struct {

@@ -87,6 +87,7 @@ pub const RunSpec = struct {
     input_depset: DepsetId,
     toolchains: []const []const u8 = &.{},
     exec: Exec = .any,
+    locks: []const []const u8 = &.{},
 
     pub fn jsonStringify(self: RunSpec, jws: anytype) !void {
         try jws.beginObject();
@@ -101,6 +102,10 @@ pub const RunSpec = struct {
             try jws.write(self.toolchains);
         }
         try writeExec(jws, self.exec);
+        if (self.locks.len > 0) {
+            try jws.objectField("locks");
+            try jws.write(self.locks);
+        }
         try jws.endObject();
     }
 };
@@ -385,7 +390,25 @@ fn parseRunSpecJson(a: Allocator, val: std.json.Value) IrError!RunSpec {
         .input_depset = input_depset,
         .toolchains = toolchains,
         .exec = try parseExec(obj.get("exec")),
+        .locks = if (obj.get("locks")) |v| try parseLocks(a, v) else &[_][]const u8{},
     };
+}
+
+fn parseLocks(a: Allocator, val: std.json.Value) IrError![]const []const u8 {
+    const names = @constCast(try parseStringArray(a, val));
+    for (names) |name| if (name.len == 0) return error.InvalidRuleOutput;
+    std.mem.sort([]const u8, names, {}, struct {
+        fn lt(_: void, l: []const u8, r: []const u8) bool {
+            return std.mem.order(u8, l, r) == .lt;
+        }
+    }.lt);
+    var n: usize = 0;
+    for (names) |name| {
+        if (n > 0 and std.mem.eql(u8, names[n - 1], name)) continue;
+        names[n] = name;
+        n += 1;
+    }
+    return names[0..n];
 }
 
 fn parseExec(val: ?std.json.Value) IrError!Exec {
@@ -533,6 +556,26 @@ test "a toolchain requested twice by an action or run spec is one request, in fi
     try std.testing.expectEqualStrings("bun", out.actions[0].toolchains[0]);
     try std.testing.expectEqualStrings("zig", out.actions[0].toolchains[1]);
     try std.testing.expectEqual(@as(usize, 1), out.run_spec.?.toolchains.len);
+}
+
+test "a run spec's locks are optional, sorted and deduplicated, and an empty name is invalid" {
+    const gpa = std.testing.allocator;
+    var bare = try parseRuleOutputJson(gpa,
+        \\{"run_spec":{"entrypoint":["sh"],"input_depset":0}}
+    );
+    defer bare.deinit();
+    try std.testing.expectEqual(@as(usize, 0), bare.run_spec.?.locks.len);
+    var locked = try parseRuleOutputJson(gpa,
+        \\{"run_spec":{"entrypoint":["sh"],"input_depset":0,"locks":["workspace","bun-install","workspace"]}}
+    );
+    defer locked.deinit();
+    const locks = locked.run_spec.?.locks;
+    try std.testing.expectEqual(@as(usize, 2), locks.len);
+    try std.testing.expectEqualStrings("bun-install", locks[0]);
+    try std.testing.expectEqualStrings("workspace", locks[1]);
+    try std.testing.expectError(error.InvalidRuleOutput, parseRuleOutputJson(gpa,
+        \\{"run_spec":{"entrypoint":["sh"],"input_depset":0,"locks":[""]}}
+    ));
 }
 
 test "RuleOutput parsing sorts env, platform_properties, and provider fields deterministically" {
