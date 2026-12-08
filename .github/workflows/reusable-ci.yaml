@@ -21,6 +21,13 @@ on:
         required: false
         type: string
         default: ubuntu-24.04
+      trace-artifact:
+        description: >-
+          The name of the artifact with the steps' traces and profiles, unique
+          among the callers in one workflow run; the run attempt is appended.
+        required: false
+        type: string
+        default: sindri-trace
       save-cache:
         description: >-
           Save the sync resolver cache for a key it lacks. Only runs on main
@@ -170,7 +177,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: sindri-trace-${{ github.run_attempt }}
+          name: ${{ inputs.trace-artifact }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/sindri-trace
             ${{ runner.temp }}/sindri-profile

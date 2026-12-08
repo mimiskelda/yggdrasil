@@ -161,7 +161,7 @@ test "sync writes one profile with its own phases and the resolver build's count
     defer tr.deinit();
     const build_profile: profile.Capture = .{
         .counters = .{ .actions = 3, .remote_cache_hits = 2 },
-        .phases = .{ .execute = 4 * std.time.ns_per_ms },
+        .phases = .{ .execute = 4_500_000 },
     };
 
     const summary = try ws.sync(.{
@@ -184,7 +184,7 @@ test "sync writes one profile with its own phases and the resolver build's count
     try testing.expectEqual(3, counters.get("actions").?.integer);
     try testing.expectEqual(2, counters.get("remote_cache_hits").?.integer);
     const phases = parsed.value.object.get("phases_ms").?.object;
-    try testing.expectEqual(4.0, phases.get("execute").?.float);
+    try testing.expectEqual(4.5, phases.get("execute").?.float);
     for ([_][]const u8{ "walk", "build_plugins", "load_plugins", "resolve", "read_sources", "plan", "write" }) |name| {
         try testing.expect(phases.contains(name));
     }

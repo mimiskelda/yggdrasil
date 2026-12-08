@@ -1044,20 +1044,22 @@ fn runSync(
     };
 
     const t_sync = if (trace != null) sindri.trace.now(io) else 0;
-    const summary = try sindri.sync_runner.run(io, gpa, .{
-        .workspace_root = workspace_root,
-        .store_root = store_root,
-        .patterns = patterns.items,
-        .cwd_package = cwd_package orelse "",
-        .check = args.check,
-        .module_builder = builder.moduleBuilder(),
-        .diagnostic = diag,
-        .out = stdout_writer,
-        .profile = profile,
-        .build_profile = &build_profile,
-        .trace = trace,
-    });
-    if (trace) |t| t.span("sync", .phase, t_sync, sindri.trace.now(io), .{});
+    const summary = blk: {
+        defer if (trace) |t| t.span("sync", .phase, t_sync, sindri.trace.now(io), .{});
+        break :blk try sindri.sync_runner.run(io, gpa, .{
+            .workspace_root = workspace_root,
+            .store_root = store_root,
+            .patterns = patterns.items,
+            .cwd_package = cwd_package orelse "",
+            .check = args.check,
+            .module_builder = builder.moduleBuilder(),
+            .diagnostic = diag,
+            .out = stdout_writer,
+            .profile = profile,
+            .build_profile = &build_profile,
+            .trace = trace,
+        });
+    };
     if (progress) |p| p.stop();
     if (summary.files == 0) {
         try stdout_writer.writeAll("sync: every BUILD.kdl is up to date\n");
@@ -2476,6 +2478,43 @@ test "runCli returns a failing exit code to main instead of exiting the process"
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, profile, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("query", parsed.value.object.get("command").?.string);
+}
+
+test "sync --trace records the sync span and the phase that failed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"t\"\nplugin \"gone\" wasm=\"missing.wasm\" {\n    sync { include \"libs/**\"; }\n}\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const trace_path = try std.fs.path.join(gpa, &.{ root, "trace.json" });
+    defer gpa.free(trace_path);
+    const store = try std.fs.path.join(gpa, &.{ root, "store" });
+    defer gpa.free(store);
+
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("SINDRI_CACHE_DIR", store);
+    const stdout = try tmp.dir.createFile(io, "stdout", .{});
+    defer stdout.close(io);
+    const stderr = try tmp.dir.createFile(io, "stderr", .{});
+    defer stderr.close(io);
+
+    const code = try runCli(io, gpa, &.{ "sindri", "sync", "--check", "--cwd", root, "--trace", trace_path }, &env, stdout, stderr);
+    try std.testing.expectEqual(@as(u8, 1), code);
+
+    const trace_json = try tmp.dir.readFileAlloc(io, "trace.json", gpa, .limited(1 << 20));
+    defer gpa.free(trace_json);
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, trace_json, .{});
+    defer parsed.deinit();
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    for (parsed.value.object.get("traceEvents").?.array.items) |e| {
+        if (!std.mem.eql(u8, (e.object.get("ph") orelse continue).string, "X")) continue;
+        try names.print(gpa, "{s};", .{e.object.get("name").?.string});
+    }
+    try std.testing.expectEqualStrings("walk;build_plugins;load_plugins;sync;", names.items);
 }
 
 test "query --rules prints each rule's source as text and as JSON" {
