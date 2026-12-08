@@ -191,6 +191,7 @@ pub const BuildOptions = struct {
     skip_incompatible: bool = false,
     run_steps: bool = false,
     all_rules: bool = false,
+    building_store_plugins: bool = false,
 };
 
 pub const BuildSummary = struct {
@@ -1412,20 +1413,30 @@ const ToolchainSets = struct {
     rule_scripts: *toolchains_mod.RuleScripts,
     execution: execution_platform.Selection,
 
+    fn parseWorkspace(gpa: Allocator, ws_source: []const u8, diag: ?*Diagnostic) !*workspace_mod.WorkspaceConfig {
+        const own = try gpa.create(workspace_mod.WorkspaceConfig);
+        errdefer gpa.destroy(own);
+        own.* = try workspace_mod.parseReporting(gpa, ws_source, diag);
+        return own;
+    }
+
+    fn destroyWorkspace(gpa: Allocator, own: *workspace_mod.WorkspaceConfig) void {
+        own.deinit();
+        gpa.destroy(own);
+    }
+
     fn init(
         io: Io,
         gpa: Allocator,
         ws_root: []const u8,
-        ws_source: []const u8,
+        own: *workspace_mod.WorkspaceConfig,
+        plugin_module_paths: []const ?[]const u8,
         is_remote: bool,
         remote_platform: ?toolchains_mod.Platform,
         target: toolchains_mod.Platform,
         diag: ?*Diagnostic,
     ) !ToolchainSets {
-        const own = try gpa.create(workspace_mod.WorkspaceConfig);
-        errdefer gpa.destroy(own);
-        own.* = try workspace_mod.parseReporting(gpa, ws_source, diag);
-        errdefer own.deinit();
+        errdefer destroyWorkspace(gpa, own);
         const executor: execution_platform.Executor = if (is_remote)
             .{ .remote = .{ .declared = own.execution_platforms, .flag = remote_platform } }
         else
@@ -1441,11 +1452,22 @@ const ToolchainSets = struct {
         defer gpa.free(store_locks);
         const store_modules = try gpa.alloc(?[32]u8, own.plugin_stores.len);
         defer gpa.free(store_modules);
-        for (own.plugin_stores, store_locks, store_modules) |ps, *l, *m| {
+        for (own.plugin_stores, store_locks, store_modules, 0..) |ps, *l, *m, i| {
             l.* = lockfileSha256(io, gpa, ws_root, ps.lockfile);
-            m.* = if (ps.module == .path) lockfileSha256(io, gpa, ws_root, ps.module.path) else null;
+            const module_path: ?[]const u8 = switch (ps.module) {
+                .path => |path| path,
+                .label => if (i < plugin_module_paths.len) plugin_module_paths[i] else null,
+                .http => null,
+            };
+            m.* = if (module_path) |path| lockfileSha256(io, gpa, ws_root, path) else null;
         }
-        const lockfiles: toolchains_mod.Lockfiles = .{ .bun = bun_locks, .cargo = cargo_locks, .plugin_stores = store_locks, .plugin_modules = store_modules };
+        const lockfiles: toolchains_mod.Lockfiles = .{
+            .bun = bun_locks,
+            .cargo = cargo_locks,
+            .plugin_stores = store_locks,
+            .plugin_modules = store_modules,
+            .plugin_module_paths = plugin_module_paths,
+        };
         const rs = try gpa.create(toolchains_mod.RuleScripts);
         errdefer gpa.destroy(rs);
         rs.* = .{};
@@ -1499,11 +1521,83 @@ const ToolchainSets = struct {
         }
         self.host.deinit();
         self.gpa.destroy(self.host);
-        self.ws_config.deinit();
-        self.gpa.destroy(self.ws_config);
+        destroyWorkspace(self.gpa, self.ws_config);
         self.* = undefined;
     }
 };
+
+fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, ws: *const workspace_mod.WorkspaceConfig) ![]const ?[]const u8 {
+    if (opts.building_store_plugins) return &.{};
+    var labels: std.ArrayList([]const u8) = .empty;
+    for (ws.plugin_stores) |ps| {
+        if (ps.module != .label) continue;
+        for (labels.items) |l| {
+            if (std.mem.eql(u8, l, ps.module.label)) break;
+        } else try labels.append(a, ps.module.label);
+    }
+    if (labels.items.len == 0) return &.{};
+    var remote = opts.remote;
+    if (remote.download_outputs == .minimal) remote.download_outputs = .toplevel;
+    const built = try buildWasmModules(io, gpa, a, .{
+        .workspace_root = opts.workspace_root,
+        .store_root = opts.store_root,
+        .rules = opts.rules,
+        .target_labels = labels.items,
+        .config = opts.config,
+        .max_jobs = opts.max_jobs,
+        .roc_bin = opts.roc_bin,
+        .rule_compiler = opts.rule_compiler,
+        .diagnostic = opts.diagnostic,
+        .warn_writer = opts.warn_writer,
+        .action_output = opts.action_output,
+        .remote = remote,
+        .trace = opts.trace,
+        .building_store_plugins = true,
+    });
+    const paths = try a.alloc(?[]const u8, ws.plugin_stores.len);
+    for (ws.plugin_stores, paths) |ps, *path| {
+        path.* = null;
+        if (ps.module != .label) continue;
+        for (labels.items, built) |l, p| {
+            if (std.mem.eql(u8, l, ps.module.label)) path.* = p;
+        }
+    }
+    return paths;
+}
+
+pub fn buildWasmModules(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions) anyerror![]const []const u8 {
+    var summary = try buildTarget(io, gpa, opts);
+    defer summary.deinit();
+    const paths = try a.alloc([]const u8, opts.target_labels.len);
+    for (opts.target_labels, paths) |l, *path| {
+        const canonical = try label_mod.Label.parseCanonical(l);
+        const root = for (summary.root_labels, 0..) |root_label, i| {
+            if (canonical.eql(try label_mod.Label.parseCanonical(root_label))) break i;
+        } else {
+            diagnostic.report(opts.diagnostic, "{s} was not built", .{l});
+            return error.PluginModuleMissing;
+        };
+        path.* = try wasmOutput(a, l, summary.root_outputs[root], opts.diagnostic);
+    }
+    return paths;
+}
+
+fn wasmOutput(a: Allocator, l: []const u8, outputs: []const []const u8, diag: ?*Diagnostic) ![]const u8 {
+    var wasm: ?[]const u8 = null;
+    for (outputs) |out| {
+        if (!std.mem.endsWith(u8, out, ".wasm")) continue;
+        if (wasm != null) {
+            diagnostic.report(diag, "{s} has more than one .wasm output", .{l});
+            return error.PluginModuleMissing;
+        }
+        wasm = out;
+    }
+    const out = wasm orelse {
+        diagnostic.report(diag, "{s} has no .wasm output", .{l});
+        return error.PluginModuleMissing;
+    };
+    return std.fmt.allocPrint(a, "sindri-out/{s}", .{out});
+}
 
 const HermeticState = struct {
     gpa: Allocator,
@@ -1555,11 +1649,19 @@ fn executeHermeticPhase(
     const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(4 * 1024 * 1024));
     defer gpa.free(ws_source);
 
+    const own_ws = try ToolchainSets.parseWorkspace(gpa, ws_source, opts.diagnostic);
+    var store_plugins_arena = std.heap.ArenaAllocator.init(gpa);
+    defer store_plugins_arena.deinit();
+    const plugin_module_paths = buildStorePlugins(io, gpa, store_plugins_arena.allocator(), opts, own_ws) catch |err| {
+        ToolchainSets.destroyWorkspace(gpa, own_ws);
+        return err;
+    };
     var toolchains = try ToolchainSets.init(
         io,
         gpa,
         opts.workspace_root,
-        ws_source,
+        own_ws,
+        plugin_module_paths,
         remote_ptr != null,
         opts.remote.platform,
         .{ .os = opts.config.os, .arch = opts.config.arch },

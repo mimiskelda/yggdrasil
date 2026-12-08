@@ -119,8 +119,7 @@ pub fn pluginModuleSha256(module: workspace_mod.PluginModule, file_sha256: ?[32]
             _ = std.fmt.hexToBytes(&out, pin.sha256) catch break :blk null;
             break :blk out;
         },
-        .path => file_sha256,
-        .label => null,
+        .path, .label => file_sha256,
     };
 }
 
@@ -214,10 +213,12 @@ pub const Lockfiles = struct {
     cargo: []const ?[32]u8 = &.{},
     plugin_stores: []const ?[32]u8 = &.{},
     plugin_modules: []const ?[32]u8 = &.{},
+    plugin_module_paths: []const ?[]const u8 = &.{},
 };
 
 pub const PluginStoreResolved = struct {
     spec: workspace_mod.PluginStoreSpec,
+    module: workspace_mod.PluginModule,
     lockfile_sha256: [32]u8,
     module_sha256: [32]u8,
 };
@@ -388,6 +389,7 @@ pub const Set = struct {
     cas: ?*local_cas.LocalCas = null,
     rule_scripts: ?*RuleScripts = null,
     locks: []Io.Mutex,
+    plugin_module_paths: []const ?[]const u8 = &.{},
 
     pub fn initWithLockfiles(gpa: Allocator, ws_config: *const workspace_mod.WorkspaceConfig, platform_in: ?Platform, lockfiles: Lockfiles) !Set {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -437,6 +439,10 @@ pub const Set = struct {
             const lock = (if (i < lockfiles.plugin_stores.len) lockfiles.plugin_stores[i] else null) orelse continue;
             const module_file = if (i < lockfiles.plugin_modules.len) lockfiles.plugin_modules[i] else null;
             const module = pluginModuleSha256(ps.module, module_file) orelse continue;
+            const source: workspace_mod.PluginModule = switch (ps.module) {
+                .label => .{ .path = try a.dupe(u8, builtModulePath(lockfiles.plugin_module_paths, i) orelse continue) },
+                else => ps.module,
+            };
             const digest = pluginStoreDigest(module, ps.name, lock, pl.os, pl.arch);
             const hex = std.fmt.bytesToHex(digest, .lower);
             try list.append(a, .{
@@ -444,7 +450,7 @@ pub const Set = struct {
                 .platform = .{ .os = pl.os, .arch = pl.arch, .archives = &.{} },
                 .digest = digest,
                 .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
-                .plugin_store = .{ .spec = ps, .lockfile_sha256 = lock, .module_sha256 = module },
+                .plugin_store = .{ .spec = ps, .module = source, .lockfile_sha256 = lock, .module_sha256 = module },
             });
         };
         const resolved = try list.toOwnedSlice(a);
@@ -454,6 +460,8 @@ pub const Set = struct {
         @memset(trees, null);
         const locks = try a.alloc(Io.Mutex, resolved.len);
         @memset(locks, .init);
+        const module_paths = try a.alloc(?[]const u8, lockfiles.plugin_module_paths.len);
+        for (lockfiles.plugin_module_paths, module_paths) |src, *dst| dst.* = if (src) |path| try a.dupe(u8, path) else null;
         return .{
             .gpa = gpa,
             .arena = arena,
@@ -463,7 +471,19 @@ pub const Set = struct {
             .roots = roots,
             .trees = trees,
             .locks = locks,
+            .plugin_module_paths = module_paths,
         };
+    }
+
+    fn builtModulePath(paths: []const ?[]const u8, i: usize) ?[]const u8 {
+        return if (i < paths.len) paths[i] else null;
+    }
+
+    fn storeModuleBuilt(self: *const Set, name: []const u8) bool {
+        for (self.ws_config.plugin_stores, 0..) |ps, i| {
+            if (std.mem.eql(u8, ps.name, name)) return builtModulePath(self.plugin_module_paths, i) != null;
+        }
+        return false;
     }
 
     pub fn deinit(self: *Set) void {
@@ -520,15 +540,14 @@ pub const Set = struct {
                 return error.ToolchainUnavailableForPlatform;
             }
             if (self.ws_config.findPluginStore(name)) |ps| {
-                switch (ps.module) {
-                    .label => |label| diagnostic.report(diag, "rule for {s} requested store '{s}', but its plugin \"{s}\" is the label {s}; a store needs its plugin pinned by url=/sha256= or a workspace file path", .{ requested_by, name, ps.plugin, label }),
-                    else => if (self.platform == null)
-                        diagnostic.report(diag, "rule for {s} requested store '{s}', but the remote executor offers no execution platform; declare one in a WORKSPACE.kdl execution block or pass --remote-platform=<os>-<arch>", .{ requested_by, name })
-                    else if (ps.module == .path)
-                        diagnostic.report(diag, "rule for {s} requested store '{s}', but its lockfile {s} or its plugin module {s} cannot be read", .{ requested_by, name, ps.lockfile, ps.module.path })
-                    else
-                        diagnostic.report(diag, "rule for {s} requested store '{s}', but its lockfile {s} cannot be read", .{ requested_by, name, ps.lockfile }),
-                }
+                if (ps.module == .label and !self.storeModuleBuilt(name))
+                    diagnostic.report(diag, "rule for {s} requested store '{s}', but its plugin \"{s}\" is built from {s}, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path", .{ requested_by, name, ps.plugin, ps.module.label })
+                else if (self.platform == null)
+                    diagnostic.report(diag, "rule for {s} requested store '{s}', but the remote executor offers no execution platform; declare one in a WORKSPACE.kdl execution block or pass --remote-platform=<os>-<arch>", .{ requested_by, name })
+                else if (ps.module == .path)
+                    diagnostic.report(diag, "rule for {s} requested store '{s}', but its lockfile {s} or its plugin module {s} cannot be read", .{ requested_by, name, ps.lockfile, ps.module.path })
+                else
+                    diagnostic.report(diag, "rule for {s} requested store '{s}', but its lockfile {s} cannot be read", .{ requested_by, name, ps.lockfile });
                 return error.ToolchainUnavailableForPlatform;
             }
             diagnostic.report(diag, "rule for {s} requested unknown toolchain '{s}' (not declared in WORKSPACE.kdl)", .{ requested_by, name });
@@ -621,7 +640,7 @@ pub const Set = struct {
             try plugin_store.install(io, self.gpa, self.ws_root, cas, .{
                 .name = p.spec.name,
                 .plugin = p.spec.plugin,
-                .module = p.spec.module,
+                .module = p.module,
                 .module_sha256 = p.module_sha256,
                 .lockfile = p.spec.lockfile,
                 .lockfile_sha256 = p.lockfile_sha256,
@@ -892,7 +911,7 @@ test "cargo_crates resolve per lockfile only, on every platform, with no PATH di
     try testing.expect(std.mem.indexOf(u8, diag.get().?, "cargo_crates 'crates', but its lockfile Cargo.lock cannot be read") != null);
 }
 
-test "plugin stores key on the plugin module's sha256, the lockfile and the platform, and need a pinned module" {
+test "plugin stores key on the plugin module's sha256, the lockfile and the platform, and a label plugin needs its built module" {
     const gpa = testing.allocator;
     const pinned = "1111111111111111111111111111111111111111111111111111111111111111";
     const src = "plugin \"reg\" url=\"https://example.invalid/reg.wasm\" sha256=\"" ++ pinned ++ "\" {\n    store \"pkgs\" lockfile=\"reg.lock\"\n}\n" ++
@@ -940,7 +959,7 @@ test "plugin stores key on the plugin module's sha256, the lockfile and the plat
     var set = try Set.initWithLockfiles(gpa, &ws, mac, .{ .plugin_stores = &.{ null, lock_a, lock_a }, .plugin_modules = &.{ null, null, null } });
     defer set.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"built_pkgs"}, "//a:b", &diag));
-    try testing.expectEqualStrings("rule for //a:b requested store 'built_pkgs', but its plugin \"built\" is the label //tools:plugin; a store needs its plugin pinned by url=/sha256= or a workspace file path", diag.get().?);
+    try testing.expectEqualStrings("rule for //a:b requested store 'built_pkgs', but its plugin \"built\" is built from //tools:plugin, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path", diag.get().?);
     try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"pkgs"}, "//a:b", &diag));
     try testing.expectEqualStrings("rule for //a:b requested store 'pkgs', but its lockfile reg.lock cannot be read", diag.get().?);
     try testing.expectError(error.ToolchainUnavailableForPlatform, set.check(&.{"local_pkgs"}, "//a:b", &diag));
@@ -949,6 +968,18 @@ test "plugin stores key on the plugin module's sha256, the lockfile and the plat
     defer remote.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, remote.check(&.{"pkgs"}, "//a:b", &diag));
     try testing.expect(std.mem.indexOf(u8, diag.get().?, "--remote-platform") != null);
+
+    const built_paths: []const ?[]const u8 = &.{ null, null, "sindri-out/tools/plugin.wasm" };
+    var built = try Set.initWithLockfiles(gpa, &ws, mac, .{ .plugin_stores = &.{ lock_a, lock_a, lock_a }, .plugin_modules = &.{ null, module_a, module_b }, .plugin_module_paths = built_paths });
+    defer built.deinit();
+    try built.check(&.{"built_pkgs"}, "//a:b", &diag);
+    const b = built.resolved[built.indexOf("built_pkgs").?];
+    try testing.expectEqualSlices(u8, &pluginStoreDigest(module_b, "built_pkgs", lock_a, "macos", "aarch64"), &b.digest);
+    try testing.expectEqualStrings("sindri-out/tools/plugin.wasm", b.plugin_store.?.module.path);
+    var unlocked = try Set.initWithLockfiles(gpa, &ws, mac, .{ .plugin_stores = &.{ lock_a, lock_a, null }, .plugin_modules = &.{ null, module_a, module_b }, .plugin_module_paths = built_paths });
+    defer unlocked.deinit();
+    try testing.expectError(error.ToolchainUnavailableForPlatform, unlocked.check(&.{"built_pkgs"}, "//a:b", &diag));
+    try testing.expectEqualStrings("rule for //a:b requested store 'built_pkgs', but its lockfile built.lock cannot be read", diag.get().?);
 }
 
 test "Platform.parse splits <os>-<arch>" {
