@@ -17,44 +17,6 @@ pub const GrpcError = error{
     InvalidUrl,
 } || Allocator.Error;
 
-pub const CurlFailure = struct {
-    code: c_int = 0,
-    text_buf: [curl.CURL_ERROR_SIZE]u8 = undefined,
-    text_len: usize = 0,
-
-    pub fn text(self: *const CurlFailure) []const u8 {
-        return self.text_buf[0..self.text_len];
-    }
-
-    pub fn format(self: *const CurlFailure, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        try w.print("curl {d}, {s}", .{ self.code, self.text() });
-    }
-};
-
-pub threadlocal var last_curl_failure: CurlFailure = .{};
-
-pub fn perform(easy: *curl.CURL) curl.CURLcode {
-    var buf: [curl.CURL_ERROR_SIZE]u8 = undefined;
-    buf[0] = 0;
-    _ = curl.curl_easy_setopt(easy, curl.CURLOPT_ERRORBUFFER, &buf);
-    const rc = curl.curl_easy_perform(easy);
-    _ = curl.curl_easy_setopt(easy, curl.CURLOPT_ERRORBUFFER, @as(?*u8, null));
-    recordCurlOutcome(@intCast(rc), std.mem.sliceTo(&buf, 0), std.mem.span(curl.curl_easy_strerror(rc)));
-    return rc;
-}
-
-fn recordCurlOutcome(code: c_int, error_text: []const u8, fallback: []const u8) void {
-    const f = &last_curl_failure;
-    f.code = code;
-    f.text_len = 0;
-    if (code == 0) return;
-    const trimmed = std.mem.trim(u8, error_text, " \t\r\n");
-    const t = if (trimmed.len > 0) trimmed else fallback;
-    const n = @min(t.len, f.text_buf.len);
-    for (t[0..n], f.text_buf[0..n]) |c, *d| d.* = if (std.ascii.isPrint(c)) c else ' ';
-    f.text_len = n;
-}
-
 pub const StatusCode = enum(i32) {
     ok = 0,
     cancelled = 1,
@@ -429,53 +391,6 @@ pub const Transport = struct {
     }
 };
 
-var curl_init_state: std.atomic.Value(u8) = .init(0);
-
-pub fn ensureCurlGlobalInit() GrpcError!void {
-    while (true) {
-        const state = curl_init_state.load(.acquire);
-        if (state == 2) return;
-        if (state == 0) {
-            if (curl_init_state.cmpxchgWeak(0, 1, .acq_rel, .acquire) == null) {
-                if (curl.curl_global_init(curl.CURL_GLOBAL_DEFAULT) != curl.CURLE_OK) {
-                    curl_init_state.store(0, .release);
-                    return error.CurlGlobalInitFailed;
-                }
-                curl_init_state.store(2, .release);
-                return;
-            }
-        }
-        std.atomic.spinLoopHint();
-    }
-}
-pub const ca_bundle_candidates = [_][:0]const u8{
-    "/etc/ssl/certs/ca-certificates.crt",
-    "/etc/pki/tls/certs/ca-bundle.crt",
-    "/etc/ssl/ca-bundle.pem",
-    "/etc/pki/tls/cacert.pem",
-    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
-    "/etc/ssl/cert.pem",
-};
-
-pub fn selectCaBundle(
-    override: ?[:0]const u8,
-    candidates: []const [:0]const u8,
-    exists: *const fn ([:0]const u8) bool,
-) ?[:0]const u8 {
-    if (override) |path| if (path.len > 0) return path;
-    for (candidates) |path| if (exists(path)) return path;
-    return null;
-}
-
-fn fileExists(path: [:0]const u8) bool {
-    return std.c.access(path.ptr, std.c.F_OK) == 0;
-}
-
-pub fn systemCaBundle() ?[:0]const u8 {
-    const override: ?[:0]const u8 = if (std.c.getenv("SSL_CERT_FILE")) |v| std.mem.span(v) else null;
-    return selectCaBundle(override, &ca_bundle_candidates, &fileExists);
-}
-
 pub const Wire = enum {
     grpc,
     grpc_web,
@@ -509,20 +424,9 @@ fn isHeaderToken(name: []const u8) bool {
     return true;
 }
 
-fn isHeaderValue(value: []const u8) bool {
-    for (value) |c| if (c == '\r' or c == '\n' or c == 0) return false;
-    return true;
-}
-
 pub fn headerLine(allocator: Allocator, name: []const u8, value: []const u8) GrpcError![:0]u8 {
-    if (!isHeaderToken(name) or !isHeaderValue(value)) return error.InvalidHeader;
+    if (!isHeaderToken(name) or !curl_pool.isHeaderValue(value)) return error.InvalidHeader;
     return std.fmt.allocPrintSentinel(allocator, "{s}: {s}", .{ name, value }, 0);
-}
-
-pub fn bearerLine(allocator: Allocator, token: ?[]const u8) GrpcError!?[:0]u8 {
-    const t = token orelse return null;
-    if (t.len == 0 or !isHeaderValue(t)) return error.InvalidHeader;
-    return try std.fmt.allocPrintSentinel(allocator, "authorization: Bearer {s}", .{t}, 0);
 }
 
 pub const GrpcClient = struct {
@@ -541,7 +445,7 @@ pub const GrpcClient = struct {
     }
 
     pub fn initWithOptions(allocator: Allocator, endpoint: []const u8, options: ClientOptions) GrpcError!GrpcClient {
-        try ensureCurlGlobalInit();
+        try curl_pool.ensureCurlGlobalInit();
         const trimmed = std.mem.trimEnd(u8, endpoint, "/");
         if (!std.mem.startsWith(u8, trimmed, "http://") and !std.mem.startsWith(u8, trimmed, "https://")) {
             return error.InvalidUrl;
@@ -558,8 +462,8 @@ pub const GrpcClient = struct {
             filled += 1;
         }
 
-        const auth = try bearerLine(allocator, options.bearer_token);
-        errdefer if (auth) |a| freeSecret(allocator, a);
+        const auth = try curl_pool.bearerLine(allocator, options.bearer_token);
+        errdefer if (auth) |a| curl_pool.freeSecret(allocator, a);
 
         return .{
             .allocator = allocator,
@@ -571,7 +475,7 @@ pub const GrpcClient = struct {
             },
             .connect_timeout_ms = options.connect_timeout_ms,
             .timeout_ms = options.timeout_ms,
-            .ca_bundle = if (std.mem.startsWith(u8, trimmed, "https://")) systemCaBundle() else null,
+            .ca_bundle = if (std.mem.startsWith(u8, trimmed, "https://")) curl_pool.systemCaBundle() else null,
             .extra_header_lines = lines,
             .authorization_line = auth,
         };
@@ -581,7 +485,7 @@ pub const GrpcClient = struct {
         self.allocator.free(self.endpoint);
         for (self.extra_header_lines) |l| self.allocator.free(l);
         self.allocator.free(self.extra_header_lines);
-        if (self.authorization_line) |a| freeSecret(self.allocator, a);
+        if (self.authorization_line) |a| curl_pool.freeSecret(self.allocator, a);
         self.* = undefined;
     }
 
@@ -793,11 +697,6 @@ pub const GrpcClient = struct {
         };
     }
 };
-
-pub fn freeSecret(allocator: Allocator, secret: [:0]u8) void {
-    std.crypto.secureZero(u8, secret);
-    allocator.free(secret);
-}
 
 const CallbackCtx = struct {
     allocator: Allocator,
@@ -1058,30 +957,6 @@ test "GrpcClient validates endpoint URL scheme and initializes libcurl cleanly" 
     var client = try GrpcClient.init(gpa, "http://127.0.0.1:50051/");
     defer client.deinit();
     try std.testing.expectEqualStrings("http://127.0.0.1:50051", client.endpoint);
-}
-
-fn existsNever(_: [:0]const u8) bool {
-    return false;
-}
-
-fn existsOnlyRhel(path: [:0]const u8) bool {
-    return std.mem.eql(u8, path, "/etc/pki/tls/certs/ca-bundle.crt");
-}
-
-test "selectCaBundle prefers SSL_CERT_FILE, then the first existing system bundle" {
-    try std.testing.expectEqualStrings(
-        "/custom/roots.pem",
-        selectCaBundle("/custom/roots.pem", &ca_bundle_candidates, &existsOnlyRhel).?,
-    );
-    try std.testing.expectEqualStrings(
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        selectCaBundle("", &ca_bundle_candidates, &existsOnlyRhel).?,
-    );
-    try std.testing.expectEqualStrings(
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        selectCaBundle(null, &ca_bundle_candidates, &existsOnlyRhel).?,
-    );
-    try std.testing.expectEqual(@as(?[:0]const u8, null), selectCaBundle(null, &ca_bundle_candidates, &existsNever));
 }
 
 fn testTrailerFrame(allocator: Allocator, block: []const u8) ![]u8 {
@@ -1457,25 +1332,9 @@ test "a refused connection keeps the CURLcode and libcurl's text, never the bear
     defer client.deinit();
     try std.testing.expectError(error.CurlPerformFailed, client.call(gpa, "/pkg.Service/Method", &.{"x"}));
 
-    const f = last_curl_failure;
+    const f = curl_pool.last_curl_failure;
     try std.testing.expectEqual(@as(c_int, curl.CURLE_COULDNT_CONNECT), f.code);
     try std.testing.expect(f.text().len > 0);
     try std.testing.expect(std.mem.find(u8, f.text(), token) == null);
     try std.testing.expect(std.ascii.findIgnoreCase(f.text(), "authorization") == null);
-}
-
-test "recordCurlOutcome trims the text, falls back to the code's text, and clears on success" {
-    recordCurlOutcome(35, "TLS connect error\r\n", "SSL connect error");
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("curl 35, TLS connect error", try std.fmt.bufPrint(&buf, "{f}", .{&last_curl_failure}));
-
-    recordCurlOutcome(6, "", "Could not resolve hostname");
-    try std.testing.expectEqualStrings("Could not resolve hostname", last_curl_failure.text());
-
-    recordCurlOutcome(56, "recv\x1bfailure", "");
-    try std.testing.expectEqualStrings("recv failure", last_curl_failure.text());
-
-    recordCurlOutcome(0, "", "No error");
-    try std.testing.expectEqual(@as(c_int, 0), last_curl_failure.code);
-    try std.testing.expectEqualStrings("", last_curl_failure.text());
 }

@@ -120,17 +120,17 @@ pub const HttpBlobClient = struct {
     low_speed_time_s: u32,
 
     pub fn init(allocator: Allocator, endpoint: []const u8, options: ClientOptions) grpc.GrpcError!HttpBlobClient {
-        try grpc.ensureCurlGlobalInit();
+        try curl_pool.ensureCurlGlobalInit();
         const trimmed = std.mem.trimEnd(u8, endpoint, "/");
         const https = std.mem.startsWith(u8, trimmed, "https://");
         if (!https and !std.mem.startsWith(u8, trimmed, "http://")) return error.InvalidUrl;
 
-        const auth = try grpc.bearerLine(allocator, options.bearer_token);
-        errdefer if (auth) |a| grpc.freeSecret(allocator, a);
+        const auth = try curl_pool.bearerLine(allocator, options.bearer_token);
+        errdefer if (auth) |a| curl_pool.freeSecret(allocator, a);
         return .{
             .allocator = allocator,
             .endpoint = try allocator.dupe(u8, trimmed),
-            .ca_bundle = if (https) grpc.systemCaBundle() else null,
+            .ca_bundle = if (https) curl_pool.systemCaBundle() else null,
             .authorization_line = auth,
             .connect_timeout_ms = options.connect_timeout_ms,
             .low_speed_bytes_per_s = options.low_speed_bytes_per_s,
@@ -140,7 +140,7 @@ pub const HttpBlobClient = struct {
 
     pub fn deinit(self: *HttpBlobClient) void {
         self.allocator.free(self.endpoint);
-        if (self.authorization_line) |a| grpc.freeSecret(self.allocator, a);
+        if (self.authorization_line) |a| curl_pool.freeSecret(self.allocator, a);
         self.* = undefined;
     }
 

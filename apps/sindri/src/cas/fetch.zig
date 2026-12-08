@@ -6,7 +6,6 @@ const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const curl = @import("curl").c;
-const grpc = @import("../remote/grpc.zig");
 const curl_pool = @import("../remote/curl_pool.zig");
 
 pub const Digest = digest_mod.Digest;
@@ -232,7 +231,7 @@ pub const Fetcher = struct {
         self.stats.http_requests += 1;
         self.last_failure = .{ .limits = self.limits };
 
-        try grpc.ensureCurlGlobalInit();
+        try curl_pool.ensureCurlGlobalInit();
         const url_z = try self.allocator.dupeSentinel(u8, url, 0);
         defer self.allocator.free(url_z);
         const easy = curl_pool.shared.acquire() orelse return error.CurlInitFailed;
@@ -250,7 +249,7 @@ pub const Fetcher = struct {
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_LOW_SPEED_TIME, @as(c_long, self.limits.low_speed_time_s));
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_WRITEFUNCTION, &Sink.write);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_WRITEDATA, &sink);
-        if (grpc.systemCaBundle()) |path| _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
+        if (curl_pool.systemCaBundle()) |path| _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
 
         const rc = curl.curl_easy_perform(easy);
         if (sink.err) |err| return err;

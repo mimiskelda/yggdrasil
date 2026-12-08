@@ -7,7 +7,7 @@ const action_cache = @import("../cas/action_cache.zig");
 const executor_mod = @import("../engine/executor.zig");
 const toolchains_mod = @import("../engine/toolchains.zig");
 const cache_client = @import("cache_client.zig");
-const grpc = @import("grpc.zig");
+const curl_pool = @import("curl_pool.zig");
 
 const CasDigest = digest_mod.Digest;
 const LocalCas = local_cas.LocalCas;
@@ -348,11 +348,11 @@ pub const CachingExecutor = struct {
 
 pub const FailureReason = struct {
     err: anyerror,
-    curl_failure: ?grpc.CurlFailure = null,
+    curl_failure: ?curl_pool.CurlFailure = null,
 
     pub fn of(err: anyerror) FailureReason {
         const transport = err == error.CurlPerformFailed or err == error.RemoteHttpFailed;
-        const last = grpc.last_curl_failure;
+        const last = curl_pool.last_curl_failure;
         return .{ .err = err, .curl_failure = if (transport and last.code != 0) last else null };
     }
 
@@ -418,7 +418,7 @@ test "outputsMatch requires each declared output exactly once" {
 
 test "a failure warning names the CURLcode and libcurl's text only for a transport failure" {
     var buf: [128]u8 = undefined;
-    var curl_failure: grpc.CurlFailure = .{ .code = 35 };
+    var curl_failure: curl_pool.CurlFailure = .{ .code = 35 };
     const text = "TLS connect error: error:0A000126:SSL routines::unexpected eof while reading";
     @memcpy(curl_failure.text_buf[0..text.len], text);
     curl_failure.text_len = text.len;
@@ -428,11 +428,11 @@ test "a failure warning names the CURLcode and libcurl's text only for a transpo
         try std.fmt.bufPrint(&buf, "{f}", .{FailureReason{ .err = error.CurlPerformFailed, .curl_failure = curl_failure }}),
     );
 
-    grpc.last_curl_failure = curl_failure;
+    curl_pool.last_curl_failure = curl_failure;
     try std.testing.expectEqualStrings("RemoteHttpFailed: curl 35, " ++ text, try std.fmt.bufPrint(&buf, "{f}", .{FailureReason.of(error.RemoteHttpFailed)}));
     try std.testing.expectEqualStrings("Timeout", try std.fmt.bufPrint(&buf, "{f}", .{FailureReason.of(error.Timeout)}));
     try std.testing.expectEqualStrings("RemoteRpcFailed", try std.fmt.bufPrint(&buf, "{f}", .{FailureReason.of(error.RemoteRpcFailed)}));
 
-    grpc.last_curl_failure = .{};
+    curl_pool.last_curl_failure = .{};
     try std.testing.expectEqualStrings("RemoteHttpFailed", try std.fmt.bufPrint(&buf, "{f}", .{FailureReason.of(error.RemoteHttpFailed)}));
 }
