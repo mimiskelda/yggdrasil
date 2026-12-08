@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
+const build_events = @import("build_events.zig");
 const wat_fixture = @import("../roc_host/wat_fixture.zig");
 
 const check_providers = "{\"name\":\"CheckInfo\",\"fields\":[]}";
@@ -45,6 +46,7 @@ const Fixture = struct {
     warn: Io.Writer.Allocating,
     out: Io.Writer.Allocating,
     diag: pipeline.Diagnostic,
+    events: ?*build_events.Log = null,
 
     fn init(self: *Fixture, comptime steps: []const Step) !void {
         const gpa = std.testing.allocator;
@@ -87,6 +89,7 @@ const Fixture = struct {
             .run_output = &self.out.writer,
             .max_jobs = jobs,
             .keep_going = keep_going,
+            .build_events = self.events,
         });
     }
 
@@ -217,4 +220,50 @@ test "a check that depends on another check's target runs after it" {
     const log = try fx.log();
     defer fx.gpa.free(log);
     try std.testing.expectEqualStrings("early\nlate\n", log);
+}
+
+fn finishedLog(gpa: std.mem.Allocator, stream: []const u8, target: []const u8) !?[]u8 {
+    var lines = std.mem.splitScalar(u8, stream, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, line, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        if (!std.mem.eql(u8, obj.get("event").?.string, "run_step_finished")) continue;
+        if (!std.mem.eql(u8, obj.get("target").?.string, target)) continue;
+        return switch (obj.get("log").?) {
+            .string => |path| try gpa.dupe(u8, path),
+            else => null,
+        };
+    }
+    return error.NoRunStepFinished;
+}
+
+test "with a build event log a failed check in a batch saves its output and reports it in run_step_finished" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .name = "bad", .rule = "check_run", .script = "echo bad-out; echo bad-err >&2; exit 3" },
+        .{ .name = "good", .rule = "check_run", .script = "echo good-out" },
+    });
+    defer fx.deinit();
+    var stream: Io.Writer.Allocating = .init(fx.gpa);
+    defer stream.deinit();
+    var log: build_events.Log = .init(fx.gpa, fx.io, 0, &stream.writer);
+    defer log.deinit();
+    log.start();
+    fx.events = &log;
+
+    var sum = try fx.run(&.{ "//c:bad", "//c:good" }, 4, true);
+    defer sum.deinit();
+    try log.finish();
+    try std.testing.expectEqual(@as(i32, 3), sum.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, fx.out.written(), "From //c:bad:\nbad-out\nbad-err\n") != null);
+
+    const bad = (try finishedLog(fx.gpa, stream.written(), "//c:bad")).?;
+    defer fx.gpa.free(bad);
+    try std.testing.expect(std.mem.startsWith(u8, bad, fx.root));
+    const saved = try Io.Dir.cwd().readFileAlloc(fx.io, bad, fx.gpa, .limited(4096));
+    defer fx.gpa.free(saved);
+    try std.testing.expectEqualStrings("bad-out\nbad-err\n", saved);
+    try std.testing.expectEqual(@as(?[]u8, null), try finishedLog(fx.gpa, stream.written(), "//c:good"));
 }

@@ -249,11 +249,13 @@ pub const RunResult = struct {
     stdout: []u8,
     stderr: []u8,
     timed_out: bool = false,
+    log: ?[]u8 = null,
 
     fn deinit(self: *RunResult, allocator: Allocator) void {
         allocator.free(self.label);
         allocator.free(self.stdout);
         allocator.free(self.stderr);
+        if (self.log) |l| allocator.free(l);
         self.* = undefined;
     }
 };
@@ -518,7 +520,7 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         if (opts.build_events) |e| e.runStepStarted(step.label, 1);
         const res = try runTargetStep(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, timeout_s);
         if (opts.trace) |t| t.span(step.label, .run, t_run, trace_mod.now(io), .{ .target = step.label });
-        if (opts.build_events) |e| e.runStepFinished(runStepEvent(step.label, res.exit_code, res.timed_out, trace_mod.now(io) - t_run));
+        if (opts.build_events) |e| e.runStepFinished(runStepEvent(step.label, res.exit_code, res.timed_out, trace_mod.now(io) - t_run, res.log));
         if (try book.record(step.label, res, timeout_s)) break;
     }
 
@@ -543,13 +545,14 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
     };
 }
 
-fn runStepEvent(label: []const u8, exit_code: i32, timed_out: bool, elapsed_ns: i96) build_events.RunStepFinished {
+fn runStepEvent(label: []const u8, exit_code: i32, timed_out: bool, elapsed_ns: i96, log: ?[]const u8) build_events.RunStepFinished {
     return .{
         .target = label,
         .attempt = 1,
         .exit_code = if (timed_out) null else exit_code,
         .timed_out = timed_out,
         .duration_ms = build_events.millis(elapsed_ns),
+        .log = log,
     };
 }
 
@@ -710,7 +713,7 @@ const CheckBatch = struct {
         if (self.opts.build_events) |e| e.runStepStarted(label, 1);
         job.outcome = self.execJob(job);
         if (timed) job.finished_ns = trace_mod.now(self.io);
-        if (self.opts.build_events) |e| if (job.outcome.?) |r| e.runStepFinished(runStepEvent(label, r.exit_code, r.timed_out, job.finished_ns - job.started_ns)) else |_| {};
+        if (self.opts.build_events) |e| if (job.outcome.?) |r| e.runStepFinished(runStepEvent(label, r.exit_code, r.timed_out, job.finished_ns - job.started_ns, r.log)) else |_| {};
         const failed = if (job.outcome.?) |r| r.timed_out or r.exit_code != 0 else |_| true;
         if (failed) self.stop.store(true, .release);
     }
@@ -726,6 +729,12 @@ const CheckBatch = struct {
             scheduler_mod.writeActionOutputStreams(self.io, w, job.step.label, false, res.stdout, res.stderr) catch {};
             w.flush() catch {};
         }
+        const exit_code = exitCodeOf(res.term);
+        const log = if (self.opts.build_events != null and (res.timed_out or exit_code != 0))
+            try saveRunOutput(self.io, gpa, self.opts.workspace_root, job.step.label, res.stdout, res.stderr)
+        else
+            null;
+        errdefer if (log) |l| gpa.free(l);
         const label = try gpa.dupe(u8, job.step.label);
         errdefer gpa.free(label);
         const stdout: []u8 = if (capture) @constCast(res.stdout.take().bytes) else &.{};
@@ -733,10 +742,11 @@ const CheckBatch = struct {
         const stderr: []u8 = if (capture) @constCast(res.stderr.take().bytes) else &.{};
         return .{
             .label = label,
-            .exit_code = exitCodeOf(res.term),
+            .exit_code = exit_code,
             .stdout = stdout,
             .stderr = stderr,
             .timed_out = res.timed_out,
+            .log = log,
         };
     }
 };
@@ -966,7 +976,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         const outcome: test_report.Result = while (true) : (number += 1) {
             const t_run = if (opts.trace != null or opts.build_events != null) trace_mod.now(io) else 0;
             if (opts.build_events) |e| e.runStepStarted(step.label, number);
-            var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, run_spec, state.target_timeouts.get(step.label).?, true);
+            var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, run_spec, state.target_timeouts.get(step.label).?, true, null);
             defer res.deinit(io, gpa);
             const t_ran = trace_mod.now(io);
             if (opts.trace) |t| t.span(step.label, .run, t_run, t_ran, .{ .target = step.label });
@@ -1073,15 +1083,24 @@ fn writeRunAttemptLog(io: Io, arena: Allocator, ws_root: []const u8, failed: tes
     };
 }
 
+fn writeRawStreams(io: Io, w: *Io.Writer, streams: [2]Stream) Io.Writer.Error!void {
+    try test_report.writeRawOutput(io, w, .{ .captured = streams });
+}
+
+fn saveRunOutput(io: Io, gpa: Allocator, ws_root: []const u8, label: []const u8, stdout: Stream, stderr: Stream) Allocator.Error!?[]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const path = writeRunLog(io, arena_state.allocator(), ws_root, label, null, writeRawStreams, [2]Stream{ stdout, stderr }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return try gpa.dupe(u8, path);
+}
+
 fn keepRunOutput(io: Io, arena: Allocator, ws_root: []const u8, label: []const u8, stdout: Stream, stderr: Stream) Allocator.Error!test_report.Output {
     if (stdout == .bytes and stderr == .bytes) return .{ .bytes = try std.mem.concat(arena, u8, &.{ stdout.bytes, stderr.bytes }) };
-    const Raw = struct {
-        fn write(i: Io, w: *Io.Writer, streams: [2]Stream) Io.Writer.Error!void {
-            try test_report.writeRawOutput(i, w, .{ .captured = streams });
-        }
-    };
     const streams: [2]Stream = .{ stdout, stderr };
-    if (writeRunLog(io, arena, ws_root, label, null, Raw.write, streams)) |path| {
+    if (writeRunLog(io, arena, ws_root, label, null, writeRawStreams, streams)) |path| {
         return .{ .saved = .{ .path = path, .len = stdout.len() + stderr.len() } };
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1106,13 +1125,8 @@ fn writeRunLog(
     comptime writeFn: anytype,
     args: anytype,
 ) ![]const u8 {
-    const run_label = try std.fmt.allocPrint(arena, "{s}#run", .{label});
-    const name = try failure_report.attemptLogFileName(arena, run_label, attempt);
-    const rel = try Io.Dir.path.join(arena, &.{ ".sindri", "logs", name });
-    var ws_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
-    defer ws_dir.close(io);
-    try ws_dir.createDirPath(io, ".sindri/logs");
-    var file = try ws_dir.createFile(io, rel, .{ .truncate = true });
+    const rel = try runLogRel(arena, label, attempt);
+    var file = try createRunLog(io, ws_root, rel);
     defer file.close(io);
     var buf: [16 * 1024]u8 = undefined;
     var fw = file.writer(io, &buf);
@@ -1120,6 +1134,47 @@ fn writeRunLog(
     fw.interface.flush() catch return fw.err orelse error.WriteFailed;
     return try Io.Dir.path.join(arena, &.{ ws_root, rel });
 }
+
+fn runLogRel(arena: Allocator, label: []const u8, attempt: ?u32) Allocator.Error![]const u8 {
+    const run_label = try std.fmt.allocPrint(arena, "{s}#run", .{label});
+    const name = try failure_report.attemptLogFileName(arena, run_label, attempt);
+    return Io.Dir.path.join(arena, &.{ ".sindri", "logs", name });
+}
+
+fn createRunLog(io: Io, ws_root: []const u8, rel: []const u8) !Io.File {
+    var ws_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
+    defer ws_dir.close(io);
+    try ws_dir.createDirPath(io, ".sindri/logs");
+    return ws_dir.createFile(io, rel, .{ .truncate = true });
+}
+
+const TeeLog = struct {
+    file: Io.File,
+    path: []u8,
+
+    fn open(io: Io, gpa: Allocator, ws_root: []const u8, label: []const u8) Allocator.Error!?TeeLog {
+        if (Io.File.stdout().isTty(io) catch true) return null;
+        if (Io.File.stderr().isTty(io) catch true) return null;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const rel = try runLogRel(arena_state.allocator(), label, null);
+        const path = try Io.Dir.path.join(gpa, &.{ ws_root, rel });
+        errdefer gpa.free(path);
+        const file = createRunLog(io, ws_root, rel) catch {
+            gpa.free(path);
+            return null;
+        };
+        return .{ .file = file, .path = path };
+    }
+
+    fn finish(self: *TeeLog, io: Io, gpa: Allocator, failed: bool) ?[]u8 {
+        self.file.close(io);
+        if (failed) return self.path;
+        Io.Dir.deleteFileAbsolute(io, self.path) catch {};
+        gpa.free(self.path);
+        return null;
+    }
+};
 
 fn unionIndices(arena: Allocator, scratch: Allocator, lists: []const []const usize) Allocator.Error![]const usize {
     if (lists.len == 0) return &.{};
@@ -1259,13 +1314,29 @@ fn runTargetStep(
 ) !RunResult {
     const label_copy = try gpa.dupe(u8, label);
     errdefer gpa.free(label_copy);
-    var res = try runOne(io, gpa, opts, state, cas, remote_ptr, run_spec, timeout_s, false);
+    var tee = if (opts.build_events != null and !opts.capture_output) try TeeLog.open(io, gpa, opts.workspace_root, label) else null;
+    errdefer if (tee) |*t| {
+        _ = t.finish(io, gpa, false);
+    };
+    const tee_files: ?process_group.Tee = if (tee) |t| .{ .stdout = Io.File.stdout(), .stderr = Io.File.stderr(), .log = t.file } else null;
+    var res = try runOne(io, gpa, opts, state, cas, remote_ptr, run_spec, timeout_s, false, tee_files);
+    errdefer res.deinit(io, gpa);
+    const exit_code = exitCodeOf(res.term);
+    const failed = res.timed_out or exit_code != 0;
+    const log = if (tee) |*t|
+        t.finish(io, gpa, failed)
+    else if (opts.capture_output and opts.build_events != null and failed)
+        try saveRunOutput(io, gpa, opts.workspace_root, label, res.stdout, res.stderr)
+    else
+        null;
+    tee = null;
     return .{
         .label = label_copy,
-        .exit_code = exitCodeOf(res.term),
+        .exit_code = exit_code,
         .stdout = @constCast(res.stdout.take().bytes),
         .stderr = @constCast(res.stderr.take().bytes),
         .timed_out = res.timed_out,
+        .log = log,
     };
 }
 
@@ -1279,6 +1350,7 @@ fn runOne(
     run_spec: ir.RunSpec,
     timeout_s: ?u64,
     spool: bool,
+    tee: ?process_group.Tee,
 ) !process_group.CapturedResult {
     var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
     defer ws_dir.close(io);
@@ -1287,7 +1359,8 @@ fn runOne(
     defer run_parent.close(io);
     var prep = try prepareRun(io, gpa, opts, state, cas, remote_ptr, run_spec, run_parent);
     defer prep.deinit(io, gpa);
-    return prep.exec(io, gpa, if (opts.capture_output) .capture else .inherit, timeout_s, spool);
+    const stdio: process_group.Stdio = if (opts.capture_output) .capture else if (tee) |t| .{ .tee = t } else .inherit;
+    return prep.exec(io, gpa, stdio, timeout_s, spool);
 }
 
 const PreparedRun = struct {

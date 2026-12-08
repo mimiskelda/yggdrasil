@@ -124,6 +124,7 @@ describe('analyze', () => {
       r.failures.map((f) => [f.kind, f.target, f.exitCode]),
       [['run_step', '//r:fail', 7]],
     );
+    assert.equal(r.failures[0]?.log, '/workspace/.sindri/logs/r+fail=run.log');
   });
 
   test('a timed-out action and a run step killed by a signal', () => {
