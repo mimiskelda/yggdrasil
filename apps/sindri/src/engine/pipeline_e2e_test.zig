@@ -6,7 +6,7 @@ const wat_fixture = @import("../roc_host/wat_fixture.zig");
 
 const BuildConfig = select_mod.BuildConfig;
 
-test "Phase 4 integration: 3-step build pipeline (libs/ts/a -> infra/b -> apps/c), cache hit, partial invalidation, and sandbox isolation" {
+test "3-step build pipeline (libs/ts/a -> infra/b -> apps/c), cache hit, partial invalidation, and sandbox isolation" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -18,7 +18,7 @@ test "Phase 4 integration: 3-step build pipeline (libs/ts/a -> infra/b -> apps/c
     try tmp.dir.writeFile(io, .{
         .sub_path = "WORKSPACE.kdl",
         .data =
-        \\workspace "phase4-fixture"
+        \\workspace "pipeline-fixture"
         \\rules_dir "rules"
         \\visibility {
         \\    allow_deps from="libs/**" to="libs/**"
@@ -228,7 +228,7 @@ test "sindri run kills a run target at its rule's WORKSPACE.kdl timeout and name
     try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "run target //stacks/demo:hang timed out after 1s"));
 }
 
-test "Phase 4 integration: sindri run //stacks/demo:deploy builds apps/ and infra/ hermetically and passes only allowlisted env" {
+test "sindri run //stacks/demo:deploy builds apps/ and infra/ hermetically and passes only allowlisted env" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 

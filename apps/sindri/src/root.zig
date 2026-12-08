@@ -101,6 +101,8 @@ test {
     _ = scheduler;
     _ = pipeline;
     _ = externals;
+    _ = toolchains;
+    _ = @import("engine/archive.zig");
     _ = diagnostic;
     _ = @import("engine/bun_lock.zig");
     _ = @import("engine/bun_store.zig");
@@ -126,6 +128,7 @@ test {
     _ = captured_stream;
     _ = timeout;
     _ = attempts;
+    _ = exec_constraint;
     _ = profile;
     _ = trace;
     _ = build_events;
@@ -145,7 +148,7 @@ test {
     _ = @import("engine/check_batch_e2e_test.zig");
     _ = @import("engine/require_sandbox_e2e_test.zig");
     _ = @import("engine/incompatible_e2e_test.zig");
-    _ = @import("engine/phase4_e2e_test.zig");
+    _ = @import("engine/pipeline_e2e_test.zig");
     _ = @import("engine/shared_store_e2e_test.zig");
     _ = pin;
     _ = @import("engine/pin_e2e_test.zig");
@@ -159,6 +162,6 @@ test {
     _ = @import("remote/upload_tracker.zig");
     _ = @import("remote/http_blobs_test.zig");
     _ = @import("remote/bytestream_test.zig");
-    _ = @import("remote/phase5_e2e_test.zig");
+    _ = @import("remote/executor_e2e_test.zig");
     _ = @import("remote/cache_e2e_test.zig");
 }
