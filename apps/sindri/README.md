@@ -501,10 +501,17 @@ An empty selection is an error unless `--allow-empty` is passed. With it, `query
 
 `sindri build` builds every root in one scheduler invocation and materializes each root's outputs to `sindri-out/`. `sindri run` builds every root in one scheduler invocation, checks that every root is runnable (otherwise it lists the ones that aren't and runs nothing), then runs entrypoints sequentially:
 
-1. Runnable dependencies first. Every runnable target reachable from a root through `deps` (transitively) runs once per invocation, in dependency order: topological, with ties broken by label. A dependency shared by several roots still runs once, and dependency run targets never receive the `-- args`. Runs are sequential (run targets share the workspace, so they are not parallelized). Cycles are already rejected when the graph loads.
+1. Runnable dependencies first. Every runnable target reachable from a root through `deps` (transitively) runs once per invocation, in dependency order: topological, with ties broken by label. A dependency shared by several roots still runs once, and dependency run targets never receive the `-- args`. Runs are sequential (run targets share the workspace, so they are not parallelized), except checks (below). Cycles are already rejected when the graph loads.
 2. Then the roots, in label order, each with the `-- args`.
 
 Execution stops at the first non-zero exit, which becomes the exit code.
+
+Check run steps run concurrently ([decision 2026-12-07-sindri-concurrent-check-run-steps](../../docs/decisions/2026-12-07-sindri-concurrent-check-run-steps.md)). Consecutive entries of that order whose rule declares `CheckInfo`, none of which depends on another, form a batch, up to `-j` of them at a time (the CPU count by default). A check writes nothing (`CheckInfo`), so checks may overlap; those whose rule also declares `WorkspaceInfo` (the whole-tree checks, which run `bun install` into the shared `node_modules`) run one at a time, beside the others. Every other run step, and a batch of one check, runs alone with the terminal as before.
+
+- Each check in a batch has its stdout and stderr captured (spooled to `.sindri/run/` past 64 KiB, as for tests) and printed to stderr when it finishes, whole, under `From <label>:`, like action output; a check that prints nothing prints no block. stdin is closed and the output is no terminal, so tools print no colours.
+- The progress tree stays up during a batch, with a `run` phase that lists the running checks; it stops before the first run step that has the terminal.
+- Without `-k`, a failed or timed-out check starts no further check; the checks already running finish and print their output. The exit code is that of the first failed check in the order above, and a timed-out one fails the run as a timed-out run target does. With `-k` every check runs.
+- Each check keeps its own `timeout`.
 
 ### Keep going
 

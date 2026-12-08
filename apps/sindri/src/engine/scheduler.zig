@@ -710,7 +710,7 @@ pub fn writeActionOutput(w: *Io.Writer, id: []const u8, cached: bool, stdout: []
     }
 }
 
-fn writeActionOutputStreams(io: Io, w: *Io.Writer, id: []const u8, cached: bool, stdout: Stream, stderr: Stream) !void {
+pub fn writeActionOutputStreams(io: Io, w: *Io.Writer, id: []const u8, cached: bool, stdout: Stream, stderr: Stream) !void {
     if (stdout.len() == 0 and stderr.len() == 0) return;
     _ = try io.lockStderr(&.{}, null);
     defer io.unlockStderr();

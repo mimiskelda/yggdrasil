@@ -1,0 +1,203 @@
+const std = @import("std");
+const Io = std.Io;
+const select_mod = @import("../loader/select.zig");
+const pipeline = @import("pipeline.zig");
+const wat_fixture = @import("../roc_host/wat_fixture.zig");
+
+const check_providers = "{\"name\":\"CheckInfo\",\"fields\":[]}";
+const workspace_providers = check_providers ++ ",{\"name\":\"WorkspaceInfo\",\"fields\":[]}";
+
+fn withProviders(comptime extra: []const u8) []const u8 {
+    const tail = "]}";
+    const t = wat_fixture.stack_run_template;
+    return t[0 .. t.len - tail.len] ++ "," ++ extra ++ tail;
+}
+
+const Step = struct { name: []const u8, rule: []const u8, attrs: []const u8 = "", script: []const u8 };
+
+fn writeWorkspace(io: Io, dir: Io.Dir, comptime steps: []const Step) !void {
+    try dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"checks\"\nrules_dir \"rules\"\n" });
+    try wat_fixture.writeStubRules(io, dir, "rules");
+    try dir.writeFile(io, .{ .sub_path = "rules/check_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"CheckInfo\"", withProviders(check_providers)) });
+    try dir.writeFile(io, .{ .sub_path = "rules/workspace_check.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"CheckInfo\", \"WorkspaceInfo\"", withProviders(workspace_providers)) });
+    try dir.createDirPath(io, "c");
+    comptime var build: []const u8 = "";
+    inline for (steps) |s| {
+        try dir.writeFile(io, .{ .sub_path = "c/" ++ s.name ++ ".sh", .data = "W=\"$SINDRI_WORKSPACE_ROOT\"\n" ++ s.script ++ "\n" });
+        build = build ++ s.rule ++ " \"" ++ s.name ++ "\" {\n    srcs \"" ++ s.name ++ ".sh\"\n" ++ s.attrs ++
+            "    entrypoint \"/bin/sh\" \"c/" ++ s.name ++ ".sh\"\n    pass_through_env \"PATH\" \"HOME\"\n}\n";
+    }
+    try dir.writeFile(io, .{ .sub_path = "c/BUILD.kdl", .data = build });
+}
+
+fn waitFor(comptime file: []const u8) []const u8 {
+    return "i=0; while [ ! -e \"$W/" ++ file ++ "\" ]; do sleep 0.05; i=$((i+1)); [ $i -lt 200 ] || exit 9; done";
+}
+
+const Fixture = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    tmp: std.testing.TmpDir,
+    root: [:0]u8,
+    cfg: select_mod.BuildConfig,
+    compiler: wat_fixture.TemplateCompiler = .{},
+    host_env: std.process.Environ.Map,
+    warn: Io.Writer.Allocating,
+    out: Io.Writer.Allocating,
+    diag: pipeline.Diagnostic,
+
+    fn init(self: *Fixture, comptime steps: []const Step) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .tmp = std.testing.tmpDir(.{ .iterate = true }),
+            .root = undefined,
+            .cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64"),
+            .host_env = std.process.Environ.Map.init(gpa),
+            .warn = .init(gpa),
+            .out = .init(gpa),
+            .diag = pipeline.Diagnostic.init(gpa),
+        };
+        self.root = try self.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        try self.host_env.put("PATH", "/usr/bin:/bin");
+        try writeWorkspace(io, self.tmp.dir, steps);
+    }
+
+    fn deinit(self: *Fixture) void {
+        self.diag.deinit();
+        self.out.deinit();
+        self.warn.deinit();
+        self.host_env.deinit();
+        self.cfg.deinit();
+        self.gpa.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn run(self: *Fixture, labels: []const []const u8, jobs: usize, keep_going: bool) !pipeline.RunSummary {
+        return pipeline.runTarget(self.io, self.gpa, .{
+            .workspace_root = self.root,
+            .target_labels = labels,
+            .config = &self.cfg,
+            .host_env = &self.host_env,
+            .rule_compiler = self.compiler.compiler(),
+            .diagnostic = &self.diag,
+            .warn_writer = &self.warn.writer,
+            .run_output = &self.out.writer,
+            .max_jobs = jobs,
+            .keep_going = keep_going,
+        });
+    }
+
+    fn log(self: *Fixture) ![]u8 {
+        return self.tmp.dir.readFileAlloc(self.io, "run.log", self.gpa, .limited(4096)) catch |err| switch (err) {
+            error.FileNotFound => self.gpa.dupe(u8, ""),
+            else => err,
+        };
+    }
+};
+
+test "check run steps run at the same time and each prints its output whole when it finishes" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .name = "a", .rule = "check_run", .script = "echo a-start; touch \"$W/a.ready\"; " ++ waitFor("b.ready") ++ "; echo a-err >&2" },
+        .{ .name = "b", .rule = "check_run", .script = "echo b-start; touch \"$W/b.ready\"; " ++ waitFor("a.ready") ++ "; echo b-err >&2" },
+    });
+    defer fx.deinit();
+
+    var sum = try fx.run(&.{ "//c:a", "//c:b" }, 4, false);
+    defer sum.deinit();
+    try std.testing.expectEqual(@as(i32, 0), sum.exit_code);
+    try std.testing.expectEqual(@as(usize, 2), sum.results.len);
+    try std.testing.expectEqualStrings("//c:a", sum.results[0].label);
+    try std.testing.expectEqualStrings("//c:b", sum.results[1].label);
+    const out = fx.out.written();
+    try std.testing.expect(std.mem.indexOf(u8, out, "From //c:a:\na-start\na-err\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "From //c:b:\nb-start\nb-err\n") != null);
+}
+
+test "checks whose rule declares WorkspaceInfo run one at a time, alongside the other checks" {
+    var fx: Fixture = undefined;
+    const exclusive = "mkdir \"$W/lock\" || exit 8; touch \"$W/held\"; sleep 0.3; rmdir \"$W/lock\"";
+    try fx.init(&.{
+        .{ .name = "w1", .rule = "workspace_check", .script = exclusive },
+        .{ .name = "w2", .rule = "workspace_check", .script = exclusive },
+        .{ .name = "w3", .rule = "workspace_check", .script = exclusive },
+        .{ .name = "other", .rule = "check_run", .script = waitFor("held") ++ "; [ -d \"$W/lock\" ] || exit 7" },
+    });
+    defer fx.deinit();
+
+    var sum = try fx.run(&.{ "//c:w1", "//c:w2", "//c:w3", "//c:other" }, 4, true);
+    defer sum.deinit();
+    try std.testing.expectEqual(@as(i32, 0), sum.exit_code);
+    try std.testing.expectEqual(@as(usize, 4), sum.results.len);
+}
+
+test "without --keep-going a failed check starts no further check and its exit code is the run's" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .name = "fail", .rule = "check_run", .script = "echo fail >> \"$W/run.log\"; exit 5" },
+        .{ .name = "next", .rule = "check_run", .script = "echo next >> \"$W/run.log\"" },
+    });
+    defer fx.deinit();
+
+    var sum = try fx.run(&.{ "//c:fail", "//c:next" }, 1, false);
+    defer sum.deinit();
+    try std.testing.expectEqual(@as(i32, 5), sum.exit_code);
+    const log = try fx.log();
+    defer fx.gpa.free(log);
+    try std.testing.expectEqualStrings("fail\n", log);
+}
+
+test "with --keep-going every check runs and the summary names the failed ones" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .name = "fail", .rule = "check_run", .script = "echo fail >> \"$W/run.log\"; exit 5" },
+        .{ .name = "next", .rule = "check_run", .script = "echo next >> \"$W/run.log\"" },
+        .{ .name = "slow", .rule = "check_run", .attrs = "    timeout \"1s\"\n", .script = "sleep 10" },
+    });
+    defer fx.deinit();
+
+    var sum = try fx.run(&.{ "//c:fail", "//c:next", "//c:slow" }, 1, true);
+    defer sum.deinit();
+    try std.testing.expectEqual(@as(i32, 5), sum.exit_code);
+    const log = try fx.log();
+    defer fx.gpa.free(log);
+    try std.testing.expectEqualStrings("fail\nnext\n", log);
+    const msg = fx.diag.get().?;
+    try std.testing.expect(std.mem.indexOf(u8, msg, "run failed:    //c:fail (exit code 5)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "run failed:    //c:slow") != null);
+}
+
+test "without --keep-going a timed-out check fails the run after the checks running beside it finish" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .name = "hang", .rule = "check_run", .attrs = "    timeout \"1s\"\n", .script = "sleep 10" },
+        .{ .name = "beside", .rule = "check_run", .script = "sleep 1.5; echo beside >> \"$W/run.log\"" },
+    });
+    defer fx.deinit();
+
+    try std.testing.expectError(error.RunTimedOut, fx.run(&.{ "//c:hang", "//c:beside" }, 4, false));
+    try std.testing.expect(std.mem.startsWith(u8, fx.diag.get().?, "run target //c:hang timed out after 1s"));
+    const log = try fx.log();
+    defer fx.gpa.free(log);
+    try std.testing.expectEqualStrings("beside\n", log);
+}
+
+test "a check that depends on another check's target runs after it" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .name = "early", .rule = "check_run", .script = "sleep 0.2; echo early >> \"$W/run.log\"" },
+        .{ .name = "late", .rule = "check_run", .attrs = "    deps \"//c:early\"\n", .script = "echo late >> \"$W/run.log\"" },
+        .{ .name = "free", .rule = "check_run", .script = "true" },
+    });
+    defer fx.deinit();
+
+    var sum = try fx.run(&.{ "//c:late", "//c:free" }, 4, false);
+    defer sum.deinit();
+    try std.testing.expectEqual(@as(i32, 0), sum.exit_code);
+    const log = try fx.log();
+    defer fx.gpa.free(log);
+    try std.testing.expectEqualStrings("early\nlate\n", log);
+}

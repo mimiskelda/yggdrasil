@@ -5,7 +5,7 @@ const Node = std.Progress.Node;
 const events = @import("events.zig");
 const process_group = @import("process_group.zig");
 
-pub const Phase = enum(u8) { none, load, analysis, execute, @"test", sync };
+pub const Phase = enum(u8) { none, load, analysis, execute, @"test", sync, run };
 
 pub const max_slots = 64;
 const max_label = Node.max_name_len;
@@ -188,6 +188,15 @@ pub const Tree = struct {
 
     pub fn phaseStep(self: *Tree) void {
         _ = self.phase_done.fetchAdd(1, .monotonic);
+    }
+
+    pub fn stepStarted(self: *Tree, slot: usize, label: []const u8) void {
+        if (slot < max_slots) self.slots[slot].start(label);
+    }
+
+    pub fn stepFinished(self: *Tree, slot: usize) void {
+        if (slot < max_slots) self.slots[slot].finish();
+        self.phaseStep();
     }
 
     pub fn childPipe(self: *Tree, slot: usize) ?ChildPipe {
