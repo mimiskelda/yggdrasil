@@ -84,8 +84,20 @@ test('a package whose manifest version is already tagged needs no section', () =
 });
 
 test('comparisons and arrows that are not tag openings are not flagged', () => {
-  assert.deepEqual(strayMarkup('a < b, 1<2, x <= y, -> and <details></details><summary></summary>'), []);
+  assert.deepEqual(strayMarkup('a < b, 1<2, x <= y, -> and <details><summary>a: 1.0.0</summary></details>'), []);
   assert.deepEqual(strayMarkup('see <!-- x --> and </lang> and <?xml'), ['<!-- x --> and </lang> and <?xml', '</lang> and <?xml', '<?xml']);
+});
+
+test('section tags inside a note or out of order are flagged', () => {
+  const nested =
+    '<details><summary>sindri: 3.0.0</summary>\n\n* emit <details>\n</details>\n\n<details><summary>build-rules: 4.0.0</summary>\n\n* fix\n</details>';
+  assert.deepEqual(strayMarkup(nested), ['<details>']);
+  assert.deepEqual(strayMarkup('<details>\n<summary>a: 1.0.0</summary></details>'), [
+    '<summary>a: 1.0.0</summary></details>',
+    '</summary></details>',
+    '</details>',
+    'an unclosed <details> section',
+  ]);
 });
 
 test('sections are read as release-please reads their summaries', () => {

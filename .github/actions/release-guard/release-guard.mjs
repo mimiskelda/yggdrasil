@@ -5,7 +5,7 @@ import { readConfig, readManifest, run, tagFor } from '../lib/release.mjs';
 export const RELEASE_BRANCH = 'release-please--branches--main';
 export const OVERFLOW_MESSAGE = 'This release is too large to preview in the pull request body. View the full release notes here:';
 const RELEASE_NOTES_FILE = 'release-notes.md';
-const ALLOWED_MARKUP = ['<details>', '</details>', '<summary>', '</summary>'];
+const ALLOWED_MARKUP = ['<details>', '<summary>', '</summary>', '</details>'];
 const MARKUP_START_RE = /(?:<|&lt;|&#0*60;|&#x0*3c;)(?=[A-Za-z/!?])/gi;
 const SECTION_RE = /<details><summary>([^<]*)<\/summary>/g;
 const SUMMARY_RE = /^(?<component>.*[^:]):? (?<version>\d+\.\d+\.\d+.*)$/;
@@ -37,10 +37,16 @@ export function parseTags(lsRemote) {
 
 export function strayMarkup(body) {
   const stray = [];
+  let next = 0;
   for (const match of body.matchAll(MARKUP_START_RE)) {
-    if (ALLOWED_MARKUP.some((tag) => body.startsWith(tag, match.index))) continue;
+    const tag = ALLOWED_MARKUP.find((allowed) => body.startsWith(allowed, match.index));
+    if (tag === ALLOWED_MARKUP[next] && (tag !== '<summary>' || body.startsWith('<details><summary>', match.index - '<details>'.length))) {
+      next = (next + 1) % ALLOWED_MARKUP.length;
+      continue;
+    }
     stray.push(body.slice(match.index, match.index + 40).split('\n')[0]);
   }
+  if (next !== 0) stray.push(`an unclosed ${ALLOWED_MARKUP[next - 1]} section`);
   return stray;
 }
 
