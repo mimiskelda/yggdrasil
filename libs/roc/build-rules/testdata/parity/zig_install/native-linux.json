@@ -1,0 +1,1 @@
+{"label":"//libs/zig/curl:c-libs","package":"libs/zig/curl","name":"c-libs","rule":"zig_install","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"step":"c-libs","option":"curl-prebuilt","outs":["lib/libcurl.a"],"flags":["-Dtarget=native-linux"]},"externals":{},"depset_files":{}}

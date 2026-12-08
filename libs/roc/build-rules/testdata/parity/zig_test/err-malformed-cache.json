@@ -1,0 +1,1 @@
+{"label":"//libs/zig/kdl:test","package":"libs/zig/kdl","name":"test","rule":"zig_test","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//bad:cache","providers":[{"name":"ZigCacheInfo","fields":[]}]}],"attrs":{},"externals":{},"depset_files":{}}

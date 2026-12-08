@@ -1,0 +1,1 @@
+{"error":"attribute 'toolchain_options' entries must be '<option>=<toolchain>', got 'opt=Wasmtime'"}

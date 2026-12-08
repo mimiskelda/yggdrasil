@@ -7,10 +7,10 @@ import path from 'node:path';
 import { ruleLines } from './rule-script.mjs';
 
 const script = (file, name) => ruleLines(file, name).join('\n');
-const TEST_ACTION = script('platform/Zig.roc', 'test_action_lines');
-const CACHE_ACTION = script('platform/Zig.roc', 'cache_action_lines');
-const TEST_RUN = script('platform/Zig.roc', 'test_run_lines');
-const COMPILE = script('zig_compile.roc', 'compile_lines');
+const TEST_ACTION = script('../../zig/sindri-rule/src/zig.zig', 'test_action_lines');
+const CACHE_ACTION = script('../../zig/sindri-rule/src/zig.zig', 'cache_action_lines');
+const TEST_RUN = script('../../zig/sindri-rule/src/zig.zig', 'test_run_lines');
+const COMPILE = script('zig_compile.zig', 'compile_lines');
 
 function setup(t, { exitCode = 0 } = {}) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'zig-test-test-')));

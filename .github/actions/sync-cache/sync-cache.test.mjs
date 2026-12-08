@@ -17,7 +17,7 @@ const workspace = () => ({
   'libs/zig/kdl/src/root.zig': 'pub const kdl = 1;',
   'libs/roc/build-rules/genrule.zig': 'genrule',
   'libs/zig/sindri-rule/src/root.zig': 'pub const protocol_version = 4;',
-  'libs/roc/build-rules/zig_library.roc': 'zig_library',
+  'libs/roc/build-rules/zig_library.zig': 'zig_library',
   'apps/sindri/src/cas/action_cache.zig': 'key v1',
   'apps/sindri/src/cas/merkle.zig': 'merkle',
   'apps/sindri/src/engine/toolchains.zig': 'toolchains',
@@ -45,6 +45,7 @@ test('the rules, the action key format, the Zig pin and the platform change the 
   const ws = workspace();
   const base = keyOf(ws);
   assert.notEqual(keyOf({ ...ws, 'libs/roc/build-rules/genrule.zig': 'genrule 2' }), base);
+  assert.notEqual(keyOf({ ...ws, 'libs/roc/build-rules/zig_library.zig': 'zig_library 2' }), base);
   assert.notEqual(keyOf({ ...ws, 'libs/zig/sindri-rule/src/root.zig': 'pub const protocol_version = 5;' }), base);
   assert.notEqual(keyOf({ ...ws, 'apps/sindri/src/cas/action_cache.zig': 'key v2' }), base);
   assert.notEqual(keyOf(ws, { zigVersion: '0.17.2' }), base);

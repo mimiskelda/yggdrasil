@@ -1,0 +1,1 @@
+{"label":"//libs/zig/kdl:fmt","package":"libs/zig/kdl","name":"fmt","rule":"zig_fmt","srcs":["build.zig","build.zig.zon","src/root.zig"],"src_artifact_ids":[0,1,2],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

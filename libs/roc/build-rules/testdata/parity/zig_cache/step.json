@@ -1,0 +1,1 @@
+{"label":"//libs/zig/curl:zig-cache","package":"libs/zig/curl","name":"zig-cache","rule":"zig_cache","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"step":"c-libs"},"externals":{},"depset_files":{}}

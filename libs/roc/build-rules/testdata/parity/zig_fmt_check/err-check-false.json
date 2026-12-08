@@ -1,0 +1,1 @@
+{"label":"//p:fmt","package":"p","name":"fmt","rule":"zig_fmt_check","srcs":["a"],"src_artifact_ids":[1],"deps":[],"attrs":{"check":false},"externals":{},"depset_files":{}}

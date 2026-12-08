@@ -1,0 +1,1 @@
+{"label":"//libs/zig/kdl:c-libs","package":"libs/zig/kdl","name":"c-libs","rule":"zig_install","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//bad:cache","providers":[{"name":"ZigCacheInfo","fields":[]}]}],"attrs":{"step":"c-libs","option":"curl-prebuilt","outs":["lib/libcurl.a"],"flags":["-Dcpu=baseline"]},"externals":{},"depset_files":{}}

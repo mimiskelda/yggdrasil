@@ -1,0 +1,1 @@
+{"label":"//libs/zig/kdl:zig-cache","package":"libs/zig/kdl","name":"zig-cache","rule":"zig_cache","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//libs/zig/kdl:lib","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":6}}]}]}],"attrs":{"toolchains":["1zig"]},"externals":{},"depset_files":{}}

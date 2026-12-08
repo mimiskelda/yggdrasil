@@ -1,0 +1,1 @@
+{"label":"//:zig-cache","package":"","name":"zig-cache","rule":"zig_cache","srcs":["build.zig"],"src_artifact_ids":[3],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

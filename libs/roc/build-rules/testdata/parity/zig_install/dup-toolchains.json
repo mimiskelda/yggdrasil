@@ -1,0 +1,1 @@
+{"label":"//p:c-libs","package":"p","name":"c-libs","rule":"zig_install","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"step":"c-libs","option":"curl-prebuilt","outs":["lib/libcurl.a"],"flags":["-Dcpu=baseline"],"toolchains":["bun","bun","zig"],"toolchain_options":["a=bun","b=rust"]},"externals":{},"depset_files":{}}

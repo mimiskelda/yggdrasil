@@ -102,7 +102,7 @@ bun_test "test-build-rules" {
         "libs/roc/build-rules/npm_publish.roc" "libs/roc/build-rules/npm_publish.test.mjs" \
         "libs/roc/build-rules/github_release_asset.roc" "libs/roc/build-rules/github_release_asset.test.mjs" \
         "libs/roc/build-rules/buf_breaking.zig" "libs/roc/build-rules/buf_breaking.test.mjs" \
-        "libs/roc/build-rules/platform/Zig.roc" "libs/roc/build-rules/zig_compile.roc" "libs/roc/build-rules/zig.test.mjs" \
+        "libs/zig/sindri-rule/src/zig.zig" "libs/roc/build-rules/zig_compile.zig" "libs/roc/build-rules/zig.test.mjs" \
         "libs/zig/sindri-rule/src/rust.zig" "libs/roc/build-rules/rust.test.mjs" \
         "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" \
         "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/rules-archive.test.ts" \
