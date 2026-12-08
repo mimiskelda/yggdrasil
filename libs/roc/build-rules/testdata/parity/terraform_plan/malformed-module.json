@@ -1,0 +1,1 @@
+{"label":"//p:plan","package":"p","name":"plan","rule":"terraform_plan","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//a:bad","providers":[{"name":"TerraformModuleInfo","fields":[]}]}],"attrs":{},"externals":{},"depset_files":{}}

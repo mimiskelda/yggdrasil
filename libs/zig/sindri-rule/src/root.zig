@@ -15,6 +15,7 @@ pub const buf = @import("buf.zig");
 pub const zig = @import("zig.zig");
 pub const npm = @import("npm.zig");
 pub const release = @import("release.zig");
+pub const terraform = @import("terraform.zig");
 
 pub const protocol_version = protocol.protocol_version;
 pub const Input = protocol.Input;

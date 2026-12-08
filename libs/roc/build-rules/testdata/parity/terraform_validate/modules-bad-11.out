@@ -1,0 +1,1 @@
+{"error":"attribute 'modules' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips, got 'node_modules'"}

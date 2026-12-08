@@ -1,0 +1,370 @@
+const std = @import("std");
+const root = @import("root.zig");
+const attr = @import("attr.zig");
+const cmd_mod = @import("cmd.zig");
+const action = @import("action.zig");
+const target = @import("target.zig");
+const Context = root.Context;
+const Error = root.Error;
+const Input = root.Input;
+const Output = root.Output;
+const Provider = root.Provider;
+const EnvVar = root.EnvVar;
+const Cmd = cmd_mod.Cmd;
+const Arg = cmd_mod.Arg;
+const Step = action.Step;
+
+pub const provider_name = "TerraformModuleInfo";
+
+const empty_plugin_dir = "SINDRI_TF_NO_PLUGINS";
+
+pub const Tool = struct { toolchain: []const u8, binary: []const u8 };
+
+pub fn tool(input: Input) Tool {
+    return .{ .toolchain = attr.stringOr(input, "toolchain", "opentofu"), .binary = attr.stringOr(input, "binary", "tofu") };
+}
+
+pub fn moduleProvider(ctx: *Context, input: Input) Error!Provider {
+    const dir = if (input.pkg.len == 0) "." else input.pkg;
+    return .{ .name = provider_name, .fields = try ctx.list(root.ProviderField, &.{.{ .key = "dir", .value = .{ .string = dir } }}) };
+}
+
+pub fn moduleDir(ctx: *Context, input: Input) Error![]const u8 {
+    const dirs = try target.depProviders(ctx, []const u8, input, provider_name, decodeDir);
+    return switch (dirs.len) {
+        1 => dirs[0],
+        0 => ctx.fail("deps must include a terraform_module target (it provides {s})", .{provider_name}),
+        else => ctx.fail("deps must include exactly one terraform_module target, found {d}", .{dirs.len}),
+    };
+}
+
+pub fn inModule(ctx: *Context, t: Tool, dir: []const u8, subcommand: []const u8) Error!Cmd {
+    return (try Cmd.init(t.binary).arg(ctx, try ctx.print("-chdir={s}", .{dir}))).arg(ctx, subcommand);
+}
+
+pub fn fmtCmd(ctx: *Context, t: Tool, dir: []const u8) Error!Cmd {
+    return (try (try Cmd.init(t.binary).arg(ctx, "fmt")).rest(ctx)).arg(ctx, dir);
+}
+
+pub fn fmtCheckSteps(ctx: *Context, t: Tool, dir: []const u8) Error![]const Step {
+    const check = try (try (try (try Cmd.init(t.binary).arg(ctx, "fmt")).flag(ctx, "-check")).flag(ctx, "-diff")).arg(ctx, dir);
+    const done = try (try Cmd.init("printf").arg(ctx, "%s is formatted\\n")).arg(ctx, dir);
+    return ctx.list(Step, &.{
+        .{ .scratch = try ctx.list([]const u8, &.{"HOME"}) },
+        .{ .run = check },
+        .{ .run = done },
+    });
+}
+
+pub const Providers = union(enum) { builtin, store: []const u8 };
+
+pub fn providers(ctx: *Context, input: Input) Error!Providers {
+    const name = attr.strictString(input, "providers") catch |err| switch (err) {
+        error.Absent => return .builtin,
+        error.NotAString => return ctx.fail("attribute 'providers' must name a plugin store declared in WORKSPACE.kdl", .{}),
+    };
+    if (name.len == 0) return ctx.fail("attribute 'providers' must name a plugin store declared in WORKSPACE.kdl", .{});
+    return .{ .store = name };
+}
+
+pub fn validateToolchains(ctx: *Context, t: Tool, p: Providers) Error![]const []const u8 {
+    return switch (p) {
+        .builtin => ctx.list([]const u8, &.{t.toolchain}),
+        .store => |name| ctx.list([]const u8, &.{ t.toolchain, name }),
+    };
+}
+
+pub const Modules = union(enum) { not_vendored, vendored: []const u8 };
+
+pub fn modules(ctx: *Context, input: Input) Error!Modules {
+    const value = attr.strictString(input, "modules") catch |err| switch (err) {
+        error.Absent => return .not_vendored,
+        error.NotAString => return ctx.fail("{s}", .{vendorDirError("modules")}),
+    };
+    return .{ .vendored = try checkedVendorDir(ctx, "modules", value) };
+}
+
+pub const default_vendor_dir = "terraform_modules";
+
+pub fn vendorDir(ctx: *Context, input: Input) Error![]const u8 {
+    const value = attr.strictString(input, "dir") catch |err| switch (err) {
+        error.Absent => return default_vendor_dir,
+        error.NotAString => return ctx.fail("{s}", .{vendorDirError("dir")}),
+    };
+    return checkedVendorDir(ctx, "dir", value);
+}
+
+pub fn vendoredPath(ctx: *Context, dir: []const u8, vendored: []const u8) Error![]const u8 {
+    if (std.mem.eql(u8, dir, ".")) return vendored;
+    return ctx.print("{s}/{s}", .{ dir, vendored });
+}
+
+pub fn vendorLabel(ctx: *Context, dir: []const u8) Error![]const u8 {
+    if (std.mem.eql(u8, dir, ".")) return "//:modules-vendor";
+    return ctx.print("//{s}:modules-vendor", .{dir});
+}
+
+pub fn validateSteps(ctx: *Context, t: Tool, dir: []const u8) Error![]const Step {
+    return validateStepsFrom(ctx, t, dir, .builtin);
+}
+
+pub fn validateStepsFrom(ctx: *Context, t: Tool, dir: []const u8, p: Providers) Error![]const Step {
+    return validateStepsWith(ctx, t, dir, p, .not_vendored);
+}
+
+pub fn validateStepsWith(ctx: *Context, t: Tool, dir: []const u8, p: Providers, m: Modules) Error![]const Step {
+    const plain_init = try (try (try (try inModule(ctx, t, dir, "init")).flag(ctx, "-backend=false")).flag(ctx, "-input=false")).flag(ctx, "-no-color");
+    const init = switch (m) {
+        .not_vendored => plain_init,
+        .vendored => try plain_init.flag(ctx, "-get=false"),
+    };
+    const builtin_scratch: []const []const u8 = &.{ "HOME", "TF_DATA_DIR", empty_plugin_dir };
+    const store_scratch: []const []const u8 = &.{ "HOME", "TF_DATA_DIR" };
+    var scratch: []const []const u8 = undefined;
+    var init_cmd: Cmd = undefined;
+    var hint: []const u8 = undefined;
+    switch (p) {
+        .builtin => {
+            scratch = builtin_scratch;
+            init_cmd = try builtinInit(ctx, init);
+            hint = switch (m) {
+                .not_vendored => try offlineHint(ctx, dir),
+                .vendored => |v| try ctx.print("{s}: init failed offline. {s} {s}", .{ dir, builtin_sentence, try modulesSentence(ctx, dir, v) }),
+            };
+        },
+        .store => |name| {
+            scratch = store_scratch;
+            init_cmd = try storeInit(ctx, init, name);
+            hint = switch (m) {
+                .not_vendored => try storeHint(ctx, dir, name),
+                .vendored => |v| try ctx.print("{s} {s}", .{ try storeHint(ctx, dir, name), try modulesSentence(ctx, dir, v) }),
+            };
+        },
+    }
+    var steps: std.ArrayList(Step) = .empty;
+    try steps.append(ctx.arena, .{ .scratch = try ctx.list([]const u8, scratch) });
+    switch (m) {
+        .not_vendored => {},
+        .vendored => |v| {
+            const file = try cmd_mod.shellQuote(ctx, try ctx.print("{s}/modules.json", .{try vendoredPath(ctx, dir, v)}));
+            try steps.append(ctx.arena, .{ .script = .{ .lines = try ctx.list([]const u8, &.{
+                "mkdir -p \"$TF_DATA_DIR/modules\"",
+                try ctx.print("[ ! -f {s} ] || cp {s} \"$TF_DATA_DIR/modules/modules.json\"", .{ file, file }),
+            }) } });
+        },
+    }
+    try steps.append(ctx.arena, .{ .script = .{
+        .lines = try ctx.list([]const u8, &.{try ctx.print("if ! {s}; then printf '%s\\n' \"$sindri_offline\" >&2; exit 1; fi", .{try init_cmd.shellLine(ctx)})}),
+        .vars = try ctx.list(action.ScriptVar, &.{.{ .name = "sindri_offline", .value = .{ .lit = hint } }}),
+    } });
+    try steps.append(ctx.arena, .{ .run = try (try inModule(ctx, t, dir, "validate")).flag(ctx, "-no-color") });
+    try steps.append(ctx.arena, .{ .run = try (try Cmd.init("printf").arg(ctx, "%s is valid\\n")).arg(ctx, dir) });
+    return steps.items;
+}
+
+pub fn vendorSteps(ctx: *Context, t: Tool, dir: []const u8, vendored: []const u8) Error![]const Step {
+    const path = try vendoredPath(ctx, dir, vendored);
+    const q = try cmd_mod.shellQuote(ctx, path);
+    const escaped = try std.mem.replaceOwned(u8, ctx.arena, vendored, "/", "\\/");
+    const rewrite = try ctx.print("s/\"Dir\":\"\\/[^\"]*\\/sindri-tf-data\\/modules\\//\"Dir\":\"{s}\\//g", .{escaped});
+    const get = try (try inModule(ctx, t, dir, "get")).rest(ctx);
+    return ctx.list(Step, &.{
+        .{ .temp_dir = "sindri_tmp" },
+        .{ .script = .{ .lines = try ctx.list([]const u8, &.{
+            "sindri_tmp=\"$(cd \"$sindri_tmp\" && pwd -P)\"",
+            "export TF_DATA_DIR=\"$sindri_tmp/sindri-tf-data\"",
+            try ctx.print("{s} >&2", .{try get.shellLine(ctx)}),
+            "sindri_m=\"$TF_DATA_DIR/modules\"",
+            "find \"$sindri_m\" -name '.*' -prune -exec rm -rf {} +",
+            "sindri_links=\"$(cd \"$sindri_m\" && find . -type l)\"",
+            "if [ -n \"$sindri_links\" ]; then",
+            try ctx.print("  printf '%s: left unchanged: the downloaded modules hold symbolic links, and a vendored link would make Sindri read files outside the tree:\\n%s\\n' {s} \"$sindri_links\" >&2", .{q}),
+            "  exit 1",
+            "fi",
+            try ctx.print("sindri_json=\"$(sed {s} \"$sindri_m/modules.json\")\"", .{try cmd_mod.shellQuote(ctx, rewrite)}),
+            "printf '%s\\n' \"$sindri_json\" >\"$sindri_m/modules.json\"",
+            try ctx.print("sindri_n=\"$(tr '{{' '\\n' <\"$sindri_m/modules.json\" | grep -c {s} || :)\"", .{try cmd_mod.shellQuote(ctx, try ctx.print("\"Dir\":\"{s}/", .{vendored}))}),
+            "if [ \"${SINDRI_DRY_RUN:-}\" = 1 ]; then",
+            try ctx.print("  printf '%s: sindri run --dry-run: would vendor %s module(s); left unchanged\\n' {s} \"$sindri_n\" >&2", .{q}),
+            "  exit 0",
+            "fi",
+            try ctx.print("sindri_parent=\"$(dirname {s})\"", .{q}),
+            "mkdir -p \"$sindri_parent\"",
+            "sindri_stage=\"$(mktemp -d \"$sindri_parent/.sindri-vendor.XXXXXX\")\"",
+            "trap 'rm -rf \"$sindri_tmp\" \"$sindri_stage\"' EXIT",
+            "mv \"$sindri_m\" \"$sindri_stage/modules\"",
+            try ctx.print("rm -rf {s}", .{q}),
+            try ctx.print("mv \"$sindri_stage/modules\" {s}", .{q}),
+            try ctx.print("printf '%s: vendored %s module(s); commit it\\n' {s} \"$sindri_n\"", .{q}),
+        }) } },
+    });
+}
+
+pub fn vendorTarget(ctx: *Context, input: Input) Error!Output {
+    const dir = try moduleDir(ctx, input);
+    const vendored = try vendorDir(ctx, input);
+    const t = tool(input);
+    const out = try target.runTarget(ctx, input, .{
+        .entrypoint = try action.render(ctx, try vendorSteps(ctx, t, dir, vendored), .workspace),
+        .pass_through_env = &.{"*"},
+        .toolchains = try ctx.list([]const u8, &.{t.toolchain}),
+    });
+    return target.withMarker(ctx, out, "PublishInfo");
+}
+
+pub const offline_env = [_]EnvVar{
+    .{ .key = "TF_IN_AUTOMATION", .value = "1" },
+    .{ .key = "TF_INPUT", .value = "0" },
+    .{ .key = "CHECKPOINT_DISABLE", .value = "1" },
+    .{ .key = "TF_REGISTRY_DISCOVERY_RETRY", .value = "0" },
+    .{ .key = "HTTPS_PROXY", .value = "http://127.0.0.1:9" },
+    .{ .key = "HTTP_PROXY", .value = "http://127.0.0.1:9" },
+    .{ .key = "NO_PROXY", .value = "" },
+    .{ .key = "GIT_ALLOW_PROTOCOL", .value = "none" },
+};
+
+pub fn cachedCheck(ctx: *Context, input: Input, t: Tool, steps: []const Step, env: []const EnvVar) Error!Output {
+    return cachedCheckWith(ctx, input, try ctx.list([]const u8, &.{t.toolchain}), steps, env);
+}
+
+pub fn cachedCheckWith(ctx: *Context, input: Input, toolchains: []const []const u8, steps: []const Step, env: []const EnvVar) Error!Output {
+    var a = try (try action.Action.init(0).steps(ctx, steps)).toolchains(ctx, toolchains);
+    for (env) |e| a = try a.env(ctx, e.key, e.value);
+    return target.asCheck(ctx, .{
+        .depsets = try ctx.list(root.DepsetDecl, &.{ try target.inputsDepset(ctx, input), .{} }),
+        .actions = try ctx.list(root.Action, &.{try a.build(ctx)}),
+        .run_spec = .{
+            .entrypoint = try action.render(ctx, &.{}, .workspace),
+            .pass_through_env = &.{ "PATH", "HOME", "TMPDIR" },
+            .input_depset = 1,
+        },
+        .providers = try ctx.list(Provider, &.{try target.defaultInfo(ctx, 1)}),
+    });
+}
+
+pub const Change = enum { plan, apply, destroy };
+
+pub fn changeSteps(ctx: *Context, t: Tool, dir: []const u8, change: Change) Error![]const Step {
+    const plan = try inModule(ctx, t, dir, "plan");
+    const init: Step = .{ .run_to_stderr = try inModule(ctx, t, dir, "init") };
+    return switch (change) {
+        .plan => ctx.list(Step, &.{ init, .{ .run = try plan.rest(ctx) } }),
+        .apply => ctx.list(Step, &.{ init, try planOnDryRun(ctx, plan, try inModule(ctx, t, dir, "apply")) }),
+        .destroy => ctx.list(Step, &.{ init, try planOnDryRun(ctx, try plan.flag(ctx, "-destroy"), try inModule(ctx, t, dir, "destroy")) }),
+    };
+}
+
+pub fn changeTarget(ctx: *Context, input: Input, change: Change) Error!Output {
+    const dir = try moduleDir(ctx, input);
+    const t = tool(input);
+    const out = try target.runTarget(ctx, input, .{
+        .entrypoint = try action.render(ctx, try changeSteps(ctx, t, dir, change), .workspace),
+        .pass_through_env = &.{"*"},
+        .toolchains = try ctx.list([]const u8, &.{t.toolchain}),
+    });
+    return if (change == .plan) out else target.withMarker(ctx, out, "PublishInfo");
+}
+
+fn builtinInit(ctx: *Context, init: Cmd) Error!Cmd {
+    return init.args(ctx, &.{Arg.optEqOf("-plugin-dir", .{ .env = empty_plugin_dir })});
+}
+
+fn storeInit(ctx: *Context, init: Cmd, name: []const u8) Error!Cmd {
+    return (try init.flag(ctx, "-lockfile=readonly")).args(ctx, &.{Arg.optEqOf("-plugin-dir", .{ .toolchain = name })});
+}
+
+const builtin_sentence = "terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and does not download providers.";
+
+fn modulesSentence(ctx: *Context, dir: []const u8, vendored: []const u8) Error![]const u8 {
+    return ctx.print("It takes the module's remote modules from {s}, vendored by `sindri run {s}`; when tofu reports a module not installed or changed requirements, run it and commit the result.", .{ try vendoredPath(ctx, dir, vendored), try vendorLabel(ctx, dir) });
+}
+
+fn checkedVendorDir(ctx: *Context, comptime key: []const u8, value: []const u8) Error![]const u8 {
+    if (validVendorDir(value)) return value;
+    return ctx.fail("{s}, got '{s}'", .{ vendorDirError(key), value });
+}
+
+fn validVendorDir(value: []const u8) bool {
+    for (value) |b| switch (b) {
+        'a'...'z', 'A'...'Z', '0'...'9', '.', '_', '-', '/' => {},
+        else => return false,
+    };
+    var parts = std.mem.splitScalar(u8, value, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or part[0] == '.' or std.mem.eql(u8, part, "node_modules") or std.mem.eql(u8, part, "sindri-out")) return false;
+    }
+    return true;
+}
+
+fn vendorDirError(comptime key: []const u8) []const u8 {
+    return "attribute '" ++ key ++ "' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips";
+}
+
+fn offlineHint(ctx: *Context, dir: []const u8) Error![]const u8 {
+    return ctx.print("{s}: init failed offline. terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and local modules, and does not download providers or remote modules.", .{dir});
+}
+
+fn storeHint(ctx: *Context, dir: []const u8, name: []const u8) Error![]const u8 {
+    return ctx.print("{s}: init failed offline. terraform_validate takes the module's providers from the store \"{s}\" (the lock file pinned in WORKSPACE.kdl); a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed.", .{ dir, name });
+}
+
+fn planOnDryRun(ctx: *Context, plan: Cmd, change: Cmd) Error!Step {
+    return .{ .script = .{ .lines = try ctx.list([]const u8, &.{
+        "if [ \"${SINDRI_DRY_RUN:-}\" = 1 ]; then",
+        "  printf '%s\\n' 'sindri run --dry-run: planning only' >&2",
+        "  for sindri_a in \"$@\"; do",
+        "    shift",
+        "    case \"$sindri_a\" in -auto-approve | -auto-approve=* | --auto-approve | --auto-approve=*) ;; *) set -- \"$@\" \"$sindri_a\" ;; esac",
+        "  done",
+        try ctx.print("  {s}", .{try (try plan.rest(ctx)).execLine(ctx)}),
+        "fi",
+        try (try change.rest(ctx)).execLine(ctx),
+    }) } };
+}
+
+fn decodeDir(p: Provider) ?[]const u8 {
+    const v = target.providerField(p, "dir") orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+const testing = @import("testing.zig");
+
+fn moduleDep(comptime label: []const u8, comptime dir: []const u8) root.Dep {
+    return .{ .label = label, .providers = &.{
+        .{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 4 } }} },
+        .{ .name = provider_name, .fields = &.{.{ .key = "dir", .value = .{ .string = dir } }} },
+    } };
+}
+
+test "moduleDir finds the one terraform_module dep" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    const other: root.Dep = .{ .label = "//:other", .providers = &.{.{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 1 } }} }} };
+    try std.testing.expectEqualStrings("infra/live", try moduleDir(ctx, .{ .deps = &.{ other, moduleDep("//infra/live:live", "infra/live") } }));
+    try std.testing.expectError(error.RuleFailed, moduleDir(ctx, .{}));
+    try std.testing.expectEqualStrings("deps must include a terraform_module target (it provides TerraformModuleInfo)", ctx.message);
+    try std.testing.expectError(error.RuleFailed, moduleDir(ctx, .{ .deps = &.{ moduleDep("//a:a", "a"), moduleDep("//b:b", "b") } }));
+    try std.testing.expectEqualStrings("deps must include exactly one terraform_module target, found 2", ctx.message);
+    try std.testing.expectError(error.RuleFailed, moduleDir(ctx, .{ .deps = &.{.{ .label = "//a:bad", .providers = &.{.{ .name = "TerraformModuleInfo" }} }} }));
+    try std.testing.expectEqualStrings("dep //a:bad has a malformed TerraformModuleInfo provider", ctx.message);
+}
+
+test "moduleProvider names the package directory, '.' for the root" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    try std.testing.expectEqualDeep(Provider{ .name = "TerraformModuleInfo", .fields = &.{.{ .key = "dir", .value = .{ .string = "." } }} }, try moduleProvider(ctx, .{ .pkg = "" }));
+    try std.testing.expectEqualDeep(Provider{ .name = "TerraformModuleInfo", .fields = &.{.{ .key = "dir", .value = .{ .string = "infra/live" } }} }, try moduleProvider(ctx, .{ .pkg = "infra/live" }));
+}
+
+test "tool defaults to OpenTofu and builds fmt and in-module commands" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    const tf = tool(try t.withAttrs(.{}, &.{ .{ "toolchain", testing.str("terraform") }, .{ "binary", testing.str("terraform") } }));
+    try std.testing.expectEqualDeep(Tool{ .toolchain = "opentofu", .binary = "tofu" }, tool(.{}));
+    try std.testing.expectEqualDeep(Tool{ .toolchain = "terraform", .binary = "terraform" }, tf);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "terraform", "fmt", "$@", "infra/live" }), try (try fmtCmd(ctx, tf, "infra/live")).render(ctx));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "terraform", "-chdir=infra/live", "plan" }), try (try inModule(ctx, tf, "infra/live", "plan")).render(ctx));
+}
