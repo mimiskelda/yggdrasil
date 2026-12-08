@@ -17,7 +17,7 @@ const workspace = () => ({
   'libs/zig/kdl/src/root.zig': 'pub const kdl = 1;',
   'libs/roc/build-rules/genrule.zig': 'genrule',
   'libs/zig/sindri-rule/src/root.zig': 'pub const protocol_version = 4;',
-  'libs/roc/build-rules/zig_library.roc': 'zig_library',
+  'libs/roc/build-rules/zig_library.zig': 'zig_library',
   'apps/sindri/src/cas/action_cache.zig': 'key v1',
   'apps/sindri/src/cas/merkle.zig': 'merkle',
   'apps/sindri/src/engine/toolchains.zig': 'toolchains',

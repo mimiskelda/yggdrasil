@@ -12,7 +12,7 @@ export const EXTRA_KEY_FILES = [
   'apps/sindri/src/cas/merkle.zig',
   'apps/sindri/src/engine/toolchains.zig',
   'libs/roc/build-rules/genrule.zig',
-  'libs/roc/build-rules/zig_library.roc',
+  'libs/roc/build-rules/zig_library.zig',
 ];
 
 export const EXTRA_KEY_DIRS = ['libs/zig/sindri-rule/src'];

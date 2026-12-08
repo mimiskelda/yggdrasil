@@ -1,0 +1,1 @@
+{"label":"//libs/roc/build-rules:zig-fmt-check","package":"libs/roc/build-rules","name":"zig-fmt-check","rule":"zig_fmt_check","srcs":["zig-tests/build.zig","zig-tests/build.zig.zon","zig-tests/parity.zig","concat_files.zig","genrule.zig","run_binary.zig","run_test.zig","smoke_test.zig"],"src_artifact_ids":[0,1,2,3,4,5,6,7],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

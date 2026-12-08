@@ -136,8 +136,8 @@ zig_deps() {
 # The source hash: the pinned zig and Wasmtime versions plus the sha256 of every
 # Sindri source file (the build files and src/ of apps/sindri and its deps),
 # of apps/sindri/BUILD.kdl (the release flags: CPU, minimum OS/glibc) and of
-# the zig_compile rule that runs the release build (with the Rust platform
-# module whose zig_links gives its Rust link arguments).
+# the zig_compile rule that runs the release build (with the rule library's
+# rust module, whose zigLinks gives its Rust link arguments).
 compute_hash() {
     (
         cd "$ROOT"
@@ -147,9 +147,9 @@ compute_hash() {
             wasmtime_pin=$(tr -d ' \t\r\n' <apps/sindri/wasmtime.version)
         fi
         {
-            printf 'sindri-source-hash 3\nzig %s\nwasmtime %s\n' "$zig_pin" "$wasmtime_pin"
+            printf 'sindri-source-hash 4\nzig %s\nwasmtime %s\n' "$zig_pin" "$wasmtime_pin"
             {
-                for f in apps/sindri/wasmtime.version apps/sindri/BUILD.kdl libs/roc/build-rules/zig_compile.roc libs/roc/build-rules/platform/Rust.roc; do
+                for f in apps/sindri/wasmtime.version apps/sindri/BUILD.kdl libs/roc/build-rules/zig_compile.zig libs/zig/sindri-rule/src/rust.zig; do
                     [ -f "$f" ] && printf '%s\n' "$f"
                 done
                 for pkg in $(zig_deps apps/sindri); do

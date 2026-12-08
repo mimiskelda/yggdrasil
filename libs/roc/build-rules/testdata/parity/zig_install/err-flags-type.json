@@ -1,0 +1,1 @@
+{"label":"//p:n","package":"p","name":"n","rule":"zig_install","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"step":"s","option":"o","outs":["a"],"flags":false},"externals":{},"depset_files":{}}

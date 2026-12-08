@@ -1,0 +1,1 @@
+{"label":"//p:zig-cache","package":"p","name":"zig-cache","rule":"zig_cache","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"toolchains":["bun","bun","zig"],"toolchain_options":["a=bun","b=rust"]},"externals":{},"depset_files":{}}

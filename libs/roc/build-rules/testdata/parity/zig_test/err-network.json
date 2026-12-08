@@ -1,0 +1,1 @@
+{"label":"//libs/zig/kdl:test","package":"libs/zig/kdl","name":"test","rule":"zig_test","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//libs/zig/kdl:lib","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":6}}]}]}],"attrs":{"requires_network":"yes"},"externals":{},"depset_files":{}}

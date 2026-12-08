@@ -1,0 +1,1 @@
+{"label":"//:zig-cc-runtime","package":"","name":"zig-cc-runtime","rule":"zig_cc_runtime","srcs":["x"],"src_artifact_ids":[1],"deps":[{"label":"//libs/zig/kdl:lib","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":6}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

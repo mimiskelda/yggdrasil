@@ -1,0 +1,1 @@
+{"error":"attribute 'check' is gone: use the `zig_fmt_check` rule for the check"}

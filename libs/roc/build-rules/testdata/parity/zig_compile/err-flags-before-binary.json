@@ -1,0 +1,1 @@
+{"label":"//apps/sindri:sindri","package":"apps/sindri","name":"sindri","rule":"zig_compile","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"output_path":"dist/","flags":1},"externals":{},"depset_files":{}}

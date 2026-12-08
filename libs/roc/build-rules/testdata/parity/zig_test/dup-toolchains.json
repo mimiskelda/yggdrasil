@@ -1,0 +1,1 @@
+{"label":"//p:test","package":"p","name":"test","rule":"zig_test","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"toolchains":["bun","bun","zig"],"toolchain_options":["a=bun","b=rust"]},"externals":{},"depset_files":{}}
