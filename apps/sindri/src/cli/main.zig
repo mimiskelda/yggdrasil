@@ -1027,6 +1027,7 @@ fn runSync(
     var cfg = sindri.BuildConfig.init(gpa, args.os, args.arch);
     defer cfg.deinit();
     for (args.features) |feat| try cfg.addFeature(feat);
+    var build_profile: sindri.profile.Capture = .{};
     var builder: ResolverBuilder = .{
         .io = io,
         .gpa = gpa,
@@ -1038,7 +1039,7 @@ fn runSync(
         .roc_bin = roc_bin,
         .warn_writer = shared_stderr,
         .remote = try remoteConfig(args, env, diag),
-        .profile = profile,
+        .profile = .{ .capture = &build_profile },
         .trace = trace,
     };
 
@@ -1052,6 +1053,9 @@ fn runSync(
         .module_builder = builder.moduleBuilder(),
         .diagnostic = diag,
         .out = stdout_writer,
+        .profile = profile,
+        .build_profile = &build_profile,
+        .trace = trace,
     });
     if (trace) |t| t.span("sync", .phase, t_sync, sindri.trace.now(io), .{});
     if (progress) |p| p.stop();

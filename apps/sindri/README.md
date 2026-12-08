@@ -652,7 +652,7 @@ Notes:
 
 ### Profiling
 
-Two environment variables report where one `query`, `build` or `run` spent its time. Both are off by default; with them unset Sindri only keeps a few integer counters it would update anyway.
+Two environment variables report where one `query`, `build`, `run`, `test` or `sync` spent its time. Both are off by default; with them unset Sindri only keeps a few integer counters it would update anyway.
 
 - `SINDRI_PROFILE=1` prints one `sindri-profile:` line on stderr.
 - `SINDRI_PROFILE_JSON=<path>` writes the same profile as one JSON document to `<path>` (created or truncated, relative to the current directory):
@@ -661,7 +661,7 @@ Two environment variables report where one `query`, `build` or `run` spent its t
 {"version":1,"command":"build","counters":{"targets":3000,"actions":1500,"actions_executed":0,"action_cache_hits":1500,"files_ingested":1500,"files_hashed":0,"rule_compile_hits":2,"rule_compile_misses":0,"rule_eval_hits":3000,"rule_eval_misses":0,"module_compiles":0,"module_loads":0},"phases_ms":{"load_graph":43.966,"analysis":424.418,"ingest_srcs":54.891,"depset_files":55.051,"rule_compile":0.283,"rule_eval":100.098,"externals":8.119,"execute":82.63},"peak_rss_bytes":63651840}
 ```
 
-A `build`, `run` or `test` profile also names the [chosen execution platform](#choosing-the-execution-platform): `execution_platform` in the JSON (`{"os":"linux","arch":"x86_64"}`) and `execution_platform=linux-x86_64` at the end of the line. Both are left out when the remote executor offers none; it is not a counter. `phases_ms` is wall time per phase (`build`/`run`: `load_graph`, `analysis` and, inside it, `ingest_srcs`, `depset_files`, `rule_compile`, `rule_eval`, `externals`; then `execute`. `query`: `select`). `peak_rss_bytes` is the process's peak resident memory. `counters` depend only on the workspace and the cache state, so two runs of the same binary from the same state report identical counters (`src/engine/profile_e2e_test.zig` checks this with parallel workers):
+A `build`, `run` or `test` profile also names the [chosen execution platform](#choosing-the-execution-platform): `execution_platform` in the JSON (`{"os":"linux","arch":"x86_64"}`) and `execution_platform=linux-x86_64` at the end of the line. Both are left out when the remote executor offers none; it is not a counter. `phases_ms` is wall time per phase (`build`/`run`: `load_graph`, `analysis` and, inside it, `ingest_srcs`, `depset_files`, `rule_compile`, `rule_eval`, `externals`; then `execute`. `query`: `select`. `sync`: the build phases of its plugin build, then `walk` (listing the files the plugins' scopes cover), `build_plugins` (building the plugins named by a label, the whole build), `load_plugins` (reading or fetching each module, loading it and asking for its capabilities), `resolve` (the plugins' calls), `read_sources` (reading the files a plugin asks for), `plan` (reading each `BUILD.kdl` and computing its rewrite) and `write`). `peak_rss_bytes` is the process's peak resident memory. `counters` depend only on the workspace and the cache state, so two runs of the same binary from the same state report identical counters (`src/engine/profile_e2e_test.zig` checks this with parallel workers):
 
 | Counter | Meaning |
 |:--|:--|
@@ -676,10 +676,11 @@ A `build`, `run` or `test` profile also names the [chosen execution platform](#c
 | `remote_cache_hits`, `remote_cache_uploads` | With `--remote-cache`: actions served from the remote cache (also counted in `action_cache_hits`) versus action results uploaded to it. |
 | `remote_blobs_downloaded`, `remote_blobs_uploaded` | With `--remote-cache`: blobs fetched into `LocalCas` on remote hits versus blobs uploaded. |
 | `query`: `targets`, `packages_indexed`, `universe_targets`, `packages_loaded` | Selected roots, `BUILD.kdl` files index-parsed, targets in the pattern universe, packages fully parsed for `--affected`. |
+| `sync`: the build counters, `plugins`, `source_files`, `packages`, `build_files_changed`, `changes` | The counters of the plugin build (0 when no plugin is named by a label); sync plugins; files sent to them; packages they resolved; `BUILD.kdl` files out of date and the changes to them. |
 
 ### Tracing
 
-`--trace <file>` on `query`, `build` and `run` writes a [Chrome trace event](https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU) file (created or truncated, relative to the current directory) once the command finishes, also when it fails. Open it at [ui.perfetto.dev](https://ui.perfetto.dev) ("Open trace file") or in `chrome://tracing`. It is meant for diagnosis, and CI does not use it. Without the flag nothing is recorded.
+`--trace <file>` on `query`, `build`, `run`, `test` and `sync` writes a [Chrome trace event](https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU) file (created or truncated, relative to the current directory) once the command finishes, also when it fails. Open it at [ui.perfetto.dev](https://ui.perfetto.dev) ("Open trace file") or in `chrome://tracing`. It is meant for diagnosis. The CI checks job traces each step and keeps the traces, with the profiles, as the artifact `sindri-trace-<attempt>` for 7 days ([decision 2026-12-07-sindri-sync-profile-and-ci-traces](../../docs/decisions/2026-12-07-sindri-sync-profile-and-ci-traces.md)). Without the flag nothing is recorded.
 
 ```sh
 ./sindri build //libs/... --trace dist/trace.json
@@ -694,6 +695,7 @@ Every span is a complete event (`"ph":"X"`) with `ts` and `dur` in microseconds 
 | `target` | `ingest_srcs`, `depset_files`, `rule_compile`, `rule_eval`, `externals`, nested in the target's span | `target` |
 | `action` | `<label>#<index>`, from the cache lookup to the end of the action | `target`, `cache` (`hit` or `miss`; absent when the action failed), `queue_ms` (ready until a worker started it), `run_ms` |
 | `run` | the label of each entrypoint `sindri run` runs | `target` |
+| `phase` | `sync` around the whole `sync`; inside it `walk`, `build_plugins` (with the plugin build's phases and actions), `plan`, `write`, and per plugin `load_plugins`, `resolve` (twice: the files request, then the resolve call) and `read_sources` | `target`: the plugin's name, on the per-plugin spans |
 
 `otherData.dropped_events` counts spans lost to allocation failure (normally 0). `src/engine/trace_e2e_test.zig` checks the spans of a small build.
 
@@ -855,7 +857,7 @@ plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
 }
 ```
 
-- `wasm` is a workspace-relative `.wasm` file, or the label of a target whose only `.wasm` output is the module. `sync` first builds every label, together in one scheduler run (so the modules build concurrently), through the normal cached pipeline. It takes the remote cache configuration of `build` (`--remote-cache` and its flags, `SINDRI_REMOTE_CACHE*`), so a module another machine built is a remote cache hit, and an unreachable cache only means a local build. `SINDRI_PROFILE`, `SINDRI_PROFILE_JSON` and `--trace` cover that build ([decision 0110](../../docs/decisions/0110-sync-resolvers-through-the-remote-cache.md)). The module's compiled code is cached under `<store>/cache/modules/` like a rule's.
+- `wasm` is a workspace-relative `.wasm` file, or the label of a target whose only `.wasm` output is the module. `sync` first builds every label, together in one scheduler run (so the modules build concurrently), through the normal cached pipeline. It takes the remote cache configuration of `build` (`--remote-cache` and its flags, `SINDRI_REMOTE_CACHE*`), so a module another machine built is a remote cache hit, and an unreachable cache only means a local build. `SINDRI_PROFILE`, `SINDRI_PROFILE_JSON` and `--trace` cover that build and the rest of `sync` ([Profiling](#profiling), [Tracing](#tracing)). The module's compiled code is cached under `<store>/cache/modules/` like a rule's.
 - A repository without the resolver's sources pins a released module instead: `url="https://example.com/plugin-typescript.wasm" sha256="<64 lowercase hex>"` in place of `wasm`. The URL serves the `.wasm` file itself. `sync` downloads it (three attempts), checks its sha256 and keeps it in the store's CAS, so later runs, in every worktree sharing the store, read it from there without the network. A download that does not match its pin fails `sync` with the expected and actual sha256 and is neither used nor kept; a failed download names the plugin and the URL. A plugin takes either `wasm` or `url` with `sha256`.
 - Before asking for files, `sync` checks the module's capabilities ([Plugins](#plugins)): a module that does not offer `sync` at protocol 1 fails `sync`.
 - `include` and `exclude`, in the plugin's `sync` child, are workspace-relative globs. They limit both the files the resolver may read and the package directories whose `BUILD.kdl` it may edit; `exclude` wins. `**` covers the root package.

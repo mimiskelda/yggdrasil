@@ -13,6 +13,8 @@ const wasm_host = @import("../roc_host/wasm_host.zig");
 const rule_cache = @import("../roc_host/rule_cache.zig");
 const LocalCas = @import("../cas/local_cas.zig").LocalCas;
 const fetch_mod = @import("../cas/fetch.zig");
+const profile_mod = @import("profile.zig");
+const trace_mod = @import("trace.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
@@ -30,6 +32,31 @@ pub const Options = struct {
     module_builder: ?ModuleBuilder = null,
     diagnostic: ?*Diagnostic = null,
     out: *Io.Writer,
+    profile: profile_mod.Sink = .{},
+    build_profile: ?*const profile_mod.Capture = null,
+    trace: ?*trace_mod.Trace = null,
+};
+
+const Clock = struct {
+    io: Io,
+    trace: ?*trace_mod.Trace,
+    phases: profile_mod.SyncPhases = .{},
+    mark: i96,
+
+    fn init(io: Io, trace: ?*trace_mod.Trace) Clock {
+        return .{ .io = io, .trace = trace, .mark = trace_mod.now(io) };
+    }
+
+    fn start(self: *Clock) void {
+        self.mark = trace_mod.now(self.io);
+    }
+
+    fn lap(self: *Clock, comptime phase: []const u8, plugin_name: ?[]const u8) void {
+        const end = trace_mod.now(self.io);
+        @field(self.phases, phase) += end - self.mark;
+        if (self.trace) |t| t.span(phase, .phase, self.mark, end, .{ .target = plugin_name });
+        self.mark = end;
+    }
 };
 
 pub const Summary = struct {
@@ -72,7 +99,10 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
 
     const scopes = try a.alloc(sync.Scope, ws.sync_resolvers.len);
     for (ws.sync_resolvers, scopes) |r, *s| s.* = .{ .include = r.include, .exclude = r.exclude };
+    var clock: Clock = .init(io, opts.trace);
+    var counters: profile_mod.SyncCounters = .{ .plugins = ws.sync_resolvers.len };
     const candidates = try listFiles(io, a, root, scopes);
+    clock.lap("walk", null);
 
     var cas = try LocalCas.openFor(io, gpa, opts.workspace_root, opts.store_root);
     defer cas.deinit(io);
@@ -81,9 +111,12 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     var engine = try rule_cache.RuleEngine.init(io, gpa, &cas, &host);
     defer engine.deinit();
 
+    clock.start();
     const module_paths = try modulePaths(a, ws.sync_resolvers, opts.module_builder, diag);
+    clock.lap("build_plugins", null);
     var resolved: std.ArrayList(sync.Resolved) = .empty;
     for (ws.sync_resolvers, scopes, module_paths) |r, scope, module_path| {
+        clock.start();
         const module = if (module_path) |path|
             try loadResolver(io, a, root, &cas, &engine, r.name, path, diag)
         else
@@ -91,8 +124,10 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         const caps = try plugin.query(a, &host, module, r.name, diag);
         try plugin.require(caps, r.name, .sync, sync.protocol_version, diag);
         const stores = try ownStores(a, ws.plugin_stores, r.name);
+        clock.lap("load_plugins", r.name);
         const files_json = try callResolver(a, &host, module, r.name, try sync.filesRequestJson(a, stores), diag);
         const globs = try sync.parseFilesResponse(a, r.name, files_json, diag);
+        clock.lap("resolve", r.name);
 
         var inputs: std.ArrayList(sync.InputFile) = .empty;
         for (candidates) |path| {
@@ -104,13 +139,19 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
             }
             try inputs.append(a, .{ .path = path, .contents = contents });
         }
+        counters.source_files += inputs.items.len;
+        clock.lap("read_sources", r.name);
         const out_json = try callResolver(a, &host, module, r.name, try sync.resolveRequestJson(a, inputs.items, stores), diag);
         try resolved.appendSlice(a, try sync.parseResolveResponse(a, r.name, out_json, scope, diag));
+        clock.lap("resolve", r.name);
     }
 
     const Pending = struct { path: []const u8, dir: []const u8, new: bool, result: sync.Rewrite };
     var pending: std.ArrayList(Pending) = .empty;
-    for (try sync.plan(a, resolved.items, diag)) |pkg| {
+    clock.start();
+    const packages = try sync.plan(a, resolved.items, diag);
+    counters.packages = packages.len;
+    for (packages) |pkg| {
         var selected: std.ArrayList(sync.Desired) = .empty;
         for (pkg.targets) |t| {
             if (selects(includes.items, excludes.items, pkg.dir, t.name)) try selected.append(a, t);
@@ -129,6 +170,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         if (result.changes.len > 0) try pending.append(a, .{ .path = build_path, .dir = pkg.dir, .new = current == null, .result = result });
     }
 
+    clock.lap("plan", null);
     var summary: Summary = .{};
     for (pending.items) |p| {
         summary.files += 1;
@@ -141,6 +183,14 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         }
         if (!opts.check) try writeAtomically(io, a, root, p.dir, p.path, p.result.source);
     }
+    clock.lap("write", null);
+    counters.build_files_changed = summary.files;
+    counters.changes = summary.changes;
+    if (opts.build_profile) |b| {
+        counters.build = b.counters;
+        clock.phases.build = b.phases;
+    }
+    if (opts.profile.enabled()) try profile_mod.emit(opts.profile, counters, clock.phases);
     return summary;
 }
 
