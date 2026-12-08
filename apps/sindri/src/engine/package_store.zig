@@ -34,42 +34,25 @@ pub fn install(
     defer ws_dir.close(io);
     var store_dir = try Io.Dir.openDirAbsolute(io, store_root, .{});
     defer store_dir.close(io);
-    const marker_rel = try std.fmt.allocPrint(gpa, "{s}/" ++ externals.marker_name, .{spec.dest_rel});
-    defer gpa.free(marker_rel);
-    if (externals.installState(io, store_dir, marker_rel, spec.marker, spec.read_only) == .complete) return;
+    const Fill = struct {
+        ctx: @TypeOf(ctx),
+        ws_dir: Io.Dir,
 
-    const parent = Io.Dir.path.dirname(spec.dest_rel).?;
-    try store_dir.createDirPath(io, parent);
-    const install_lock = try externals.lockInstall(io, gpa, store_dir, spec.dest_rel);
-    defer install_lock.close(io);
-    switch (externals.installState(io, store_dir, marker_rel, spec.marker, spec.read_only)) {
-        .complete => return,
-        .unsealed => return externals.seal(io, store_dir, spec.dest_rel, marker_rel),
-        .missing => {},
-    }
-    var tmp_name_buf: [64]u8 = undefined;
-    const tmp_rel = try std.fmt.allocPrint(gpa, "{s}/.tmp-{s}", .{ parent, local_cas.LocalCas.nextTempName("store", &tmp_name_buf) });
-    defer gpa.free(tmp_rel);
-    externals.deleteTreeForce(io, store_dir, tmp_rel);
-    try store_dir.createDirPath(io, tmp_rel);
-    var keep_tmp = false;
-    defer if (!keep_tmp) externals.deleteTreeForce(io, store_dir, tmp_rel);
-
-    {
-        var tmp_dir = try store_dir.openDir(io, tmp_rel, .{ .iterate = true });
-        defer tmp_dir.close(io);
-        try fill(ctx, ws_dir, tmp_dir);
-        externals.finishTemp(io, tmp_dir, spec.marker, spec.read_only) catch |err| {
-            diagnostic.report(diag, "{s} '{s}': failed to make the store read-only: {s}", .{ spec.what, spec.name, @errorName(err) });
-            return err;
-        };
-    }
-
-    externals.publish(io, store_dir, tmp_rel, spec.dest_rel, marker_rel, spec.read_only) catch |err| {
-        diagnostic.report(diag, "{s} '{s}': failed to move the store into {s}: {s}", .{ spec.what, spec.name, spec.dest_rel, @errorName(err) });
-        return err;
+        fn run(f: *const @This(), _: Io, tmp_dir: Io.Dir) anyerror!void {
+            try fill(f.ctx, f.ws_dir, tmp_dir);
+        }
     };
-    keep_tmp = true;
+    const filler: Fill = .{ .ctx = ctx, .ws_dir = ws_dir };
+    try externals.installDir(io, gpa, store_dir, .{
+        .what = spec.what,
+        .name = spec.name,
+        .dest_rel = spec.dest_rel,
+        .marker = spec.marker,
+        .read_only = spec.read_only,
+    }, "store", .{
+        .read_only_failed = "{s} '{s}': failed to make the store read-only: {s}",
+        .publish_failed = "{s} '{s}': failed to move the store into {s}: {s}",
+    }, &filler, Fill.run, diag);
 }
 
 pub fn readLockfile(io: Io, gpa: Allocator, ws_dir: Io.Dir, what: []const u8, name: []const u8, rel: []const u8, expected_sha256: [32]u8, diag: ?*Diagnostic) ![]u8 {

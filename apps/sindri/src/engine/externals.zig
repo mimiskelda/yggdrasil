@@ -146,38 +146,86 @@ pub fn installArchive(
     var ws_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
     defer ws_dir.close(io);
 
-    const marker_rel = try std.fmt.allocPrint(gpa, "{s}/" ++ marker_name, .{tools_rel});
-    defer gpa.free(marker_rel);
-    if (installState(io, ws_dir, marker_rel, expected_hex, spec.read_only) == .complete) return;
+    const Fill = struct {
+        gpa: Allocator,
+        cas: *local_cas.LocalCas,
+        spec: InstallSpec,
+        sources: []const ArchiveSource,
+        diag: ?*Diagnostic,
 
-    const tools_parent = Io.Dir.path.dirname(tools_rel).?;
-    try ws_dir.createDirPath(io, tools_parent);
-    const install_lock = try lockInstall(io, gpa, ws_dir, tools_rel);
+        fn run(f: *const @This(), io_: Io, tmp_dir: Io.Dir) !void {
+            for (f.sources) |src| try fetchAndExtract(io_, f.gpa, f.cas, f.spec, src, f.sources.len > 1, tmp_dir, f.diag);
+        }
+    };
+    const fill: Fill = .{ .gpa = gpa, .cas = cas, .spec = spec, .sources = sources, .diag = diag };
+    try installDir(io, gpa, ws_dir, .{
+        .what = spec.what,
+        .name = spec.name,
+        .dest_rel = tools_rel,
+        .marker = expected_hex,
+        .read_only = spec.read_only,
+    }, "extract", .{
+        .read_only_failed = "failed to make {s} '{s}' read-only: {s}",
+        .publish_failed = "failed to move extracted {s} '{s}' into {s}: {s}",
+    }, &fill, Fill.run, diag);
+}
+
+pub const DirInstall = struct {
+    what: []const u8,
+    name: []const u8,
+    dest_rel: []const u8,
+    marker: []const u8,
+    read_only: bool,
+};
+
+pub const DirInstallMessages = struct {
+    read_only_failed: []const u8,
+    publish_failed: []const u8,
+};
+
+pub fn installDir(
+    io: Io,
+    gpa: Allocator,
+    dir: Io.Dir,
+    install: DirInstall,
+    comptime temp_prefix: []const u8,
+    comptime messages: DirInstallMessages,
+    ctx: anytype,
+    comptime fill: anytype,
+    diag: ?*Diagnostic,
+) !void {
+    const marker_rel = try std.fmt.allocPrint(gpa, "{s}/" ++ marker_name, .{install.dest_rel});
+    defer gpa.free(marker_rel);
+    if (installState(io, dir, marker_rel, install.marker, install.read_only) == .complete) return;
+
+    const parent = Io.Dir.path.dirname(install.dest_rel).?;
+    try dir.createDirPath(io, parent);
+    const install_lock = try lockInstall(io, gpa, dir, install.dest_rel);
     defer install_lock.close(io);
-    switch (installState(io, ws_dir, marker_rel, expected_hex, spec.read_only)) {
+    switch (installState(io, dir, marker_rel, install.marker, install.read_only)) {
         .complete => return,
-        .unsealed => return seal(io, ws_dir, tools_rel, marker_rel),
+        .unsealed => return seal(io, dir, install.dest_rel, marker_rel),
         .missing => {},
     }
     var tmp_name_buf: [64]u8 = undefined;
-    const tmp_rel = try std.fmt.allocPrint(gpa, "{s}/.tmp-{s}", .{ tools_parent, local_cas.LocalCas.nextTempName("extract", &tmp_name_buf) });
+    const tmp_rel = try std.fmt.allocPrint(gpa, "{s}/.tmp-{s}", .{ parent, local_cas.LocalCas.nextTempName(temp_prefix, &tmp_name_buf) });
     defer gpa.free(tmp_rel);
-    deleteTreeForce(io, ws_dir, tmp_rel);
-    try ws_dir.createDirPath(io, tmp_rel);
+    deleteTreeForce(io, dir, tmp_rel);
+    try dir.createDirPath(io, tmp_rel);
     var keep_tmp = false;
-    defer if (!keep_tmp) deleteTreeForce(io, ws_dir, tmp_rel);
+    defer if (!keep_tmp) deleteTreeForce(io, dir, tmp_rel);
     {
-        var tmp_dir = try ws_dir.openDir(io, tmp_rel, .{ .iterate = true });
+        var tmp_dir = try dir.openDir(io, tmp_rel, .{ .iterate = true });
         defer tmp_dir.close(io);
-        for (sources) |src| try fetchAndExtract(io, gpa, cas, spec, src, sources.len > 1, tmp_dir, diag);
-        finishTemp(io, tmp_dir, expected_hex, spec.read_only) catch |err| {
-            diagnostic.report(diag, "failed to make {s} '{s}' read-only: {s}", .{ spec.what, spec.name, @errorName(err) });
+        try fill(ctx, io, tmp_dir);
+        finishTemp(io, tmp_dir, install.marker, install.read_only) catch |err| {
+            diagnostic.report(diag, messages.read_only_failed, .{ install.what, install.name, @errorName(err) });
             return err;
         };
     }
 
-    publish(io, ws_dir, tmp_rel, tools_rel, marker_rel, spec.read_only) catch |err| {
-        diagnostic.report(diag, "failed to move extracted {s} '{s}' into {s}: {s}", .{ spec.what, spec.name, tools_rel, @errorName(err) });
+    publish(io, dir, tmp_rel, install.dest_rel, marker_rel, install.read_only) catch |err| {
+        diagnostic.report(diag, messages.publish_failed, .{ install.what, install.name, install.dest_rel, @errorName(err) });
         return err;
     };
     keep_tmp = true;
