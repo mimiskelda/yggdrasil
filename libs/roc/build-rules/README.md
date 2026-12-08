@@ -624,7 +624,7 @@ The unit tests (`expect`s) and a Wasm build still run by hand, with the mise-pin
 ```sh
 cd libs/roc/build-rules
 for f in platform/JsonValue.roc platform/Rule.roc platform/Attr.roc platform/Target.roc platform/Cmd.roc platform/Action.roc platform/Bun.roc platform/Toolchain.roc platform/Exec.roc platform/Npm.roc platform/Release.roc platform/Buf.roc platform/Rust.roc platform/Zig.roc platform/Terraform.roc; do roc test "$f"; done
-for f in release_asset github_release_asset npm_package npm_publish zig_test zig_cache zig_install zig_compile zig_fmt zig_fmt_check zig_cc_runtime terraform_module terraform_fmt terraform_fmt_check terraform_validate terraform_plan terraform_apply terraform_destroy terraform_modules_vendor; do roc test "$f.roc"; done
+for f in release_asset github_release_asset npm_package npm_publish terraform_module terraform_fmt terraform_fmt_check terraform_validate terraform_plan terraform_apply terraform_destroy terraform_modules_vendor; do roc test "$f.roc"; done
 # Tests that run rule scripts (from the repo root): ./sindri run //:test-build-rules
 # Build one rule to Wasm, as Sindri does (needs platform/targets/wasm32/host.wasm; any ./sindri run builds it)
 roc build --target=wasm32 --output=/tmp/zig_fmt.wasm zig_fmt.roc
