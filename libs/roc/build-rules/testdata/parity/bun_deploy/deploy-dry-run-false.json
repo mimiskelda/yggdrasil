@@ -1,0 +1,1 @@
+{"label":"//stacks/services/draupnir:deploy","package":"stacks/services/draupnir","name":"deploy","rule":"bun_deploy","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"script":"deploy","dry_run":false},"externals":{},"depset_files":{}}

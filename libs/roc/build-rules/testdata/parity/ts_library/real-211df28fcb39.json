@@ -1,0 +1,1 @@
+{"label":"//:bun-workspace","package":"","name":"bun-workspace","rule":"ts_library","srcs":["package.json","bun.lock","bunfig.toml",".prettierignore"],"src_artifact_ids":[0,1,2,3],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

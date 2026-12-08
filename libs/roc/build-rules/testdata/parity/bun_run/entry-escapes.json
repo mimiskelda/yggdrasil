@@ -1,0 +1,1 @@
+{"label":"//apps/sp ace:run","package":"apps/sp ace","name":"run","rule":"bun_run","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"entry_point":"it's $X.ts"},"externals":{},"depset_files":{}}

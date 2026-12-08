@@ -1,0 +1,1 @@
+{"label":"//apps/web:fmt","package":"apps/web","name":"fmt","rule":"bun_fmt","srcs":["package.json","src/a b.ts"],"src_artifact_ids":[3,5],"deps":[{"label":"//:bun-workspace","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":4}}]}]}],"attrs":{"paths":"libs/ts"},"externals":{},"depset_files":{}}

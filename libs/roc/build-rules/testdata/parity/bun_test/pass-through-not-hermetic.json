@@ -1,0 +1,1 @@
+{"label":"//:test","package":"","name":"test","rule":"bun_test","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"paths":"a","hermetic":false,"pass_through_env":["SINDRI_ROC","SINDRI_BUN"]},"externals":{},"depset_files":{}}

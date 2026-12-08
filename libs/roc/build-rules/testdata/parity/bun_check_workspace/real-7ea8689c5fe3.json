@@ -1,0 +1,1 @@
+{"label":"//:check","package":"","name":"check","rule":"bun_check_workspace","srcs":["package.json","bun.lock","tsconfig.json","tsconfig.test.json"],"src_artifact_ids":[0,1,2,3],"deps":[],"attrs":{"tsconfigs":["tsconfig.json","tsconfig.test.json"]},"externals":{},"depset_files":{}}

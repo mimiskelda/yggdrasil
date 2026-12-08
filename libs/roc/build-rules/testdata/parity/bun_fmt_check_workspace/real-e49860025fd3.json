@@ -1,0 +1,1 @@
+{"label":"//:fmt-check","package":"","name":"fmt-check","rule":"bun_fmt_check_workspace","srcs":["bunfig.toml",".prettierignore"],"src_artifact_ids":[0,1],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

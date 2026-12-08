@@ -1,0 +1,1 @@
+{"label":"//:run","package":"","name":"run","rule":"bun_deploy","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"script":["build"]},"externals":{},"depset_files":{}}

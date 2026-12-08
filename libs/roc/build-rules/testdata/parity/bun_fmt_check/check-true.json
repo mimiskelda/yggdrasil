@@ -1,0 +1,1 @@
+{"label":"//apps/web:fmt-check","package":"apps/web","name":"fmt-check","rule":"bun_fmt_check","srcs":["package.json","src/a b.ts"],"src_artifact_ids":[3,5],"deps":[{"label":"//:bun-workspace","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":4}}]}]}],"attrs":{"check":true},"externals":{},"depset_files":{}}

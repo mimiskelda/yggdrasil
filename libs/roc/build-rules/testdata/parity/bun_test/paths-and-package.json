@@ -1,0 +1,1 @@
+{"label":"//:test","package":"","name":"test","rule":"bun_test","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"package_name":"@mimiskelda/result","paths":[".github/actions","./tools","/abs"]},"externals":{},"depset_files":{}}

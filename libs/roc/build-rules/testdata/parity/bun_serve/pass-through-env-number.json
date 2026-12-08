@@ -1,0 +1,1 @@
+{"label":"//apps/regent:run","package":"apps/regent","name":"run","rule":"bun_serve","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"pass_through_env":1},"externals":{},"depset_files":{}}

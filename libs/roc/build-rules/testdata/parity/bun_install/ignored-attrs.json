@@ -1,0 +1,1 @@
+{"label":"//apps/web:install","package":"apps/web","name":"install","rule":"bun_install","srcs":["package.json","src/a b.ts"],"src_artifact_ids":[3,5],"deps":[{"label":"//:bun-workspace","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":4}}]}]}],"attrs":{"paths":1,"hermetic":"x","check":true},"externals":{},"depset_files":{}}

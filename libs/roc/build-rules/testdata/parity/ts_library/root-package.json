@@ -1,0 +1,1 @@
+{"label":"//:root","package":"","name":"root","rule":"ts_library","srcs":["a.ts"],"src_artifact_ids":[1],"deps":[],"attrs":{"anything":"ignored"},"externals":{},"depset_files":{}}

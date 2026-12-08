@@ -1,0 +1,1 @@
+{"label":"//:rc","package":"","name":"rc","rule":"release_config","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"script":"tools/rc.ts"},"externals":{},"depset_files":{}}
