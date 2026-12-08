@@ -501,7 +501,7 @@ rule = |input| {
 
 Rules use the Roc 0.1 language and compiler pinned in `mise.toml` (currently `0.1.0`). Each platform module is a namespace type (`Rule :: [].{ ... }`), so rules import what they need with `import pf.Rule exposing [Input, Output]` or refer to `Rule.Input`. `package` is a Roc keyword, so the target's package path is `input.pkg` (the wire JSON key is still `"package"`).
 
-`declared_providers` is a literal list of the provider names the rule returns: Sindri reads it from the source to select targets by provider, and a result whose providers differ fails the build. `testdata/readme/` holds the examples in this README, checked by `:check`.
+`declared_providers` is a literal list of the provider names the rule returns: Sindri reads it from the source to select targets by provider, and a result whose providers differ fails the build. `testdata/readme/` holds the whole rules in this README as `.roc.example` files (not `.roc`, so they stay out of the rules cache key), which `:check` type-checks.
 
 An `Err` message fails the build as `rule '<rule>' failed for <label>: <message>`.
 

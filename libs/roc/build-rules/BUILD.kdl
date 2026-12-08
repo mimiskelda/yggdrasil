@@ -2,19 +2,19 @@
 
 roc_format "fmt" {
     srcs {
-        glob "*.roc" "platform/*.roc" "testdata/readme/*.roc"
+        glob "*.roc" "platform/*.roc"
     }
 }
 
 roc_format_check "fmt-check" {
     srcs {
-        glob "*.roc" "platform/*.roc" "testdata/readme/*.roc"
+        glob "*.roc" "platform/*.roc"
     }
 }
 
 roc_check "check" {
     srcs {
-        glob "*.roc" "platform/*.roc" "testdata/readme/*.roc"
+        glob "*.roc" "platform/*.roc" "testdata/readme/*.roc.example"
     }
 }
 

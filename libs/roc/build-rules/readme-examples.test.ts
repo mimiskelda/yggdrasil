@@ -17,7 +17,7 @@ test('every whole rule in the README is a checked file in testdata/readme', () =
   const rules = rocBlocks(readme).filter((block) => block.startsWith('app '));
   const files = fs
     .readdirSync(dir)
-    .filter((name) => name.endsWith('.roc'))
+    .filter((name) => name.endsWith('.roc.example'))
     .sort()
     .map((name) => asReadmeExample(fs.readFileSync(new URL(name, dir), 'utf8')));
   assert.equal(rules.length, 2);
