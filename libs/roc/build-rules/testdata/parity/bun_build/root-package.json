@@ -1,0 +1,1 @@
+{"label":"//:build","package":"","name":"build","rule":"bun_build","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"entry_points":"index.ts"},"externals":{},"depset_files":{}}

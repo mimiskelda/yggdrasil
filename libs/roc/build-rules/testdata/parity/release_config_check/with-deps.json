@@ -1,0 +1,1 @@
+{"label":"//tools:rc","package":"tools","name":"rc","rule":"release_config_check","srcs":["rc.ts"],"src_artifact_ids":[9],"deps":[{"label":"//:bun-workspace","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":2}}]}]}],"attrs":{"script":"tools/rc.ts"},"externals":{},"depset_files":{}}

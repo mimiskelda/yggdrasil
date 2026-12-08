@@ -1,0 +1,1 @@
+{"label":"//apps/regent:native","package":"apps/regent","name":"native","rule":"bun_compile","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"output_path":"dist/regent"},"externals":{},"depset_files":{}}

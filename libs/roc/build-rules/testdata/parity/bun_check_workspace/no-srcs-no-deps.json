@@ -1,0 +1,1 @@
+{"label":"//libs/ts/x:check-workspace","package":"libs/ts/x","name":"check-workspace","rule":"bun_check_workspace","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

@@ -1,0 +1,1 @@
+{"label":"//apps/web:check","package":"apps/web","name":"check","rule":"bun_check","srcs":["package.json","src/a b.ts"],"src_artifact_ids":[3,5],"deps":[{"label":"//:bun-workspace","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":4}}]}]}],"attrs":{"tsconfigs":["tsconfig.json","tsconfig.test.json"]},"externals":{},"depset_files":{}}

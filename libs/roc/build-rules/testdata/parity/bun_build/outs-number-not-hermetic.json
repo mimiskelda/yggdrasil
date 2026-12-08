@@ -1,0 +1,1 @@
+{"label":"//libs/ts/result:build","package":"libs/ts/result","name":"build","rule":"bun_build","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"entry_points":"a.ts","outs":3,"hermetic":false},"externals":{},"depset_files":{}}

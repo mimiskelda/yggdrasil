@@ -1,0 +1,1 @@
+{"label":"//apps/regent:native","package":"apps/regent","name":"native","rule":"bun_compile","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"entry_point":"native/cli.ts","output_path":"dist/regent","flags":["--target=bun-darwin-arm64","--target","bun-linux-x64"]},"externals":{},"depset_files":{}}

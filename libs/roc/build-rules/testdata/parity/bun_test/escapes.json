@@ -1,0 +1,1 @@
+{"label":"//:test","package":"","name":"test","rule":"bun_test","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"paths":["it's $x","a b"],"exclude":["\"q\"","$(rm)"]},"externals":{},"depset_files":{}}

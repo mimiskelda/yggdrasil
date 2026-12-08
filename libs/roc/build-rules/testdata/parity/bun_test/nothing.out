@@ -1,0 +1,1 @@
+{"error":"`bun_test` needs `paths` or `package_name`; `./sindri test //...` runs every package's tests"}

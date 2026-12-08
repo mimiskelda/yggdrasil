@@ -1,0 +1,1 @@
+{"label":"//apps/web:lint","package":"apps/web","name":"lint","rule":"bun_lint","srcs":["package.json","src/a b.ts"],"src_artifact_ids":[3,5],"deps":[{"label":"//:bun-workspace","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":4}}]}]}],"attrs":{"hermetic":true},"externals":{},"depset_files":{}}

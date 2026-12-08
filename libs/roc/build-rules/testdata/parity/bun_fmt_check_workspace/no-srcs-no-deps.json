@@ -1,0 +1,1 @@
+{"label":"//libs/ts/x:fmt-check-workspace","package":"libs/ts/x","name":"fmt-check-workspace","rule":"bun_fmt_check_workspace","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

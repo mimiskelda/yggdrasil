@@ -1,0 +1,1 @@
+{"label":"//libs/ts/x:lint","package":"libs/ts/x","name":"lint","rule":"bun_lint","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

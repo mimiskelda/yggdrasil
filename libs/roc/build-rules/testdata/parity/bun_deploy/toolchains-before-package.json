@@ -1,0 +1,1 @@
+{"label":"//apps/regent:run","package":"apps/regent","name":"run","rule":"bun_deploy","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"toolchains":true,"package_name":1},"externals":{},"depset_files":{}}

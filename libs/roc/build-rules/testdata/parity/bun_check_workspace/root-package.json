@@ -1,0 +1,1 @@
+{"label":"//:check-workspace","package":"","name":"check-workspace","rule":"bun_check_workspace","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{},"externals":{},"depset_files":{}}
