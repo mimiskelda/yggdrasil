@@ -3,7 +3,7 @@ import { describe, test } from 'node:test';
 
 import { ProtoScriptError, describePlan, isClean, planSync, routeGenerated } from './scripts/buf-generate-routing.ts';
 
-const options = { scope: 'acme', protobufRange: '^2.17.0' };
+const options = { scope: 'acme', protobufRange: '^2.17.0', header: 'Generated from proto/. DO NOT EDIT.', genRoot: 'gen' };
 
 describe('routeGenerated', () => {
   const staging = new Map([
@@ -162,7 +162,7 @@ describe('planSync', () => {
       ['gen/ts/old/old.ts', 'OLD'],
       ['libs/keep.ts', 'KEEP'],
     ]);
-    const plan = planSync(generated, committed);
+    const plan = planSync(generated, committed, 'gen');
     assert.deepEqual(
       [...plan.write],
       [
@@ -177,7 +177,7 @@ describe('planSync', () => {
 
   test('is clean when the committed tree matches, and ignores look-alike directories', () => {
     const tree = new Map([['gen/ts/a/a.ts', 'A']]);
-    assert.equal(isClean(planSync(tree, new Map([...tree, ['generated/x', 'X']]))), true);
+    assert.equal(isClean(planSync(tree, new Map([...tree, ['generated/x', 'X']]), 'gen')), true);
   });
 
   test('leaves build output and installs alone', () => {
@@ -190,10 +190,65 @@ describe('planSync', () => {
       ['gen/ts/a/tsconfig.tsbuildinfo', '{}'],
       ['gen/ts/a/v1/dist/stale.ts', 'S'],
     ]);
-    assert.deepEqual(planSync(tree, committed).remove, ['gen/BUILD.kdl', 'gen/ts/a/v1/dist/stale.ts']);
+    assert.deepEqual(planSync(tree, committed, 'gen').remove, ['gen/BUILD.kdl', 'gen/ts/a/v1/dist/stale.ts']);
   });
 
   test('refuses generated files outside gen/', () => {
-    assert.throws(() => planSync(new Map([['src/x.ts', 'X']]), new Map()), /outside gen/);
+    assert.throws(() => planSync(new Map([['src/x.ts', 'X']]), new Map(), 'gen'), /outside gen/);
+  });
+});
+
+describe('a consumer-supplied header and gen root', () => {
+  const header = 'Made by //schemas:regen. Hands off.';
+  const staging = new Map([
+    ['ts/acme/rpc/v1/rpc_pb.ts', '// rpc\n'],
+    ['ts/acme/shop/v1/shop_pb.ts', 'import { b } from "../../rpc/v1/rpc_pb.ts";\n'],
+    ['lua/shop_v1_client.lua', '-- client\n'],
+    ['lua/exec_rpc.lua', '-- runtime\n'],
+  ]);
+  const routed = routeGenerated(staging, { ...options, header, genRoot: 'out/gen' });
+
+  test('starts every generated index, package description and BUILD.kdl with the header', () => {
+    assert.ok(routed.get('out/gen/ts/shop-proto/v1/index.ts')?.startsWith(`// ${header}\n`));
+    assert.equal(JSON.parse(routed.get('out/gen/ts/shop-proto/package.json')!).description, header);
+    assert.equal(JSON.parse(routed.get('out/gen/lua/shop-client/package.json')!).description, header);
+    for (const build of ['out/gen/ts/shop-proto/BUILD.kdl', 'out/gen/lua/exec-rpc/BUILD.kdl', 'out/gen/BUILD.kdl']) {
+      assert.equal(routed.get(build)?.split('\n')[0], `// ${header}`);
+    }
+    assert.equal(
+      [...routed.values()].some((text) => text.includes('//proto:generate')),
+      false,
+    );
+  });
+
+  test('routes every file under a multi-segment gen root and labels packages there', () => {
+    assert.deepEqual(
+      [...routed.keys()].filter((path) => !path.startsWith('out/gen/')),
+      [],
+    );
+    assert.equal(routed.get('out/gen/lua/shop-client/shop_v1_client.lua'), '-- client\n');
+    assert.ok(routed.get('out/gen/ts/shop-proto/BUILD.kdl')?.includes('deps "//out/gen/ts/rpc-proto:rpc-proto"'));
+    const deps = [...routed.get('out/gen/BUILD.kdl')!.matchAll(/"(\/\/[^"]+)"/g)].map((match) => match[1]);
+    assert.deepEqual(deps, [
+      '//out/gen/lua/exec-rpc:exec-rpc',
+      '//out/gen/lua/shop-client:shop-client',
+      '//out/gen/ts/rpc-proto:rpc-proto',
+      '//out/gen/ts/shop-proto:shop-proto',
+    ]);
+    assert.ok(routed.get('out/gen/BUILD.kdl')?.includes('under out/gen/'));
+  });
+
+  test('plans writes and removals under that gen root only', () => {
+    const committed = new Map([
+      ['out/gen/ts/old/v1/old.ts', 'OLD'],
+      ['out/gen/ts/shop-proto/dist/v1/index.d.ts', 'D'],
+      ['out/gen/ts/shop-proto/node_modules/x/index.js', 'X'],
+      ['gen/ts/other/v1/other.ts', 'KEEP'],
+      ['out/generated/x.ts', 'KEEP'],
+    ]);
+    const plan = planSync(routed, committed, 'out/gen');
+    assert.equal(plan.write.size, routed.size);
+    assert.deepEqual(plan.remove, ['out/gen/ts/old/v1/old.ts']);
+    assert.throws(() => planSync(new Map([['gen/ts/a/a.ts', 'A']]), new Map(), 'out/gen'), /gen\/ts\/a\/a\.ts lies outside out\/gen\//);
   });
 });

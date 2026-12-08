@@ -8,6 +8,9 @@ import Target
 scripts_mount : Str
 scripts_mount = "rule_scripts"
 
+is_workspace_dir : Str -> Bool
+is_workspace_dir = |path| !path.contains("\\") and path.split_on("/").all(|c| !c.is_empty() and c != "." and c != "..")
+
 Buf :: [].{
 
 	toolchains : List(Str)
@@ -23,14 +26,19 @@ Buf :: [].{
 	generator = |input| {
 		vendor = Attr.string(input, "vendor")
 		build_plugins = Attr.optional_string_list(input, "build_plugins")?
-		(program, scope) =
+		(program, scope, header, gen_root) =
 			match Attr.string(input, "generator") {
-				Ok(path) => (Cmd.new("bun").input(path), Attr.string(input, "scope").ok_or(""))
-				Err(_) => (Cmd.new("bun").args([ToolchainPath(scripts_mount, "buf-generate.ts")]), Attr.required_string(input, "scope")?)
+				Ok(path) => (Cmd.new("bun").input(path), Attr.string(input, "scope").ok_or(""), Attr.string(input, "header").ok_or(""), Attr.string(input, "gen_root").ok_or(""))
+				Err(_) => (Cmd.new("bun").args([ToolchainPath(scripts_mount, "buf-generate.ts")]), Attr.required_string(input, "scope")?, Attr.required_string(input, "header")?, Attr.required_string(input, "gen_root")?)
 			}
+		if !gen_root.is_empty() and !is_workspace_dir(gen_root) {
+			return Err("attribute 'gen_root' must be a workspace-relative directory such as \"gen\", without '.' or '..' segments: ${gen_root}")
+		}
 		Ok(
 			program
 				.args(if (scope.is_empty()) [] else [Opt("--scope", Lit(scope))])
+				.args(if (header.is_empty()) [] else [Opt("--header", Lit(header))])
+				.args(if (gen_root.is_empty()) [] else [Opt("--gen-root", Lit(gen_root))])
 				.args(
 					match vendor {
 						Ok(dir) => [Opt("--vendor", In(Target.workspace_path(input, dir)))]
@@ -97,11 +105,16 @@ expect {
 
 expect {
 	render = |attrs| Buf.generator(Rule.with_attrs({ ..Rule.blank_input, pkg: "proto" }, attrs)).map_ok(Cmd.render)
-	(render([("scope", String("acme"))]) == Ok(["bun", "\$SINDRI_TOOLCHAIN_RULE_SCRIPTS/buf-generate.ts", "--scope", "acme"]))
-		and (render([("scope", String("acme")), ("vendor", String("vendor")), ("build_plugins", Array([String("@acme/a"), String("@acme/b")]))])
-			== Ok(["bun", "\$SINDRI_TOOLCHAIN_RULE_SCRIPTS/buf-generate.ts", "--scope", "acme", "--vendor", "proto/vendor", "--build-plugin", "@acme/a", "--build-plugin", "@acme/b"]))
+	layout = [("scope", String("acme")), ("header", String("Generated. DO NOT EDIT.")), ("gen_root", String("gen"))]
+	packaged = ["bun", "\$SINDRI_TOOLCHAIN_RULE_SCRIPTS/buf-generate.ts", "--scope", "acme", "--header", "Generated. DO NOT EDIT.", "--gen-root", "gen"]
+	(render(layout) == Ok(packaged))
+		and (render(layout.concat([("vendor", String("vendor")), ("build_plugins", Array([String("@acme/a"), String("@acme/b")]))]))
+			== Ok(packaged.concat(["--vendor", "proto/vendor", "--build-plugin", "@acme/a", "--build-plugin", "@acme/b"])))
 		and (render([]) == Err("missing required string attribute 'scope'"))
+		and (render(layout.drop_last(2)) == Err("missing required string attribute 'header'"))
+		and (render(layout.drop_last(1).append(("gen_root", String("gen/./ts")))) == Err("attribute 'gen_root' must be a workspace-relative directory such as \"gen\", without '.' or '..' segments: gen/./ts"))
+		and (render(layout.drop_last(1).append(("gen_root", String("out/gen")))).is_ok())
 		and (render([("generator", String("tools/gen.ts"))]) == Ok(["bun", "tools/gen.ts"]))
-		and (Buf.generator(Rule.with_attrs(Rule.blank_input, [("scope", String("acme"))])).map_ok(Buf.generator_toolchains) == Ok(["rule_scripts"]))
+		and (Buf.generator(Rule.with_attrs(Rule.blank_input, layout)).map_ok(Buf.generator_toolchains) == Ok(["rule_scripts"]))
 		and (Buf.generator(Rule.with_attrs(Rule.blank_input, [("generator", String("g.ts"))])).map_ok(Buf.generator_toolchains) == Ok([]))
 }

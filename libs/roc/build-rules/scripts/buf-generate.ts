@@ -7,9 +7,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { type FileTree, GEN_ROOT, ProtoScriptError, describePlan, isClean, planSync, routeGenerated } from './buf-generate-routing.ts';
+import { type FileTree, ProtoScriptError, describePlan, isClean, planSync, routeGenerated } from './buf-generate-routing.ts';
 
-type Options = { scope: string; vendor: string | undefined; buildPlugins: readonly string[]; check: boolean };
+type Options = { scope: string; header: string; genRoot: string; vendor: string | undefined; buildPlugins: readonly string[]; check: boolean };
 
 const root = process.env.SINDRI_WORKSPACE_ROOT ?? process.cwd();
 
@@ -64,7 +64,7 @@ function protobufRange(): string {
   return `^${manifest.version}`;
 }
 
-function generate({ scope, vendor, buildPlugins, check }: Options): number {
+function generate({ scope, header, genRoot, vendor, buildPlugins, check }: Options): number {
   for (const plugin of buildPlugins) {
     if (run('bun', ['run', '--filter', `${plugin}...`, '--filter', `!${plugin}`, 'build'], { capture: true }).status !== 0) {
       throw new ProtoScriptError(`building the workspace dependencies of ${plugin} failed`);
@@ -73,14 +73,20 @@ function generate({ scope, vendor, buildPlugins, check }: Options): number {
   const scratch = mkdtempSync(join(tmpdir(), 'proto-generate-'));
   try {
     if (run('buf', ['generate', '--output', scratch]).status !== 0) throw new ProtoScriptError('buf generate failed');
-    const generated: FileTree = routeGenerated(readTree(scratch, ['.']), { scope, protobufRange: protobufRange(), vendored: vendoredProtos(vendor) });
-    const committed: FileTree = readTree(root, [GEN_ROOT]);
-    const plan = planSync(generated, committed);
+    const generated: FileTree = routeGenerated(readTree(scratch, ['.']), {
+      scope,
+      protobufRange: protobufRange(),
+      header,
+      genRoot,
+      vendored: vendoredProtos(vendor),
+    });
+    const committed: FileTree = readTree(root, [genRoot]);
+    const plan = planSync(generated, committed, genRoot);
     if (isClean(plan)) return 0;
     if (check) {
-      console.error(`Generated code under ${GEN_ROOT}/ is out of date:`);
+      console.error(`Generated code under ${genRoot}/ is out of date:`);
       for (const line of describePlan(plan, committed)) console.error(`  ${line}`);
-      console.error("Run './sindri run //proto:generate' and commit the result.");
+      console.error('Run the buf_generate target and commit the result.');
       return 1;
     }
     for (const [path, text] of plan.write) {
@@ -88,7 +94,7 @@ function generate({ scope, vendor, buildPlugins, check }: Options): number {
       writeFileSync(join(root, path), text);
     }
     for (const path of plan.remove) rmSync(join(root, path));
-    removeEmptyDirs(join(root, GEN_ROOT));
+    removeEmptyDirs(join(root, genRoot));
     for (const line of describePlan(plan, committed)) console.log(line);
     return 0;
   } finally {
@@ -96,7 +102,11 @@ function generate({ scope, vendor, buildPlugins, check }: Options): number {
   }
 }
 
-const usage = 'usage: buf-generate.ts --scope <org> [--vendor <dir>] [--build-plugin <package>]... [--check]';
+const usage = 'usage: buf-generate.ts --scope <org> --header <text> --gen-root <dir> [--vendor <dir>] [--build-plugin <package>]... [--check]';
+
+function validGenRoot(dir: string): boolean {
+  return dir !== '' && !dir.includes('\\') && dir.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
+}
 
 function main(argv: readonly string[]): number {
   let values;
@@ -105,6 +115,8 @@ function main(argv: readonly string[]): number {
       args: [...argv],
       options: {
         scope: { type: 'string' },
+        header: { type: 'string' },
+        'gen-root': { type: 'string' },
         vendor: { type: 'string' },
         'build-plugin': { type: 'string', multiple: true },
         check: { type: 'boolean', default: false },
@@ -114,7 +126,20 @@ function main(argv: readonly string[]): number {
     throw new ProtoScriptError(`${error instanceof Error ? error.message : String(error)}\n${usage}`);
   }
   if (!values.scope) throw new ProtoScriptError(`--scope is required\n${usage}`);
-  return generate({ scope: values.scope, vendor: values.vendor, buildPlugins: values['build-plugin'] ?? [], check: values.check });
+  if (!values.header) throw new ProtoScriptError(`--header is required\n${usage}`);
+  const genRoot = values['gen-root'];
+  if (genRoot === undefined) throw new ProtoScriptError(`--gen-root is required\n${usage}`);
+  if (!validGenRoot(genRoot)) {
+    throw new ProtoScriptError(`--gen-root must be a workspace-relative directory without empty, '.' or '..' segments, got '${genRoot}'\n${usage}`);
+  }
+  return generate({
+    scope: values.scope,
+    header: values.header,
+    genRoot,
+    vendor: values.vendor,
+    buildPlugins: values['build-plugin'] ?? [],
+    check: values.check,
+  });
 }
 
 if (import.meta.main) {

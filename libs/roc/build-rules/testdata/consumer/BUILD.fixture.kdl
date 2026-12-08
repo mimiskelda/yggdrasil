@@ -8,6 +8,8 @@ ts_library "buf-workspace" {
 }
 
 // The workspace's npm policy, which every npm_package names.
-ts_library "npm-policy" {
-    srcs "npm-policy.ts"
+genrule "npm-policy" {
+    srcs "npm-policy.in.ts"
+    cmd "sed 's|@REGISTRY@|https://npm.example.test|' npm-policy.in.ts > npm-policy.ts"
+    out "npm-policy.ts"
 }

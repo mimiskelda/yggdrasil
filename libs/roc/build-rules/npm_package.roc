@@ -56,7 +56,7 @@ rule = |input| {
 			toolchains: [],
 			exec: Any,
 		}),
-		providers: [Target.default_info(2), Npm.provider({ tarball, package_name, policy })],
+		providers: [Target.default_info(2), Npm.provider({ tarball, package_name, policy, publish_files: 1 })],
 		externals: [],
 	})
 }
@@ -158,7 +158,7 @@ expect {
 				and (check.toolchains == ["bun", "rule_scripts"])
 				and (spec.input_depset == 2)
 				and (spec.toolchains == [])
-				and (providers == [Target.default_info(2), Npm.provider({ tarball: archive, package_name: "@mimiskelda/result", policy: policy_file })])
+				and (providers == [Target.default_info(2), Npm.provider({ tarball: archive, package_name: "@mimiskelda/result", policy: policy_file, publish_files: 1 })])
 		_ => Bool.False
 	}
 }

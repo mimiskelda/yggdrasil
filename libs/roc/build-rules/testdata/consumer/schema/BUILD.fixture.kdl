@@ -10,12 +10,16 @@ buf_generate "generate" {
         glob "**/*.proto"
     }
     scope "acme"
+    header "Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT."
+    gen_root "gen/acme"
 }
 
 buf_generate_check "generate-check" {
     srcs {
         glob "**/*.proto"
     }
-    deps "//:bun-workspace" "//:buf-workspace" "//gen:tree"
+    deps "//:bun-workspace" "//:buf-workspace" "//gen/acme:tree"
     scope "acme"
+    header "Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT."
+    gen_root "gen/acme"
 }
