@@ -14,7 +14,7 @@ roc_format_check "fmt-check" {
 
 roc_check "check" {
     srcs {
-        glob "*.roc" "platform/*.roc"
+        glob "*.roc" "platform/*.roc" "testdata/readme/*.roc.example"
     }
 }
 
