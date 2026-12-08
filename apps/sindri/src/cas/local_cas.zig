@@ -63,12 +63,40 @@ pub const LocalCas = struct {
     }
 
     pub fn nextTempName(prefix: []const u8, buf: []u8) []const u8 {
+        return formatTempName(prefix, buf) catch unreachable;
+    }
+
+    fn formatTempName(prefix: []const u8, buf: []u8) error{NoSpaceLeft}![]const u8 {
         const id = global_tmp_counter.fetchAdd(1, .monotonic);
         const pid: i32 = if (@import("builtin").os.tag != .windows and @import("builtin").os.tag != .wasi)
             std.c.getpid()
         else
             0;
-        return std.fmt.bufPrint(buf, "{s}-{d}-{d}", .{ prefix, pid, id }) catch unreachable;
+        return std.fmt.bufPrint(buf, "{s}-{d}-{d}", .{ prefix, pid, id });
+    }
+
+    pub const AtomicWriteOptions = struct {
+        exclusive: bool = false,
+    };
+
+    pub fn writeFileAtomic(
+        io: Io,
+        tmp_dir: Io.Dir,
+        tmp_prefix: []const u8,
+        dest_dir: Io.Dir,
+        dest_path: []const u8,
+        data: []const u8,
+        opts: AtomicWriteOptions,
+    ) !void {
+        var name_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const tmp_name = formatTempName(tmp_prefix, &name_buf) catch return error.NameTooLong;
+        var file = try tmp_dir.createFile(io, tmp_name, .{ .exclusive = opts.exclusive });
+        errdefer tmp_dir.deleteFile(io, tmp_name) catch {};
+        {
+            defer file.close(io);
+            try file.writeStreamingAll(io, data);
+        }
+        try Io.Dir.rename(tmp_dir, tmp_name, dest_dir, dest_path, io);
     }
 
     pub fn contains(self: *const LocalCas, io: Io, digest: Digest) bool {
@@ -99,21 +127,8 @@ pub const LocalCas = struct {
     }
 
     fn writeBlob(self: *LocalCas, io: Io, bytes: []const u8, digest: Digest) !void {
-        var tmp_name_buf: [64]u8 = undefined;
-        const tmp_name = nextTempName("blob", &tmp_name_buf);
-
-        var file = try self.tmp_dir.createFile(io, tmp_name, .{ .truncate = true });
-        var cleanup_tmp = true;
-        errdefer if (cleanup_tmp) self.tmp_dir.deleteFile(io, tmp_name) catch {};
-
-        {
-            defer file.close(io);
-            try file.writeStreamingAll(io, bytes);
-        }
-
         const hex = digest.toHex();
-        try Io.Dir.rename(self.tmp_dir, tmp_name, self.blobs_dir, &hex, io);
-        cleanup_tmp = false;
+        try writeFileAtomic(io, self.tmp_dir, "blob", self.blobs_dir, &hex, bytes, .{});
     }
 
     pub const small_file_limit = 64 * 1024;
@@ -442,4 +457,62 @@ test "LocalCas putFile stores empty, limit-sized and just-over-limit files intac
         try std.testing.expectEqualSlices(u8, data, fetched);
     }
     try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
+}
+
+fn countEntries(io: Io, dir: Io.Dir) !usize {
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |_| count += 1;
+    return count;
+}
+
+test "writeFileAtomic replaces the destination and leaves no temp file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "scratch");
+    var scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
+    defer scratch.close(io);
+    try tmp.dir.writeFile(io, .{ .sub_path = "out.txt", .data = "old content that is longer" });
+
+    try LocalCas.writeFileAtomic(io, scratch, "w", tmp.dir, "out.txt", "new", .{});
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("new", try tmp.dir.readFile(io, "out.txt", &buf));
+    try std.testing.expectEqual(@as(usize, 0), try countEntries(io, scratch));
+}
+
+test "writeFileAtomic deletes the temp file when the rename fails" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "scratch");
+    var scratch = try tmp.dir.openDir(io, "scratch", .{ .iterate = true });
+    defer scratch.close(io);
+    try tmp.dir.createDirPath(io, "out/occupied");
+
+    try std.testing.expect(std.meta.isError(LocalCas.writeFileAtomic(io, scratch, "w", tmp.dir, "out", "data", .{})));
+
+    try std.testing.expectEqual(@as(usize, 0), try countEntries(io, scratch));
+    try std.testing.expectEqual(Io.File.Kind.directory, (try tmp.dir.statFile(io, "out", .{})).kind);
+}
+
+test "writeFileAtomic in exclusive mode refuses an existing temp name and keeps it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var probe_buf: [64]u8 = undefined;
+    const probe = LocalCas.nextTempName("x", &probe_buf);
+    const last_dash = std.mem.lastIndexOfScalar(u8, probe, '-').?;
+    const counter = try std.fmt.parseInt(u64, probe[last_dash + 1 ..], 10);
+    var next_buf: [64]u8 = undefined;
+    const next = try std.fmt.bufPrint(&next_buf, "w{s}-{d}", .{ probe[1..last_dash], counter + 1 });
+    try tmp.dir.writeFile(io, .{ .sub_path = next, .data = "foreign" });
+
+    try std.testing.expectError(error.PathAlreadyExists, LocalCas.writeFileAtomic(io, tmp.dir, "w", tmp.dir, "out", "data", .{ .exclusive = true }));
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("foreign", try tmp.dir.readFile(io, next, &buf));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out", .{}));
 }

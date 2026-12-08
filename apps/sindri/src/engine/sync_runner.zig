@@ -307,7 +307,22 @@ fn callResolver(a: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Modu
 
 fn writeAtomically(io: Io, a: Allocator, root: Io.Dir, dir: []const u8, path: []const u8, data: []const u8) !void {
     if (dir.len > 0) try root.createDirPath(io, dir);
-    const tmp = try std.fmt.allocPrint(a, "{s}.sync-tmp", .{path});
-    try root.writeFile(io, .{ .sub_path = tmp, .data = data });
-    try root.rename(tmp, root, path, io);
+    const tmp_prefix = try std.fmt.allocPrint(a, "{s}.sync-tmp", .{path});
+    try LocalCas.writeFileAtomic(io, root, tmp_prefix, root, path, data, .{});
+}
+
+test "writeAtomically leaves no sync temp file behind when the write fails" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg/BUILD.kdl/occupied");
+
+    try std.testing.expect(std.meta.isError(writeAtomically(io, arena.allocator(), tmp.dir, "pkg", "pkg/BUILD.kdl", "data")));
+
+    var pkg = try tmp.dir.openDir(io, "pkg", .{ .iterate = true });
+    defer pkg.close(io);
+    var it = pkg.iterate();
+    while (try it.next(io)) |e| try std.testing.expectEqualStrings("BUILD.kdl", e.name);
 }
