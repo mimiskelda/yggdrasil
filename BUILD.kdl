@@ -105,8 +105,9 @@ bun_test "test-build-rules" {
         "libs/roc/build-rules/platform/Zig.roc" "libs/roc/build-rules/zig_compile.roc" "libs/roc/build-rules/zig.test.mjs" \
         "libs/roc/build-rules/platform/Rust.roc" "libs/roc/build-rules/rust.test.mjs" \
         "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" \
-        "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/rules-archive.test.ts" {
-        glob "libs/roc/build-rules/scripts/**"
+        "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/rules-archive.test.ts" \
+        "libs/roc/build-rules/README.md" "libs/roc/build-rules/readme-examples.test.ts" {
+        glob "libs/roc/build-rules/scripts/**" "libs/roc/build-rules/testdata/readme/*.roc"
     }
     paths "libs/roc/build-rules"
 }

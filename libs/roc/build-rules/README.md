@@ -427,7 +427,7 @@ WORKSPACE.kdl declares pinned, hermetic toolchains (`toolchain "bun" version=...
 ```roc
 Target.run_target(input, { entrypoint: ["bun", "test"], pass_through_env: ["HOME"], externals: [], toolchains: ["bun"] })
 
-{ argv: ["bun", "build", entry], env: [], input_depset: 0, outputs: [out], platform_properties: [], toolchains: ["bun"] }
+{ argv: ["bun", "build", entry], env: [], input_depset: 0, outputs: [out], platform_properties: [], toolchains: ["bun"], exec: Any }
 ```
 
 `Bun.run_target` and `Toolchain.run_target` request their tool, and `Exec.run_step` takes the toolchains of the step it runs. From BUILD.kdl, `genrule` and `bun_run` take a `toolchains` attribute:
@@ -484,11 +484,13 @@ A command that builds a helper for the machine it runs on and runs it there, wit
 A rule is a Roc app on the platform in `platform/`:
 
 ```roc
-app [rule] { pf: platform "platform/main.roc" }
+app [declared_providers, rule] { pf: platform "platform/main.roc" }
 
 import pf.Rule exposing [Input, Output]
 import pf.Attr
 import pf.Target
+
+declared_providers = ["DefaultInfo"]
 
 rule : Input -> Try(Output, Str)
 rule = |input| {
@@ -498,6 +500,8 @@ rule = |input| {
 ```
 
 Rules use the Roc 0.1 language and compiler pinned in `mise.toml` (currently `0.1.0`). Each platform module is a namespace type (`Rule :: [].{ ... }`), so rules import what they need with `import pf.Rule exposing [Input, Output]` or refer to `Rule.Input`. `package` is a Roc keyword, so the target's package path is `input.pkg` (the wire JSON key is still `"package"`).
+
+`declared_providers` is a literal list of the provider names the rule returns: Sindri reads it from the source to select targets by provider, and a result whose providers differ fails the build. `testdata/readme/` holds the examples in this README, checked by `:check`.
 
 An `Err` message fails the build as `rule '<rule>' failed for <label>: <message>`.
 
