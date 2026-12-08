@@ -627,5 +627,5 @@ for f in platform/JsonValue.roc platform/Rule.roc platform/Attr.roc platform/Tar
 for f in release_asset github_release_asset npm_package npm_publish zig_test zig_cache zig_install zig_compile zig_fmt zig_fmt_check zig_cc_runtime terraform_module terraform_fmt terraform_fmt_check terraform_validate terraform_plan terraform_apply terraform_destroy terraform_modules_vendor; do roc test "$f.roc"; done
 # Tests that run rule scripts (from the repo root): ./sindri run //:test-build-rules
 # Build one rule to Wasm, as Sindri does (needs platform/targets/wasm32/host.wasm; any ./sindri run builds it)
-roc build --target=wasm32 --output=/tmp/buf_lint.wasm buf_lint.roc
+roc build --target=wasm32 --output=/tmp/zig_fmt.wasm zig_fmt.roc
 ```
