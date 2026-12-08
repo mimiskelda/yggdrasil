@@ -270,14 +270,14 @@ pub const SandboxExecutor = struct {
 
         const inherit_fd = write_fd;
         write_fd = null;
-        var run_res = try process_group.runCaptured(allocator, io, .{
+        var run_res = try process_group.runCaptured(io, allocator, .{
             .argv = spawn_argv.items,
             .cwd = sandbox_abs,
             .environ_map = &env_map,
             .timeout_s = req.timeout_s,
             .inherit_fd = inherit_fd,
         }, .{ .dir = self.cas.tmp_dir });
-        defer run_res.deinit(allocator, io);
+        defer run_res.deinit(io, allocator);
 
         const term: Termination = if (run_res.timed_out) .{ .timed_out = req.timeout_s.? } else switch (run_res.term) {
             .exited => |code| .{ .exited = @intCast(code) },
@@ -291,7 +291,7 @@ pub const SandboxExecutor = struct {
         };
 
         if (exit_code != 0) {
-            if (req.failure) |f| f.recordStreams(allocator, io, term, run_res.stdout.take(), run_res.stderr.take());
+            if (req.failure) |f| f.recordStreams(io, allocator, term, run_res.stdout.take(), run_res.stderr.take());
             return error.ActionFailed;
         }
         const stdout_digest = try putStream(io, self.cas, run_res.stdout);

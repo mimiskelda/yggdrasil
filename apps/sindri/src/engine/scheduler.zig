@@ -527,7 +527,7 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
     var block: Io.Writer.Allocating = .init(alloc);
     defer block.deinit();
     var streams: Streams = .{};
-    defer streams.deinit(alloc, state.io);
+    defer streams.deinit(state.io, alloc);
     if (state.scheduler.options.action_output != null) {
         if (run_result) |outcome| {
             streams = Streams.open(state.io, alloc, state.scheduler.cas, &outcome.result);
@@ -727,9 +727,9 @@ const Streams = struct {
         return self.stdout == .bytes and self.stderr == .bytes;
     }
 
-    fn deinit(self: *Streams, allocator: Allocator, io: Io) void {
-        self.stdout.deinit(allocator, io);
-        self.stderr.deinit(allocator, io);
+    fn deinit(self: *Streams, io: Io, allocator: Allocator) void {
+        self.stdout.deinit(io, allocator);
+        self.stderr.deinit(io, allocator);
     }
 };
 

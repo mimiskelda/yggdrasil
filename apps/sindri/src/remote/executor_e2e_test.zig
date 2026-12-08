@@ -225,7 +225,7 @@ const InProcessReapiServer = struct {
             const exec_abs = try Io.Dir.path.join(alloc, &.{ self.work_root, exec_dir_name });
             defer alloc.free(exec_abs);
 
-            var run_res = try process_group.run(alloc, self.io, .{
+            var run_res = try process_group.run(self.io, alloc, .{
                 .argv = cmd.arguments,
                 .cwd = exec_abs,
                 .environ_map = &env_map,

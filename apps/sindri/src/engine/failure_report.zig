@@ -34,7 +34,7 @@ pub const ActionFailure = struct {
         self.* = .{ .allocator = allocator, .term = term, .stdout = .{ .bytes = out }, .stderr = .{ .bytes = err } };
     }
 
-    pub fn recordStreams(self: *ActionFailure, allocator: Allocator, io: Io, term: Termination, stdout: Stream, stderr: Stream) void {
+    pub fn recordStreams(self: *ActionFailure, io: Io, allocator: Allocator, term: Termination, stdout: Stream, stderr: Stream) void {
         self.deinit();
         self.* = .{ .allocator = allocator, .io = io, .term = term, .stdout = stdout, .stderr = stderr };
     }
@@ -568,7 +568,7 @@ fn fileFailure(io: Io, gpa: Allocator, dir: Io.Dir, term: Termination, stdout: [
         s.* = .{ .file = .{ .file = try dir.openFile(io, name, .{}), .digest = .fromBytes(bytes) } };
     }
     var f: ActionFailure = .{};
-    f.recordStreams(gpa, io, term, streams[0], streams[1]);
+    f.recordStreams(io, gpa, term, streams[0], streams[1]);
     return f;
 }
 

@@ -60,7 +60,7 @@ const Fixture = struct {
     warn: Io.Writer.Allocating,
     host_env: std.process.Environ.Map,
 
-    fn init(self: *Fixture, gpa: Allocator, io: Io) !void {
+    fn init(self: *Fixture, io: Io, gpa: Allocator) !void {
         self.gpa = gpa;
         self.io = io;
         self.tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -86,7 +86,7 @@ const Fixture = struct {
     fn stream(self: *Fixture, comptime command: Invocation, args: []const []const u8, labels: []const []const u8, keep_going: bool) ![]u8 {
         var out: Io.Writer.Allocating = .init(self.gpa);
         defer out.deinit();
-        var log: build_events.Log = .init(self.gpa, self.io, 0, &out.writer);
+        var log: build_events.Log = .init(self.io, self.gpa, 0, &out.writer);
         defer log.deinit();
         log.clock = zeroClock;
         log.start();
@@ -194,7 +194,7 @@ fn expectGolden(comptime name: []const u8, actual: []const u8) !void {
 test "build event streams of a cache miss, a failing action, a cache hit, a failing test, retries and run steps match the golden streams" {
     const gpa = std.testing.allocator;
     var fx: Fixture = undefined;
-    try fx.init(gpa, std.testing.io);
+    try fx.init(std.testing.io, gpa);
     defer fx.deinit();
 
     const miss = try fx.stream(.build, &.{ "build", "-k", "//lib/..." }, &.{ "//lib:after", "//lib:bad", "//lib:gen" }, true);

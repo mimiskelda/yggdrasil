@@ -17,7 +17,7 @@ pub const Cache = struct {
     map: std.StringHashMapUnmanaged(Loaded) = .empty,
     reads: usize = 0,
 
-    pub fn open(gpa: Allocator, io: Io, workspace_root: []const u8, rules_dir: []const u8, diag: ?*Diagnostic) !Cache {
+    pub fn open(io: Io, gpa: Allocator, workspace_root: []const u8, rules_dir: []const u8, diag: ?*Diagnostic) !Cache {
         var cache = try init(gpa, workspace_root, rules_dir);
         errdefer cache.deinit();
         try cache.checkProtocol(io, rule_protocol.supported, diag);
@@ -35,7 +35,7 @@ pub const Cache = struct {
         };
     }
 
-    pub fn openRoot(gpa: Allocator, io: Io, workspace_root: []const u8, root: rules_source.Root, diag: ?*Diagnostic) !Cache {
+    pub fn openRoot(io: Io, gpa: Allocator, workspace_root: []const u8, root: rules_source.Root, diag: ?*Diagnostic) !Cache {
         var cache = try init(gpa, workspace_root, root.dir);
         errdefer cache.deinit();
         cache.origin = root.origin;
@@ -228,7 +228,7 @@ fn openWithRule(io: Io, gpa: Allocator, tmp: *std.testing.TmpDir, rule_roc: ?[]c
     if (rule_roc) |data| try tmp.dir.writeFile(io, .{ .sub_path = "rules/platform/Rule.roc", .data = data });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    return Cache.open(gpa, io, root, "rules", diag);
+    return Cache.open(io, gpa, root, "rules", diag);
 }
 
 test "open accepts rules that declare a protocol this Sindri speaks" {

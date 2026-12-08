@@ -5,6 +5,7 @@ const glob_match = @import("glob_match.zig");
 
 pub const workspace_filename = "WORKSPACE.kdl";
 pub const build_filename = "BUILD.kdl";
+pub const max_kdl_bytes = 16 * 1024 * 1024;
 
 pub const DiscoveryError = error{
     WorkspaceNotFound,

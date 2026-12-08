@@ -21,7 +21,7 @@ pub const Stream = union(enum) {
         };
     }
 
-    pub fn deinit(s: *Stream, gpa: Allocator, io: Io) void {
+    pub fn deinit(s: *Stream, io: Io, gpa: Allocator) void {
         switch (s.*) {
             .bytes => |b| gpa.free(b),
             .file => |f| f.file.close(io),
@@ -69,7 +69,7 @@ pub const Stream = union(enum) {
         try s.forEachChunk(io, WriterSink{ .w = w });
     }
 
-    pub fn readAlloc(s: Stream, gpa: Allocator, io: Io) ![]u8 {
+    pub fn readAlloc(s: Stream, io: Io, gpa: Allocator) ![]u8 {
         var out: Io.Writer.Allocating = .init(gpa);
         defer out.deinit();
         try s.writeTo(io, &out.writer);
@@ -96,12 +96,12 @@ test "Stream reads a file's tail and content in chunks" {
     for (&content, 0..) |*c, i| c.* = @intCast(i % 251);
     try tmp.dir.writeFile(io, .{ .sub_path = "s", .data = &content });
     var s: Stream = .{ .file = .{ .file = try tmp.dir.openFile(io, "s", .{}), .digest = Digest.fromBytes(&content) } };
-    defer s.deinit(gpa, io);
+    defer s.deinit(io, gpa);
 
     try std.testing.expectEqual(@as(u64, content.len), s.len());
     var buf: [7]u8 = undefined;
     try std.testing.expectEqualSlices(u8, content[content.len - 7 ..], try s.readTail(io, &buf));
-    const all = try s.readAlloc(gpa, io);
+    const all = try s.readAlloc(io, gpa);
     defer gpa.free(all);
     try std.testing.expectEqualSlices(u8, &content, all);
 

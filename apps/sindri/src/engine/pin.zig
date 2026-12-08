@@ -256,7 +256,7 @@ pub fn protocolOf(source: ?[]const u8) Protocol {
 const max_checksum_bytes = 4096;
 
 fn replaceWorkspace(io: Io, a: Allocator, root: Io.Dir, expected: []const u8, text: []const u8, diag: ?*Diagnostic) !void {
-    const current = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(16 * 1024 * 1024));
+    const current = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
     if (!std.mem.eql(u8, current, expected)) {
         diagnostic.report(diag, "{s} changed while the pin was downloading; it is unchanged, run the command again", .{fs_mod.workspace_filename});
         return error.WorkspaceChanged;
@@ -285,7 +285,7 @@ pub const Outcome = struct {
 pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Writer, diag: ?*Diagnostic) !Outcome {
     var root = try Io.Dir.openDirAbsolute(io, opts.ws_root, .{});
     defer root.close(io);
-    const src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(16 * 1024 * 1024));
+    const src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
     var config = workspace_mod.parseReporting(a, src, diag) catch |err| {
         if (diag) |d| if (d.get() == null) d.set("{s}: {s}", .{ fs_mod.workspace_filename, @errorName(err) });
         return error.InvalidWorkspace;

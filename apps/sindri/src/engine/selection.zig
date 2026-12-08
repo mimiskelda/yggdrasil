@@ -175,9 +175,9 @@ pub fn select(
     var decls: ?rule_decls.Cache = null;
     defer if (decls) |*d| d.deinit();
     if (req.providers.len > 0 or req.only != null) {
-        decls = try rule_decls.Cache.openRoot(gpa, io, workspace_root, try requireRules(io, rules, &ws_config, diag), diag);
+        decls = try rule_decls.Cache.openRoot(io, gpa, workspace_root, try requireRules(io, rules, &ws_config, diag), diag);
     } else if (anyWildcard(includes.items) or anyWildcard(excludes.items)) {
-        if (try rules.root(io, &ws_config, diag)) |root| decls = try rule_decls.Cache.openRoot(gpa, io, workspace_root, root, diag);
+        if (try rules.root(io, &ws_config, diag)) |root| decls = try rule_decls.Cache.openRoot(io, gpa, workspace_root, root, diag);
     }
     const wildcard_behaviours = admittedBehaviours(req.providers, req.wildcard_providers);
     var candidates: std.ArrayList([]const u8) = .empty;
@@ -420,7 +420,7 @@ fn narrowToAffected(
         }
 
         if (decls.* == null) if (try rules.root(io, ws_config, diag)) |root| {
-            decls.* = try rule_decls.Cache.openRoot(gpa, io, workspace_root, root, diag);
+            decls.* = try rule_decls.Cache.openRoot(io, gpa, workspace_root, root, diag);
         };
         var index_targets = try s.alloc(affected_mod.IndexTarget, g.targets.len);
         var direct: std.ArrayList([]const u8) = .empty;
@@ -747,7 +747,7 @@ fn readBuildFile(io: Io, a: Allocator, ws_root: []const u8, pkg: []const u8) ![]
         try Io.Dir.path.join(a, &.{ ws_root, fs_mod.build_filename })
     else
         try Io.Dir.path.join(a, &.{ ws_root, pkg, fs_mod.build_filename });
-    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 * 1024 * 1024));
+    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(fs_mod.max_kdl_bytes));
 }
 
 fn buildFilePackage(path: []const u8) []const u8 {

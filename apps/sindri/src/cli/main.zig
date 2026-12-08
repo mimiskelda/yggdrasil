@@ -565,7 +565,7 @@ fn runRulesListing(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ ctx.workspace_root, sindri.fs.workspace_filename }), a, .limited(4 * 1024 * 1024));
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ ctx.workspace_root, sindri.fs.workspace_filename }), a, .limited(sindri.fs.max_kdl_bytes));
     var ws_config = try sindri.workspace.parseReporting(gpa, ws_source, diag);
     defer ws_config.deinit();
     const root = try ctx.rules.root(io, &ws_config, diag) orelse {
@@ -1480,7 +1480,7 @@ const BuildEventFile = struct {
         const file = try Io.Dir.cwd().createFile(io, p, .{ .truncate = true });
         self.file = file;
         self.writer = .initStreaming(file, io, &self.buf);
-        self.events = .init(gpa, io, origin_ns, &self.writer.interface);
+        self.events = .init(io, gpa, origin_ns, &self.writer.interface);
         self.events.start();
     }
 
@@ -2637,7 +2637,7 @@ test "parseArgs accepts --build-event-file <file> on every command and rejects a
     try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--build-event-file=" }));
 }
 
-fn readEvents(gpa: Allocator, io: Io, dir: Io.Dir, path: []const u8) !std.json.Parsed(std.json.Value) {
+fn readEvents(io: Io, gpa: Allocator, dir: Io.Dir, path: []const u8) !std.json.Parsed(std.json.Value) {
     const text = try dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(text);
     try std.testing.expect(std.mem.endsWith(u8, text, "\n"));
@@ -2676,7 +2676,7 @@ test "runCli writes the invocation's start and end to --build-event-file, also w
 
     try std.testing.expectEqual(@as(u8, 0), try runCli(io, gpa, &.{ "sindri", "query", "//...", "--cwd", root, "--build-event-file", events_path }, &env, stdout, stderr));
     {
-        var parsed = try readEvents(gpa, io, tmp.dir, "events.ndjson");
+        var parsed = try readEvents(io, gpa, tmp.dir, "events.ndjson");
         defer parsed.deinit();
         const events = parsed.value.array.items;
         try std.testing.expectEqual(@as(usize, 2), events.len);
@@ -2696,7 +2696,7 @@ test "runCli writes the invocation's start and end to --build-event-file, also w
 
     try std.testing.expectEqual(@as(u8, 1), try runCli(io, gpa, &.{ "sindri", "build", "//a:missing", "--cwd", root, "--build-event-file", events_path }, &env, stdout, stderr));
     {
-        var parsed = try readEvents(gpa, io, tmp.dir, "events.ndjson");
+        var parsed = try readEvents(io, gpa, tmp.dir, "events.ndjson");
         defer parsed.deinit();
         const events = parsed.value.array.items;
         try std.testing.expectEqualStrings("build", events[0].object.get("command").?.string);

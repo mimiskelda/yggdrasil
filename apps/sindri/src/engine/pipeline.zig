@@ -719,7 +719,7 @@ const CheckBatch = struct {
         const gpa = self.gpa;
         const capture = self.opts.capture_output;
         var res = try job.prep.?.exec(self.io, gpa, .capture, job.timeout_s, !capture);
-        defer res.deinit(gpa, self.io);
+        defer res.deinit(self.io, gpa);
         if (self.opts.run_output) |w| {
             self.output_mutex.lockUncancelable(self.io);
             defer self.output_mutex.unlock(self.io);
@@ -967,7 +967,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
             const t_run = if (opts.trace != null or opts.build_events != null) trace_mod.now(io) else 0;
             if (opts.build_events) |e| e.runStepStarted(step.label, number);
             var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, run_spec, state.target_timeouts.get(step.label).?, true);
-            defer res.deinit(gpa, io);
+            defer res.deinit(io, gpa);
             const t_ran = trace_mod.now(io);
             if (opts.trace) |t| t.span(step.label, .run, t_run, t_ran, .{ .target = step.label });
             const exit_code = exitCodeOf(res.term);
@@ -1089,7 +1089,7 @@ fn keepRunOutput(io: Io, arena: Allocator, ws_root: []const u8, label: []const u
     }
     var parts: [2][]const u8 = undefined;
     for ([_]Stream{ stdout, stderr }, &parts) |s, *part| {
-        part.* = s.readAlloc(arena, io) catch |err| switch (err) {
+        part.* = s.readAlloc(io, arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => try std.fmt.allocPrint(arena, "(output cannot be read: {s})\n", .{@errorName(err)}),
         };
@@ -1304,7 +1304,7 @@ const PreparedRun = struct {
     }
 
     fn exec(self: *PreparedRun, io: Io, gpa: Allocator, stdio: process_group.Stdio, timeout_s: ?u64, spool: bool) !process_group.CapturedResult {
-        return process_group.runCaptured(gpa, io, .{
+        return process_group.runCaptured(io, gpa, .{
             .argv = self.argv,
             .cwd = self.run_abs,
             .environ_map = &self.env,
@@ -1653,7 +1653,7 @@ fn executeHermeticPhase(
 ) !HermeticState {
     const ws_path = try Io.Dir.path.join(gpa, &.{ opts.workspace_root, fs_mod.workspace_filename });
     defer gpa.free(ws_path);
-    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(4 * 1024 * 1024));
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(fs_mod.max_kdl_bytes));
     defer gpa.free(ws_source);
 
     const own_ws = try ToolchainSets.parseWorkspace(gpa, ws_source, opts.diagnostic);
@@ -1759,7 +1759,7 @@ fn executeHermeticPhase(
     const rule_scripts_abs = try rules_root.scriptsDir(gpa, opts.workspace_root);
     defer gpa.free(rule_scripts_abs);
     try toolchains.setRulesScripts(opts.workspace_root, rule_scripts_abs);
-    var decls = try rule_decls.Cache.openRoot(gpa, io, opts.workspace_root, rules_root, opts.diagnostic);
+    var decls = try rule_decls.Cache.openRoot(io, gpa, opts.workspace_root, rules_root, opts.diagnostic);
     defer decls.deinit();
 
     var maybe_caching: ?caching_exec.CachingExecutor = null;

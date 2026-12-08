@@ -86,7 +86,7 @@ pub fn run(
     if (req.want_edges) needs.graph = true;
 
     if (needs.tag_filters.items.len > 0) {
-        const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(4 * 1024 * 1024));
+        const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(fs_mod.max_kdl_bytes));
         var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
         defer ws_config.deinit();
         for (needs.tag_filters.items) |raw| {
@@ -167,10 +167,10 @@ pub fn run(
             .attrs = t.attrs,
         });
         if (needs.providers) {
-            const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(4 * 1024 * 1024));
+            const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(fs_mod.max_kdl_bytes));
             var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
             defer ws_config.deinit();
-            var decls = try rule_decls.Cache.openRoot(a, io, workspace_root, try selection.requireRules(io, rules, &ws_config, diag), diag);
+            var decls = try rule_decls.Cache.openRoot(io, a, workspace_root, try selection.requireRules(io, rules, &ws_config, diag), diag);
             for (nodes.items) |*n| n.providers = try decls.get(io, n.rule, n.label, diag);
             stats.rule_declarations_read = decls.reads;
         }
