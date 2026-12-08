@@ -10,6 +10,7 @@ pub const action = @import("action.zig");
 pub const exec = @import("exec.zig");
 pub const toolchain = @import("toolchain.zig");
 pub const rust = @import("rust.zig");
+pub const bun = @import("bun.zig");
 
 pub const protocol_version = protocol.protocol_version;
 pub const Input = protocol.Input;
