@@ -12,7 +12,6 @@ const fs_mod = @import("../loader/fs.zig");
 const wasm_host = @import("../roc_host/wasm_host.zig");
 const rule_cache = @import("../roc_host/rule_cache.zig");
 const LocalCas = @import("../cas/local_cas.zig").LocalCas;
-const fetch_mod = @import("../cas/fetch.zig");
 const profile_mod = @import("profile.zig");
 const trace_mod = @import("trace.zig");
 
@@ -130,10 +129,8 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     var resolved: std.ArrayList(sync.Resolved) = .empty;
     for (ws.sync_resolvers, scopes, module_paths) |r, scope, module_path| {
         clock.begin(.load_plugins, r.name);
-        const module = if (module_path) |path|
-            try loadResolver(io, a, root, &cas, &engine, r.name, path, diag)
-        else
-            try fetchResolver(io, a, &cas, &engine, r.name, r.module.http, diag);
+        const source: plugin.ModuleSource = if (module_path) |path| .{ .path = .{ .path = path } } else .{ .http = r.module.http };
+        const module = try plugin.loadModule(io, a, root, &cas, &engine, .{ .plugin = r.name }, source, diag);
         const caps = try plugin.query(a, &host, module, r.name, diag);
         try plugin.require(caps, r.name, .sync, sync.protocol_version, diag);
         const stores = try ownStores(a, ws.plugin_stores, r.name);
@@ -298,64 +295,6 @@ fn modulePaths(a: Allocator, specs: []const workspace_mod.SyncResolverSpec, buil
         next += 1;
     }
     return paths;
-}
-
-fn fetchResolver(
-    io: Io,
-    a: Allocator,
-    cas: *LocalCas,
-    engine: *rule_cache.RuleEngine,
-    name: []const u8,
-    pin: workspace_mod.RulesArchive,
-    diag: ?*Diagnostic,
-) !*wasm_host.Module {
-    var fetcher = fetch_mod.Fetcher.init(io, a, cas);
-    var fetch_log: Io.Writer.Allocating = .init(a);
-    fetcher.diag_writer = &fetch_log.writer;
-    const fetched = fetcher.fetchHttpArchive(.{ .name = name, .url = pin.url, .sha256 = pin.sha256 }) catch |err| {
-        if (err == error.HashMismatch) {
-            if (fetcher.mismatch_actual) |actual| {
-                diagnostic.report(diag, "plugin \"{s}\": {s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ name, pin.url, pin.sha256, &std.fmt.bytesToHex(actual, .lower) });
-                return err;
-            }
-        }
-        diagnostic.report(diag, "plugin \"{s}\": failed to fetch {s}: {s}{f}", .{ name, pin.url, @errorName(err), fetcher.last_failure });
-        return err;
-    };
-    _ = cas.getBytesByHash(io, a, fetched.digest.hash) catch |err| {
-        if (err != error.CorruptBlob) {
-            diagnostic.report(diag, "plugin \"{s}\": cannot read the cached module of {s}: {s}", .{ name, pin.url, @errorName(err) });
-            return err;
-        }
-        cas.blobs_dir.deleteFile(io, &std.fmt.bytesToHex(fetched.digest.hash, .lower)) catch {};
-        diagnostic.report(diag, "plugin \"{s}\": the cached module of {s} does not match its pinned sha256; removed it from the CAS, rerun to download it again", .{ name, pin.url });
-        return error.ResolverModuleCorrupt;
-    };
-    return engine.loadModule(fetched.digest, diag) catch |err| {
-        if (diag) |d| d.set("plugin \"{s}\": {s}", .{ name, d.get() orelse @errorName(err) });
-        return err;
-    };
-}
-
-fn loadResolver(
-    io: Io,
-    a: Allocator,
-    root: Io.Dir,
-    cas: *LocalCas,
-    engine: *rule_cache.RuleEngine,
-    name: []const u8,
-    path: []const u8,
-    diag: ?*Diagnostic,
-) !*wasm_host.Module {
-    const bytes = root.readFileAlloc(io, path, a, .unlimited) catch |err| {
-        diagnostic.report(diag, "plugin \"{s}\": cannot read {s} ({s})", .{ name, path, @errorName(err) });
-        return error.ResolverModuleMissing;
-    };
-    const digest = try cas.putBytes(io, bytes);
-    return engine.loadModule(digest, diag) catch |err| {
-        if (diag) |d| d.set("plugin \"{s}\": {s}", .{ name, d.get() orelse @errorName(err) });
-        return err;
-    };
 }
 
 fn callResolver(a: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Module, name: []const u8, request: []const u8, diag: ?*Diagnostic) ![]const u8 {

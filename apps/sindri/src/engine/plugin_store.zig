@@ -32,8 +32,6 @@ pub const StoreError = error{
     PluginProtocol,
     PluginFailed,
     PluginTrapped,
-    PluginModuleMissing,
-    PluginModuleChanged,
     PluginModuleUnsupported,
     LockfileNotUtf8,
     TooManyFetchRounds,
@@ -63,11 +61,12 @@ pub const Who = struct {
     store: []const u8,
     plugin: []const u8,
 
+    fn loader(w: Who) plugin.Who {
+        return .{ .plugin = w.plugin, .store = w.store };
+    }
+
     pub fn report(w: Who, diag: ?*Diagnostic, comptime fmt: []const u8, args: anytype) void {
-        const d = diag orelse return;
-        const msg = std.fmt.allocPrint(d.allocator, fmt, args) catch return;
-        defer d.allocator.free(msg);
-        d.set("store \"{s}\" (plugin \"{s}\"): {s}", .{ w.store, w.plugin, msg });
+        w.loader().report(diag, fmt, args);
     }
 
     fn broke(w: Who, diag: ?*Diagnostic, comptime fmt: []const u8, args: anytype) error{PluginProtocol} {
@@ -463,45 +462,15 @@ const Fill = struct {
 
     fn loadModule(f: *const Fill, a: Allocator, ws_dir: Io.Dir, engine: *rule_cache.RuleEngine) !*wasm_host.Module {
         const spec = f.spec;
-        const digest: Digest = switch (spec.module) {
-            .path => |path| blk: {
-                const bytes = ws_dir.readFileAlloc(f.io, path, a, .unlimited) catch |err| {
-                    f.who().report(f.diag, "cannot read the plugin module {s}: {s}", .{ path, @errorName(err) });
-                    return error.PluginModuleMissing;
-                };
-                var h: [32]u8 = undefined;
-                Sha256.hash(bytes, &h, .{});
-                if (!std.mem.eql(u8, &h, &spec.module_sha256)) {
-                    f.who().report(f.diag, "the plugin module {s} changed during the build; run it again", .{path});
-                    return error.PluginModuleChanged;
-                }
-                break :blk try f.cas.putBytes(f.io, bytes);
-            },
-            .http => |pin| blk: {
-                var fetcher = fetch_mod.Fetcher.init(f.io, a, f.cas);
-                const fetched = fetcher.fetchHttpArchive(.{ .name = spec.plugin, .url = pin.url, .sha256 = pin.sha256 }) catch |err| {
-                    if (err == error.HashMismatch)
-                        f.who().report(f.diag, "the plugin module {s} does not match its pinned sha256 {s}; it was not used or cached", .{ pin.url, pin.sha256 })
-                    else
-                        f.who().report(f.diag, "failed to fetch the plugin module {s}: {s}{f}", .{ pin.url, @errorName(err), fetcher.last_failure });
-                    return err;
-                };
-                _ = f.cas.getBytesByHash(f.io, a, fetched.digest.hash) catch |err| {
-                    if (err == error.CorruptBlob) f.cas.blobs_dir.deleteFile(f.io, &fetched.digest.toHex()) catch {};
-                    f.who().report(f.diag, "cannot read the cached plugin module {s}: {s}", .{ pin.url, @errorName(err) });
-                    return err;
-                };
-                break :blk fetched.digest;
-            },
+        const source: plugin.ModuleSource = switch (spec.module) {
+            .path => |path| .{ .path = .{ .path = path, .sha256 = spec.module_sha256 } },
+            .http => |pin| .{ .http = pin },
             .label => |label| {
                 f.who().report(f.diag, "the plugin module is the label {s}; a store needs its plugin pinned by url=/sha256= or a workspace file path", .{label});
                 return error.PluginModuleUnsupported;
             },
         };
-        return engine.loadModule(digest, f.diag) catch |err| {
-            if (f.diag) |d| f.who().report(d, "{s}", .{d.get() orelse @errorName(err)});
-            return err;
-        };
+        return plugin.loadModule(f.io, a, ws_dir, f.cas, engine, f.who().loader(), source, f.diag);
     }
 
     const FetchJob = struct {
@@ -892,6 +861,40 @@ test "install refuses a module without the store capability, a module changed si
         try testing.expectEqualStrings("store \"pkgs\" (plugin \"fixture\"): lock file registry.lock is not UTF-8 text", diag.get().?);
         try testing.expect(!w.published());
     }
+}
+
+test "install refuses a pinned plugin module whose download does not match, naming both hashes, and caches nothing" {
+    const gpa = testing.allocator;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    var w = try Workspace.init(gpa, "base http://127.0.0.1:1\n", store_fixture.wasm);
+    defer w.deinit();
+    const module_url = try std.fmt.allocPrint(gpa, "{s}/plugin.wasm", .{reg.base});
+    defer gpa.free(module_url);
+    const pinned = std.fmt.bytesToHex(sha256Of("other bytes"), .lower);
+    w.spec.module = .{ .http = .{ .url = module_url, .sha256 = &pinned } };
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    const routes = [_]TestRegistry.Route{.{ .path = "/plugin.wasm", .body = store_fixture.wasm }};
+    try testing.expectEqual(@as(usize, 1), try reg.serve(1, &routes, .{ .w = &w, .diag = &diag, .expect = error.HashMismatch }));
+
+    const expected = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): {s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ module_url, &pinned, &std.fmt.bytesToHex(sha256Of(store_fixture.wasm), .lower) });
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, diag.get().?);
+    try testing.expect(w.ws.cas.statHash(testing.io, sha256Of(store_fixture.wasm)) == null);
+    try testing.expect(!w.published());
+}
+
+test "install fails naming a workspace plugin module it cannot read" {
+    const gpa = testing.allocator;
+    var w = try Workspace.init(gpa, "base http://127.0.0.1:1\n", store_fixture.wasm);
+    defer w.deinit();
+    try w.ws.tmp.dir.deleteFile(testing.io, "plugin.wasm");
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.PluginModuleMissing, w.installStore(&diag));
+    try testing.expectEqualStrings("store \"pkgs\" (plugin \"fixture\"): cannot read plugin.wasm (FileNotFound)", diag.get().?);
+    try testing.expect(!w.published());
 }
 
 test "checkPlan refuses unsafe, nested and clashing paths and too many file bytes" {

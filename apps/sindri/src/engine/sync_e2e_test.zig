@@ -580,3 +580,24 @@ test "a pinned plugin that cannot be fetched fails sync naming the plugin and th
     try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
     try ws.expectFile("libs/b/BUILD.kdl", b_build);
 }
+
+test "a pinned plugin whose cached module is corrupt is removed from the CAS and fails sync with a rerun hint" {
+    const files = standardFiles();
+    var ws = try Workspace.init(&files);
+    defer ws.deinit();
+    const url = "http://127.0.0.1:1/sync-fixture.wasm";
+    const pinned = sha256Hex(fixture.wasm);
+    try pinPlugin(&ws, url, &pinned);
+    const blob = try std.fmt.allocPrint(testing.allocator, ".sindri/cas/blobs/{s}", .{&pinned});
+    defer testing.allocator.free(blob);
+    try write(ws.tmp.dir, blob, "tampered");
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var diag = sync_runner.Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+
+    try testing.expectError(error.PluginModuleCorrupt, ws.sync(.{}, &out.writer, &diag));
+    try testing.expectEqualStrings("plugin \"fixture\": the cached module of " ++ url ++ " does not match its pinned sha256; removed it from the CAS, rerun to download it again", diag.get().?);
+    try testing.expectError(error.FileNotFound, ws.tmp.dir.statFile(testing.io, blob, .{}));
+    try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
+}
