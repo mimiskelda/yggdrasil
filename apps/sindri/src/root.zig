@@ -104,8 +104,6 @@ test {
     _ = toolchains;
     _ = @import("engine/archive.zig");
     _ = diagnostic;
-    _ = @import("engine/cargo_lock.zig");
-    _ = @import("engine/cargo_store.zig");
     _ = @import("engine/package_store.zig");
     _ = @import("engine/plugin.zig");
     _ = @import("engine/plugin_store.zig");

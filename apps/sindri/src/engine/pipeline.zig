@@ -1523,9 +1523,6 @@ const ToolchainSets = struct {
         else
             .local;
         const execution = try execution_platform.select(own.arena.allocator(), executor, target, diag);
-        const cargo_locks = try gpa.alloc(?[32]u8, own.cargo_crates.len);
-        defer gpa.free(cargo_locks);
-        for (own.cargo_crates, cargo_locks) |c, *l| l.* = lockfileSha256(io, gpa, ws_root, c.lockfile);
         const store_locks = try gpa.alloc(?[32]u8, own.plugin_stores.len);
         defer gpa.free(store_locks);
         const store_modules = try gpa.alloc(?[32]u8, own.plugin_stores.len);
@@ -1540,7 +1537,6 @@ const ToolchainSets = struct {
             m.* = if (module_path) |path| lockfileSha256(io, gpa, ws_root, path) else null;
         }
         const lockfiles: toolchains_mod.Lockfiles = .{
-            .cargo = cargo_locks,
             .plugin_stores = store_locks,
             .plugin_modules = store_modules,
             .plugin_module_paths = plugin_module_paths,
