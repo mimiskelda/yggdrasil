@@ -1,5 +1,48 @@
 # Changelog
 
+## [3.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.11.1...sindri-v3.0.0) (2026-12-08)
+
+
+### ⚠ BREAKING CHANGES
+
+* the plugin modules are released under new tags and asset names. Releases are tagged plugin-<lang>-v<version> (from 2.0.0) instead of sync-<lang>-v<version>, and carry plugin-<lang>.wasm and plugin-<lang>.wasm.sha256 instead of sync-<lang>.wasm and sync-<lang>.wasm.sha256. A workspace that pins a module by URL must change it to https://github.com/mimiskelda/yggdrasil/releases/download/plugin-<lang>-v<version>/plugin-<lang>.wasm and the --from template of sindri pin plugin to .../plugin-<lang>-v{}/plugin-<lang>.wasm. Existing sync-<lang> releases and their assets stay where they are. In this repository the build labels are now //libs/zig/plugin-<lang>:wasm.
+* **sindri:** the top-level `sync { resolver ... }` block is refused. Write each resolver as `plugin "<name>" <wasm= or url= sha256=> { sync { include ...; exclude ... } }`. `sindri pin resolver <name> <source>` is removed: use `sindri pin plugin <name> <source>`.
+
+### Features
+
+* **plugin-terraform:** offline Terraform / OpenTofu providers from .terraform.lock.hcl through a plugin store ([#59](https://github.com/mimiskelda/yggdrasil/issues/59)) ([7f29f6c](https://github.com/mimiskelda/yggdrasil/commit/7f29f6c29b4b7ee795441b7b3eb75392d60add74))
+* **sindri:** one plugin system: plugin nodes with a sync and a store capability ([#48](https://github.com/mimiskelda/yggdrasil/issues/48)) ([1bd3e3a](https://github.com/mimiskelda/yggdrasil/commit/1bd3e3a3ceeafb51aacfa03212e8e90290b97c59))
+* **sindri:** SINDRI_REQUIRE_SANDBOX fails instead of falling back, and CI runs actions under bwrap ([#40](https://github.com/mimiskelda/yggdrasil/issues/40)) ([093a33d](https://github.com/mimiskelda/yggdrasil/commit/093a33d00be403b6f8bc11f0cc59451d4d81133d))
+* **sindri:** workspace-local rule overlay over the pinned rules ([#36](https://github.com/mimiskelda/yggdrasil/issues/36)) ([b531d64](https://github.com/mimiskelda/yggdrasil/commit/b531d64d95dc643e4f0b41ff202b18b2645d4754))
+
+
+### Bug Fixes
+
+* **sindri:** fail with a clear message when wasmtime.h is missing ([#53](https://github.com/mimiskelda/yggdrasil/issues/53)) ([636056f](https://github.com/mimiskelda/yggdrasil/commit/636056f3c9931f05bd815dcb6872c8b54c7fb6f9))
+* **sindri:** fall back with the reason when bwrap cannot sandbox, and test the bwrap path ([#31](https://github.com/mimiskelda/yggdrasil/issues/31)) ([e4c95a2](https://github.com/mimiskelda/yggdrasil/commit/e4c95a27840caa6a872e400a90959515d1aa0fe4))
+* **sindri:** give each label its own failure log file ([#49](https://github.com/mimiskelda/yggdrasil/issues/49)) ([9af08d8](https://github.com/mimiskelda/yggdrasil/commit/9af08d8e1300416c48e2ef6badf0cef0aa604cd1))
+* **sindri:** match anchored gitignore rules at any depth ([#57](https://github.com/mimiskelda/yggdrasil/issues/57)) ([4ece55e](https://github.com/mimiskelda/yggdrasil/commit/4ece55ed89a827f6e9eaeb139a06992e63309b53))
+* **sindri:** read declared outputs through the descriptor that passed the sandbox check ([#24](https://github.com/mimiskelda/yggdrasil/issues/24)) ([e3e8348](https://github.com/mimiskelda/yggdrasil/commit/e3e8348acfb89d51e9bf3f30ce01ba8e473ac7be))
+
+
+### Performance Improvements
+
+* **sindri:** bound memory of sindri test run-step output and the --ci failure report ([#32](https://github.com/mimiskelda/yggdrasil/issues/32)) ([3162551](https://github.com/mimiskelda/yggdrasil/commit/31625512d16466ac467207c54c400ae65b69b6a7))
+* **sindri:** build one CSR scheduler graph and pop a cursor ready queue ([#60](https://github.com/mimiskelda/yggdrasil/issues/60)) ([47cda6c](https://github.com/mimiskelda/yggdrasil/commit/47cda6cc882f0bf39e9d93fc42105ca08838374c))
+* **sindri:** collapse SourceCache map lookups in ingest and serialize ([#52](https://github.com/mimiskelda/yggdrasil/issues/52)) ([a4c0444](https://github.com/mimiskelda/yggdrasil/commit/a4c04445ed4277a4549973701e12bb09a1e48c60))
+* **sindri:** find affected targets and lockfile workspaces in linear time ([#61](https://github.com/mimiskelda/yggdrasil/issues/61)) ([ea29f41](https://github.com/mimiskelda/yggdrasil/commit/ea29f4176f94f83a98cb417b18fefe30c24b9198))
+* **sindri:** hash a blob once where its digest is already known ([#56](https://github.com/mimiskelda/yggdrasil/issues/56)) ([d927c9e](https://github.com/mimiskelda/yggdrasil/commit/d927c9e01dc7265d789167aaf98ecda07a348e3f))
+* **sindri:** memoize REAPI Directory conversion of shared subtrees in RemoteExecutor ([#65](https://github.com/mimiskelda/yggdrasil/issues/65)) ([6770e7b](https://github.com/mimiskelda/yggdrasil/commit/6770e7bff024b69ac5fdaf7f86fcaac80d4d2370))
+* **sindri:** release throwaway arenas early and reuse the affected graph in query ([#63](https://github.com/mimiskelda/yggdrasil/issues/63)) ([5aca1ce](https://github.com/mimiskelda/yggdrasil/commit/5aca1ce18d5ac294fc73f7891e412e1bd8674fef))
+* **sindri:** reuse the last parent directory in archive extraction ([#44](https://github.com/mimiskelda/yggdrasil/issues/44)) ([14a8e21](https://github.com/mimiskelda/yggdrasil/commit/14a8e21b5d54054f6d70a397a443a080c43e8bce))
+* **sindri:** take Merkle building, output writes and toolchain installs out from under global locks ([#43](https://github.com/mimiskelda/yggdrasil/issues/43)) ([8f80804](https://github.com/mimiskelda/yggdrasil/commit/8f808046b360d3cadcc9f0ea1addd2eb9ae10f36))
+* **sindri:** track visited depsets and artifacts in bitsets in DepsetStore.flatten ([#55](https://github.com/mimiskelda/yggdrasil/issues/55)) ([5c41ad7](https://github.com/mimiskelda/yggdrasil/commit/5c41ad7476f480d8224416715722cbc37570a5c2))
+
+
+### Miscellaneous Chores
+
+* rename sync-&lt;lang&gt; libraries to plugin-&lt;lang&gt; ([#54](https://github.com/mimiskelda/yggdrasil/issues/54)) ([8638236](https://github.com/mimiskelda/yggdrasil/commit/8638236d939f66f8763a52954c70a8458d8cd70f))
+
 ## [2.11.1](https://github.com/mimiskelda/yggdrasil/compare/sindri-v2.11.0...sindri-v2.11.1) (2026-12-07)
 
 
