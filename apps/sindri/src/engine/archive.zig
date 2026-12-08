@@ -112,11 +112,11 @@ pub const EntryReport = struct {
 
 pub const ExtractOptions = struct {
     strip_components: u32 = 0,
-    npm: bool = false,
+    normalize: bool = false,
     exclude: []const []const u8 = &.{},
 };
 
-pub fn npmFileMode(mode: u32) u32 {
+pub fn normalizedFileMode(mode: u32) u32 {
     return ((mode & 0o777) | 0o666) & 0o755;
 }
 
@@ -139,7 +139,7 @@ pub fn extractWith(
     report: ?*EntryReport,
     options: ExtractOptions,
 ) !void {
-    var sink: Sink = .{ .io = io, .root = dest, .report = report, .strip = options.strip_components, .npm = options.npm, .exclude = options.exclude };
+    var sink: Sink = .{ .io = io, .root = dest, .report = report, .strip = options.strip_components, .normalize = options.normalize, .exclude = options.exclude };
     defer sink.deinit();
     try file_reader.seekTo(0);
     const in = &file_reader.interface;
@@ -218,7 +218,7 @@ const Sink = struct {
     root: Io.Dir,
     report: ?*EntryReport,
     strip: u32 = 0,
-    npm: bool = false,
+    normalize: bool = false,
     exclude: []const []const u8 = &.{},
     parent: ?Parent = null,
 
@@ -294,12 +294,12 @@ const Sink = struct {
     fn writeFile(s: *Sink, rel: []const u8, mode: u32, ctx: anytype, comptime pump: fn (@TypeOf(ctx), *Io.Writer) anyerror!void) !void {
         if (rel.len == 0) return error.ArchiveEntryPathUnsafe;
         const parent = try s.openDirNoFollow(Io.Dir.path.dirnamePosix(rel) orelse "");
-        var file = parent.createFile(s.io, Io.Dir.path.basenamePosix(rel), .{ .exclusive = !s.npm, .permissions = permissionsFor(mode) }) catch |err| return switch (err) {
+        var file = parent.createFile(s.io, Io.Dir.path.basenamePosix(rel), .{ .exclusive = !s.normalize, .permissions = permissionsFor(mode) }) catch |err| return switch (err) {
             error.PathAlreadyExists => error.ArchiveEntryExists,
             else => err,
         };
         defer file.close(s.io);
-        if (s.npm) try file.setPermissions(s.io, .fromMode(@intCast(npmFileMode(mode))));
+        if (s.normalize) try file.setPermissions(s.io, .fromMode(@intCast(normalizedFileMode(mode))));
         var buf: [64 * 1024]u8 = undefined;
         var fw = file.writer(s.io, &buf);
         pump(ctx, &fw.interface) catch |err| {
@@ -333,7 +333,7 @@ fn extractTar(sink: *Sink, reader: *Io.Reader) !void {
         const entry = next orelse break;
         sink.note(entry.name);
         const rel = sink.place(try cleanEntryPath(&clean_buf, entry.name)) orelse continue;
-        if (sink.npm and entry.kind != .file) continue;
+        if (sink.normalize and entry.kind != .file) continue;
         switch (entry.kind) {
             .directory => try sink.makeDir(rel),
             .sym_link => try sink.makeSymlink(rel, entry.link_name),
@@ -378,7 +378,7 @@ fn extractZip(sink: *Sink, fr: *Io.File.Reader) !void {
         const mode: u32 = if (std.mem.findScalar(u8, &unix_hosts, host) != null) cdh.external_file_attributes >> 16 else 0;
         const rel = sink.place(try cleanEntryPath(&clean_buf, raw)) orelse continue;
         const is_dir = raw[raw.len - 1] == '/' or mode & s_ifmt == s_ifdir;
-        if (sink.npm and (is_dir or mode & s_ifmt == s_iflnk)) continue;
+        if (sink.normalize and (is_dir or mode & s_ifmt == s_iflnk)) continue;
 
         if (is_dir) {
             try sink.makeDir(rel);
@@ -692,7 +692,7 @@ test "extractWith strip_components drops the top-level directory and keeps links
     try testing.expectError(error.FileNotFound, out.statFile(io, "zig-1.0", .{}));
 }
 
-test "extractWith npm unpacks only regular files, lets duplicates replace, and normalizes modes" {
+test "extractWith normalize unpacks only regular files, lets duplicates replace, and normalizes modes" {
     const gpa = testing.allocator;
     const io = testing.io;
     for ([_]Format{ .tar_gz, .zip }) |format| {
@@ -715,7 +715,7 @@ test "extractWith npm unpacks only regular files, lets duplicates replace, and n
         try tmp.dir.createDirPath(io, "out");
         var out = try tmp.dir.openDir(io, "out", .{});
         defer out.close(io);
-        try extractWith(io, gpa, &fr, format, out, null, .{ .strip_components = 1, .npm = true });
+        try extractWith(io, gpa, &fr, format, out, null, .{ .strip_components = 1, .normalize = true });
         const pkg = try out.readFileAlloc(io, "package.json", gpa, .limited(64));
         defer gpa.free(pkg);
         try testing.expectEqualStrings("new", pkg);

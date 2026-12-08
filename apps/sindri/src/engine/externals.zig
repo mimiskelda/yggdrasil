@@ -176,6 +176,7 @@ pub const DirInstall = struct {
     dest_rel: []const u8,
     marker: []const u8,
     read_only: bool,
+    tree_read_only: ?*const bool = null,
 };
 
 pub const DirInstallMessages = struct {
@@ -218,7 +219,7 @@ pub fn installDir(
         var tmp_dir = try dir.openDir(io, tmp_rel, .{ .iterate = true });
         defer tmp_dir.close(io);
         try fill(ctx, io, tmp_dir);
-        finishTemp(io, tmp_dir, install.marker, install.read_only) catch |err| {
+        finishTemp(io, tmp_dir, install.marker, install.read_only and (if (install.tree_read_only) |t| t.* else true)) catch |err| {
             diagnostic.report(diag, messages.read_only_failed, .{ install.what, install.name, @errorName(err) });
             return err;
         };

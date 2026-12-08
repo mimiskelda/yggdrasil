@@ -9,12 +9,16 @@ pub const protocol_version = 1;
 
 pub fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     const request = std.json.parseFromSliceLeaky(struct { protocol: i64, request: []const u8 }, a, input, .{ .ignore_unknown_fields = true }) catch
-        return store.failure(a, "malformed plugin request");
-    if (request.protocol != protocol_version) return store.failure(a, "unsupported protocol");
-    if (!std.mem.eql(u8, request.request, "plugin")) return store.failure(a, "unknown request");
+        return pluginReply(a, .{ .protocol = protocol_version, .@"error" = "malformed plugin request" });
+    if (request.protocol != protocol_version) return pluginReply(a, .{ .protocol = protocol_version, .@"error" = "unsupported protocol" });
+    if (!std.mem.eql(u8, request.request, "plugin")) return pluginReply(a, .{ .protocol = protocol_version, .@"error" = "unknown request" });
+    return pluginReply(a, .{ .protocol = protocol_version, .capabilities = .{ .sync = 1, .store = store.protocol_version } });
+}
+
+fn pluginReply(a: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     var jws: std.json.Stringify = .{ .writer = &out.writer };
-    jws.write(.{ .protocol = protocol_version, .capabilities = .{ .sync = 1, .store = 1 } }) catch return error.OutOfMemory;
+    jws.write(value) catch return error.OutOfMemory;
     return out.written();
 }
 

@@ -14,7 +14,6 @@ const Diagnostic = diagnostic.Diagnostic;
 const Digest = digest_mod.Digest;
 const Sha512 = std.crypto.hash.sha2.Sha512;
 
-pub const index_dir = "cache/bun-packages";
 pub const layout_version = "1";
 
 pub const InstallSpec = struct {
@@ -59,10 +58,7 @@ const Fill = struct {
         for (lock.packages) |p| {
             if (bun_lock.matchesPlatform(p, spec.os, spec.cpu)) try jobs.append(gpa, .{ .pkg = p });
         }
-        var store_root = try Io.Dir.openDirAbsolute(io, f.cas.store_path, .{});
-        defer store_root.close(io);
-        try store_root.createDirPath(io, index_dir);
-        const shared: Shared = .{ .io = io, .gpa = gpa, .store_root = store_root, .store = store, .cas = f.cas };
+        const shared: Shared = .{ .io = io, .gpa = gpa, .store = store, .cas = f.cas };
         try package_store.forEachParallel(Job, jobs.items, &shared, installPackage);
 
         for (jobs.items) |j| {
@@ -86,25 +82,14 @@ const Job = struct {
 const Shared = struct {
     io: Io,
     gpa: Allocator,
-    store_root: Io.Dir,
     store: Io.Dir,
     cas: *local_cas.LocalCas,
 };
 
 fn installPackage(s: *const Shared, job: *Job) !void {
     const pkg = job.pkg;
-    const integrity_hex = std.fmt.bytesToHex(pkg.integrity, .lower);
-    var index_buf: [index_dir.len + 1 + integrity_hex.len]u8 = undefined;
-    const index_rel = try std.fmt.bufPrint(&index_buf, index_dir ++ "/{s}", .{&integrity_hex});
-
-    job.step = "fetch";
-    var file = if (lookupIndex(s, index_rel)) |blob| cached: {
-        job.step = "verify";
-        break :cached try package_store.openVerified(s.io, s.cas, blob, Sha512, pkg.integrity) orelse retry: {
-            s.store_root.deleteFile(s.io, index_rel) catch {};
-            break :retry try fetchVerified(s, pkg, index_rel, &job.failure);
-        };
-    } else try fetchVerified(s, pkg, index_rel, &job.failure);
+    var fetcher = fetch_mod.Fetcher.init(s.io, s.gpa, s.cas);
+    var file = try package_store.openPinned(&fetcher, pkg.url, .{ .sha512 = pkg.integrity }, &job.step, &job.failure);
     defer file.close(s.io);
 
     job.step = "unpack";
@@ -114,23 +99,7 @@ fn installPackage(s: *const Shared, job: *Job) !void {
     defer dest.close(s.io);
     var read_buf: [64 * 1024]u8 = undefined;
     var reader = file.reader(s.io, &read_buf);
-    try archive.extractWith(s.io, s.gpa, &reader, .tar_gz, dest, null, .{ .strip_components = 1, .npm = true });
-}
-
-fn lookupIndex(s: *const Shared, index_rel: []const u8) ?Digest {
-    var buf: [128]u8 = undefined;
-    const line = s.store_root.readFile(s.io, index_rel, &buf) catch return null;
-    return Digest.parseLine(line);
-}
-
-fn fetchVerified(s: *const Shared, pkg: bun_lock.Package, index_rel: []const u8, failure: *fetch_mod.Failure) !Io.File {
-    const pinned = try package_store.fetchPinnedRetrying(s.io, s.gpa, s.cas, pkg.url, Sha512, pkg.integrity, failure);
-    errdefer pinned.file.close(s.io);
-    const d = pinned.digest;
-    var line_buf: [Digest.line_max_len]u8 = undefined;
-    const line = d.formatLine(&line_buf);
-    try local_cas.LocalCas.writeFileAtomic(s.io, s.store_root, index_dir ++ "/.tmp", s.store_root, index_rel, line, .{});
-    return pinned.file;
+    try archive.extractWith(s.io, s.gpa, &reader, .tar_gz, dest, null, .{ .strip_components = 1, .normalize = true });
 }
 
 const testing = std.testing;
@@ -305,11 +274,10 @@ test "install downloads a tarball again when its cached blob fails the integrity
     try ws.cas.blobs_dir.writeFile(io, .{ .sub_path = &digest.toHex(), .data = corrupt });
     var h: [64]u8 = undefined;
     Sha512.hash(real, &h, .{});
-    var index_buf: [index_dir.len + 1 + 128]u8 = undefined;
-    const index_rel = try std.fmt.bufPrint(&index_buf, index_dir ++ "/{s}", .{&std.fmt.bytesToHex(h, .lower)});
+    const index_rel = package_store.pinIndexPath("sha512", Sha512, h);
     var line_buf: [Digest.line_max_len]u8 = undefined;
-    try ws.store.createDirPath(io, index_dir);
-    try ws.store.writeFile(io, .{ .sub_path = index_rel, .data = digest.formatLine(&line_buf) });
+    try ws.store.createDirPath(io, package_store.pins_dir ++ "/sha512");
+    try ws.store.writeFile(io, .{ .sub_path = &index_rel, .data = digest.formatLine(&line_buf) });
 
     var reg: TestRegistry = .{ .server = server, .io = io, .requests = 1, .routes = &.{.{ .path = "/a/-/a-1.0.0.tgz", .body = real }} };
     {

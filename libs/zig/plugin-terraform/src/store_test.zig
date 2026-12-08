@@ -32,6 +32,7 @@ const lock_file =
 ;
 
 const Call = struct {
+    protocol: i64 = store.protocol_version,
     request: []const u8 = "store",
     lock: []const u8 = lock_file,
     os: []const u8 = "linux",
@@ -45,7 +46,7 @@ fn send(a: std.mem.Allocator, c: Call) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     var jws: std.json.Stringify = .{ .writer = &out.writer };
     try jws.write(.{
-        .protocol = 1,
+        .protocol = c.protocol,
         .request = c.request,
         .store = "terraform-providers",
         .lockfile = .{ .path = lock_path, .contents = c.lock },
@@ -85,21 +86,21 @@ const downloads = [_]Response{
 };
 
 test "round 0 fetches service discovery once per host" {
-    try expectReply(.{}, "{\"protocol\":1,\"fetch\":[\"https://registry.opentofu.org/.well-known/terraform.json\",\"https://example.com/.well-known/terraform.json\"]}");
+    try expectReply(.{}, "{\"protocol\":2,\"fetch\":[\"https://registry.opentofu.org/.well-known/terraform.json\",\"https://example.com/.well-known/terraform.json\"]}");
 }
 
 test "round 1 resolves relative and absolute providers.v1 into download endpoints" {
-    try expectReply(.{ .round = 1, .responses = &discovery }, "{\"protocol\":1,\"fetch\":[\"" ++ null_endpoint ++ "\",\"" ++ thing_endpoint ++ "\"]}");
+    try expectReply(.{ .round = 1, .responses = &discovery }, "{\"protocol\":2,\"fetch\":[\"" ++ null_endpoint ++ "\",\"" ++ thing_endpoint ++ "\"]}");
 }
 
 test "round 1 maps the platform to Terraform's names" {
     var responses = discovery;
     responses[1].body = "{\"providers.v1\":\"/v1/providers/\"}";
-    try expectReply(.{ .os = "macos", .arch = "aarch64", .round = 1, .responses = &responses }, "{\"protocol\":1,\"fetch\":[\"https://registry.opentofu.org/v1/providers/hashicorp/null/3.2.3/download/darwin/arm64\",\"https://example.com/v1/providers/acme/thing/1.0.0/download/darwin/arm64\"]}");
+    try expectReply(.{ .os = "macos", .arch = "aarch64", .round = 1, .responses = &responses }, "{\"protocol\":2,\"fetch\":[\"https://registry.opentofu.org/v1/providers/hashicorp/null/3.2.3/download/darwin/arm64\",\"https://example.com/v1/providers/acme/thing/1.0.0/download/darwin/arm64\"]}");
 }
 
 test "round 2 emits one verified archive per provider in the filesystem-mirror layout" {
-    try expectReply(.{ .round = 2, .responses = &downloads }, "{\"protocol\":1,\"store\":{\"archives\":[" ++
+    try expectReply(.{ .round = 2, .responses = &downloads }, "{\"protocol\":2,\"store\":{\"archives\":[" ++
         "{\"url\":\"https://github.com/opentofu/terraform-provider-null/releases/download/v3.2.3/terraform-provider-null_3.2.3_linux_amd64.zip\",\"sha256\":\"" ++ null_sha ++ "\",\"format\":\"zip\",\"strip_components\":0,\"dest\":\"registry.opentofu.org/hashicorp/null/3.2.3/linux_amd64\"}," ++
         "{\"url\":\"https://providers.example.net/tf/v1/acme/thing/1.0.0/files/thing_linux_amd64.zip\",\"sha256\":\"" ++ thing_sha ++ "\",\"format\":\"zip\",\"strip_components\":0,\"dest\":\"example.com/acme/thing/1.0.0/linux_amd64\"}" ++
         "],\"files\":[],\"check\":true}}");
@@ -133,14 +134,18 @@ test "a non-200 download endpoint names the provider, URL and status" {
     try expectError(.{ .round = 2, .responses = &responses }, "provider example.com/acme/thing 1.0.0: " ++ thing_endpoint ++ " returned status 500");
 }
 
+test "a request in store protocol 1 is refused naming its protocol" {
+    try expectError(.{ .protocol = 1 }, "unsupported store protocol 1");
+}
+
 test "an unsupported platform is an error naming it" {
     try expectError(.{ .os = "plan9" }, "unsupported platform: Terraform providers are not built for os \"plan9\"");
     try expectError(.{ .arch = "riscv64" }, "unsupported platform: Terraform providers are not built for arch \"riscv64\"");
 }
 
 test "an empty lock is an empty store without fetching" {
-    try expectReply(.{ .lock = "# no providers\n" }, "{\"protocol\":1,\"store\":{\"archives\":[],\"files\":[],\"check\":false}}");
-    try expectReply(.{ .lock = "", .request = "check" }, "{\"protocol\":1,\"ok\":true}");
+    try expectReply(.{ .lock = "# no providers\n" }, "{\"protocol\":2,\"store\":{\"archives\":[],\"files\":[],\"check\":false}}");
+    try expectReply(.{ .lock = "", .request = "check" }, "{\"protocol\":2,\"ok\":true}");
 }
 
 test "a malformed lock fails with its path and line" {
@@ -156,7 +161,7 @@ const null_files = [_]Entry{
 const null_only = "provider \"registry.opentofu.org/hashicorp/null\" {\n  version = \"3.2.3\"\n  hashes = [\"" ++ null_h1 ++ "\", \"zh:" ++ null_sha ++ "\"]\n}\n";
 
 test "the check round accepts a store whose h1 is in the lock" {
-    try expectReply(.{ .request = "check", .lock = null_only, .os = "macos", .arch = "aarch64", .listing = &null_files }, "{\"protocol\":1,\"ok\":true}");
+    try expectReply(.{ .request = "check", .lock = null_only, .os = "macos", .arch = "aarch64", .listing = &null_files }, "{\"protocol\":2,\"ok\":true}");
 }
 
 test "the check round refuses a store whose h1 is not in the lock" {
@@ -183,7 +188,7 @@ test "url resolution follows RFC 3986" {
 test "sindri_plugin announces the sync and store capabilities" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":1}}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"plugin\"}"));
+    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":2}}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"plugin\"}"));
     try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"unknown request\"}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"resolve\"}"));
 }
 
@@ -198,5 +203,5 @@ test "a provider host on the loopback interface is discovered over plain http" {
         \\  hashes = ["zh:2222222222222222222222222222222222222222222222222222222222222222"]
         \\}
     ;
-    try expectReply(.{ .lock = lock }, "{\"protocol\":1,\"fetch\":[\"http://127.0.0.1:8443/.well-known/terraform.json\",\"http://localhost/.well-known/terraform.json\"]}");
+    try expectReply(.{ .lock = lock }, "{\"protocol\":2,\"fetch\":[\"http://127.0.0.1:8443/.well-known/terraform.json\",\"http://localhost/.well-known/terraform.json\"]}");
 }
