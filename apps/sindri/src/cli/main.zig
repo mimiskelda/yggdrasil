@@ -1562,13 +1562,14 @@ fn printUsage(writer: *Io.Writer) !void {
         \\Usage:
         \\  sindri query [selectors... | expression] [--output=label|json|graph|dot] [config flags]
         \\  sindri query --rules [--output=label|json]
-        \\  sindri build [selectors...] [-j <N>] [-k] [--skip-incompatible] [--all-rules] [remote flags] [config flags]
-        \\  sindri run   [selectors...] [-j <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
-        \\  sindri check [selectors...] [-j <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
-        \\  sindri test  [selectors...] [-j <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
-        \\  sindri sync  [patterns...] [--check] [remote cache flags] [config flags]
+        \\  sindri build [selectors...] [-j|--jobs <N>] [-k] [--skip-incompatible] [--all-rules] [remote flags] [config flags]
+        \\  sindri run   [selectors...] [-j|--jobs <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
+        \\  sindri check [selectors...] [-j|--jobs <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
+        \\  sindri test  [selectors...] [-j|--jobs <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
+        \\  sindri sync  [patterns...] [--check] [-j|--jobs <N>] [remote cache flags] [config flags]
         \\  sindri cache info | gc --max-size=<N>[K|M|G]
         \\  sindri pin   rules <source> | plugin <name> <source> [--from=<URL template>]
+        \\  sindri help | -h | --help
         \\
         \\Selectors (patterns choose the universe; filters narrow it):
         \\  //pkg:target            one target (`//pkg` is short for `//pkg:<basename>`)
@@ -1612,7 +1613,7 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  runs alone. --dry-run passes SINDRI_DRY_RUN=1 to every publish target (PublishInfo),
         \\  which then reports what it would do; it fails when no publish target is selected.
         \\
-        \\Keep going (build, run): -k, --keep-going
+        \\Keep going (build, run, check): -k, --keep-going
         \\  A failed or timed-out action no longer stops the build: actions that do not depend
         \\  on it still run, the ones that do are skipped. With run, a target runs unless its
         \\  build or a runnable target it depends on failed, and a failed run does not stop
@@ -1684,12 +1685,12 @@ fn printUsage(writer: *Io.Writer) !void {
         \\Diagnosis:     --trace <file>  write a Chrome trace (open in Perfetto) of phases and actions
         \\Events:        --build-event-file <file>  write the build's events as they happen, one JSON
         \\               object per line (experimental; apps/sindri/docs/build-events.md)
-        \\Output:        build and run print the stdout and stderr of every successful action,
+        \\Output:        build, run, check and test print the stdout and stderr of every successful action,
         \\               executed or cached, on stderr; --no-action-output turns that off.
         \\               On a terminal, a live progress tree shows the phase and the running
         \\               actions; --no-progress, SINDRI_NO_PROGRESS=1 or --ci turn it off
         \\Remote flags:  --remote-executor=<url>  --remote-instance-name=<name>  --remote-platform=<os>-<arch>
-        \\               --download-outputs=<toplevel|all|minimal> (build)  --ci
+        \\               --download-outputs=<toplevel|all|minimal> (build, run, check, test)  --ci
         \\Remote cache:  --remote-cache=<url> (or SINDRI_REMOTE_CACHE)  --no-remote-cache-upload
         \\               --remote-cache-transport=<grpc|grpc-web> (or SINDRI_REMOTE_CACHE_TRANSPORT)
         \\               --remote-cache-max-upload=<size>
