@@ -6,6 +6,7 @@ const digest_mod = @import("../cas/digest.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const merkle = @import("../cas/merkle.zig");
 const action_cache = @import("../cas/action_cache.zig");
+const fs_mod = @import("../loader/fs.zig");
 const ir = @import("ir.zig");
 const failure_report = @import("failure_report.zig");
 const toolchains_mod = @import("toolchains.zig");
@@ -462,11 +463,6 @@ pub fn cleanupSandboxDir(io: Io, parent_dir: Io.Dir, sandbox_name: []const u8) v
     @import("externals.zig").deleteTreeForce(io, parent_dir, sandbox_name);
 }
 
-pub fn isExecutableMode(perms: Io.File.Permissions) bool {
-    if (!Io.File.Permissions.has_executable_bit) return false;
-    return (perms.toMode() & 0o111) != 0;
-}
-
 const CheckedOutput = struct {
     file: Io.File,
     is_executable: bool,
@@ -526,7 +522,7 @@ fn openCheckedOutput(io: Io, allocator: Allocator, sandbox_dir: Io.Dir, sandbox_
         keep_probe = true;
         break :blk probe;
     };
-    return .{ .file = file, .is_executable = isExecutableMode(st.permissions) };
+    return .{ .file = file, .is_executable = fs_mod.isExecutableMode(st.permissions) };
 }
 
 fn checkInSandbox(sandbox_real: []const u8, real: []const u8, out_path: []const u8, diag: ?*diagnostic.Diagnostic) ![]const u8 {

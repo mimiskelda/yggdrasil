@@ -1418,7 +1418,7 @@ test "an action with attempts is tried again past the caches until it passes, ke
                 try req.failure.?.record(allocator, term, "", "flaked\n");
                 return error.ActionFailed;
             }
-            return ActionResult.create(allocator, &.{}, 0, Digest.fromBytes(""), Digest.fromBytes(""));
+            return ActionResult.create(allocator, &.{}, 0, Digest.empty, Digest.empty);
         }
 
         fn checkCache(ptr: *anyopaque, _: Io, _: Allocator, _: ExecuteRequest) anyerror!?ActionResult {

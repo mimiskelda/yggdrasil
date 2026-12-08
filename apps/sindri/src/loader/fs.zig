@@ -43,8 +43,6 @@ pub fn findWorkspaceRoot(io: Io, allocator: Allocator, start_dir: []const u8) Di
     }
 }
 
-const skipped_dir_names = glob_match.skipped_dir_names;
-
 pub fn expandGlob(
     io: Io,
     allocator: Allocator,
@@ -53,10 +51,8 @@ pub fn expandGlob(
     excludes: []const []const u8,
 ) ![]const []const u8 {
     const scope = walkScope(pattern);
-    for (skipped_dir_names) |n| {
-        var segs = std.mem.splitScalar(u8, scope.prefix, '/');
-        while (segs.next()) |seg| if (std.mem.eql(u8, seg, n)) return &.{};
-    }
+    var segs = std.mem.splitScalar(u8, scope.prefix, '/');
+    while (segs.next()) |seg| if (glob_match.isSkippedDirName(seg)) return &.{};
     var end: usize = 0;
     while (end < scope.prefix.len) {
         end = std.mem.indexOfScalarPos(u8, scope.prefix, end + 1, '/') orelse scope.prefix.len;
@@ -98,9 +94,7 @@ pub fn expandGlob(
         switch (entry.kind) {
             .directory => {
                 if (scope.max_depth) |max| if (entry.depth() >= max) continue;
-                for (skipped_dir_names) |n| {
-                    if (std.mem.eql(u8, entry.basename, n)) break;
-                } else try walker.enter(io, entry);
+                if (!glob_match.isSkippedDirName(entry.basename)) try walker.enter(io, entry);
                 continue;
             },
             .file, .sym_link => {},
@@ -187,6 +181,20 @@ fn isDirSymlink(io: Io, dir: Io.Dir, name: []const u8) !bool {
 
 pub fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+pub fn isExecutableMode(perms: Io.File.Permissions) bool {
+    if (!Io.File.Permissions.has_executable_bit) return false;
+    return (perms.toMode() & 0o111) != 0;
+}
+
+pub fn isBuildFile(path: []const u8) bool {
+    return std.mem.eql(u8, path, build_filename) or std.mem.endsWith(u8, path, "/" ++ build_filename);
+}
+
+pub fn containsStr(list: []const []const u8, s: []const u8) bool {
+    for (list) |item| if (std.mem.eql(u8, item, s)) return true;
+    return false;
 }
 
 test "findWorkspaceRoot walks upward to WORKSPACE.kdl" {

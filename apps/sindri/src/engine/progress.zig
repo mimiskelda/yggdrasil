@@ -499,9 +499,7 @@ pub fn openPipe() ?[2]ChildPipe.Fd {
     return fds;
 }
 
-pub fn closeFd(fd: ChildPipe.Fd) void {
-    if (can_pipe) _ = posix.system.close(fd);
-}
+pub const closeFd = process_group.closeFd;
 
 pub const ChildPipe = struct {
     cell: *std.atomic.Value(u64),

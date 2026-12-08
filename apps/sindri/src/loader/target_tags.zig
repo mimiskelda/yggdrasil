@@ -1,4 +1,5 @@
 const std = @import("std");
+const fs_mod = @import("fs.zig");
 const Allocator = std.mem.Allocator;
 
 pub const retired_tags = [_]struct { tag: []const u8, hint: []const u8 }{
@@ -57,7 +58,7 @@ pub const KeyDecl = struct {
 
     pub fn allows(self: KeyDecl, value: []const u8) bool {
         if (self.values.len == 0) return true;
-        return containsStr(self.values, value);
+        return fs_mod.containsStr(self.values, value);
     }
 };
 
@@ -75,7 +76,7 @@ pub const Vocabulary = struct {
     }
 
     pub fn hasPlain(self: *const Vocabulary, name: []const u8) bool {
-        return containsStr(self.plain, name);
+        return fs_mod.containsStr(self.plain, name);
     }
 
     pub fn validateTag(self: *const Vocabulary, tag: []const u8) TagError!void {
@@ -114,13 +115,6 @@ pub const Vocabulary = struct {
     }
 };
 
-fn containsStr(list: []const []const u8, s: []const u8) bool {
-    for (list) |item| {
-        if (std.mem.eql(u8, item, s)) return true;
-    }
-    return false;
-}
-
 fn placeholderName(seg: []const u8) ?[]const u8 {
     if (seg.len < 2 or seg[0] != '{' or seg[seg.len - 1] != '}') return null;
     return seg[1 .. seg.len - 1];
@@ -138,7 +132,7 @@ pub fn validateTemplate(template: []const u8) TemplateError!void {
         if (seg.len == 0) return error.InvalidTemplate;
         if (placeholderName(seg)) |name| {
             if (!isValidName(name)) return error.InvalidTemplate;
-            if (containsStr(names[0..name_count], name)) return error.InvalidTemplate;
+            if (fs_mod.containsStr(names[0..name_count], name)) return error.InvalidTemplate;
             names[name_count] = name;
             name_count += 1;
         } else if (std.mem.indexOfAny(u8, seg, "{}") != null) {
@@ -215,7 +209,7 @@ pub fn resolveTags(
 
     for (all.items) |t| try vocab.validateTag(t);
 
-    std.mem.sort([]const u8, all.items, {}, lessThanStr);
+    std.mem.sort([]const u8, all.items, {}, fs_mod.lessThanStr);
     var write: usize = 0;
     for (all.items) |t| {
         if (write > 0 and std.mem.eql(u8, all.items[write - 1], t)) {
@@ -227,10 +221,6 @@ pub fn resolveTags(
     }
     all.shrinkRetainingCapacity(write);
     return all.toOwnedSlice(allocator);
-}
-
-fn lessThanStr(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 pub const Term = struct {

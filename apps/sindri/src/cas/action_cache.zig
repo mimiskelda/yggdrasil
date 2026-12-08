@@ -5,6 +5,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
 const ir = @import("../engine/ir.zig");
+const fs_mod = @import("../loader/fs.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const ActionDigest = Digest;
@@ -96,11 +97,7 @@ pub fn computeActionDigestWithToolchains(
 
     const sorted_outputs = try allocator.dupe([]const u8, action.outputs);
     defer allocator.free(sorted_outputs);
-    std.mem.sort([]const u8, sorted_outputs, {}, struct {
-        fn lt(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
+    std.mem.sort([]const u8, sorted_outputs, {}, fs_mod.lessThanStr);
 
     const sorted_props = try allocator.dupe(ir.Property, action.platform_properties);
     defer allocator.free(sorted_props);

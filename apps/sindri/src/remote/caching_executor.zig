@@ -209,7 +209,7 @@ pub const CachingExecutor = struct {
 
     pub fn storeOutput(self: *CachingExecutor, io: Io, allocator: Allocator, key: CasDigest, path: []const u8, digest: CasDigest) void {
         if (!self.uploading(io)) return;
-        const empty = CasDigest.fromBytes("");
+        const empty = CasDigest.empty;
         const files = [_]action_cache.OutputFile{.{ .path = path, .digest = digest }};
         var result: ActionResult = .{
             .arena = .init(allocator),
@@ -255,8 +255,8 @@ pub const CachingExecutor = struct {
                     return false;
                 }
             }
-            if (sent.stdout_digest.size_bytes > limit) sent.stdout_digest = CasDigest.fromBytes("");
-            if (sent.stderr_digest.size_bytes > limit) sent.stderr_digest = CasDigest.fromBytes("");
+            if (sent.stdout_digest.size_bytes > limit) sent.stdout_digest = CasDigest.empty;
+            if (sent.stderr_digest.size_bytes > limit) sent.stderr_digest = CasDigest.empty;
         }
         const too_many = cache_client.exceedsActionResultBlobs(allocator, &sent) catch return false;
         if (too_many) {

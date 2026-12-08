@@ -2,6 +2,11 @@ const std = @import("std");
 
 pub const skipped_dir_names = [_][]const u8{ "node_modules", "sindri-out" };
 
+pub fn isSkippedDirName(name: []const u8) bool {
+    for (skipped_dir_names) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
 pub const Glob = struct {
     patterns: []const []const u8,
     excludes: []const []const u8,
@@ -10,7 +15,7 @@ pub const Glob = struct {
         var segs = std.mem.splitScalar(u8, path, '/');
         while (segs.next()) |seg| {
             if (segs.peek() == null) break;
-            for (skipped_dir_names) |n| if (std.mem.eql(u8, seg, n)) return false;
+            if (isSkippedDirName(seg)) return false;
         }
         for (self.excludes) |e| if (match(e, path)) return false;
         for (self.patterns) |p| if (match(p, path)) return true;
