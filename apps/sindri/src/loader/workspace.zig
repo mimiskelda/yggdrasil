@@ -71,14 +71,6 @@ pub const ToolchainSpec = struct {
     }
 };
 
-pub const BunPackagesSpec = struct {
-    name: []const u8,
-    lockfile: []const u8,
-    registry: []const u8 = default_npm_registry,
-};
-
-pub const default_npm_registry = "https://registry.npmjs.org";
-
 pub const CargoCratesSpec = struct {
     name: []const u8,
     lockfile: []const u8,
@@ -123,7 +115,6 @@ pub const WorkspaceConfig = struct {
     has_visibility_block: bool,
     externals: []const ExternalSpec,
     toolchains: []const ToolchainSpec = &.{},
-    bun_packages: []const BunPackagesSpec = &.{},
     cargo_crates: []const CargoCratesSpec = &.{},
     rules_dir: ?[]const u8 = null,
     rules_archive: ?RulesArchive = null,
@@ -144,13 +135,6 @@ pub const WorkspaceConfig = struct {
     pub fn findToolchain(self: *const WorkspaceConfig, tc_name: []const u8) ?ToolchainSpec {
         for (self.toolchains) |tc| {
             if (std.mem.eql(u8, tc.name, tc_name)) return tc;
-        }
-        return null;
-    }
-
-    pub fn findBunPackages(self: *const WorkspaceConfig, store_name: []const u8) ?BunPackagesSpec {
-        for (self.bun_packages) |b| {
-            if (std.mem.eql(u8, b.name, store_name)) return b;
         }
         return null;
     }
@@ -220,7 +204,6 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
     var rules: std.ArrayList(AllowDepsRule) = .empty;
     var externals: std.ArrayList(ExternalSpec) = .empty;
     var toolchains: std.ArrayList(ToolchainSpec) = .empty;
-    var bun_packages: std.ArrayList(BunPackagesSpec) = .empty;
     var cargo_crates: std.ArrayList(CargoCratesSpec) = .empty;
     var ext_names = std.StringHashMapUnmanaged(void).empty;
     defer ext_names.deinit(allocator);
@@ -314,11 +297,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             }
             try toolchains.append(a, spec);
         } else if (std.mem.eql(u8, node.name, "bun_packages")) {
-            const spec = try parseBunPackages(a, node, diag);
-            for (bun_packages.items) |b| {
-                if (std.mem.eql(u8, b.name, spec.name)) return error.InvalidWorkspace;
-            }
-            try bun_packages.append(a, spec);
+            return legacyBunPackages(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "cargo_crates")) {
             try cargo_crates.append(a, try parseCargoCrates(a, node, diag));
         } else if (std.mem.eql(u8, node.name, "external")) {
@@ -347,9 +326,6 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         var names = std.StringHashMapUnmanaged(void).empty;
         defer names.deinit(allocator);
         for (toolchains.items) |tc| try names.put(allocator, tc.name, {});
-        for (bun_packages.items) |b| {
-            if ((try names.getOrPut(allocator, b.name)).found_existing) return error.InvalidWorkspace;
-        }
         for (cargo_crates.items) |c| {
             if ((try names.getOrPut(allocator, c.name)).found_existing) return error.InvalidWorkspace;
         }
@@ -360,7 +336,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             }
         }
         if (names.contains(rule_scripts_mount)) {
-            diagnostic.report(diag, "WORKSPACE.kdl: '{s}' is reserved for the rules root's scripts/ mount; no toolchain, bun_packages, cargo_crates or plugin store may take that name", .{rule_scripts_mount});
+            diagnostic.report(diag, "WORKSPACE.kdl: '{s}' is reserved for the rules root's scripts/ mount; no toolchain, cargo_crates or plugin store may take that name", .{rule_scripts_mount});
             return error.InvalidWorkspace;
         }
     }
@@ -372,7 +348,6 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         .has_visibility_block = has_visibility_block,
         .externals = try externals.toOwnedSlice(a),
         .toolchains = try toolchains.toOwnedSlice(a),
-        .bun_packages = try bun_packages.toOwnedSlice(a),
         .cargo_crates = try cargo_crates.toOwnedSlice(a),
         .rules_dir = rules_dir,
         .rules_archive = rules_archive,
@@ -641,6 +616,18 @@ fn legacySyncBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) 
     return error.InvalidWorkspace;
 }
 
+fn legacyBunPackages(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError {
+    const name = if (node.args.len == 1) node.args[0].asString() orelse "bun_packages" else "bun_packages";
+    const lockfile = node.getStringProperty("lockfile") orelse "bun.lock";
+    const store = std.fmt.allocPrint(a, "store \"{f}\" lockfile=\"{f}\"", .{ std.zig.fmtString(name), std.zig.fmtString(lockfile) }) catch return error.OutOfMemory;
+    diagnostic.report(diag, "WORKSPACE.kdl: `bun_packages` is now a store of the typescript plugin; replace it with\n" ++
+        "plugin \"typescript\" url=\"https://github.com/mimiskelda/yggdrasil/releases/download/plugin-typescript-v<version>/plugin-typescript.wasm\" sha256=\"<sha256>\" {{\n" ++
+        "    {s}\n" ++
+        "}}\n" ++
+        "(or add the `store` line to an existing plugin \"typescript\" node; `registry=` is no longer supported)", .{store});
+    return error.InvalidWorkspace;
+}
+
 fn parsePlugin(
     a: Allocator,
     node: kdl.Node,
@@ -834,30 +821,6 @@ fn parseRulesOverlay(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic
 
 pub fn isRuleName(name: []const u8) bool {
     return isToolchainName(name);
-}
-
-fn parseBunPackages(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!BunPackagesSpec {
-    if (node.args.len != 1 or node.children.len != 0) return error.InvalidWorkspace;
-    const name = node.args[0].asString() orelse return error.InvalidWorkspace;
-    if (!isToolchainName(name)) return error.InvalidWorkspace;
-    var lockfile: ?[]const u8 = null;
-    var registry: []const u8 = default_npm_registry;
-    for (node.properties) |prop| {
-        const v = prop.value.asString() orelse return error.InvalidWorkspace;
-        if (std.mem.eql(u8, prop.key, "lockfile")) {
-            if (lockfile != null or std.mem.eql(u8, v, ".")) return error.InvalidWorkspace;
-            try requireSafePath(diag, "bun_packages", name, "lockfile", v);
-            lockfile = v;
-        } else if (std.mem.eql(u8, prop.key, "registry")) {
-            if (!std.mem.startsWith(u8, v, "https://") and !std.mem.startsWith(u8, v, "http://")) return error.InvalidWorkspace;
-            registry = v;
-        } else return error.InvalidWorkspace;
-    }
-    return .{
-        .name = try a.dupe(u8, name),
-        .lockfile = try a.dupe(u8, lockfile orelse return error.InvalidWorkspace),
-        .registry = try a.dupe(u8, registry),
-    };
 }
 
 fn parseCargoCrates(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!CargoCratesSpec {
@@ -1227,31 +1190,19 @@ test "parse WORKSPACE.kdl multi-archive toolchain platforms" {
     try std.testing.expectEqualStrings("https://example.invalid/one.tar.xz", mac.archives[0].url);
 }
 
-test "parse WORKSPACE.kdl bun_packages" {
-    const gpa = std.testing.allocator;
-    var ws = try parse(gpa,
-        \\bun_packages "bun_packages" lockfile="bun.lock"
-        \\bun_packages "mirror" lockfile="tools/bun.lock" registry="https://npm.example.invalid/"
-    );
-    defer ws.deinit();
-    const main = ws.findBunPackages("bun_packages").?;
-    try std.testing.expectEqualStrings("bun.lock", main.lockfile);
-    try std.testing.expectEqualStrings(default_npm_registry, main.registry);
-    try std.testing.expectEqualStrings("https://npm.example.invalid/", ws.findBunPackages("mirror").?.registry);
-    try std.testing.expect(ws.findBunPackages("bun") == null);
-
-    const plat = "platform os=\"linux\" arch=\"x86_64\" url=\"u\" sha256=\"0000000000000000000000000000000000000000000000000000000000000001\"";
-    const bad = [_][]const u8{
-        "bun_packages \"p\"",
-        "bun_packages \"p\" lockfile=\"/abs/bun.lock\"",
-        "bun_packages \"p\" lockfile=\"../bun.lock\"",
-        "bun_packages \"p\" lockfile=\"bun.lock\" registry=\"ftp://x\"",
-        "bun_packages \"p\" lockfile=\"bun.lock\" extra=\"1\"",
-        "bun_packages \"P\" lockfile=\"bun.lock\"",
-        "bun_packages \"p\" lockfile=\"bun.lock\"\nbun_packages \"p\" lockfile=\"b.lock\"",
-        "toolchain \"p\" version=\"1\" { " ++ plat ++ " }\nbun_packages \"p\" lockfile=\"bun.lock\"",
-    };
-    for (bad) |src| try std.testing.expectError(error.InvalidWorkspace, parse(gpa, src));
+test "parse WORKSPACE.kdl refuses a bun_packages node and shows the typescript plugin store that replaces it" {
+    var diag = diagnostic.Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    try std.testing.expectError(error.InvalidWorkspace, parseReporting(std.testing.allocator,
+        \\bun_packages "tools" lockfile="tools/bun.lock" registry="https://npm.example.invalid/"
+    , &diag));
+    try std.testing.expectEqualStrings(
+        \\WORKSPACE.kdl: `bun_packages` is now a store of the typescript plugin; replace it with
+        \\plugin "typescript" url="https://github.com/mimiskelda/yggdrasil/releases/download/plugin-typescript-v<version>/plugin-typescript.wasm" sha256="<sha256>" {
+        \\    store "tools" lockfile="tools/bun.lock"
+        \\}
+        \\(or add the `store` line to an existing plugin "typescript" node; `registry=` is no longer supported)
+    , diag.get().?);
 }
 
 test "parse WORKSPACE.kdl cargo_crates" {
@@ -1275,7 +1226,6 @@ test "parse WORKSPACE.kdl cargo_crates" {
         "cargo_crates \"C\" lockfile=\"Cargo.lock\"",
         "cargo_crates \"c\" lockfile=\"Cargo.lock\"\ncargo_crates \"c\" lockfile=\"b.lock\"",
         "toolchain \"c\" version=\"1\" { " ++ plat ++ " }\ncargo_crates \"c\" lockfile=\"Cargo.lock\"",
-        "bun_packages \"c\" lockfile=\"bun.lock\"\ncargo_crates \"c\" lockfile=\"Cargo.lock\"",
     };
     for (bad) |src| try std.testing.expectError(error.InvalidWorkspace, parse(gpa, src));
 }
@@ -1390,7 +1340,6 @@ test "parse WORKSPACE.kdl rejects malformed toolchains" {
         "toolchain \"a\" version=\"1\" { platform os=\"linux\" arch=\"x86_64\" { archive url=\"u\" sha256=\"" ++ sha ++ "\" { exclude } } }",
         "toolchain \"a\" version=\"1\" { platform os=\"linux\" arch=\"x86_64\" { archive url=\"u\" sha256=\"" ++ sha ++ "\" { exclude \"/etc\" } } }",
         "toolchain \"rule_scripts\" version=\"1\" { " ++ plat ++ " }",
-        "bun_packages \"rule_scripts\" lockfile=\"bun.lock\"",
         "cargo_crates \"rule_scripts\" lockfile=\"Cargo.lock\"",
     };
     for (bad) |src| {
@@ -1412,7 +1361,6 @@ test "parse WORKSPACE.kdl rejects unsafe toolchain paths, lockfiles and external
         .{ .src = "toolchain \"a\" version=\"1\" { path \"bin\\\\x\"; " ++ plat ++ " }", .message = "toolchain 'a' path \"bin\\\\x\"" },
         .{ .src = "toolchain \"a\" version=\"1\" { path \"bin\\u{0}x\"; " ++ plat ++ " }", .message = "toolchain 'a' path \"bin\\x00x\"" },
         .{ .src = "toolchain \"a\" version=\"1\" { path \":\"; " ++ plat ++ " }", .message = "toolchain 'a' path \":\"" },
-        .{ .src = "bun_packages \"p\" lockfile=\"a:b.lock\"", .message = "bun_packages 'p' lockfile \"a:b.lock\"" },
         .{ .src = "cargo_crates \"c\" lockfile=\"../Cargo.lock\"", .message = "cargo_crates 'c' lockfile \"../Cargo.lock\"" },
         .{ .src = "external { http_archive \"../../etc\" url=\"u\" sha256=\"" ++ sha ++ "\"; }", .message = "http_archive name \"../../etc\"" },
         .{ .src = "external { http_archive \"a/b\" url=\"u\" sha256=\"" ++ sha ++ "\"; }", .message = "http_archive name \"a/b\"" },

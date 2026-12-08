@@ -114,7 +114,7 @@ pub fn collect(io: Io, arena: Allocator, store: Io.Dir) ![]Entry {
     var out: std.ArrayList(Entry) = .empty;
     try collectFiles(io, arena, store, "cas/blobs", .blobs, &out);
     try collectFiles(io, arena, store, "cas/ac", .action_cache, &out);
-    for ([_][]const u8{ "cache/rules", "cache/modules", "cache/eval", "cache/bun-packages", "cache/pins/sha512" }) |sub|
+    for ([_][]const u8{ "cache/rules", "cache/modules", "cache/eval", "cache/pins/sha512" }) |sub|
         try collectFiles(io, arena, store, sub, .rule_cache, &out);
     try collectTrees(io, arena, store, "toolchains", .toolchains, &out);
     try collectTrees(io, arena, store, "rules", .rules, &out);
@@ -240,10 +240,10 @@ fn deleteTreeFiles(io: Io, gpa: Allocator, store: Io.Dir) !void {
 
 fn removeLeftovers(io: Io, gpa: Allocator, store: Io.Dir) !usize {
     var removed: usize = 0;
-    for ([_][]const u8{ "cas/tmp", "toolchains", "rules", "cache/eval", "cache/bun-packages", "cache/pins/sha512" }) |sub| {
+    for ([_][]const u8{ "cas/tmp", "toolchains", "rules", "cache/eval", "cache/pins/sha512", retired_bun_index }) |sub| {
         var dir = store.openDir(io, sub, .{ .iterate = true }) catch continue;
         defer dir.close(io);
-        const everything = std.mem.eql(u8, sub, "cas/tmp");
+        const everything = std.mem.eql(u8, sub, "cas/tmp") or std.mem.eql(u8, sub, retired_bun_index);
         var names: std.ArrayList([]const u8) = .empty;
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
@@ -257,8 +257,11 @@ fn removeLeftovers(io: Io, gpa: Allocator, store: Io.Dir) !usize {
             removed += 1;
         }
     }
+    store.deleteDir(io, retired_bun_index) catch {};
     return removed;
 }
+
+const retired_bun_index = "cache/bun-packages";
 
 fn deleteTreeForce(io: Io, dir: Io.Dir, sub_path: []const u8) void {
     @import("../engine/externals.zig").deleteTreeForce(io, dir, sub_path);
@@ -347,6 +350,8 @@ test "gc removes leftovers and evicts until the store fits; a later read is a mi
     try tmp.dir.createDirPath(io, "cache/pins/sha512");
     try tmp.dir.writeFile(io, .{ .sub_path = "cache/pins/sha512/ab12", .data = "index line" });
     try tmp.dir.writeFile(io, .{ .sub_path = "cache/pins/sha512/.tmp-1-1", .data = "partial" });
+    try tmp.dir.createDirPath(io, "cache/bun-packages");
+    try tmp.dir.writeFile(io, .{ .sub_path = "cache/bun-packages/cd34", .data = "old index line" });
     ac.deinit(io);
     cas.deinit(io);
 
@@ -361,7 +366,8 @@ test "gc removes leftovers and evicts until the store fits; a later read is a mi
     };
 
     const unlimited = try gc(io, gpa, tmp.dir, std.math.maxInt(u64));
-    try testing.expectEqual(@as(usize, 4), unlimited.leftovers);
+    try testing.expectEqual(@as(usize, 5), unlimited.leftovers);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "cache/bun-packages", .{}));
     try testing.expectEqual(@as(usize, 0), unlimited.deleted);
     try testing.expectEqual(before, unlimited.left_bytes);
 

@@ -3,8 +3,6 @@ const kdl = @import("kdl");
 const glob_match = @import("../loader/glob_match.zig");
 const fs_mod = @import("../loader/fs.zig");
 const query_graph = @import("query_graph.zig");
-const bun_lock = @import("bun_lock.zig");
-const diagnostic = @import("diagnostic.zig");
 const Allocator = std.mem.Allocator;
 
 pub const ChangeKind = enum { added, modified, deleted };
@@ -650,15 +648,63 @@ fn appendDepNames(a: Allocator, out: *std.ArrayList([]const u8), obj: std.json.O
     }
 }
 
-fn loadLockSide(a: Allocator, bytes: []const u8, reason: *[]const u8) Unattributable!LockSide {
-    var diag = diagnostic.Diagnostic.init(a);
-    const root = bun_lock.parseDocument(a, bytes, &diag) catch |err| switch (err) {
+fn parseLockDocument(a: Allocator, bytes: []const u8, reason: *[]const u8) Unattributable!std.json.ObjectMap {
+    const json = try stripTrailingCommas(a, bytes);
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            reason.* = diag.get() orelse @errorName(err);
+            reason.* = try std.fmt.allocPrint(a, "not valid JSON ({s})", .{@errorName(err)});
             return error.Unattributable;
         },
     };
+    if (root != .object) {
+        reason.* = "top level is not an object";
+        return error.Unattributable;
+    }
+    const version = root.object.get("lockfileVersion") orelse {
+        reason.* = "missing \"lockfileVersion\"";
+        return error.Unattributable;
+    };
+    if (version != .integer) {
+        reason.* = "\"lockfileVersion\" is not an integer";
+        return error.Unattributable;
+    }
+    if (version.integer != 1 and version.integer != 2) {
+        reason.* = try std.fmt.allocPrint(a, "unsupported lockfileVersion {d} (expected 1 or 2)", .{version.integer});
+        return error.Unattributable;
+    }
+    return root.object;
+}
+
+fn stripTrailingCommas(a: Allocator, bytes: []const u8) Allocator.Error![]u8 {
+    const out = try a.alloc(u8, bytes.len);
+    var n: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (bytes, 0..) |c, i| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == ',') {
+            var j = i + 1;
+            while (j < bytes.len and std.mem.findScalar(u8, " \t\r\n", bytes[j]) != null) j += 1;
+            if (j < bytes.len and (bytes[j] == '}' or bytes[j] == ']')) continue;
+        }
+        out[n] = c;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+fn loadLockSide(a: Allocator, bytes: []const u8, reason: *[]const u8) Unattributable!LockSide {
+    const root = try parseLockDocument(a, bytes, reason);
     var side: LockSide = .{};
     var it = root.iterator();
     while (it.next()) |e| {
@@ -1508,4 +1554,11 @@ test "bunAffected: an AllPackagesInfo target is reached by every package's chang
     };
     try expectStrings(&.{ "//:install", "//:release", "//apps/b:test" }, try bunAffected(a, &targets, "bun.lock", &.{"apps/b"}));
     try expectStrings(&.{}, try bunAffected(a, &targets, "bun.lock", &.{}));
+}
+
+test "bun.lock trailing-comma stripping leaves commas inside strings alone" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const out = try stripTrailingCommas(arena.allocator(), "{\"a\": \"x,}\", \"b\": [\"\\\",]\", 1, ], }");
+    try std.testing.expectEqualStrings("{\"a\": \"x,}\", \"b\": [\"\\\",]\", 1 ] }", out);
 }

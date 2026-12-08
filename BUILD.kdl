@@ -117,7 +117,7 @@ bun_test "test-build-rules" {
 // runs in the workspace; srcs are what `--affected` selects it by.
 bun_test "test-rules-consumer" {
     hermetic #false
-    deps ":bun-workspace"
+    deps ":bun-workspace" (keep)"//libs/zig/plugin-typescript:wasm"
     srcs "sindri" "WORKSPACE.kdl" {
         glob "libs/roc/build-rules/**"
     }

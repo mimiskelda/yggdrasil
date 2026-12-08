@@ -31,6 +31,16 @@ function copyFixture(from: string, to: string): void {
   }
 }
 
+let builtPlugin: string | undefined;
+
+function pluginWasm(): string {
+  if (builtPlugin) return builtPlugin;
+  const build = sindri(repo, ['build', '//libs/zig/plugin-typescript:wasm']);
+  assert.equal(build.status, 0, build.output);
+  builtPlugin = path.join(repo, 'sindri-out', 'libs', 'zig', 'plugin-typescript', 'plugin-typescript.wasm');
+  return builtPlugin;
+}
+
 function consumer(t: TestContext, rules = `rules_dir ${JSON.stringify(rulesDir)}`): string {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-rules-consumer-')));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -41,12 +51,15 @@ function consumer(t: TestContext, rules = `rules_dir ${JSON.stringify(rulesDir)}
     [
       'workspace "consumer"',
       rules,
-      'bun_packages "bun_packages" lockfile="bun.lock"',
+      'plugin "typescript" wasm="plugin-typescript.wasm" {',
+      '    store "bun_packages" lockfile="bun.lock"',
+      '}',
       pinnedNode(pins, 'toolchain', 'bun'),
       pinnedNode(pins, 'toolchain', 'buf'),
       '',
     ].join('\n'),
   );
+  fs.copyFileSync(pluginWasm(), path.join(root, 'plugin-typescript.wasm'));
   return root;
 }
 

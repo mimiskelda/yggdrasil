@@ -76,11 +76,12 @@ plugin "typescript" url="…/plugin-typescript.wasm" sha256="<sha256>" {
 }
 ```
 
-A store needs the plugin pinned as `url=`/`sha256=` or a workspace file, not `wasm="//label"` ([Store capability](../../../apps/sindri/README.md#store-capability)).
+This repository builds the plugin from `wasm="//libs/zig/plugin-typescript:wasm"` before the build computes its keys; the nested build that makes it cannot itself use the store ([Store capability](../../../apps/sindri/README.md#store-capability)). It replaces the engine-native `bun_packages` node of earlier Sindri releases ([decision](../../../docs/decisions/2026-12-07-bun-packages-from-the-typescript-plugin.md)).
 
 - **What it reads.** `lockfileVersion` 1 or 2 and the `packages` object, trailing commas allowed. Workspace, `link:`, `file:` and `root:` entries are skipped; a git or tarball-URL dependency, a malformed entry, or two entries for the same `<name>@<version>` with different integrity fail the store with the lock's path (`bun.lock: package "x": ...`).
 - **Which packages.** Those whose `os` and `cpu` (npm's rules, `!` negations included) match the execution platform, with Sindri's names mapped onto npm's: `macos` is `darwin`, `aarch64` is `arm64`, `x86_64` is `x64`, `linux` is `linux`. Any other os or arch fails the store.
 - **What it returns.** One archive per package, in one round with no lookups: the lock's URL, or `https://registry.npmjs.org/<name>/-/<base name>-<version>.tgz` when it has none; the lock's `sha512-` integrity string verbatim; `tar_gz` with the first path component stripped and `normalize` set (regular files only, modes `0644` or `0755`); unpacked into Bun's cache folder name, `<name>@<x.y.z>[-<prerelease hash>][+<BUILD HASH>]@@@1` (Bun's wyhash of the tag, lower and upper hex). The store is published writable (`read_only` false), with no files and no check round.
+- **Limits.** Registries configured per scope (`.npmrc`, `bunfig.toml`) and a `registry=` other than npm's are not supported. The layout follows Bun's internal cache format: if a Bun upgrade changes it, installs fail with `--offline: "<name>" is not in the cache`; then update `src/bun_lock.zig`, which changes the plugin module and so the store's key.
 
 ## Build and test
 
