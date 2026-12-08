@@ -371,50 +371,48 @@ pub fn directlyAffected(
     changed: []const ChangedFile,
     build_changes: []const BuildFileChange,
 ) Allocator.Error![]const []const u8 {
-    var by_src = std.StringHashMap(std.ArrayList(usize)).init(allocator);
+    var under = std.StringHashMap(std.ArrayList(usize)).init(allocator);
     defer {
-        var vit = by_src.iterator();
-        while (vit.next()) |e| {
-            e.value_ptr.deinit(allocator);
-            allocator.free(e.key_ptr.*);
-        }
-        by_src.deinit();
+        var vit = under.valueIterator();
+        while (vit.next()) |l| l.deinit(allocator);
+        under.deinit();
     }
-    for (targets, 0..) |t, ti| {
-        for (t.srcs) |src| {
-            const full = if (t.package.len == 0)
-                try allocator.dupe(u8, src)
-            else
-                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ t.package, src });
-            const gop = try by_src.getOrPut(full);
-            if (gop.found_existing) {
-                allocator.free(full);
-            } else {
-                gop.value_ptr.* = .empty;
-            }
-            try gop.value_ptr.append(allocator, ti);
+    for (changed, 0..) |cf, ci| {
+        try indexChangedUnder(allocator, &under, "", ci);
+        var from: usize = 1;
+        while (from < cf.path.len) {
+            const slash = std.mem.indexOfScalarPos(u8, cf.path, from, '/') orelse break;
+            try indexChangedUnder(allocator, &under, cf.path[0..slash], ci);
+            from = slash + 1;
         }
     }
 
     const hit = try allocator.alloc(bool, targets.len);
     defer allocator.free(hit);
     @memset(hit, false);
+    const listed = try allocator.alloc(bool, changed.len);
+    defer allocator.free(listed);
+    @memset(listed, false);
 
-    for (changed) |cf| {
-        if (cf.kind == .deleted) markGlobMatches(targets, cf.path, hit);
-        if (isBuildFile(cf.path)) {
-            if (by_src.get(cf.path)) |idxs| for (idxs.items) |ti| {
+    for (targets, 0..) |t, ti| {
+        const in_package = under.get(t.package) orelse continue;
+        for (in_package.items) |ci| {
+            const path = changed[ci].path;
+            const rel = if (t.package.len == 0) path else path[t.package.len + 1 ..];
+            for (t.srcs) |src| if (std.mem.eql(u8, src, rel)) {
                 hit[ti] = true;
+                listed[ci] = true;
+                break;
             };
-            continue;
         }
-        if (by_src.get(cf.path)) |idxs| {
-            for (idxs.items) |ti| hit[ti] = true;
-        } else if (cf.kind == .deleted) {
-            if (cf.owner_package) |pkg| {
-                for (targets, 0..) |t, ti| {
-                    if (std.mem.eql(u8, t.package, pkg)) hit[ti] = true;
-                }
+    }
+
+    for (changed, listed) |cf, is_listed| {
+        if (cf.kind == .deleted) markGlobMatches(targets, cf.path, hit);
+        if (isBuildFile(cf.path) or is_listed or cf.kind != .deleted) continue;
+        if (cf.owner_package) |pkg| {
+            for (targets, 0..) |t, ti| {
+                if (std.mem.eql(u8, t.package, pkg)) hit[ti] = true;
             }
         }
     }
@@ -444,6 +442,12 @@ pub fn directlyAffected(
     }
     sortStrings(out.items);
     return dedupeSorted(allocator, &out);
+}
+
+fn indexChangedUnder(allocator: Allocator, under: *std.StringHashMap(std.ArrayList(usize)), package: []const u8, ci: usize) Allocator.Error!void {
+    const gop = try under.getOrPut(package);
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    try gop.value_ptr.append(allocator, ci);
 }
 
 fn markGlobMatches(targets: []const IndexTarget, path: []const u8, hit: []bool) void {
@@ -734,44 +738,68 @@ fn loadLockSide(a: Allocator, bytes: []const u8, reason: *[]const u8) Unattribut
     return side;
 }
 
-fn enterWorkspace(a: Allocator, side: *const LockSide, path: []const u8, seen: *std.StringHashMapUnmanaged(void), queue: *std.ArrayList([]const u8)) Allocator.Error!void {
-    if ((try seen.getOrPut(a, path)).found_existing) return;
-    const ws = side.workspaces.get(path) orelse return;
-    try queue.appendSlice(a, ws.deps.items);
+const LockNode = struct { is_path: bool, key: []const u8 };
+
+const LockEdges = std.StringHashMapUnmanaged(std.ArrayList(LockNode));
+
+fn addLockEdge(a: Allocator, into: *LockEdges, to: []const u8, from: LockNode) Allocator.Error!void {
+    const gop = try into.getOrPut(a, to);
+    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    try gop.value_ptr.append(a, from);
 }
 
-fn closureChanged(
+fn deinitLockEdges(a: Allocator, edges: *LockEdges) void {
+    var it = edges.valueIterator();
+    while (it.next()) |l| l.deinit(a);
+    edges.deinit(a);
+}
+
+fn visitLockNode(a: Allocator, node: LockNode, seen_names: *std.StringHashMapUnmanaged(void), seen_paths: *std.StringHashMapUnmanaged(void), queue: *std.ArrayList(LockNode)) Allocator.Error!void {
+    const seen = if (node.is_path) seen_paths else seen_names;
+    if ((try seen.getOrPut(a, node.key)).found_existing) return;
+    try queue.append(a, node);
+}
+
+fn workspacesReachingChange(
     a: Allocator,
     side: *const LockSide,
-    start: []const u8,
     changed_names: *const std.StringHashMapUnmanaged(void),
     changed_workspaces: *const std.StringHashMapUnmanaged(void),
-) Allocator.Error!bool {
+) Allocator.Error!std.StringHashMapUnmanaged(void) {
+    var into_name: LockEdges = .empty;
+    defer deinitLockEdges(a, &into_name);
+    var into_path: LockEdges = .empty;
+    defer deinitLockEdges(a, &into_path);
+    for (side.workspaces.keys(), side.workspaces.values()) |path, ws| {
+        for (ws.deps.items) |d| try addLockEdge(a, &into_name, d, .{ .is_path = true, .key = path });
+    }
+    var wit = side.workspace_by_name.iterator();
+    while (wit.next()) |e| try addLockEdge(a, &into_path, e.value_ptr.*, .{ .is_path = false, .key = e.key_ptr.* });
+    var nit = side.names.iterator();
+    while (nit.next()) |e| {
+        const from: LockNode = .{ .is_path = false, .key = e.key_ptr.* };
+        for (e.value_ptr.deps.items) |d| try addLockEdge(a, &into_name, d, from);
+        for (e.value_ptr.links.items) |path| try addLockEdge(a, &into_path, path, from);
+    }
+
     var seen_names: std.StringHashMapUnmanaged(void) = .empty;
     defer seen_names.deinit(a);
-    var seen_ws: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen_ws.deinit(a);
-    var queue: std.ArrayList([]const u8) = .empty;
+    var seen_paths: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer seen_paths.deinit(a);
+    var queue: std.ArrayList(LockNode) = .empty;
     defer queue.deinit(a);
-
-    try enterWorkspace(a, side, start, &seen_ws, &queue);
+    var cit = changed_names.keyIterator();
+    while (cit.next()) |k| try visitLockNode(a, .{ .is_path = false, .key = k.* }, &seen_names, &seen_paths, &queue);
+    var pit = changed_workspaces.keyIterator();
+    while (pit.next()) |k| try visitLockNode(a, .{ .is_path = true, .key = k.* }, &seen_names, &seen_paths, &queue);
     var head: usize = 0;
     while (head < queue.items.len) : (head += 1) {
-        const name = queue.items[head];
-        if ((try seen_names.getOrPut(a, name)).found_existing) continue;
-        if (changed_names.contains(name)) return true;
-        if (side.workspace_by_name.get(name)) |path| {
-            if (changed_workspaces.contains(path)) return true;
-            try enterWorkspace(a, side, path, &seen_ws, &queue);
-        }
-        const group = side.names.get(name) orelse continue;
-        try queue.appendSlice(a, group.deps.items);
-        for (group.links.items) |path| {
-            if (changed_workspaces.contains(path)) return true;
-            try enterWorkspace(a, side, path, &seen_ws, &queue);
-        }
+        const node = queue.items[head];
+        const into = if (node.is_path) &into_path else &into_name;
+        const sources = into.get(node.key) orelse continue;
+        for (sources.items) |from| try visitLockNode(a, from, &seen_names, &seen_paths, &queue);
     }
-    return false;
+    return seen_paths;
 }
 
 pub fn diffBunLockfile(allocator: Allocator, old_source: ?[]const u8, new_source: ?[]const u8) Allocator.Error!BunChange {
@@ -815,14 +843,16 @@ pub fn diffBunLockfile(allocator: Allocator, old_source: ?[]const u8, new_source
         if (!base.workspaces.contains(path)) try changed_workspaces.put(allocator, path, {});
     }
 
+    var base_reach = try workspacesReachingChange(allocator, &base, &changed_names, &changed_workspaces);
+    defer base_reach.deinit(allocator);
+    var head_reach = try workspacesReachingChange(allocator, &head, &changed_names, &changed_workspaces);
+    defer head_reach.deinit(allocator);
+
     var out: std.ArrayList([]const u8) = .empty;
     for ([_]*const LockSide{ &base, &head }, 0..) |side, si| {
         for (side.workspaces.keys()) |path| {
             if (si == 1 and base.workspaces.contains(path)) continue;
-            const changed = changed_workspaces.contains(path) or
-                try closureChanged(allocator, &base, path, &changed_names, &changed_workspaces) or
-                try closureChanged(allocator, &head, path, &changed_names, &changed_workspaces);
-            if (changed) try out.append(allocator, path);
+            if (base_reach.contains(path) or head_reach.contains(path)) try out.append(allocator, path);
         }
     }
     sortStrings(out.items);
@@ -1167,6 +1197,8 @@ test "directlyAffected matches srcs, widens deleted non-srcs to owner package, a
     const direct = try directlyAffected(a, &sample_targets, &changed, &.{});
     try expectStrings(&.{ "//:root", "//libs/a:lib", "//libs/a:test", "//libs/b:lib" }, direct);
 
+    try expectStrings(&.{"//libs/a:lib"}, try directlyAffected(a, &sample_targets, &.{.{ .path = "libs/a/src/a.zig", .kind = .deleted, .owner_package = "libs/a" }}, &.{}));
+
     const build_changes = [_]BuildFileChange{
         .{ .package = "apps/x", .diff = .{ .targets = &.{"bin"} } },
         .{ .package = "libs/a", .diff = .{ .targets = &.{} } },
@@ -1361,6 +1393,34 @@ test "diffBunLockfile: a transitive re-pin changes exactly the packages whose cl
     try expectPackages(&.{""}, try diffBunLockfile(a, lock_base, ts));
     const dep = try lockVariant(a, &.{.{ "\"ms@2.1.3\", \"\", {}", "\"ms@2.1.3\", \"\", { \"dependencies\": { \"ansi\": \"^6\" } }" }});
     try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, lock_base, dep));
+}
+
+test "diffBunLockfile: a changed workspace changes the workspaces that depend on it, by name or by link" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lib_dep: [2][]const u8 = .{ "\"ms\": \"^2\", }, }", "\"ms\": \"^2\", \"left-pad\": \"^1\", }, }" };
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, lock_base, try lockVariant(a, &.{lib_dep})));
+
+    const no_link: [2][]const u8 = .{ "    \"@x/lib\": [\"@x/lib@workspace:libs/lib\"],\n", "" };
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, try lockVariant(a, &.{no_link}), try lockVariant(a, &.{ no_link, lib_dep })));
+
+    const renamed: [2][]const u8 = .{ "\"name\": \"@x/lib\"", "\"name\": \"@x/renamed\"" };
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, try lockVariant(a, &.{renamed}), try lockVariant(a, &.{ renamed, lib_dep })));
+}
+
+test "diffBunLockfile: a dependency cycle between workspaces changes both or neither" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cycle: [2][]const u8 = .{ "\"ms\": \"^2\", }, }", "\"ms\": \"^2\", \"a\": \"workspace:*\", }, }" };
+    const base = try lockVariant(a, &.{cycle});
+    const ms = try lockVariant(a, &.{ cycle, .{ "\"sha512-ms2\"", "\"sha512-ms2-other\"" } });
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, base, ms));
+    const left_pad = try lockVariant(a, &.{ cycle, .{ "\"sha512-leftpad\"", "\"sha512-leftpad-other\"" } });
+    try expectPackages(&.{ "apps/a", "libs/lib" }, try diffBunLockfile(a, base, left_pad));
+    const ansi = try lockVariant(a, &.{ cycle, .{ "\"sha512-ansi5\"", "\"sha512-ansi5-other\"" } });
+    try expectPackages(&.{"apps/b"}, try diffBunLockfile(a, base, ansi));
 }
 
 test "diffBunLockfile: changes it cannot attribute and lockfiles it cannot read are global" {
