@@ -163,7 +163,7 @@ pub const HttpBlobClient = struct {
         var ctx: ReadCtx = .{ .io = io, .file = src, .remaining = digest.size_bytes };
         var req = try self.begin(digest);
         defer req.deinit(self.allocator);
-        req.header("content-type: application/octet-stream") catch return error.OutOfMemory;
+        try req.header("content-type: application/octet-stream");
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_UPLOAD, @as(c_long, 1));
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_INFILESIZE_LARGE, @as(curl.curl_off_t, @intCast(digest.size_bytes)));
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_READFUNCTION, &readCallback);
@@ -171,7 +171,7 @@ pub const HttpBlobClient = struct {
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_SEEKFUNCTION, &seekCallback);
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_SEEKDATA, &ctx);
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_WRITEFUNCTION, &discardCallback);
-        const status = try req.perform();
+        const status = try perform(&req);
         if (ctx.failed) return error.LocalReadFailed;
         return putResult(status);
     }
@@ -183,67 +183,38 @@ pub const HttpBlobClient = struct {
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_HTTPGET, @as(c_long, 1));
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_WRITEFUNCTION, &writeCallback);
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_WRITEDATA, &ctx);
-        const status = req.perform() catch |err| return ctx.err orelse err;
+        const status = perform(&req) catch |err| return ctx.err orelse err;
         if (ctx.err) |err| return err;
         return getResult(status);
     }
 
     fn begin(self: *const HttpBlobClient, digest: CasDigest) BlobError!Request {
-        const url = try blobUrl(self.allocator, self.endpoint, digest);
-        const easy = curl_pool.shared.acquire() orelse {
-            self.allocator.free(url);
-            return error.CurlInitFailed;
-        };
-        var req: Request = .{ .easy = easy, .url = url };
+        var req: Request = try .open(self.allocator, try blobUrl(self.allocator, self.endpoint, digest));
         errdefer req.deinit(self.allocator);
 
-        req.header("user-agent: sindri-http/0.1") catch return error.OutOfMemory;
-        req.header("expect:") catch return error.OutOfMemory;
-        if (self.authorization_line) |line| req.header(line) catch return error.OutOfMemory;
+        try req.identify("user-agent: sindri-http/0.1");
+        if (self.authorization_line) |line| try req.header(line);
 
-        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_URL, url.ptr);
-        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_HTTP_VERSION, @as(c_long, @intCast(curl.CURL_HTTP_VERSION_2TLS)));
-        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_NOSIGNAL, @as(c_long, 1));
-        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_LOW_SPEED_LIMIT, @as(c_long, self.low_speed_bytes_per_s));
-        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_LOW_SPEED_TIME, @as(c_long, self.low_speed_time_s));
-        if (self.connect_timeout_ms > 0) {
-            _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, self.connect_timeout_ms));
-        }
-        if (self.ca_bundle) |path| _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
+        req.connect(self.ca_bundle, self.connect_timeout_ms);
+        _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_HTTP_VERSION, @as(c_long, @intCast(curl.CURL_HTTP_VERSION_2TLS)));
+        _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_LOW_SPEED_LIMIT, @as(c_long, self.low_speed_bytes_per_s));
+        _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_LOW_SPEED_TIME, @as(c_long, self.low_speed_time_s));
         return req;
     }
 };
 
-const Request = struct {
-    easy: *curl.CURL,
-    url: [:0]u8,
-    headers: ?*curl.struct_curl_slist = null,
+const Request = curl_pool.Request;
 
-    fn header(self: *Request, line: [*:0]const u8) error{OutOfMemory}!void {
-        self.headers = curl.curl_slist_append(self.headers, line) orelse return error.OutOfMemory;
-    }
-
-    fn perform(self: *Request) BlobError!i64 {
-        _ = curl.curl_easy_setopt(self.easy, curl.CURLOPT_HTTPHEADER, self.headers);
-        const rc = grpc.perform(self.easy);
-        switch (rc) {
-            curl.CURLE_OK => {},
-            curl.CURLE_OPERATION_TIMEDOUT => return error.Timeout,
-            curl.CURLE_ABORTED_BY_CALLBACK, curl.CURLE_READ_ERROR => return error.LocalReadFailed,
-            curl.CURLE_WRITE_ERROR => return error.LocalWriteFailed,
-            else => return error.RemoteHttpFailed,
-        }
-        var status: c_long = 0;
-        _ = curl.curl_easy_getinfo(self.easy, curl.CURLINFO_RESPONSE_CODE, &status);
-        return status;
-    }
-
-    fn deinit(self: *Request, allocator: Allocator) void {
-        curl_pool.shared.release(self.easy);
-        if (self.headers) |h| curl.curl_slist_free_all(h);
-        allocator.free(self.url);
-    }
-};
+fn perform(req: *Request) BlobError!i64 {
+    const outcome = req.perform();
+    return switch (outcome.rc) {
+        curl.CURLE_OK => outcome.http_status,
+        curl.CURLE_OPERATION_TIMEDOUT => error.Timeout,
+        curl.CURLE_ABORTED_BY_CALLBACK, curl.CURLE_READ_ERROR => error.LocalReadFailed,
+        curl.CURLE_WRITE_ERROR => error.LocalWriteFailed,
+        else => error.RemoteHttpFailed,
+    };
+}
 
 const ReadCtx = struct {
     io: Io,

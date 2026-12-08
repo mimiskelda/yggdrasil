@@ -628,12 +628,9 @@ pub const GrpcClient = struct {
             try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ self.endpoint, method_path }, 0)
         else
             try std.fmt.allocPrintSentinel(allocator, "{s}{s}", .{ self.endpoint, method_path }, 0);
-        const easy = curl_pool.shared.acquire() orelse {
-            allocator.free(full_url);
-            return error.CurlInitFailed;
-        };
-        var req: Request = .{ .easy = easy, .url = full_url };
+        var req: Request = try .open(allocator, full_url);
         errdefer req.deinit(allocator);
+        const easy = req.easy;
 
         switch (self.wire) {
             .grpc => {
@@ -642,8 +639,7 @@ pub const GrpcClient = struct {
             },
             .grpc_web => try req.header("content-type: application/grpc-web+proto"),
         }
-        try req.header("user-agent: sindri-grpc/0.1");
-        try req.header("expect:");
+        try req.identify("user-agent: sindri-grpc/0.1");
         for (self.extra_header_lines) |line| try req.header(line);
         if (self.authorization_line) |line| try req.header(line);
 
@@ -656,19 +652,11 @@ pub const GrpcClient = struct {
             .negotiate => @intCast(curl.CURL_HTTP_VERSION_2TLS),
         };
 
-        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_URL, full_url.ptr);
+        req.connect(self.ca_bundle, self.connect_timeout_ms);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_HTTP_VERSION, http_ver);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_POST, @as(c_long, 1));
-        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_HTTPHEADER, req.headers);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_HEADERFUNCTION, &headerCallback);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_HEADERDATA, header_ctx);
-        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_NOSIGNAL, @as(c_long, 1));
-        if (self.ca_bundle) |path| {
-            _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
-        }
-        if (self.connect_timeout_ms > 0) {
-            _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, self.connect_timeout_ms));
-        }
         if (self.timeout_ms > 0) {
             _ = curl.curl_easy_setopt(easy, curl.CURLOPT_TIMEOUT_MS, @as(c_long, self.timeout_ms));
         }
@@ -698,13 +686,9 @@ pub const GrpcClient = struct {
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_WRITEFUNCTION, &writeCallback);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_WRITEDATA, &resp_ctx);
 
-        const rc = perform(easy);
+        const outcome = req.perform();
         if (resp_ctx.oom) return error.OutOfMemory;
-        if (rc == curl.CURLE_OPERATION_TIMEDOUT) return error.Timeout;
-        if (rc != curl.CURLE_OK) return error.CurlPerformFailed;
-
-        var http_status: c_long = 0;
-        _ = curl.curl_easy_getinfo(easy, curl.CURLINFO_RESPONSE_CODE, &http_status);
+        const http_status = try checkOutcome(outcome);
 
         const raw_body = try resp_ctx.body.toOwnedSlice(allocator);
         errdefer allocator.free(raw_body);
@@ -786,14 +770,10 @@ pub const GrpcClient = struct {
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_WRITEFUNCTION, &streamWriteCallback);
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_WRITEDATA, &ctx);
 
-        const rc = perform(req.easy);
+        const outcome = req.perform();
         if (ctx.err) |err| return err;
         if (hdr_ctx.oom) return error.OutOfMemory;
-        if (rc == curl.CURLE_OPERATION_TIMEDOUT) return error.Timeout;
-        if (rc != curl.CURLE_OK) return error.CurlPerformFailed;
-
-        var http_status: c_long = 0;
-        _ = curl.curl_easy_getinfo(req.easy, curl.CURLINFO_RESPONSE_CODE, &http_status);
+        const http_status = try checkOutcome(outcome);
 
         const headers: Trailers = .{ .status = hdr_ctx.grpc_status, .message = hdr_ctx.grpc_message.items };
         const resolved: ResolvedStatus = switch (self.wire) {
@@ -875,21 +855,15 @@ fn headerCallback(
     return total;
 }
 
-const Request = struct {
-    easy: *curl.CURL,
-    url: [:0]u8,
-    headers: ?*curl.struct_curl_slist = null,
+const Request = curl_pool.Request;
 
-    fn header(self: *Request, line: [*:0]const u8) Allocator.Error!void {
-        self.headers = curl.curl_slist_append(self.headers, line) orelse return error.OutOfMemory;
-    }
-
-    fn deinit(self: *Request, allocator: Allocator) void {
-        curl_pool.shared.release(self.easy);
-        if (self.headers) |h| curl.curl_slist_free_all(h);
-        allocator.free(self.url);
-    }
-};
+fn checkOutcome(outcome: Request.Outcome) GrpcError!c_long {
+    return switch (outcome.rc) {
+        curl.CURLE_OK => outcome.http_status,
+        curl.CURLE_OPERATION_TIMEDOUT => error.Timeout,
+        else => error.CurlPerformFailed,
+    };
+}
 
 const StreamCtx = struct {
     allocator: Allocator,

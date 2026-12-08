@@ -1,5 +1,6 @@
 const std = @import("std");
 const curl = @import("curl").c;
+const grpc = @import("grpc.zig");
 
 pub const capacity = 64;
 
@@ -28,6 +29,56 @@ pub const Pool = struct {
 };
 
 pub var shared: Pool = .{};
+
+pub const Request = struct {
+    easy: *curl.CURL,
+    url: [:0]u8,
+    headers: ?*curl.struct_curl_slist = null,
+
+    pub const Outcome = struct {
+        rc: curl.CURLcode,
+        http_status: c_long = 0,
+    };
+
+    pub fn open(allocator: std.mem.Allocator, url: [:0]u8) error{CurlInitFailed}!Request {
+        const easy = shared.acquire() orelse {
+            allocator.free(url);
+            return error.CurlInitFailed;
+        };
+        return .{ .easy = easy, .url = url };
+    }
+
+    pub fn header(self: *Request, line: [*:0]const u8) error{OutOfMemory}!void {
+        self.headers = curl.curl_slist_append(self.headers, line) orelse return error.OutOfMemory;
+    }
+
+    pub fn identify(self: *Request, user_agent: [*:0]const u8) error{OutOfMemory}!void {
+        try self.header(user_agent);
+        try self.header("expect:");
+    }
+
+    pub fn connect(self: *Request, ca_bundle: ?[:0]const u8, connect_timeout_ms: u32) void {
+        _ = curl.curl_easy_setopt(self.easy, curl.CURLOPT_URL, self.url.ptr);
+        _ = curl.curl_easy_setopt(self.easy, curl.CURLOPT_NOSIGNAL, @as(c_long, 1));
+        if (ca_bundle) |path| _ = curl.curl_easy_setopt(self.easy, curl.CURLOPT_CAINFO, path.ptr);
+        if (connect_timeout_ms > 0) {
+            _ = curl.curl_easy_setopt(self.easy, curl.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, connect_timeout_ms));
+        }
+    }
+
+    pub fn perform(self: *Request) Outcome {
+        _ = curl.curl_easy_setopt(self.easy, curl.CURLOPT_HTTPHEADER, self.headers);
+        var outcome: Outcome = .{ .rc = grpc.perform(self.easy) };
+        if (outcome.rc == curl.CURLE_OK) _ = curl.curl_easy_getinfo(self.easy, curl.CURLINFO_RESPONSE_CODE, &outcome.http_status);
+        return outcome;
+    }
+
+    pub fn deinit(self: *Request, allocator: std.mem.Allocator) void {
+        shared.release(self.easy);
+        if (self.headers) |h| curl.curl_slist_free_all(h);
+        allocator.free(self.url);
+    }
+};
 
 pub const KeepAliveStub = struct {
     server: std.Io.net.Server,
@@ -85,7 +136,7 @@ pub const KeepAliveStub = struct {
 };
 
 test "a full pool closes the handles released beyond its capacity" {
-    try @import("grpc.zig").ensureCurlGlobalInit();
+    try grpc.ensureCurlGlobalInit();
     var pool: Pool = .{};
     defer pool.drain();
 
