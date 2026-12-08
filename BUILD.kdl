@@ -67,7 +67,7 @@ bun_install "install" {
 
 bun_lint_workspace "lint" {
     srcs "bunfig.toml"
-    paths "apps/sindri/bench" "scripts" \
+    paths "apps/sindri/bench" "apps/sindri/docs" "scripts" \
         "libs/roc/build-rules/scripts" "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" "libs/roc/build-rules/buf_breaking.test.mjs"
 }
 

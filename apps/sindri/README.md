@@ -706,6 +706,10 @@ Every span is a complete event (`"ph":"X"`) with `ts` and `dur` in microseconds 
 
 `otherData.dropped_events` counts spans lost to allocation failure (normally 0). `src/engine/trace_e2e_test.zig` checks the spans of a small build.
 
+### Build events
+
+`--build-event-file <file>` (or `--build-event-file=<file>`) on `query`, `build`, `run`, `check`, `test` and `sync` writes the command's events as they happen, one JSON object per line: the invocation (command, arguments, workspace, the SHA-256 of the Sindri executable), the targets selected, each action started, retried, finished (cached locally or remotely, or executed locally or remotely; duration, exit status, stdout and stderr digests, failure log) or skipped, run steps, test results, `sync`'s result and the exit code. The file is created or truncated, relative to the current directory. Events are encoded in memory and written by a background task, so a worker never waits for the disk, and `tail -f` sees them promptly; a crashed or interrupted command leaves a valid prefix without the final `invocation_finished`. Without the flag nothing is recorded. The stream is experimental until a first consumer exists; every event carries the schema version `v`. The events, fields and guarantees are in [docs/build-events.md](docs/build-events.md), and the design is [decision 2026-12-07-sindri-build-event-stream](../../docs/decisions/2026-12-07-sindri-build-event-stream.md). The profile and `--trace` summarize a command for the benchmark and for a person; the event stream records what happened, for programs.
+
 ### CPU profiles
 
 Phase and action spans show where the wall time goes. To find the hot functions inside a phase, sample a release build with a profiler. Build it with frame pointers and debug info, so stacks unwind and symbolize:
@@ -1005,7 +1009,7 @@ Under `--remote-executor` the actions are grouped by stage instead, since most o
 
 `cache check` and `uploading` are Sindri's own action cache lookup and input upload; `queued` and `executing` are the REAPI stages the server streams back from `Execute` as they happen. Only executing actions get a line, with the time since they started executing and the worker when the server names it (`partial_execution_metadata`). NativeLink reports queued and executing but no worker. Nothing inside a remote action is visible, and `--remote-cache` alone runs actions locally, so they show as above.
 
-The tree is off when stderr is not a terminal (or `TERM=dumb`), under `--ci`, with `--no-progress`, or when `SINDRI_NO_PROGRESS` is set to anything but empty or `0`; logs then stay plain and nothing extra runs. Workers only store atomics (`src/engine/progress.zig`); the scheduler's action events (`src/engine/events.zig`), remote stages included, are the source the [build event stream](https://github.com/mimiskelda/hoddmimir/issues/502) will share. The design is [decision 0105](../../docs/decisions/0105-sindri-live-progress-tree.md); the remote stages are [decision 0107](../../docs/decisions/0107-sindri-remote-execution-stages.md).
+The tree is off when stderr is not a terminal (or `TERM=dumb`), under `--ci`, with `--no-progress`, or when `SINDRI_NO_PROGRESS` is set to anything but empty or `0`; logs then stay plain and nothing extra runs. Workers only store atomics (`src/engine/progress.zig`); the scheduler's action events (`src/engine/events.zig`), remote stages included, also feed the [build event stream](#build-events). The design is [decision 0105](../../docs/decisions/0105-sindri-live-progress-tree.md); the remote stages are [decision 0107](../../docs/decisions/0107-sindri-remote-execution-stages.md).
 
 While the tree is drawn, each action Sindri runs locally (including under `--remote-cache`) gets a `ZIG_PROGRESS` pipe, so `zig cc` and other tools built on `std.Progress` show their own tree under the action's line while they report:
 

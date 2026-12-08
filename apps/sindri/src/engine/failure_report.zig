@@ -261,10 +261,9 @@ pub fn persist(
     label: []const u8,
     argv: []const []const u8,
     failure: *const ActionFailure,
-) void {
-    const d = diag orelse return;
+) ?[]u8 {
     const log_path = saveLog(io, gpa, opts, label, argv, failure);
-    defer if (log_path) |p| gpa.free(p);
+    const d = diag orelse return log_path;
 
     var buf: Io.Writer.Allocating = .init(gpa);
     defer buf.deinit();
@@ -284,14 +283,15 @@ pub fn persist(
             .stderr_skipped = failure.stderr.len() - err.len,
             .limits = limits,
             .log_path = log_path,
-        }) catch return;
+        }) catch return log_path;
     } else if (log_path) |p| {
-        diagnostic.writeInclude(io, &buf.writer, p) catch return;
-        buf.writer.print("  full output: {s}\n", .{p}) catch return;
+        diagnostic.writeInclude(io, &buf.writer, p) catch return log_path;
+        buf.writer.print("  full output: {s}\n", .{p}) catch return log_path;
     } else {
-        writeFullReport(io, &buf.writer, label, argv, failure) catch return;
+        writeFullReport(io, &buf.writer, label, argv, failure) catch return log_path;
     }
     d.set("{s}", .{std.mem.trimEnd(u8, buf.written(), "\n")});
+    return log_path;
 }
 
 pub fn persistLog(
@@ -546,7 +546,7 @@ test "persist writes the full log and records the truncated report" {
 
     var diag = diagnostic.Diagnostic.init(gpa);
     defer diag.deinit();
-    persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:t#0", &.{"tool"}, &failure);
+    if (persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:t#0", &.{"tool"}, &failure)) |p| gpa.free(p);
 
     const msg = diag.get().?;
     try std.testing.expect(std.mem.indexOf(u8, msg, "exit code 2") != null);
@@ -601,10 +601,10 @@ test "a file stream renders exactly as the same bytes in memory, in the log and 
         for ([_]*ActionFailure{ &mem, &file }, 0..) |f, i| {
             var diag = diagnostic.Diagnostic.init(gpa);
             defer diag.deinit();
-            persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:t#0", &.{"tool"}, f);
+            if (persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:t#0", &.{"tool"}, f)) |p| gpa.free(p);
             texts[i][0] = try gpa.dupe(u8, diag.get().?);
             texts[i][1] = try tmp.dir.readFileAlloc(io, ".sindri/logs/p+t=0.log", gpa, .unlimited);
-            persist(io, gpa, &diag, .{ .workspace_root = root, .truncate = false }, "//p:t#0", &.{"tool"}, f);
+            if (persist(io, gpa, &diag, .{ .workspace_root = root, .truncate = false }, "//p:t#0", &.{"tool"}, f)) |p| gpa.free(p);
             var ci: Io.Writer.Allocating = .init(gpa);
             defer ci.deinit();
             try diagnostic.writeMessage(io, &ci.writer, diag.get().?);

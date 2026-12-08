@@ -1553,7 +1553,7 @@ test "SandboxExecutor spools a failing action's large output and reports all of 
 
     var diag = @import("diagnostic.zig").Diagnostic.init(gpa);
     defer diag.deinit();
-    failure_report.persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:noisy#0", noisy.argv, &failure);
+    if (failure_report.persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:noisy#0", noisy.argv, &failure)) |p| gpa.free(p);
     const msg = diag.get().?;
     try std.testing.expect(msg.len < 64 * 1024);
     try std.testing.expect(std.mem.indexOf(u8, msg, "bytes truncated") != null);

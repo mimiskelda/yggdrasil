@@ -36,6 +36,7 @@ pub const attempts = @import("loader/attempts.zig");
 const exec_constraint = @import("loader/exec_constraint.zig");
 pub const profile = @import("engine/profile.zig");
 pub const trace = @import("engine/trace.zig");
+pub const build_events = @import("engine/build_events.zig");
 const events = @import("engine/events.zig");
 pub const progress = @import("engine/progress.zig");
 const roc_host = struct {
@@ -52,6 +53,7 @@ pub const cas = struct {
     const fetch = @import("cas/fetch.zig");
     const action_cache = @import("cas/action_cache.zig");
     pub const store_dir = @import("cas/store_dir.zig");
+    pub const hashFile = local_cas.hashFile;
 };
 pub const remote = struct {
     const proto = @import("remote/proto.zig");
@@ -126,6 +128,7 @@ test {
     _ = attempts;
     _ = profile;
     _ = trace;
+    _ = build_events;
     _ = events;
     _ = progress;
     _ = roc_host.wasm_host;
@@ -137,6 +140,7 @@ test {
     _ = @import("engine/keep_going.zig");
     _ = test_report;
     _ = @import("engine/test_e2e_test.zig");
+    _ = @import("engine/build_events_e2e_test.zig");
     _ = @import("engine/keep_going_e2e_test.zig");
     _ = @import("engine/check_batch_e2e_test.zig");
     _ = @import("engine/require_sandbox_e2e_test.zig");
