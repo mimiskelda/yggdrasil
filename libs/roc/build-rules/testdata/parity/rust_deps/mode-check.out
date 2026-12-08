@@ -1,0 +1,1 @@
+{"error":"attribute 'mode' must be test, clippy or build, got 'check'"}

@@ -1,0 +1,1 @@
+{"error":"attribute 'srcs' must name only workspace crates' Cargo.toml files, got 'libs/rust/a/src/lib.rs'"}

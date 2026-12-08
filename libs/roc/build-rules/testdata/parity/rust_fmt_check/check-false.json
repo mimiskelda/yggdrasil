@@ -1,0 +1,1 @@
+{"label":"//libs/rust/greet:fmt-check","package":"libs/rust/greet","name":"fmt-check","rule":"rust_fmt_check","srcs":["src/lib.rs","src/a.rs"],"src_artifact_ids":[1,2],"deps":[],"attrs":{"check":false},"externals":{},"depset_files":{}}
