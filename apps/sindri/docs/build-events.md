@@ -100,7 +100,7 @@ An action that started has ended.
 | `signal` | `integer?` | The signal that killed it, or null. |
 | `stdout` | `blob?` | The captured stdout of a `succeeded` or `cached` action in the content-addressed store; null for a failed action, whose output is in `log`. |
 | `stderr` | `blob?` | The captured stderr, likewise. |
-| `log` | `string?` | Absolute path of the failure log in `.sindri/logs/`, or null. |
+| `log` | `string?` | Absolute path of the failure log in `.sindri/logs/` of an action that ran and failed or timed out (also one that failed after the command's first failure), or null. |
 
 ### `action_skipped`
 
