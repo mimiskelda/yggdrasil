@@ -84,16 +84,16 @@ fn expectError(c: Call, expected: []const u8) !void {
 }
 
 test "a git source is an error naming the crate" {
-    try expectError(.{ .lock = "version = 4\n[[package]]\nname = \"gitdep\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/example/gitdep#abc\"\n" }, "Cargo.lock: Cargo.lock: crate gitdep 0.1.0 comes from git (git+https://github.com/example/gitdep#abc); git dependencies have no lockfile checksum, so Sindri cannot pin them (only crates.io crates are supported)");
+    try expectError(.{ .lock = "version = 4\n[[package]]\nname = \"gitdep\"\nversion = \"0.1.0\"\nsource = \"git+https://github.com/example/gitdep#abc\"\n" }, "Cargo.lock: crate gitdep 0.1.0 comes from git (git+https://github.com/example/gitdep#abc); git dependencies have no lockfile checksum, so Sindri cannot pin them (only crates.io crates are supported)");
 }
 
 test "a crates.io crate without a checksum is an error" {
-    try expectError(.{ .lock = "version = 3\n[[package]]\nname = \"nosum\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n" }, "Cargo.lock: Cargo.lock: crate nosum 0.1.0 has no checksum; run `cargo generate-lockfile` (or any `cargo` command without `--locked`) to add it");
+    try expectError(.{ .lock = "version = 3\n[[package]]\nname = \"nosum\"\nversion = \"0.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n" }, "Cargo.lock: crate nosum 0.1.0 has no checksum; run `cargo generate-lockfile` (or any `cargo` command without `--locked`) to add it");
 }
 
 test "a malformed lock is an error naming the line" {
-    try expectError(.{ .lock = "version = 4\n[[package]]\nname = \"a\"\n= \"x\"\n" }, "Cargo.lock: Cargo.lock line 4: expected a key");
-    try expectError(.{ .lock = "version = 2\n" }, "Cargo.lock: Cargo.lock version 2 is not supported (versions 3 and 4 are)");
+    try expectError(.{ .lock = "version = 4\n[[package]]\nname = \"a\"\n= \"x\"\n" }, "Cargo.lock: line 4: expected a key");
+    try expectError(.{ .lock = "version = 2\n" }, "Cargo.lock: lockfile version 2 is not supported (versions 3 and 4 are)");
 }
 
 test "a request in another protocol, of another kind or for a later round is refused" {

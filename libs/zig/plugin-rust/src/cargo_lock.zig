@@ -79,31 +79,31 @@ pub fn parse(a: Allocator, bytes: []const u8, message: *[]const u8) Error!Lockfi
         }
     }
 
-    const v = version orelse return fail(a, message, "Cargo.lock has no top-level `version`, so it is lockfile version 1 or 2; regenerate it with a current Cargo (versions 3 and 4 are supported)", .{});
-    if (v != 3 and v != 4) return fail(a, message, "Cargo.lock version {d} is not supported (versions 3 and 4 are)", .{v});
+    const v = version orelse return fail(a, message, "no top-level `version`, so it is lockfile version 1 or 2; regenerate it with a current Cargo (versions 3 and 4 are supported)", .{});
+    if (v != 3 and v != 4) return fail(a, message, "lockfile version {d} is not supported (versions 3 and 4 are)", .{v});
 
     var crates: std.ArrayList(Crate) = .empty;
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (entries.items) |e| {
-        const name = e.name orelse return fail(a, message, "Cargo.lock line {d}: [[package]] has no name", .{e.line});
-        const ver = e.version orelse return fail(a, message, "Cargo.lock: package {s} has no version", .{name});
+        const name = e.name orelse return fail(a, message, "line {d}: [[package]] has no name", .{e.line});
+        const ver = e.version orelse return fail(a, message, "package {s} has no version", .{name});
         const source = e.source orelse continue;
         if (!isCratesIo(source)) {
             if (std.mem.startsWith(u8, source, "git+"))
-                return fail(a, message, "Cargo.lock: crate {s} {s} comes from git ({s}); git dependencies have no lockfile checksum, so Sindri cannot pin them (only crates.io crates are supported)", .{ name, ver, source });
-            return fail(a, message, "Cargo.lock: crate {s} {s} comes from {s}; only crates.io crates are supported", .{ name, ver, source });
+                return fail(a, message, "crate {s} {s} comes from git ({s}); git dependencies have no lockfile checksum, so Sindri cannot pin them (only crates.io crates are supported)", .{ name, ver, source });
+            return fail(a, message, "crate {s} {s} comes from {s}; only crates.io crates are supported", .{ name, ver, source });
         }
         if (!isCrateName(name) or !isCrateVersion(ver))
-            return fail(a, message, "Cargo.lock: '{s}' '{s}' is not a valid crates.io crate name and version", .{ name, ver });
+            return fail(a, message, "'{s}' '{s}' is not a valid crates.io crate name and version", .{ name, ver });
         const hex = e.checksum orelse
-            return fail(a, message, "Cargo.lock: crate {s} {s} has no checksum; run `cargo generate-lockfile` (or any `cargo` command without `--locked`) to add it", .{ name, ver });
+            return fail(a, message, "crate {s} {s} has no checksum; run `cargo generate-lockfile` (or any `cargo` command without `--locked`) to add it", .{ name, ver });
         var bytes32: [32]u8 = undefined;
         const decoded = std.fmt.hexToBytes(&bytes32, hex) catch &[_]u8{};
         if (hex.len != 64 or decoded.len != 32)
-            return fail(a, message, "Cargo.lock: crate {s} {s} has an invalid checksum '{s}'", .{ name, ver, hex });
+            return fail(a, message, "crate {s} {s} has an invalid checksum '{s}'", .{ name, ver, hex });
         const id = try std.fmt.allocPrint(a, "{s} {s}", .{ name, ver });
         if ((try seen.getOrPut(a, id)).found_existing)
-            return fail(a, message, "Cargo.lock: crate {s} {s} is listed more than once", .{ name, ver });
+            return fail(a, message, "crate {s} {s} is listed more than once", .{ name, ver });
         try crates.append(a, .{ .name = name, .version = ver, .checksum = std.fmt.bytesToHex(bytes32, .lower) });
     }
     return .{ .version = @intCast(v), .crates = crates.items };
@@ -147,7 +147,7 @@ const Reader = struct {
     fn fail(r: *Reader, comptime fmt: []const u8, args: anytype) Error {
         var buf: [256]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, fmt, args) catch "malformed";
-        r.message.* = try std.fmt.allocPrint(r.a, "Cargo.lock line {d}: {s}", .{ r.line, msg });
+        r.message.* = try std.fmt.allocPrint(r.a, "line {d}: {s}", .{ r.line, msg });
         return error.InvalidInput;
     }
 

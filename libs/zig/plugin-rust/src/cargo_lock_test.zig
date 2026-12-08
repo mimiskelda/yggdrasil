@@ -96,7 +96,7 @@ fn expectParseError(src: []const u8, needles: []const []const u8) !void {
     var message: []const u8 = "";
     try testing.expectError(error.InvalidInput, cargo_lock.parse(arena.allocator(), src, &message));
     for (needles) |n| {
-        if (std.mem.indexOf(u8, message, n) == null) {
+        if (std.mem.find(u8, message, n) == null) {
             std.debug.print("message '{s}' lacks '{s}'\n", .{ message, n });
             return error.TestExpectedNeedle;
         }
