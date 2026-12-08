@@ -4,12 +4,12 @@ import Target
 
 Npm :: [].{
 
-	PackageInfo : { tarball : Str, package_name : Str, policy : Str }
+	PackageInfo : { tarball : Str, package_name : Str, policy : Str, publish_files : U64 }
 
 	provider : PackageInfo -> Provider
 	provider = |info| {
 		name: provider_name,
-		fields: [{ key: "tarball", value: String(info.tarball) }, { key: "package_name", value: String(info.package_name) }, { key: "policy", value: String(info.policy) }],
+		fields: [{ key: "tarball", value: String(info.tarball) }, { key: "package_name", value: String(info.package_name) }, { key: "policy", value: String(info.policy) }, { key: "publish_files", value: Depset(info.publish_files) }],
 	}
 
 	add_provider : Output, PackageInfo -> Output
@@ -31,13 +31,13 @@ provider_name = "NpmPackageInfo"
 
 decode_info : Provider -> Try(Npm.PackageInfo, [Malformed])
 decode_info = |p|
-	match (Target.provider_field(p, "tarball"), Target.provider_field(p, "package_name"), Target.provider_field(p, "policy")) {
-		(Ok(String(tarball)), Ok(String(package_name)), Ok(String(policy))) => Ok({ tarball, package_name, policy })
+	match (Target.provider_field(p, "tarball"), Target.provider_field(p, "package_name"), Target.provider_field(p, "policy"), Target.provider_field(p, "publish_files")) {
+		(Ok(String(tarball)), Ok(String(package_name)), Ok(String(policy)), Ok(Depset(publish_files))) => Ok({ tarball, package_name, policy, publish_files })
 		_ => Err(Malformed)
 	}
 
 expect {
-	info = { tarball: "dist/libs/ts/result/mimiskelda-result.tgz", package_name: "@mimiskelda/result", policy: "policy/npm.ts" }
+	info = { tarball: "dist/libs/ts/result/mimiskelda-result.tgz", package_name: "@mimiskelda/result", policy: "policy/npm.ts", publish_files: 1 }
 	packaged = |label| { label, providers: [Target.default_info(1), Npm.provider(info)] }
 	library = { label: "//a:lib", providers: [Target.default_info(2)] }
 	malformed = { label: "//a:bad", providers: [{ name: "NpmPackageInfo", fields: [{ key: "tarball", value: String("x.tgz") }] }] }

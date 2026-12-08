@@ -12,3 +12,7 @@ npm_package "package" {
     policy "//:npm-policy"
     package_name "@acme/greet"
 }
+
+npm_publish "publish" {
+    deps ":package"
+}

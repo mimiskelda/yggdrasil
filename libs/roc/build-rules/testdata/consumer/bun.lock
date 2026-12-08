@@ -8,7 +8,7 @@
         "@bufbuild/protoc-gen-es": "^2.17.0",
       },
     },
-    "gen/ts/greet-proto": {
+    "gen/acme/ts/greet-proto": {
       "name": "@acme/greet-proto",
       "version": "0.0.0",
       "dependencies": {
@@ -23,7 +23,7 @@
   "packages": {
     "@acme/greet": ["@acme/greet@workspace:greet"],
 
-    "@acme/greet-proto": ["@acme/greet-proto@workspace:gen/ts/greet-proto"],
+    "@acme/greet-proto": ["@acme/greet-proto@workspace:gen/acme/ts/greet-proto"],
 
     "@bufbuild/protobuf": ["@bufbuild/protobuf@2.17.0", "", {}, "sha512-hcPkSz6D7MiTU/5VBBhK+kxaYDoOdQ6yJRFJ3kS8Nydp+VZXfg1vrpABKPNod8bXMufsVCmiUJVIKFzCzta4uw=="],
 

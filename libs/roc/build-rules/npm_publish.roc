@@ -10,18 +10,22 @@ declared_providers = ["DefaultInfo", "NpmPackageInfo", "PublishInfo"]
 rule : Input -> Try(Output, Str)
 rule = |input| {
 	info = Npm.from_deps(input)?
+	inputs = Target.inputs_depset(input)
 	Ok(
-		Target.run_target(
-			input,
-			{
-				entrypoint: ["/bin/sh", "-c", Str.join_with(script, "\n"), "--", info.tarball, info.package_name, info.policy],
-				pass_through_env: Bun.pass_through_env.concat(["GITHUB_REPOSITORY", "GH_TOKEN", "GITHUB_TOKEN", "NODE_AUTH_TOKEN", "NPM_PUBLISH_LOCK_DIR"]),
-				externals: [],
-				toolchains: Bun.toolchains.append("rule_scripts"),
-			},
-		)
+		{
+			..Target.run_target(
+				input,
+				{
+					entrypoint: ["/bin/sh", "-c", Str.join_with(script, "\n"), "--", info.tarball, info.package_name, info.policy],
+					pass_through_env: Bun.pass_through_env.concat(["GITHUB_REPOSITORY", "GH_TOKEN", "GITHUB_TOKEN", "NODE_AUTH_TOKEN", "NPM_PUBLISH_LOCK_DIR"]),
+					externals: [],
+					toolchains: Bun.toolchains.append("rule_scripts"),
+				},
+			),
+			depsets: [{ ..inputs, transitive: inputs.transitive.append(info.publish_files) }],
+		}
 			|> Target.with_marker("PublishInfo")
-			|> Npm.add_provider(info),
+			|> Npm.add_provider({ ..info, publish_files: 0 }),
 	)
 }
 
@@ -30,7 +34,7 @@ script = [
 	"set -eu",
 	"TARBALL=\"\$PWD/\$1\"",
 	"PKG_NAME=\"\$2\"",
-	"POLICY=\"\$SINDRI_WORKSPACE_ROOT/\$3\"",
+	"POLICY=\"\$PWD/\$3\"",
 	"shift 3",
 	"if [ \"\${SINDRI_DRY_RUN:-}\" = 1 ]; then set -- \"\$@\" --dry-run; fi",
 	"STAGE=\"\$(mktemp -d)\"",
@@ -44,14 +48,14 @@ archive = "dist/apps/regent/mimiskelda-regent-cli.tgz"
 regent = {
 	..Rule.blank_input,
 	pkg: "apps/regent",
-	deps: [{ label: "//apps/regent:package", providers: [Target.default_info(4), Npm.provider({ tarball: archive, package_name: "@mimiskelda/regent-cli", policy: "policy/npm.ts" })] }],
+	deps: [{ label: "//apps/regent:package", providers: [Target.default_info(4), Npm.provider({ tarball: archive, package_name: "@mimiskelda/regent-cli", policy: "policy/npm.ts", publish_files: 5 })] }],
 }
 
 expect
 	match rule(regent) {
 		Ok({ depsets: [inputs], actions: [], run_spec: Some(spec), providers, .. }) =>
-			(inputs == { direct: [], generated: [], transitive: [4] })
-				and (providers.contains(Npm.provider({ tarball: archive, package_name: "@mimiskelda/regent-cli", policy: "policy/npm.ts" })))
+			(inputs == { direct: [], generated: [], transitive: [4, 5] })
+				and (providers.contains(Npm.provider({ tarball: archive, package_name: "@mimiskelda/regent-cli", policy: "policy/npm.ts", publish_files: 0 })))
 				and (spec.entrypoint.drop_first(3) == ["--", archive, "@mimiskelda/regent-cli", "policy/npm.ts"])
 				and (spec.pass_through_env.contains("NODE_AUTH_TOKEN"))
 				and (spec.toolchains == ["bun", "rule_scripts"])

@@ -29,13 +29,12 @@ function publish(t, env, args = []) {
   fs.mkdirSync(path.join(root, 'bin'));
   fs.writeFileSync(path.join(root, 'bin', 'bun'), FAKE_BUN, { mode: 0o755 });
   fs.writeFileSync(path.join(root, 'pkg.tgz'), 'archive');
-  fs.writeFileSync(path.join(root, 'release-please-config.json'), '{}');
   const log = path.join(root, 'bun.log');
   const res = spawnSync('/bin/sh', ['-c', npmPublishScript(), '--', 'pkg.tgz', '@mimiskelda/result', 'policy/npm.ts', ...args], {
     cwd: root,
     env: {
       PATH: `${path.join(root, 'bin')}:${process.env.PATH}`,
-      SINDRI_WORKSPACE_ROOT: root,
+      SINDRI_WORKSPACE_ROOT: '/elsewhere/workspace',
       SINDRI_TOOLCHAIN_RULE_SCRIPTS: '/rules/scripts',
       FAKE_BUN_LOG: log,
       ...env,
@@ -55,4 +54,8 @@ test('SINDRI_DRY_RUN=1 adds --dry-run to the publish script', (t) => {
 test('without SINDRI_DRY_RUN the publish script gets only the given arguments', (t) => {
   assert.equal(publish(t, {}, ['--tag', 'next']), `${publisher} --tag next`);
   assert.equal(publish(t, { SINDRI_DRY_RUN: '0' }), publisher);
+});
+
+test('the publish script reads the policy from the run inputs, so a generated policy publishes', (t) => {
+  assert.match(publish(t, {}), /--policy <root>\/policy\/npm\.ts /);
 });

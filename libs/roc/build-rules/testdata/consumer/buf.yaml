@@ -1,6 +1,6 @@
 version: v2
 modules:
-  - path: proto
+  - path: schema
 lint:
   use:
     - STANDARD

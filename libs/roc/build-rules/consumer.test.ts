@@ -50,9 +50,9 @@ function consumer(t: TestContext, rules = `rules_dir ${JSON.stringify(rulesDir)}
   return root;
 }
 
-function sindri(root: string, args: string[]): { status: number | null; output: string } {
+function sindri(root: string, args: string[], extraEnv: Record<string, string> = {}): { status: number | null; output: string } {
   const launcherTools = new Set(['SINDRI_ROC', 'SINDRI_ZIG', 'SINDRI_BUN']);
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SINDRI_') || launcherTools.has(key)));
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('SINDRI_') || launcherTools.has(key))), ...extraEnv };
   const [command, ...rest] = args;
   const result = spawnSync(path.join(repo, 'sindri'), [command!, '--cwd', root, ...rest], { cwd: repo, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   return { status: result.status, output: `${result.stdout}${result.stderr}` };
@@ -60,20 +60,30 @@ function sindri(root: string, args: string[]): { status: number | null; output: 
 
 test('a workspace elsewhere builds Bun, Buf and npm package targets with these rules', { timeout: 15 * 60_000 }, (t) => {
   const root = consumer(t);
-  const build = sindri(root, ['build', '-j', '2', '//greet:bundle', '//greet:package', '//proto:lint', '//proto:generate-check']);
+  const build = sindri(root, ['build', '-j', '2', '//greet:bundle', '//greet:package', '//schema:lint', '//schema:generate-check']);
   assert.equal(build.status, 0, build.output);
   assert.ok(fs.existsSync(path.join(root, 'sindri-out', 'dist', 'greet', 'index.js')), build.output);
   assert.ok(fs.existsSync(path.join(root, 'sindri-out', 'dist', 'greet', 'acme-greet.tgz')), build.output);
   assert.match(build.output, /Valid archive: @acme\/greet@1\.0\.0/);
 
-  const generate = sindri(root, ['run', '//proto:generate', '--', '--check']);
+  const generate = sindri(root, ['run', '//schema:generate', '--', '--check']);
   assert.equal(generate.status, 0, generate.output);
+});
+
+test("a consumer's generated npm policy reaches the dry-run publish", { timeout: 15 * 60_000 }, (t) => {
+  const root = consumer(t);
+  assert.equal(fs.existsSync(path.join(root, 'npm-policy.ts')), false);
+  const lockDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-npm-lock-')));
+  t.after(() => fs.rmSync(lockDir, { recursive: true, force: true }));
+  const publish = sindri(root, ['run', '--dry-run', '//greet:publish'], { NPM_PUBLISH_LOCK_DIR: lockDir, GITHUB_REPOSITORY: '', NODE_AUTH_TOKEN: '' });
+  assert.equal(publish.status, 0, publish.output);
+  assert.match(publish.output, /Dry run validated: @acme\/greet@1\.0\.0/);
 });
 
 test("a consumer's stale generated code fails the packaged generator's check", { timeout: 15 * 60_000 }, (t) => {
   const root = consumer(t);
-  fs.appendFileSync(path.join(root, 'gen', 'ts', 'greet-proto', 'v1', 'index.ts'), '// stale\n');
-  const check = sindri(root, ['build', '//proto:generate-check']);
+  fs.appendFileSync(path.join(root, 'gen', 'acme', 'ts', 'greet-proto', 'v1', 'index.ts'), '// stale\n');
+  const check = sindri(root, ['build', '//schema:generate-check']);
   assert.notEqual(check.status, 0, check.output);
   assert.match(check.output, /out of date/);
 });
