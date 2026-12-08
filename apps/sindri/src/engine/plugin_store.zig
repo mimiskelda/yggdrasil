@@ -641,6 +641,7 @@ const Registry = struct {
     base: []u8,
     alpha: []u8,
     beta: []u8,
+    gamma: []u8,
     index: []u8,
 
     fn init(gpa: Allocator) !Registry {
@@ -657,13 +658,19 @@ const Registry = struct {
         errdefer gpa.free(alpha);
         const beta = try archive.buildArchive(gpa, .zip, &.{.{ .name = "beta-2.0/lib/beta.txt", .data = "beta" }});
         errdefer gpa.free(beta);
-        const index = try std.fmt.allocPrint(gpa, "{{\"alpha\":\"{s}/alpha.zip\",\"beta\":\"{s}/beta.zip\"}}", .{ base, base });
-        return .{ .gpa = gpa, .server = server, .base = base, .alpha = alpha, .beta = beta, .index = index };
+        const gamma = try archive.buildArchive(gpa, .zip, &.{
+            .{ .name = "gamma-3.0/package.json", .data = "old", .mode = 0o600 },
+            .{ .name = "gamma-3.0/lib/link.js", .data = "../package.json", .kind = .symlink },
+            .{ .name = "gamma-3.0/package.json", .data = "new", .mode = 0o640 },
+        });
+        errdefer gpa.free(gamma);
+        const index = try std.fmt.allocPrint(gpa, "{{\"alpha\":\"{s}/alpha.zip\",\"beta\":\"{s}/beta.zip\",\"gamma\":\"{s}/gamma.zip\"}}", .{ base, base, base });
+        return .{ .gpa = gpa, .server = server, .base = base, .alpha = alpha, .beta = beta, .gamma = gamma, .index = index };
     }
 
     fn deinit(r: *Registry) void {
         r.server.deinit(testing.io);
-        for ([_][]u8{ r.base, r.alpha, r.beta, r.index }) |b| r.gpa.free(b);
+        for ([_][]u8{ r.base, r.alpha, r.beta, r.gamma, r.index }) |b| r.gpa.free(b);
     }
 
     fn lock(r: *const Registry, pkgs: []const []const u8, mode: []const u8) ![]u8 {
@@ -675,7 +682,7 @@ const Registry = struct {
         defer out.deinit();
         try out.writer.print("base {s}\n", .{r.base});
         for (pkgs) |p| {
-            const bytes = if (std.mem.eql(u8, p, "alpha")) r.alpha else r.beta;
+            const bytes = if (std.mem.eql(u8, p, "alpha")) r.alpha else if (std.mem.eql(u8, p, "gamma")) r.gamma else r.beta;
             switch (pin) {
                 .sha256 => try out.writer.print("pkg {s} {s}\n", .{ p, &std.fmt.bytesToHex(sha256Of(bytes), .lower) }),
                 .sha512 => try out.writer.print("pkg {s} {s}\n", .{ p, &sriOf(bytes) }),
@@ -1073,18 +1080,18 @@ test "install refuses an integrity the lock file does not pin and a download tha
     }
 }
 
-test "install keeps normalized modes and writable directories when the plan asks for read_only false, and is ready on the next call" {
+test "install keeps normalized modes and writable directories when the plan asks for read_only false, drops symlinks, lets a later duplicate win, and is ready on the next call" {
     if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = testing.io;
     var reg = try Registry.init(gpa);
     defer reg.deinit();
-    const lock = try reg.lockWith(&.{"alpha"}, .sha256, &.{ "normalize", "writable" });
+    const lock = try reg.lockWith(&.{ "alpha", "gamma" }, .sha256, &.{ "normalize", "writable" });
     defer gpa.free(lock);
     var w = try Workspace.init(gpa, lock, store_fixture.wasm);
     defer w.deinit();
-    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha } };
-    try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha }, .{ .path = "/gamma.zip", .body = reg.gamma } };
+    try testing.expectEqual(@as(usize, 3), try reg.serve(3, &routes, .{ .w = &w }));
 
     var store = try w.ws.store.openDir(io, w.spec.dest_rel, .{});
     defer store.close(io);
@@ -1094,6 +1101,9 @@ test "install keeps normalized modes and writable directories when the plan asks
     try expectMode(store, "pkgs/alpha/bin", 0o755);
     try expectMode(store, "manifest.txt", 0o644);
     try expectMode(store, "bin/list", 0o755);
+    try expectContents(store, "pkgs/gamma/package.json", "new");
+    try expectMode(store, "pkgs/gamma/package.json", 0o644);
+    try testing.expectError(error.FileNotFound, store.statFile(io, "pkgs/gamma/lib/link.js", .{}));
     try testing.expectEqual(@as(usize, 0), try reg.serve(0, &routes, .{ .w = &w }));
     try expectMode(store, "pkgs/alpha/README", 0o644);
 }
