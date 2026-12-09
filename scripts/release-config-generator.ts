@@ -149,6 +149,11 @@ function discoverApps(tree: Tree, fixtures: string[]): Project[] {
   for (const name of childDirs(tree, APPS_DIR)) {
     if (isAlwaysSkippedDirname(name)) continue;
     const child = `${APPS_DIR}/${name}`;
+    if (isFixtureDirname(name)) {
+      requireUnreleasedFixture(tree, child);
+      fixtures.push(child);
+      continue;
+    }
     if (!scanAppsDir(tree, child, projects, fixtures)) {
       throw new ReleaseConfigError(
         `${child}: no project found under ${APPS_DIR}/; this directory tree contains neither ${NODE_MARKER} nor ${EXPLICIT_MARKER}. ` +

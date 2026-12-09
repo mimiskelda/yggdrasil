@@ -226,6 +226,7 @@ describe('generateConfig over a fake build root', () => {
       nodeProject(root, 'apps/tool/web-fixture', '@example/web-fixture');
       nodeProject(root, 'libs/ts/bun-fixture', '@example/bun-fixture');
       write(root, 'libs/go/greeting-fixture/greeting.go', 'package greeting\n');
+      write(root, 'apps/cli-fixture/main.go', 'package main\n');
     });
     assert.deepEqual(Object.keys(packages(text)), ['apps/tool']);
   });

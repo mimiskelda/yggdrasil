@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-09
-- Supersedes: [0161](0161-release-config-strict-discovery.md) (only its rule that every `libs/<lang>/<name>` and `infra/<provider>/<name>` directory is a project that must hold a marker)
+- Supersedes: [0161](0161-release-config-strict-discovery.md) (for `*-fixture` directories only: its rules that every `libs/<lang>/<name>` and `infra/<provider>/<name>` directory is a project that must hold a marker, that every directory under `apps/**` holding a marker is a project root, and that every direct child of `apps/` must hold a marker)
 
 ## Context
 
