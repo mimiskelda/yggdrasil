@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v1.0.0...sindri-rule-v1.0.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **build-rules:** serialize the workspace bun install of concurrent run steps ([#115](https://github.com/mimiskelda/yggdrasil/issues/115)) ([d1e2516](https://github.com/mimiskelda/yggdrasil/commit/d1e25165c650eecd0858557f9ae742c5c7c45c6d))
+
 ## 1.0.0 (2026-12-09)
 
 
