@@ -6,9 +6,6 @@ const path = @import("path.zig");
 
 pub const Error = error{ InvalidInput, OutOfMemory };
 
-pub const name = "sindri-go-deps.json";
-pub const version = 1;
-
 pub const FileMap = std.StringHashMapUnmanaged([]const u8);
 
 pub const Root = struct {
@@ -77,86 +74,4 @@ fn addReplace(a: Allocator, files: *const FileMap, inputs: *std.ArrayList([]cons
     if (!files.contains(mod_path)) return go_mod.fail(a, message, file, r.line, "replacement directory {s}: {s} does not exist", .{ r.new_path, mod_path });
     try inputs.append(a, mod_rel);
     try replace_dirs.append(a, try path.join(a, dir, target));
-}
-
-pub fn digest(a: Allocator, files: *const FileMap, dir: []const u8, inputs: []const []const u8) Allocator.Error!?[64]u8 {
-    const sorted = try path.sortedUnique(a, inputs);
-    var sha = std.crypto.hash.sha2.Sha256.init(.{});
-    for (sorted) |input| {
-        const contents = files.get(try path.join(a, dir, input)) orelse return null;
-        var file_sha: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(contents, &file_sha, .{});
-        sha.update(input);
-        sha.update("\x00");
-        sha.update(&std.fmt.bytesToHex(file_sha, .lower));
-        sha.update("\n");
-    }
-    return std.fmt.bytesToHex(sha.finalResult(), .lower);
-}
-
-pub const Sets = struct {
-    build: []const []const u8,
-    @"test": []const []const u8,
-};
-
-pub const Map = struct {
-    digest: []const u8,
-    inputs: []const []const u8,
-    packages: std.StringHashMapUnmanaged(Sets),
-};
-
-pub fn parse(a: Allocator, contents: []const u8, message: *[]const u8) Error!Map {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, a, contents, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return reason(a, message, "it is not valid JSON", .{}),
-    };
-    const obj = switch (value) {
-        .object => |o| o,
-        else => return reason(a, message, "it is not a JSON object", .{}),
-    };
-    const v = obj.get("sindri_go_deps") orelse return reason(a, message, "it has no \"sindri_go_deps\"", .{});
-    switch (v) {
-        .integer => |n| if (n != version) return reason(a, message, "it has \"sindri_go_deps\" {d}, not {d}", .{ n, version }),
-        else => return reason(a, message, "\"sindri_go_deps\" is not a number", .{}),
-    }
-    const dig = switch (obj.get("digest") orelse .null) {
-        .string => |s| s,
-        else => return reason(a, message, "\"digest\" is not a string", .{}),
-    };
-    const inputs = try strings(a, obj.get("inputs"), "inputs", message);
-    const pkgs = switch (obj.get("packages") orelse .null) {
-        .object => |o| o,
-        else => return reason(a, message, "\"packages\" is not an object", .{}),
-    };
-    var packages: std.StringHashMapUnmanaged(Sets) = .empty;
-    var it = pkgs.iterator();
-    while (it.next()) |entry| {
-        const sets = switch (entry.value_ptr.*) {
-            .object => |o| o,
-            else => return reason(a, message, "package \"{s}\" is not an object", .{entry.key_ptr.*}),
-        };
-        try packages.put(a, entry.key_ptr.*, .{
-            .build = try strings(a, sets.get("build"), "build", message),
-            .@"test" = try strings(a, sets.get("test"), "test", message),
-        });
-    }
-    return .{ .digest = dig, .inputs = inputs, .packages = packages };
-}
-
-fn strings(a: Allocator, value: ?std.json.Value, field: []const u8, message: *[]const u8) Error![]const []const u8 {
-    const arr = switch (value orelse .null) {
-        .array => |arr| arr,
-        else => return reason(a, message, "\"{s}\" is not an array", .{field}),
-    };
-    const out = try a.alloc([]const u8, arr.items.len);
-    for (arr.items, out) |item, *o| o.* = switch (item) {
-        .string => |s| s,
-        else => return reason(a, message, "\"{s}\" holds a value that is not a string", .{field}),
-    };
-    return out;
-}
-
-fn reason(a: Allocator, message: *[]const u8, comptime fmt: []const u8, args: anytype) Error {
-    message.* = try std.fmt.allocPrint(a, fmt, args);
-    return error.InvalidInput;
 }

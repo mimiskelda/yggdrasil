@@ -10,19 +10,12 @@ const Input = root.Input;
 const Output = root.Output;
 const Provider = root.Provider;
 const Cmd = cmd_mod.Cmd;
-const Arg = cmd_mod.Arg;
 const Step = action.Step;
 const ScriptVar = action.ScriptVar;
 
 pub const toolchain = "go";
 
 pub const workspace_provider_name = "GoWorkspaceInfo";
-
-pub const map_file = "sindri-go-deps.json";
-
-pub const default_platforms = [_][]const u8{ "darwin/amd64", "darwin/arm64", "linux/amd64", "linux/arm64", "windows/amd64" };
-
-pub const generator_source = @embedFile("go_deps/main.go");
 
 pub const pass_through_env = [_][]const u8{ "PATH", "HOME", "TMPDIR", "TERM", "NO_COLOR" };
 
@@ -127,18 +120,6 @@ fn goAction(ctx: *Context, ws: Workspace, steps: []const Step) Error!root.Action
     return a.build(ctx);
 }
 
-pub fn platforms(ctx: *Context, input: Input) Error![]const []const u8 {
-    if (attr.get(input, "platforms") == null) return &default_platforms;
-    const list = try attr.optionalStringList(ctx, input, "platforms");
-    if (list.len == 0) return ctx.fail("attribute 'platforms' must name at least one GOOS/GOARCH pair", .{});
-    for (list) |p| {
-        const slash = std.mem.indexOfScalar(u8, p, '/') orelse return ctx.fail("attribute 'platforms': '{s}' is not GOOS/GOARCH", .{p});
-        const valid = slash > 0 and slash + 1 < p.len and std.mem.indexOfScalar(u8, p[slash + 1 ..], '/') == null and std.mem.indexOfAny(u8, p, ", \t") == null;
-        if (!valid) return ctx.fail("attribute 'platforms': '{s}' is not GOOS/GOARCH", .{p});
-    }
-    return list;
-}
-
 pub fn goSrcs(ctx: *Context, input: Input) Error![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     for (try target_mod.srcExecPaths(ctx, input)) |src| if (std.mem.endsWith(u8, src, ".go")) try out.append(ctx.arena, src);
@@ -146,69 +127,9 @@ pub fn goSrcs(ctx: *Context, input: Input) Error![]const []const u8 {
     return out.items;
 }
 
-pub fn mapPath(ctx: *Context, ws: Workspace) Error![]const u8 {
-    return joinPath(ctx, ws.dir, map_file);
-}
-
 pub fn fixLabel(ctx: *Context, dir: []const u8, name: []const u8) Error![]const u8 {
     return ctx.print("//{s}:{s}", .{ dir, name });
 }
-
-pub const GeneratorMode = enum { write, check };
-
-pub fn generatorSteps(ctx: *Context, ws: Workspace, mode: GeneratorMode, platform_list: []const []const u8) Error![]const Step {
-    const flag = switch (mode) {
-        .write => "-write",
-        .check => "-check",
-    };
-    const map: cmd_mod.Value = switch (mode) {
-        .write => .{ .out = try mapPath(ctx, ws) },
-        .check => .{ .lit = map_file },
-    };
-    const run = (try Cmd.init("sindri_go_deps").args(ctx, &.{
-        Arg.optOf(flag, map),
-        Arg.optOf("-platforms", .{ .lit = try std.mem.join(ctx.arena, ",", platform_list) }),
-    })).inDir(ws.dir);
-    const build: Step = .{ .script = .{ .lines = &build_generator } };
-    return switch (mode) {
-        .write => ctx.list(Step, &.{ build, .{ .run = run } }),
-        .check => ctx.list(Step, &.{ build, .{ .script = .{
-            .lines = try ctx.concat([]const u8, &.{ &.{ "sindri_status=0", try ctx.print("{s} || sindri_status=$?", .{try run.shellLine(ctx)}) }, &stale_lines }),
-            .vars = try ctx.list(ScriptVar, &.{
-                .{ .name = "MAP", .value = .{ .lit = try mapPath(ctx, ws) } },
-                .{ .name = "FIX", .value = .{ .lit = try fixLabel(ctx, ws.dir, "go-deps") } },
-            }),
-        } } }),
-    };
-}
-
-const stale_lines = [_][]const u8{
-    "if [ \"$sindri_status\" -eq 3 ]; then printf '%s is stale; run ./sindri run %s and commit it\\n' \"$MAP\" \"$FIX\" >&2; fi",
-    "exit \"$sindri_status\"",
-};
-
-const heredoc_end = "SINDRI_GO_DEPS_EOF";
-
-const build_generator = blk: {
-    const source = action.scriptLines(generator_source);
-    const head = [_][]const u8{
-        "mkdir -p \"$GO_TMP/gen\"",
-        "cat >\"$GO_TMP/gen/main.go\" <<'" ++ heredoc_end ++ "'",
-    };
-    const tail = [_][]const u8{
-        heredoc_end,
-        "printf 'module sindrigodeps\\n\\ngo 1.24\\n' >\"$GO_TMP/gen/go.mod\"",
-        "(cd \"$GO_TMP/gen\" && GOWORK=off go build -o \"$GO_TMP/sindri-go-deps\" .)",
-        "sindri_go_deps() { \"$GO_TMP/sindri-go-deps\" \"$@\"; }",
-    };
-    const body = if (source.len > 0 and source[source.len - 1].len == 0) source[0 .. source.len - 1] else source;
-    var out: [head.len + body.len + tail.len][]const u8 = undefined;
-    for (head, 0..) |l, i| out[i] = l;
-    for (body, 0..) |l, i| out[head.len + i] = l;
-    for (tail, 0..) |l, i| out[head.len + body.len + i] = l;
-    const final = out;
-    break :blk final;
-};
 
 fn joinPath(ctx: *Context, dir: []const u8, name: []const u8) Error![]const u8 {
     if (dir.len == 0) return name;
@@ -293,35 +214,4 @@ test "the environment points Go at the store and the go.work, offline" {
     , bare[2]);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "go", "go_modules" }), try toolchains(ctx, .{ .dir = "", .work = false, .store = "go_modules" }));
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"go"}), try toolchains(ctx, .{ .dir = "", .work = false, .store = "" }));
-}
-
-test "the generator is written from its embedded source and run from the workspace root" {
-    var t = testing.Fixture.init();
-    defer t.deinit();
-    const ctx = &t.ctx;
-    const ws: Workspace = .{ .dir = "libs/go", .work = false, .store = "" };
-    const steps = try generatorSteps(ctx, ws, .write, &.{ "linux/amd64", "darwin/arm64" });
-    const lines = steps[0].script.lines;
-    try std.testing.expectEqualStrings("cat >\"$GO_TMP/gen/main.go\" <<'SINDRI_GO_DEPS_EOF'", lines[1]);
-    try std.testing.expectEqualStrings("package main", lines[2]);
-    try std.testing.expect(std.mem.indexOf(u8, generator_source, "\n" ++ heredoc_end ++ "\n") == null);
-    try std.testing.expectEqualStrings(heredoc_end, lines[lines.len - 4]);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "sindri_go_deps", "-write", "sindri-go-deps.json", "-platforms", "linux/amd64,darwin/arm64" }), try steps[1].run.render(ctx));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"libs/go/sindri-go-deps.json"}), try action.outputs(ctx, steps));
-    try std.testing.expectEqualStrings("libs/go", steps[1].run.dir);
-    const check = try generatorSteps(ctx, .{ .dir = "", .work = false, .store = "" }, .check, &default_platforms);
-    try std.testing.expectEqualDeep(@as([]const ScriptVar, &.{ .{ .name = "MAP", .value = .{ .lit = "sindri-go-deps.json" } }, .{ .name = "FIX", .value = .{ .lit = "//:go-deps" } } }), check[1].script.vars);
-    try std.testing.expectEqualStrings("'sindri_go_deps' '-check' 'sindri-go-deps.json' '-platforms' 'darwin/amd64,darwin/arm64,linux/amd64,linux/arm64,windows/amd64' || sindri_status=$?", check[1].script.lines[1]);
-}
-
-test "platforms default to the five release platforms and must be GOOS/GOARCH" {
-    var t = testing.Fixture.init();
-    defer t.deinit();
-    const ctx = &t.ctx;
-    try std.testing.expectEqualDeep(@as([]const []const u8, &default_platforms), try platforms(ctx, .{}));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"linux/amd64"}), try platforms(ctx, try t.withAttrs(.{}, &.{.{ "platforms", testing.str("linux/amd64") }})));
-    for ([_][]const u8{ "linux", "/amd64", "linux/", "a/b/c", "linux/amd64,darwin/arm64" }) |bad| {
-        try std.testing.expectError(error.RuleFailed, platforms(ctx, try t.withAttrs(.{}, &.{.{ "platforms", testing.str(bad) }})));
-    }
-    try std.testing.expectError(error.RuleFailed, platforms(ctx, try t.withAttrs(.{}, &.{.{ "platforms", try t.strs(&.{}) }})));
 }

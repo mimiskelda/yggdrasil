@@ -58,20 +58,18 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
 // The Go plugin (libs/zig/plugin-go/README.md). `sync` derives the Go
 // targets of every Go workspace root (a go.work, or a go.mod outside one) from
 // go.mod, go.work and the `.go` files' imports; directories named testdata or
-// vendor hold no packages, and the rule library's embedded map generator
-// (libs/zig/sindri-rule/src/go_deps) is tested by its own targets. `store`s
+// vendor hold no packages. `store`s
 // hold every Go module the listed go.sum / go.work.sum files pin, as a read-only, extracted Go module cache that Go
 // actions use with GOPROXY=off: `go_modules` for the root go.mod,
 // `go_work_fixture` for the libs/go/work-fixture go.work (one store per Go
 // workspace, listing every module's go.sum), and the store fixtures of the
-// plugin itself. `affected` claims the Go lock files: a change to them affects
-// only the Go targets whose packages' module closure changed, read from each
-// Go workspace's committed sindri-go-deps.json
-// (docs/decisions/2026-12-09-go-affected-from-a-dependency-map.md).
+// plugin itself. `affected` claims the Go lock files and narrows a change to
+// them by reading the imports its packages reach from its own module store,
+// with no generated file to commit.
 plugin "go" wasm="//libs/zig/plugin-go:wasm" {
     sync {
         include "**"
-        exclude "apps/sindri/testdata/**" "libs/zig/sindri-rule/**"
+        exclude "apps/sindri/testdata/**"
     }
     store "go_modules" lockfile="go.sum"
     store "go_work_fixture" lockfile="libs/go/work-fixture/quote/go.sum" {

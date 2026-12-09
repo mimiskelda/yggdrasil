@@ -134,8 +134,44 @@ fn isPunct(t: Tok, c: u8) bool {
     };
 }
 
+pub const Header = struct {
+    package: []const u8,
+    imports: []const []const u8,
+    satisfiable: bool,
+};
+
+pub fn scanHeader(a: Allocator, path: []const u8, contents: []const u8, message: *[]const u8) Error!Header {
+    var l: Lexer = .{ .a = a, .path = path, .message = message, .src = contents };
+    const h = try header(&l);
+    return .{ .package = h.package, .imports = h.imports, .satisfiable = h.satisfiable };
+}
+
+const Parsed = struct {
+    package: []const u8,
+    imports: []const []const u8,
+    satisfiable: bool,
+    next: Tok,
+};
+
 pub fn scan(a: Allocator, path: []const u8, contents: []const u8, message: *[]const u8) Error!Source {
     var l: Lexer = .{ .a = a, .path = path, .message = message, .src = contents };
+    const h = try header(&l);
+    var tok = h.next;
+    while (tok != .eof) tok = try l.next();
+
+    var embeds: std.ArrayList([]const u8) = .empty;
+    for (l.comments.items) |c| {
+        if (!c.own_line) continue;
+        const args = directive(c.text, "go:embed") orelse continue;
+        try embedPatterns(a, args, &embeds);
+    }
+    return .{ .package = h.package, .imports = h.imports, .embeds = embeds.items, .satisfiable = h.satisfiable };
+}
+
+fn header(l: *Lexer) Error!Parsed {
+    const a = l.a;
+    const path = l.path;
+    const message = l.message;
     const first = try l.next();
     if (!isWord(first, "package")) return l.failHere("expected the package clause", .{});
     var satisfiable = true;
@@ -167,22 +203,14 @@ pub fn scan(a: Allocator, path: []const u8, contents: []const u8, message: *[]co
                 tok = try l.next();
                 if (isPunct(tok, ')')) break;
                 if (isPunct(tok, ';')) continue;
-                try importSpec(&l, &imports, tok);
+                try importSpec(l, &imports, tok);
             }
         } else {
-            try importSpec(&l, &imports, tok);
+            try importSpec(l, &imports, tok);
         }
         tok = try l.next();
     }
-    while (tok != .eof) tok = try l.next();
-
-    var embeds: std.ArrayList([]const u8) = .empty;
-    for (l.comments.items) |c| {
-        if (!c.own_line) continue;
-        const args = directive(c.text, "go:embed") orelse continue;
-        try embedPatterns(a, args, &embeds);
-    }
-    return .{ .package = name, .imports = imports.items, .embeds = embeds.items, .satisfiable = satisfiable };
+    return .{ .package = name, .imports = imports.items, .satisfiable = satisfiable, .next = tok };
 }
 
 fn importSpec(l: *Lexer, imports: *std.ArrayList([]const u8), first: Tok) Error!void {

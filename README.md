@@ -30,7 +30,7 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 
 ### Go (`libs/go/`)
 
-One root Go module (`go.mod`, `go.sum`; the target `//:go-workspace`) and a `go.work` fixture, built offline through Sindri against the go plugin's module stores ([Go rules](libs/zig/build-rules/README.md#go)). `./sindri sync` derives each package's `go_library` or `go_binary`, `:test`, `:vet`, `:fmt` and `:fmt-check` targets from the imports. Each Go workspace root commits a `sindri-go-deps.json` dependency map, which `:go-deps` writes and `:go-deps-check` checks. With it, `--affected` reruns only the targets whose modules a `go.mod`/`go.sum` change touches ([plugin-go](libs/zig/plugin-go/README.md#affected)). [Adding a Go package](CONTRIBUTING.md#go).
+One root Go module (`go.mod`, `go.sum`; the target `//:go-workspace`) and a `go.work` fixture, built offline through Sindri against the go plugin's module stores ([Go rules](libs/zig/build-rules/README.md#go)). `./sindri sync` derives each package's `go_library` or `go_binary`, `:test`, `:vet`, `:fmt` and `:fmt-check` targets from the imports. The Go plugin narrows a `go.mod`/`go.sum` change under `--affected` by reading the imports its packages reach from its own module store, with no generated file to commit ([plugin-go](libs/zig/plugin-go/README.md)). [Adding a Go package](CONTRIBUTING.md#go).
 
 - [Greeting fixture](libs/go/greeting-fixture/README.md) (a shared Go library of the root module)
 - [Quote fixture](libs/go/quote-fixture/README.md) (a Go binary on `rsc.io/quote/v3` and its transitive modules)

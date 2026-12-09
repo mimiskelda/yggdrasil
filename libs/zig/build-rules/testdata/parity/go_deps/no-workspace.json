@@ -1,1 +1,0 @@
-{"label":"//libs/go:go-deps","package":"libs/go","name":"go-deps","rule":"go_deps","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

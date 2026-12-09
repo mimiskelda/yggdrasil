@@ -16,7 +16,7 @@ pub const entry = "sindri_plugin";
 pub const max_capability_version = 0xFFFF;
 pub const sync_protocol_version = 1;
 pub const store_protocol_version = 3;
-pub const affected_protocol_version = 1;
+pub const affected_protocol_version = 2;
 
 pub const Capability = enum {
     sync,

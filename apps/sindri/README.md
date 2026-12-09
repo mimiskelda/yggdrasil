@@ -94,7 +94,7 @@ A file whose mtime or ctime is not at least 2 s older than the start of the run 
 
 ### Rule evaluation caches
 
-- **Rules context digest:** SHA-256 over every compile input under `rules_dir`, then the `zig version` output. A compile input is a top-level `.zig` file, a `sindri-rule/src/*.zig` file (the rule library, through the `sindri-rule` symlink), or a file one directory below `sindri-rule/src/` that the library embeds (`sindri-rule/src/<dir>/<file>`, except a `testdata` directory and names containing `_test.`, such as the Go generator `go_deps/main.go`): what the archive ships. Entries whose name starts with `.` are skipped. Inputs are hashed after a recipe string, in byte order of their relative path, each as `"file\0"`, the path and the contents (each prefixed by its length as a little-endian u64), followed by `"zig-version\0"` and the length-prefixed `zig version` output. A rule's compile key is `sha256(rule source || context digest)`. So editing any rule or library source, or upgrading `zig`, recompiles every rule, while tests, `README.md`, `CHANGELOG.md`, `BUILD.kdl`, the parity goldens and the helper scripts rules run recompile none. Those scripts are action inputs: a rule's action sees them only through the [`rule_scripts`](#rule-scripts) mount. A rule imports only the library, so hashing every top-level `.zig` file is a superset of what each rule reads; editing one rule recompiles all of them. Zig's own compile cache for rules is `<store>/cache/zig-rules`.
+- **Rules context digest:** SHA-256 over every compile input under `rules_dir`, then the `zig version` output. A compile input is a top-level `.zig` file, a `sindri-rule/src/*.zig` file (the rule library, through the `sindri-rule` symlink), or a file one directory below `sindri-rule/src/` that the library embeds (`sindri-rule/src/<dir>/<file>`, except a `testdata` directory and names containing `_test.`; none exist today): what the archive ships. Entries whose name starts with `.` are skipped. Inputs are hashed after a recipe string, in byte order of their relative path, each as `"file\0"`, the path and the contents (each prefixed by its length as a little-endian u64), followed by `"zig-version\0"` and the length-prefixed `zig version` output. A rule's compile key is `sha256(rule source || context digest)`. So editing any rule or library source, or upgrading `zig`, recompiles every rule, while tests, `README.md`, `CHANGELOG.md`, `BUILD.kdl`, the parity goldens and the helper scripts rules run recompile none. Those scripts are action inputs: a rule's action sees them only through the [`rule_scripts`](#rule-scripts) mount. A rule imports only the library, so hashing every top-level `.zig` file is a superset of what each rule reads; editing one rule recompiles all of them. Zig's own compile cache for rules is `<store>/cache/zig-rules`.
 - **Compiled rules in the remote cache:** with `--remote-cache`, a rule missing from `<store>/cache/rules/` is looked up in the remote cache before `zig build-exe` runs, under the SHA-256 of a blob holding a key version and the rule's compile key, as an action result whose one output, `rule.wasm`, is the Wasm. The Wasm is downloaded into `LocalCas`, checked against its digest and validated as a Wasm module, then indexed locally. An entry that fails either check is a miss. A rule compiled locally is uploaded the same way when uploads are on, so a read-only client gets rules and stores none. The key has no host os or arch, because Wasm is portable. Native code is never shared: modules are compiled by Cranelift locally (below). Lookups and uploads follow the [remote cache](#remote-cache)'s failure, pause and upload rules ([decision 0141](../../docs/decisions/0141-sindri-compiled-rules-in-the-remote-cache.md)). Before analysis, Sindri looks up every locally missing rule of the run in the remote cache, up to 16 at once, and does not ask again for a rule that missed ([decision 0142](../../docs/decisions/0142-sindri-prefetch-compiled-rules.md)).
 - **Compiling every rule:** `sindri build --all-rules` compiles every rule in the rules root (each top-level `<name>.zig`; `sindri-rule/` and dot-files are not rules), and every overlay rule (an overridden rule compiles from the overlay), along with the selected targets' rules, prefetching from and uploading to the remote cache like any other compile, and fails when one does not compile. It needs no selector: alone it builds nothing. A rules publisher runs it with an uploading remote cache so consumers of the pinned archive ([decision 0148](../../docs/decisions/0148-sindri-rules-from-a-pinned-archive.md)) fetch compiled rules instead of compiling them.
 - **Compiled modules:** each rule's `.wasm` is compiled by Cranelift once per process and shared by every target of that rule. The native code is serialized into the CAS and indexed under `<store>/cache/modules/` by the Wasm digest, the Wasmtime version and the target, so later processes skip compiling too. The CAS verifies the bytes' digest before Wasmtime deserializes them, and Wasmtime rejects an artifact from another version or engine configuration. Any failure falls back to compiling. Compilation keeps Wasmtime's default parallel mode: analysis is serial, so a single-threaded compile only made each first evaluation slower (about 20 ms more per rule).
@@ -456,8 +456,9 @@ A change to the lock file of a [plugin store](#store-capability) named `bun.lock
 A change to a file a [plugin](#plugins) **claims** in its `affected` child (`go.sum`, `**/go.mod`) is narrowed by that plugin the same way: it is not treated as a change to the `srcs` that list it, and the plugin says which of the targets that read it it really affects ([decision](../../docs/decisions/2026-12-09-sindri-affected-plugin-capability.md); the protocol is in [Writing an affected plugin](#writing-an-affected-plugin)):
 
 - **When.** Only when no global input already marked every target, and only for a changed file that matches some plugin's claims. A changed file goes to the first plugin, in `WORKSPACE.kdl` order, whose claims match it; the files the `bun.lock` rule above handles are never offered to a plugin. Each plugin is called once per run, with all its changed claimed files. Claims are read from `WORKSPACE.kdl`, so when no changed file matches one, no plugin module is loaded or built. A `wasm="//pkg:target"` module is built on demand, through the same builder as `sync`, and only then; a `wasm=` file or `url=`/`sha256=` module is loaded directly.
+- **Store.** The plugin may read files from a [store](#store-capability) its own plugin node declares, over several rounds. Sindri materialises the store on its first read, exactly as a build for the host platform would (same key, same install), and only then: a store is never touched unless a claimed file changed and the plugin asks to read it.
 - **Directly affected targets.** The plugin answers with workspace packages and target labels. A target is directly affected when it reads a changed claimed file (lists it in `srcs`, or a transitive dependency does) and it, or a transitive dependency, is named in the answer, belongs to a package at or below an answered package, or has a rule that declares `AllPackagesInfo`. The usual rule then adds dependents. A plugin can only remove targets from what the change would affect without it, never add one.
-- **Fallback.** When the plugin answers `global` or `error`, cannot be loaded or built, does not offer `affected` at protocol 1, traps or breaks the protocol, or when a file it needs cannot be read (git cannot show a base version, a file is not UTF-8 or is larger than 16 MiB), its changed claimed files are ordinary changed `srcs`: every target that reads them is affected, with a note on stderr. They are not global inputs.
+- **Fallback.** When the plugin answers `global` or `error`, cannot be loaded or built, does not offer `affected` at protocol 2, traps or breaks the protocol, exceeds a read limit, or when a file it needs cannot be read (git cannot show a base version, a file or store file is not UTF-8 or is larger than 16 MiB, its store cannot be installed), its changed claimed files are ordinary changed `srcs`: every target that reads them is affected, with a note on stderr. They are not global inputs.
 
 Narrowing changes only which targets are selected; action keys are untouched. The notes name the plugin, its changed files and the answer:
 
@@ -467,7 +468,7 @@ note: --affected: plugin "go": go.sum: no target's dependencies changed
 note: --affected: plugin "go": go.sum: <reason>; every target that reads it is affected
 ```
 
-`--output=json` lists each plugin called under `affected.plugin_inputs`: `{"plugin": "go", "files": [...], "packages": [...], "named_targets": [...], "targets": [...], "fallback": null}`, with its changed claimed files, the packages and labels it answered, the directly affected targets, and the fallback reason (`null` when it narrowed).
+`--output=json` lists each plugin called under `affected.plugin_inputs`: `{"plugin": "go", "files": [...], "packages": [...], "named_targets": [...], "targets": [...], "fallback": null, "rounds": 3, "store_files": 120, "store_bytes": 48211}`, with its changed claimed files, the packages and labels it answered, the directly affected targets, the fallback reason (`null` when it narrowed), and the store read rounds it took and the store files and bytes it read.
 
 A target whose rule declares **`WorkspaceInfo`** reads workspace files no `srcs` can list (a whole-tree lint, format or type check, `release_config_check`), so it is directly affected whatever changed ([decision 0121](../../docs/decisions/0121-sindri-retire-behavioural-tags.md)). In this repository these are `//:lint`, `//:fmt-check`, `//:check` and `//:release-config-check`. `--output=json` lists them under `affected.workspace_targets`.
 
@@ -481,7 +482,7 @@ A change to a **global input** marks every target in the universe:
 
 `.sindri/` and `sindri-out/` are never inputs.
 
-Cost: `--affected` loads (parses, never rule-evaluates) the graph of the candidate roots and their transitive dependencies only, and the pipeline reuses that graph. Git runs concurrently with package discovery. A changed lockfile is parsed twice (base and head), and only then. A plugin runs only when one of its claimed files changed.
+Cost: `--affected` loads (parses, never rule-evaluates) the graph of the candidate roots and their transitive dependencies only, and the pipeline reuses that graph. Git runs concurrently with package discovery. A changed lockfile is parsed twice (base and head), and only then. A plugin runs, and its store is installed or read, only when one of its claimed files changed.
 
 ### Composition, roots and outputs
 
@@ -808,8 +809,8 @@ plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="<64 l
 ```
 
 - The module comes from `wasm=`, a workspace-relative `.wasm` file or the label of a target whose only `.wasm` output is the module, or from `url=` with `sha256=`, a released module. A plugin takes one or the other. Plugin names are unique.
-- The module says what it offers through a required export, `sindri_plugin(ptr: i32, len: i32) -> i64`, with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)). Sindri sends `{"protocol": 1, "request": "plugin"}` and the module answers `{"protocol": 1, "capabilities": {"sync": 1, "store": 3, "affected": 1}}`: each capability it offers and the protocol version it speaks for it. Sindri ignores a capability it does not know. A module without `sindri_plugin` fails with ``plugin "<name>" does not export `sindri_plugin`, so it is not a Sindri plugin`` ([decision](../../docs/decisions/2026-12-08-sindri-speaks-only-current-protocols.md)).
-- Each capability is versioned on its own. Before using one, Sindri checks that the module offers it at the version this Sindri speaks (`sync` 1 behind `sindri_resolve`, `store` 3 behind `sindri_store`, `affected` 1 behind `sindri_affected`), and otherwise fails naming both sides: ``plugin "tf" offers `sync` protocol 2, but this Sindri speaks sync protocol 1; update Sindri``, or ``plugin "tf" has no `sync` capability, which this Sindri needs at protocol 1``. `affected` is the exception: `--affected` never fails for a plugin, and falls back to the un-narrowed result instead ([Affected targets](#affected-targets)).
+- The module says what it offers through a required export, `sindri_plugin(ptr: i32, len: i32) -> i64`, with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)). Sindri sends `{"protocol": 1, "request": "plugin"}` and the module answers `{"protocol": 1, "capabilities": {"sync": 1, "store": 3, "affected": 2}}`: each capability it offers and the protocol version it speaks for it. Sindri ignores a capability it does not know. A module without `sindri_plugin` fails with ``plugin "<name>" does not export `sindri_plugin`, so it is not a Sindri plugin`` ([decision](../../docs/decisions/2026-12-08-sindri-speaks-only-current-protocols.md)).
+- Each capability is versioned on its own. Before using one, Sindri checks that the module offers it at the version this Sindri speaks (`sync` 1 behind `sindri_resolve`, `store` 3 behind `sindri_store`, `affected` 2 behind `sindri_affected`), and otherwise fails naming both sides: ``plugin "tf" offers `sync` protocol 2, but this Sindri speaks sync protocol 1; update Sindri``, or ``plugin "tf" has no `sync` capability, which this Sindri needs at protocol 1``. `affected` is the exception: `--affected` never fails for a plugin, and falls back to the un-narrowed result instead ([Affected targets](#affected-targets)).
 - `affected`, at most once per plugin node, takes one or more workspace-relative [globs](#globs), the files the plugin **claims**; `**` matches zero or more segments, so `**/go.mod` also claims the root `go.mod`. It takes no properties or children, and an empty or absolute pattern is an error. Claims live in `WORKSPACE.kdl` so that `--affected` knows them without loading the module.
 - `sindri pin plugin <name>` moves a plugin pinned by `url=` to another release and prints the capabilities the new module offers ([Pin](#pin)).
 
@@ -864,25 +865,26 @@ Verification stays in Sindri:
 
 ### Writing an affected plugin
 
-A plugin with the `affected` capability tells `--affected` which of the targets that read a changed claimed file really depend on the change ([Affected targets](#affected-targets)). **Affected protocol 1:**
+A plugin with the `affected` capability tells `--affected` which of the targets that read a changed claimed file really depend on the change ([Affected targets](#affected-targets)). **Affected protocol 2.** Sindri speaks only protocol 2: a module that offers `affected` 1 falls back with ``plugin "go" offers `affected` protocol 1, but this Sindri speaks affected protocol 2; update the plugin``.
 
-- **Exports:** `memory`, `sindri_alloc`, `sindri_plugin` listing `"affected": 1`, and `sindri_affected(ptr: i32, len: i32) -> i64`, all with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)): a UTF-8 JSON request in, `(out_ptr << 32) | out_len` of a UTF-8 JSON reply out. The only import is the optional `sindri.rule_error`. Each call gets a fresh instance, so keep no state between the two calls.
+- **Exports:** `memory`, `sindri_alloc`, `sindri_plugin` listing `"affected": 2`, and `sindri_affected(ptr: i32, len: i32) -> i64`, all with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)): a UTF-8 JSON request in, `(out_ptr << 32) | out_len` of a UTF-8 JSON reply out. The only import is the optional `sindri.rule_error`. Each call gets a fresh instance: keep no state in the module, and carry what a later round needs in `state`.
 - **Claims:** the `affected` child of the plugin node ([Plugins](#plugins)). The plugin is called only when a changed file (between the merge base and the working tree, untracked files included) matches them, and is never offered `bun.lock` or the `package.json` beside it.
+- **Stores:** the `store` children of the same plugin node ([Store capability](#store-capability)). The plugin may read their files; a store of another plugin node is out of reach.
 
-Sindri calls `sindri_affected` twice:
+Sindri calls `sindri_affected`:
 
 1. **Files.** `changed` lists the plugin's changed claimed files, sorted by path; `kind` is `added`, `modified` or `deleted`.
 
    ```json
-   {"protocol": 1, "request": "files", "changed": [{"path": "go.sum", "kind": "modified"}]}
+   {"protocol": 2, "request": "files", "changed": [{"path": "go.sum", "kind": "modified"}]}
    ```
 
-   Answer with exactly one of `{"protocol": 1, "files": ["**/go.mod", "apps/**/*.go"]}`, the workspace-relative globs of the other files you need at both revisions (`[]` is fine; a pattern is non-empty and not absolute, as in a sync `files` reply), `{"protocol": 1, "global": "<reason>"}`, or `{"protocol": 1, "error": "<message>"}`. `global` and `error` end the exchange with the fallback.
+   Answer with exactly one of `{"protocol": 2, "files": ["**/go.mod", "apps/**/*.go"]}`, the workspace-relative globs of the other files you need at both revisions (`[]` is fine; a pattern is non-empty and not absolute, as in a sync `files` reply), `{"protocol": 2, "global": "<reason>"}`, or `{"protocol": 2, "error": "<message>"}`. `global` and `error` end the exchange with the fallback.
 
-2. **Affected.**
+2. **Affected**, round 0.
 
    ```json
-   {"protocol": 1, "request": "affected",
+   {"protocol": 2, "request": "affected", "round": 0,
     "changed": [{"path": "go.sum", "kind": "modified"}],
     "files": [
       {"path": "apps/a/go.mod", "kind": "unchanged", "head": "<contents>"},
@@ -890,6 +892,7 @@ Sindri calls `sindri_affected` twice:
       {"path": "apps/c/old.go", "kind": "deleted", "base": "<contents>"},
       {"path": "go.sum", "kind": "modified", "base": "<contents>", "head": "<contents>"}
     ],
+    "stores": [{"name": "go_modules", "lockfiles": ["go.sum"]}],
     "targets": [
       {"label": "//apps/a:test", "package": "apps/a", "rule": "go_test",
        "srcs": ["main.go", "main_test.go"], "reads": ["go.sum"]}
@@ -898,38 +901,61 @@ Sindri calls `sindri_affected` twice:
 
    - `changed` is the same as in the first request.
    - `files` holds every changed claimed file and every workspace file that matches one of your globs, either present in the working tree (tracked, or untracked and not git-ignored) or deleted since the merge base. Each path appears once, sorted. `kind` is `unchanged`, `added`, `modified` or `deleted`. `base`, the contents at the merge base, is present for `modified` and `deleted`; `head`, the working-tree contents, for `unchanged`, `added` and `modified`. An `unchanged` file is the same at both revisions, so it has only `head`.
+   - `stores` lists every store declared on this plugin's node, in declaration order, each with its lock files in declaration order (`[]` when there is none).
    - `targets` are the candidates, sorted by label: every loaded target that reads a changed claimed file, by listing it in `srcs` or through a transitive dependency that does. This is exactly what the change would affect directly without the plugin. `package` is the target's package (`""` is the root), `rule` its rule name, `srcs` its sources relative to `package`, and `reads` the changed claimed files it reads, directly or through its dependencies.
 
    Answer with exactly one of:
 
    ```json
-   {"protocol": 1, "packages": ["apps/a", "libs/go/x"], "targets": ["//tools:go-mod-download"]}
-   {"protocol": 1, "global": "go.work changed"}
-   {"protocol": 1, "error": "<message>"}
+   {"protocol": 2, "packages": ["apps/a", "libs/go/x"], "targets": ["//tools:go-mod-download"]}
+   {"protocol": 2, "read": {"store": "go_modules", "paths": ["golang.org/x/text@v0.14.0/go.mod", "golang.org/x/text@v0.14.0/unicode/*.go"]}, "state": {"seen": []}}
+   {"protocol": 2, "global": "go.work changed"}
+   {"protocol": 2, "error": "<message>"}
    ```
 
-   `packages` are normalized workspace-relative directories (`""` is the root) whose code the change affects; `targets` are labels taken from the request's `targets`. Either may be omitted (as `[]`), and both empty means the change affects no target. Sindri ignores keys it does not know. `reads` and `changed` name only this plugin's claimed files.
+   `packages` are normalized workspace-relative directories (`""` is the root) whose code the change affects; `targets` are labels taken from the request's `targets`. Either may be omitted (as `[]`), and both empty means the change affects no target. A `read` reply has no `packages` or `targets`. Sindri ignores keys it does not know. `reads` and `changed` name only this plugin's claimed files.
+
+3. **Affected**, round _n_ + 1, after a `read`. Sindri calls again with the same `changed`, `files`, `stores` and `targets`, `round` one higher, `state` the previous reply's `state` re-serialised verbatim (`null` when it had none; numbers keep their text), and `store`, holding only what that read asked for:
+
+   ```json
+   {"protocol": 2, "request": "affected", "round": 1, "changed": […], "files": […], "stores": […], "targets": […],
+    "state": {"seen": []},
+    "store": {"name": "go_modules",
+              "files": [{"path": "golang.org/x/text@v0.14.0/go.mod", "contents": "<utf-8>"}],
+              "missing": ["golang.org/x/text@v0.14.0/unicode/*.go"]}}
+   ```
+
+   The answers are those of round 0. Rounds go on until a final answer.
+
+**Read patterns.** A path is store-relative and `/`-separated: non-empty, not absolute, with no empty, `.` or `..` segment and no `\` or NUL. Wildcards (`*`, `?`, `[`) may appear only in the last segment, matched as in [globs](#globs) (`[` has no special meaning there and only marks the pattern as a wildcard); `**` is not allowed. A pattern without wildcards names one file. A pattern with wildcards lists its directory, not recursively, and returns every regular file whose name matches the last segment. Symlinks and directories are never returned or followed, and the store's `.extracted` marker is never returned. `files` is sorted by path, each path once however many patterns match it. A pattern is `missing` when its directory does not exist or, without wildcards, when it names no regular file; a directory with no matching file adds nothing and is not missing.
+
+**Materialisation.** The first read of a store in a run installs it if it is not already on disk, exactly as a build for the host execution platform would: the same key (plugin module sha256, store name, the working-tree lock files' digest, host os and arch in Zig's names; [Store capability](#store-capability)) and the same install, with its fetches, pin checks, check round, `.extracted` marker and install lock. The module sha256 is the pinned one for `url=`/`sha256=`, else the sha256 of the loaded `.wasm` (for a `wasm="//label"` plugin, its built output). A run installs each store at most once. Nothing loads a module, or installs or reads a store, unless a changed file is claimed by a plugin.
+
+**Limits.** At most 64 read rounds per plugin, 4096 patterns per read, 100000 store files and 256 MiB of store file contents per run, 16 MiB per store file, and 64 MiB of serialised `state`. Exceeding one falls back, naming the limit.
 
 **Decision.** A candidate is directly affected when it is in your `targets`, its package is at or below one of your `packages`, its rule declares `AllPackagesInfo`, or it depends, transitively, on a target that meets one of these. Dependents are added as usual. Your answer can therefore only remove targets: name the packages whose code reaches the change, and a target by label only when no package describes it.
 
 **Fallback.** Every target that reads a changed claimed file is directly affected, with the reason in a note and in `plugin_inputs[].fallback`, when:
 
-- either reply is `global` or `error`;
-- the module cannot be loaded or built (a fetch that fails, a label plugin the command cannot build), has no `sindri_plugin`, or does not offer `affected` at protocol 1;
-- the module traps, replies with JSON that is invalid, has another `protocol` or a field of the wrong type, names a label that is not a candidate, or gives a package path that is absolute or not normalized;
-- git cannot show the merge-base contents of a `modified` or `deleted` file, or a claimed or requested file is not UTF-8, is larger than 16 MiB or cannot be read.
+- a reply is `global` or `error`;
+- the module cannot be loaded or built (a fetch that fails, a label plugin the command cannot build), has no `sindri_plugin`, or does not offer `affected` at protocol 2;
+- the module traps, replies with JSON that is invalid, has another `protocol` or a field of the wrong type, names a label that is not a candidate, gives a package path that is absolute or not normalized, reads a store that is not in `stores`, or gives a malformed read pattern (`broke the affected protocol 2: …`);
+- a read exceeds a limit above;
+- git cannot show the merge-base contents of a `modified` or `deleted` file, or a claimed, requested or store file is not UTF-8, is larger than 16 MiB or cannot be read;
+- a store's lock file cannot be read, or its install fails.
 
-**Example.** A Go workspace with one root `go.mod` and `go.sum`, whose Go targets all list them in `srcs`, might declare:
+**Example.** A Go workspace whose Go targets list `go.mod` and `go.sum` in `srcs` might declare:
 
 ```kdl
 plugin "go" wasm="//libs/zig/plugin-go:wasm" {
+    store "go_modules" lockfile="go.sum"
     affected "go.work" "go.work.sum" "**/go.mod" "**/go.sum"
 }
 ```
 
-A module bump changes `go.mod` and `go.sum`. The plugin asks for `**/*.go` and `**/go.mod`, maps each package's imports to the modules that provide them, follows the module requirements, and answers the directories whose dependency closure reaches a module whose version changed; or it asks for a committed per-package dependency map and diffs it between `base` and `head`. A change to `go.work`'s `use` list answers `global`. With a `go.work`, a change to `apps/a/go.sum` reaches only the targets that read that file.
+A module bump changes `go.mod` and `go.sum`. The plugin asks for `**/*.go` and the Go lock files, then reads the package directories its imports reach from its own module store, round by round, and answers the packages whose import closure reaches a module that changed. A change to `go.work`'s `use` list answers `global`. With a `go.work`, a change to `apps/a/go.sum` reaches only the targets that read that file.
 
-The test plugin [`src/engine/testdata/affected_fixture_plugin.zig`](src/engine/testdata/affected_fixture_plugin.zig) is a complete example: a toy `deps.lock` per module directory and a `uses.txt` per package, with the module-per-lockfile shape of a `go.work`.
+The test plugin [`src/engine/testdata/affected_fixture_plugin.zig`](src/engine/testdata/affected_fixture_plugin.zig) is a complete example: a toy `deps.lock` per module directory and a `uses.txt` per package, with the module-per-lockfile shape of a `go.work`; and a `store.lock` whose store holds each module's dependencies (`name@version/deps.txt`), which it follows round by round, carrying what it learnt in `state`.
 
 ## Sync
 
