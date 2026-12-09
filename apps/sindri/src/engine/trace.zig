@@ -37,6 +37,7 @@ pub const Trace = struct {
     main_tid: std.Thread.Id,
     command: []const u8,
     dropped: usize = 0,
+    lock: std.atomic.Mutex = .unlocked,
 
     pub fn init(gpa: Allocator, origin_ns: i96, command: []const u8) Trace {
         return .{
@@ -53,6 +54,8 @@ pub const Trace = struct {
     }
 
     pub fn span(self: *Trace, name: []const u8, cat: Category, start_ns: i96, end_ns: i96, args: Args) void {
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
         self.record(name, cat, start_ns, end_ns, args) catch {
             self.dropped += 1;
         };

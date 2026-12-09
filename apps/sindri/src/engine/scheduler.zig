@@ -150,6 +150,36 @@ pub const ScheduledAction = struct {
     depends_on: []const usize,
     timeout_s: ?u64 = null,
     attempts: u32 = 1,
+    step: bool = false,
+    locks: []const []const u8 = &.{},
+    alone: bool = false,
+};
+
+pub const no_action: Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
+
+pub const StepVerdict = enum { ok, failed, halt };
+
+pub const StepContext = struct {
+    state: *SharedState,
+
+    pub fn outcomes(self: StepContext) []const Outcome {
+        return self.state.outcomes;
+    }
+
+    pub fn failedAttempts(self: StepContext) []const []const FailedAttempt {
+        return self.state.failed_attempts;
+    }
+
+    pub fn treeEntries(self: StepContext, artifact_ids: []const ArtifactId, out: []merkle.TreeEntry) !void {
+        try self.state.mutex.lock(self.state.pool_io);
+        defer self.state.mutex.unlock(self.state.pool_io);
+        try self.state.artifacts.treeEntries(artifact_ids, out);
+    }
+};
+
+pub const StepHook = struct {
+    ptr: *anyopaque,
+    runFn: *const fn (ptr: *anyopaque, node: usize, slot: usize, ctx: StepContext) StepVerdict,
 };
 
 pub const FailedAttempt = struct {
@@ -173,6 +203,7 @@ pub const ScheduleReport = struct {
     results: []?ActionResult,
     outcomes: []Outcome,
     failed_attempts: [][]FailedAttempt,
+    halted: bool = false,
 
     pub fn deinit(self: *ScheduleReport) void {
         for (self.results) |*maybe_res| {
@@ -200,6 +231,7 @@ pub const SchedulerOptions = struct {
     remote_execution: bool = false,
     child_progress: ?*progress.Tree = null,
     incompatible: []const usize = &.{},
+    steps: ?StepHook = null,
 };
 
 const ReadyQueue = struct {
@@ -220,6 +252,59 @@ const ReadyQueue = struct {
         const idx = self.items[self.head];
         self.head += 1;
         return idx;
+    }
+
+    fn take(self: *ReadyQueue, at: usize) usize {
+        const idx = self.items[at];
+        var k = at;
+        while (k > self.head) : (k -= 1) self.items[k] = self.items[k - 1];
+        self.head += 1;
+        return idx;
+    }
+};
+
+const Locks = struct {
+    flat: []usize,
+    ids: [][]const usize,
+    held: []bool,
+
+    fn init(allocator: Allocator, nodes: []const ScheduledAction) !Locks {
+        var names: std.StringHashMapUnmanaged(usize) = .empty;
+        defer names.deinit(allocator);
+        var total: usize = 0;
+        for (nodes) |node| total += node.locks.len;
+        const flat = try allocator.alloc(usize, total);
+        errdefer allocator.free(flat);
+        const ids = try allocator.alloc([]const usize, nodes.len);
+        errdefer allocator.free(ids);
+        var at: usize = 0;
+        for (nodes, ids) |node, *dst| {
+            for (node.locks, flat[at..][0..node.locks.len]) |name, *id| {
+                const gop = try names.getOrPut(allocator, name);
+                if (!gop.found_existing) gop.value_ptr.* = names.count() - 1;
+                id.* = gop.value_ptr.*;
+            }
+            dst.* = flat[at..][0..node.locks.len];
+            at += node.locks.len;
+        }
+        const held = try allocator.alloc(bool, names.count());
+        @memset(held, false);
+        return .{ .flat = flat, .ids = ids, .held = held };
+    }
+
+    fn deinit(self: *Locks, allocator: Allocator) void {
+        allocator.free(self.held);
+        allocator.free(self.ids);
+        allocator.free(self.flat);
+    }
+
+    fn free(self: *const Locks, idx: usize) bool {
+        for (self.ids[idx]) |id| if (self.held[id]) return false;
+        return true;
+    }
+
+    fn set(self: *Locks, idx: usize, value: bool) void {
+        for (self.ids[idx]) |id| self.held[id] = value;
     }
 };
 
@@ -323,6 +408,12 @@ pub const Scheduler = struct {
         try graph.checkAcyclic(self.allocator);
 
         const n = nodes.len;
+        var actions: usize = 0;
+        for (nodes) |node| {
+            if (!node.step) {
+                actions += 1;
+            } else if (self.options.steps == null) return error.NoStepHook;
+        }
         const results = try self.allocator.alloc(?ActionResult, n);
         @memset(results, null);
         errdefer {
@@ -350,6 +441,8 @@ pub const Scheduler = struct {
 
         const ready = try self.allocator.alloc(usize, n);
         defer self.allocator.free(ready);
+        var locks = try Locks.init(self.allocator, nodes);
+        defer locks.deinit(self.allocator);
 
         const max_jobs = blk: {
             if (self.options.max_jobs) |j| break :blk @max(@as(usize, 1), j);
@@ -389,7 +482,8 @@ pub const Scheduler = struct {
             .ready_at = ready_at,
             .ready = .{ .items = ready },
             .free_slots = .empty,
-            .stats = .{ .total_actions = n },
+            .locks = &locks,
+            .stats = .{ .total_actions = actions },
         };
         defer state.free_slots.deinit(self.allocator);
         try state.free_slots.ensureTotalCapacity(self.allocator, @min(max_jobs, n));
@@ -398,16 +492,14 @@ pub const Scheduler = struct {
             slot -= 1;
             state.free_slots.appendAssumeCapacity(slot);
         }
-        events.emit(self.options.events, .{ .begin = .{ .total = n } });
+        if (actions > 0) events.emit(self.options.events, .{ .begin = .{ .total = actions } });
         for (self.options.incompatible) |idx| {
-            if (outcomes[idx] == .incompatible) continue;
+            if (nodes[idx].step or outcomes[idx] == .incompatible) continue;
             outcomes[idx] = .incompatible;
             events.emit(self.options.events, .{ .finished = .{ .slot = null, .outcome = .incompatible, .label = nodes[idx].id } });
             state.stats.incompatible += 1;
             state.completed += 1;
-            markDependents(&state, idx, .incompatible);
         }
-        if (state.first_error) |err| return err;
 
         const t_seed = if (ready_at.len > 0) trace_mod.now(io) else 0;
         for (graph.in_degree, 0..) |deg, idx| {
@@ -416,33 +508,35 @@ pub const Scheduler = struct {
                 if (ready_at.len > 0) ready_at[idx] = t_seed;
             }
         }
+        for (self.options.incompatible) |idx| {
+            if (!nodes[idx].step) markDependents(&state, idx, .incompatible);
+        }
+        if (state.first_error) |err| return err;
 
         var group: Io.Group = .init;
         errdefer group.cancel(pool_io);
 
         while (true) {
             try state.mutex.lock(pool_io);
-            while (state.first_error == null and
-                (state.ready.len() == 0 or state.in_flight >= state.max_jobs) and
-                (state.completed < n))
-            {
-                if (state.in_flight == 0 and state.ready.len() == 0) break;
+            const next_idx: ?usize = while (state.first_error == null and !state.halted and state.completed < n) {
+                if (state.takeReady()) |idx| break idx;
+                if (state.in_flight == 0) break null;
                 try state.cond.wait(pool_io, &state.mutex);
-            }
+            } else null;
 
-            if (state.first_error != null or state.completed == n or state.ready.len() == 0) {
-                if (state.first_error == null and state.completed < n) state.first_error = error.ActionCycle;
+            const idx = next_idx orelse {
+                if (state.first_error == null and !state.halted and state.completed < n) state.first_error = error.ActionCycle;
                 state.mutex.unlock(pool_io);
                 break;
-            }
-
-            const next_idx = state.ready.pop();
+            };
             state.in_flight += 1;
+            if (nodes[idx].alone) state.alone = true;
+            locks.set(idx, true);
             const next_slot = state.free_slots.pop().?;
-            events.emit(self.options.events, .{ .started = .{ .slot = next_slot, .label = nodes[next_idx].id } });
+            if (!nodes[idx].step) events.emit(self.options.events, .{ .started = .{ .slot = next_slot, .label = nodes[idx].id } });
             state.mutex.unlock(pool_io);
 
-            group.async(pool_io, workerRunNode, .{ &state, next_idx, next_slot });
+            group.async(pool_io, workerRunNode, .{ &state, idx, next_slot });
         }
 
         try group.await(pool_io);
@@ -459,6 +553,7 @@ pub const Scheduler = struct {
             .results = results,
             .outcomes = outcomes,
             .failed_attempts = failed_attempts,
+            .halted = state.halted,
         };
     }
 };
@@ -477,6 +572,7 @@ const SharedState = struct {
     reports: []?[]u8,
     max_jobs: usize,
     ready_at: []i96,
+    locks: *Locks,
 
     mutex: Io.Mutex = .init,
     output_mutex: Io.Mutex = .init,
@@ -485,11 +581,61 @@ const SharedState = struct {
     free_slots: std.ArrayList(usize),
     in_flight: usize = 0,
     completed: usize = 0,
+    alone: bool = false,
+    halted: bool = false,
     first_error: ?anyerror = null,
     stats: ScheduleStats,
+
+    fn takeReady(self: *SharedState) ?usize {
+        if (self.in_flight >= self.max_jobs or self.alone) return null;
+        var at = self.ready.head;
+        while (at < self.ready.tail) : (at += 1) {
+            const idx = self.ready.items[at];
+            if (self.nodes[idx].alone and self.in_flight > 0) continue;
+            if (!self.locks.free(idx)) continue;
+            return self.ready.take(at);
+        }
+        return null;
+    }
+
+    fn release(self: *SharedState, idx: usize, t_end: i96) void {
+        for (self.graph.dependents(idx)) |child| {
+            self.graph.in_degree[child] -= 1;
+            if (self.graph.in_degree[child] == 0 and self.outcomes[child] != .incompatible) {
+                self.ready.push(child);
+                if (self.ready_at.len > 0) self.ready_at[child] = t_end;
+            }
+        }
+    }
 };
 
+fn workerRunStep(state: *SharedState, idx: usize, slot: usize) void {
+    const hook = state.scheduler.options.steps.?;
+    const verdict = hook.runFn(hook.ptr, idx, slot, .{ .state = state });
+    const t_end = if (state.ready_at.len > 0) trace_mod.now(state.io) else 0;
+    state.mutex.lockUncancelable(state.pool_io);
+    defer state.mutex.unlock(state.pool_io);
+    state.free_slots.appendAssumeCapacity(slot);
+    state.locks.set(idx, false);
+    if (state.nodes[idx].alone) state.alone = false;
+    state.in_flight -= 1;
+    state.completed += 1;
+    switch (verdict) {
+        .ok => state.release(idx, t_end),
+        .failed => {
+            state.outcomes[idx] = .failed;
+            markDependents(state, idx, .skipped);
+        },
+        .halt => {
+            state.outcomes[idx] = .failed;
+            state.halted = true;
+        },
+    }
+    state.cond.broadcast(state.pool_io);
+}
+
 fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
+    if (state.nodes[idx].step) return workerRunStep(state, idx, slot);
     const alloc = state.scheduler.allocator;
     const node = state.nodes[idx];
 
@@ -544,6 +690,8 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
     state.mutex.lockUncancelable(state.pool_io);
     defer {
         state.free_slots.appendAssumeCapacity(slot);
+        state.locks.set(idx, false);
+        if (node.alone) state.alone = false;
         finish.outcome = finished;
         finish.attempt = @intCast(state.failed_attempts[idx].len + 1);
         finish.log = log_path;
@@ -579,13 +727,7 @@ fn workerRunNode(state: *SharedState, idx: usize, slot: usize) void {
         }
 
         state.completed += 1;
-        for (state.graph.dependents(idx)) |child| {
-            state.graph.in_degree[child] -= 1;
-            if (state.graph.in_degree[child] == 0 and state.outcomes[child] != .incompatible) {
-                state.ready.push(child);
-                if (tracing) state.ready_at[child] = t_end;
-            }
-        }
+        state.release(idx, t_end);
     } else |err| {
         if (tracing) state.scheduler.options.trace.?.span(node.id, .action, t_start, t_end, .{
             .target = actionTarget(node.id),
@@ -678,6 +820,14 @@ fn markDependents(state: *SharedState, idx: usize, comptime outcome: Outcome) vo
     };
     while (stack.pop()) |cur| {
         for (state.graph.dependents(cur)) |child| {
+            if (state.nodes[child].step) {
+                state.graph.in_degree[child] -= 1;
+                if (state.graph.in_degree[child] == 0) {
+                    state.ready.push(child);
+                    if (state.ready_at.len > 0) state.ready_at[child] = trace_mod.now(state.io);
+                }
+                continue;
+            }
             if (state.outcomes[child] == .skipped or state.outcomes[child] == .incompatible) continue;
             state.outcomes[child] = outcome;
             events.emit(state.scheduler.options.events, .{ .finished = .{ .slot = null, .outcome = outcome, .label = state.nodes[child].id } });

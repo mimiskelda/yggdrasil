@@ -12,7 +12,7 @@ jq -c 'select(.event == "action_finished" and .outcome == "failed") | {target, e
 ## Guarantees
 
 - `seq` numbers the events of one file 0, 1, 2, … without gaps, in the order they were written. `invocation_started` is first, `invocation_finished` last.
-- An action's `action_started` comes before its `action_retrying` and `action_finished`, and an action finishes before any action depending on it starts. With `-j` above 1, the events of concurrent actions interleave, as do those of the check run steps `sindri check` runs together: key on `action` and `target`.
+- An action's `action_started` comes before its `action_retrying` and `action_finished`, and an action finishes before any action depending on it starts. A run step starts after every action of its target's closure has finished and every run step it depends on has ended, and its events interleave with those of the actions and run steps running beside it (with `-j` 1 too, since a step can start while unrelated actions are still queued): key on `action` and `target`.
 - Events are written while the command runs, flushed in batches by a background task, so `tail -f` shows them promptly.
 - A command that crashes, is killed or is interrupted leaves complete lines and at most one incomplete last line, which a consumer drops; `invocation_finished` is then missing.
 
@@ -56,7 +56,7 @@ The targets a build starts from, once loading is done. `sync` writes it for the 
 
 ### `actions_planned`
 
-Once per scheduler run, before its first action starts.
+Once per scheduler run that has actions, before its first action starts.
 
 | Field | Type | Meaning |
 | --- | --- | --- |

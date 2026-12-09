@@ -66,6 +66,7 @@ bun_install "install" {
 }
 
 bun_lint_workspace "lint" {
+    deps (keep)":install"
     srcs "bunfig.toml"
     paths "apps/sindri/bench" "apps/sindri/docs" "scripts" ".github/actions/sindri-build-events" \
         "libs/roc/build-rules/scripts" "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" "libs/roc/build-rules/buf_breaking.test.mjs"
@@ -76,10 +77,12 @@ bun_fmt "fmt" {
 }
 
 bun_fmt_check_workspace "fmt-check" {
+    deps (keep)":install"
     srcs "bunfig.toml" ".prettierignore"
 }
 
 bun_check_workspace "check" {
+    deps (keep)":install"
     srcs "package.json" "bun.lock" "tsconfig.json" "tsconfig.test.json"
     tsconfigs "tsconfig.json" "tsconfig.test.json"
 }
@@ -87,7 +90,7 @@ bun_check_workspace "check" {
 // The action scripts' tests.
 bun_test "test-actions" {
     hermetic #false
-    deps ":bun-workspace"
+    deps ":bun-workspace" (keep)":install"
     srcs {
         glob ".github/actions/**" "apps/sindri/src/engine/testdata/build_events/**"
     }
@@ -117,7 +120,7 @@ bun_test "test-build-rules" {
 // runs in the workspace; srcs are what `--affected` selects it by.
 bun_test "test-rules-consumer" {
     hermetic #false
-    deps ":bun-workspace" (keep)"//libs/zig/plugin-typescript:wasm"
+    deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-typescript:wasm"
     srcs "sindri" "WORKSPACE.kdl" {
         glob "libs/roc/build-rules/**"
     }
@@ -129,7 +132,7 @@ bun_test "test-rules-consumer" {
 
 bun_test "test-terraform-rules" {
     hermetic #false
-    deps ":bun-workspace" (keep)"//libs/zig/plugin-terraform:wasm"
+    deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-terraform:wasm"
     srcs "sindri" "WORKSPACE.kdl" {
         glob "libs/roc/build-rules/terraform*" "libs/roc/build-rules/platform/**" "libs/roc/build-rules/testdata/terraform/**" "libs/zig/sindri-rule/**"
     }
@@ -155,7 +158,7 @@ bun_test "test-decisions" {
 
 bun_test "test-comments" {
     hermetic #false
-    deps ":bun-workspace" "//scripts:scripts"
+    deps ":bun-workspace" "//scripts:scripts" (keep)":install"
     srcs "scripts/comment-baseline.json"
     paths "scripts/comment-ratchet.test.ts"
 }

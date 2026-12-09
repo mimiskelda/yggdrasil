@@ -105,25 +105,28 @@ pub fn buildStates(
     for (nodes, outcomes, failed_attempts) |node, outcome, tries| {
         const gop = try states.getOrPut(arena, scheduler.actionTarget(node.id));
         if (!gop.found_existing) gop.value_ptr.* = .{};
-        const s = gop.value_ptr;
-        s.actions += 1;
-        switch (outcome) {
-            .succeeded => {},
-            .cached => s.cached += 1,
-            .failed => s.failed = true,
-            .timed_out => s.timed_out = true,
-            .skipped => s.skipped = true,
-            .incompatible => s.incompatible = true,
-        }
-        if (tries.len == 0) continue;
-        const all = try arena.alloc(Attempt, s.failed_attempts.len + tries.len);
-        @memcpy(all[0..s.failed_attempts.len], s.failed_attempts);
-        for (tries, all[s.failed_attempts.len..]) |t, *dst| dst.* = .{
-            .log_path = if (t.log_path) |p| try arena.dupe(u8, p) else null,
-        };
-        s.failed_attempts = all;
+        try addAction(arena, gop.value_ptr, outcome, tries);
     }
     return states;
+}
+
+pub fn addAction(arena: Allocator, s: *BuildState, outcome: scheduler.Outcome, tries: []const scheduler.FailedAttempt) Allocator.Error!void {
+    s.actions += 1;
+    switch (outcome) {
+        .succeeded => {},
+        .cached => s.cached += 1,
+        .failed => s.failed = true,
+        .timed_out => s.timed_out = true,
+        .skipped => s.skipped = true,
+        .incompatible => s.incompatible = true,
+    }
+    if (tries.len == 0) return;
+    const all = try arena.alloc(Attempt, s.failed_attempts.len + tries.len);
+    @memcpy(all[0..s.failed_attempts.len], s.failed_attempts);
+    for (tries, all[s.failed_attempts.len..]) |t, *dst| dst.* = .{
+        .log_path = if (t.log_path) |p| try arena.dupe(u8, p) else null,
+    };
+    s.failed_attempts = all;
 }
 
 pub fn writeFailureLogs(io: Io, w: *Io.Writer, tests: []const Result, dependencies: []const Result) Io.Writer.Error!void {
