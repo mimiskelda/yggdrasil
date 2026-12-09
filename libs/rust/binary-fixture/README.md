@@ -1,6 +1,6 @@
 # Binary fixture
 
-The end-to-end test of the `rust_binary` and `rust_test` build rules ([Rust rules](../../roc/build-rules/README.md#rust)), not a program to use (`publish = false`). `release-please.json` registers it as a `simple` component only because every `libs/<lang>/<name>` needs a release marker.
+The end-to-end test of the `rust_binary` and `rust_test` build rules ([Rust rules](../../roc/build-rules/README.md#rust)), not a program to use (`publish = false`). As a `*-fixture`, it is not a release-please component.
 
 - `src/main.rs`: prints the greeting for its first argument as JSON, from a workspace library crate ([`library-fixture`](../library-fixture/README.md)) and a crates.io crate (`serde_json`).
 - `tests/cli.rs`: an integration test that runs the built binary.
