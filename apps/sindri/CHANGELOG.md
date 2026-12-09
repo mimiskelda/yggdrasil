@@ -1,5 +1,16 @@
 # Changelog
 
+## [6.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v5.0.0...sindri-v6.0.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sindri:** a plugin module that does not export `sindri_plugin` fails to load (every released plugin exports it: typescript 3.0.0, rust 3.1.0, terraform 3.1.0). Roc rules trees fail as declaring no rule protocol. The old `sync { resolver }`, `bun_packages` and `cargo_crates` WORKSPACE.kdl nodes get no migration message (the parser ignores unknown top-level nodes), and the tags `manual`, `all-packages` and `ci` fail as any undeclared tag.
+
+### Features
+
+* **sindri:** speak only the current rule and plugin protocols ([#117](https://github.com/mimiskelda/yggdrasil/issues/117)) ([2561e0e](https://github.com/mimiskelda/yggdrasil/commit/2561e0e47394e3fc82f4afedb252538201dfc6c8))
+
 ## [5.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v4.0.0...sindri-v5.0.0) (2026-12-09)
 
 

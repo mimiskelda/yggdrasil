@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.1.1](https://github.com/mimiskelda/yggdrasil/compare/plugin-terraform-v3.1.0...plugin-terraform-v3.1.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **build-rules:** drop the archive builder's Roc check and protocol history ([#119](https://github.com/mimiskelda/yggdrasil/issues/119)) ([b78f642](https://github.com/mimiskelda/yggdrasil/commit/b78f642a25a18ea340dbe81da6205f045cba1d7f))
+
 ## [3.1.0](https://github.com/mimiskelda/yggdrasil/compare/plugin-terraform-v3.0.0...plugin-terraform-v3.1.0) (2026-12-09)
 
 
