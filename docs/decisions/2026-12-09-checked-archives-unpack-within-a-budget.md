@@ -9,16 +9,18 @@ A plugin store archive pinned by `checked` is unpacked before the plugin verifie
 
 ## Decision
 
-`archive.extractWith` takes `Limits`: the bytes its regular files may hold in all, the entries it may read and the largest zstd window it allocates. Each file entry's declared size (the tar header size or the zip uncompressed size, which the decompressor streams exactly) is charged before the file is created, and every entry counts, skipped ones included. A `checked` archive unpacks with `archive.unverified_limits`: 500 MiB, the uncompressed limit Go's own module zips have (`golang.org/x/mod/zip`, `MaxZipFile`), 2^18 entries, and a 128 MiB zstd window, the largest the zstd CLI decodes without `--long`. Going over fails the install with a diagnostic that names the archive, the entry and the limits. Hash-pinned archives keep no byte or entry limit and the 1 GiB window.
+`archive.extractWith` takes `Limits`: the bytes the archive may unpack, the entries it may read and directories it may create, the largest zstd window it allocates, and the heap the xz decompressor may hold (Zig's xz reader keeps everything it decompressed in memory). Each file entry's declared size (the tar header size or the zip uncompressed size, which the decompressor streams exactly) is charged before the file is created, and a tar's whole decompressed stream, headers and skipped entries included, may not exceed the same byte limit. Every entry counts, skipped ones included, and so does every directory an entry's path creates.
+
+A `checked` archive is downloaded with at most 500 MiB and unpacks with `archive.unverified_limits`: 500 MiB, the limit Go's own module zips have (`golang.org/x/mod/zip`, `MaxZipFile`), 2^18 entries and directories, a 128 MiB zstd window, the largest the zstd CLI decodes without `--long`, and 1 GiB of xz decompressor memory. Going over fails the install with a diagnostic that names the archive, where it went over and the limits; nothing is published or indexed. Hash-pinned archives are hashed before they are unpacked and keep no byte, entry or memory limit and the 1 GiB zstd window.
 
 ## Alternatives rejected
 
 - One limit for every archive: toolchain archives pinned by hash run to several GiB unpacked, and their content is already fixed by the lock file, so a limit there would break real toolchains without stopping an attacker.
-- Counting the bytes written through a wrapping writer: tar and zip stream exactly the declared size, so checking it up front refuses the entry before any byte of it reaches the disk, with no extra copy.
+- Counting only the bytes written: a tar entry that is skipped, or a header that carries data Sindri never writes, is still decompressed, so the tar stream itself is counted.
 
 ## Consequences
 
-A Go module larger than Go itself allows cannot be stored. A future plugin whose `checked` archives are legitimately larger needs a new record to raise the budget.
+A Go module larger than Go itself allows cannot be stored, and a `checked` `.tar.xz` over roughly 400 MiB unpacked is refused for its decompressor memory before it reaches the byte limit. A future plugin whose `checked` archives are legitimately larger needs a new record to raise the budget.
 
 ## Links
 

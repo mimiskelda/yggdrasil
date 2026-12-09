@@ -29,12 +29,73 @@ pub const Limits = struct {
     max_bytes: u64 = std.math.maxInt(u64),
     max_entries: u64 = std.math.maxInt(u64),
     max_zstd_window_len: u64 = max_zstd_window_len,
+    max_xz_memory: u64 = std.math.maxInt(u64),
 };
 
 pub const unverified_limits: Limits = .{
     .max_bytes = 500 << 20,
     .max_entries = 1 << 18,
     .max_zstd_window_len = 1 << 27,
+    .max_xz_memory = 1 << 30,
+};
+
+const Budget = struct {
+    child: Allocator,
+    left: u64,
+    exceeded: bool = false,
+
+    fn allocator(b: *Budget) Allocator {
+        return .{ .ptr = b, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn take(b: *Budget, n: usize) bool {
+        if (n > b.left) {
+            b.exceeded = true;
+            return false;
+        }
+        b.left -= n;
+        return true;
+    }
+
+    fn grow(b: *Budget, old_len: usize, new_len: usize) bool {
+        return new_len <= old_len or b.take(new_len - old_len);
+    }
+
+    fn settle(b: *Budget, old_len: usize, new_len: usize, ok: bool) void {
+        if (ok) {
+            if (new_len < old_len) b.left += old_len - new_len;
+        } else if (new_len > old_len) b.left += new_len - old_len;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        if (!b.take(len)) return null;
+        const p = b.child.rawAlloc(len, alignment, ret_addr);
+        if (p == null) b.left += len;
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        if (!b.grow(memory.len, new_len)) return false;
+        const ok = b.child.rawResize(memory, alignment, new_len, ret_addr);
+        b.settle(memory.len, new_len, ok);
+        return ok;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        if (!b.grow(memory.len, new_len)) return null;
+        const p = b.child.rawRemap(memory, alignment, new_len, ret_addr);
+        b.settle(memory.len, new_len, p != null);
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        b.left += memory.len;
+        b.child.rawFree(memory, alignment, ret_addr);
+    }
 };
 
 pub const magic_len = 512;
@@ -170,11 +231,16 @@ pub fn extractWith(
             };
         },
         .tar_xz => {
-            var xz = std.compress.xz.Decompress.init(in, gpa, &.{}) catch |err| return readErr(err, file_reader);
+            var budget: Budget = .{ .child = gpa, .left = options.limits.max_xz_memory };
+            var xz = std.compress.xz.Decompress.init(in, budget.allocator(), &.{}) catch |err| {
+                if (budget.exceeded) return error.ArchiveTooLarge;
+                return readErr(err, file_reader);
+            };
             defer xz.deinit();
             var adapter_buf: [16 * 1024]u8 = undefined;
             var adapter: StreamOnly = .init(&xz.reader, &adapter_buf);
             extractTar(&sink, &adapter.reader) catch |err| {
+                if (budget.exceeded) return error.ArchiveTooLarge;
                 if (err == error.ReadFailed and file_reader.err == null) if (xz.err) |e| return e;
                 return readErr(err, file_reader);
             };
@@ -184,7 +250,7 @@ pub fn extractWith(
             const head_n = in.readSliceShort(&head) catch |err| return readErr(err, file_reader);
             const window_len = try zstdWindowLen(head[0..head_n], options.limits.max_zstd_window_len);
             try file_reader.seekTo(0);
-            const window = try gpa.alloc(u8, window_len + zstd.block_size_max);
+            const window = try gpa.alloc(u8, @as(usize, window_len) + zstd.block_size_max);
             defer gpa.free(window);
             var zs: zstd.Decompress = .init(in, window, .{ .window_len = window_len });
             extractTar(&sink, &zs.reader) catch |err| {
@@ -201,13 +267,15 @@ fn readErr(err: anyerror, file_reader: *Io.File.Reader) anyerror {
 }
 
 fn zstdWindowLen(head: []const u8, max_window_len: u64) !u32 {
+    const cap: u32 = @intCast(@min(max_window_len, std.math.maxInt(u32) - zstd.block_size_max));
+    const fallback: u32 = @min(zstd.default_window_len, cap);
     var r: Io.Reader = .fixed(head);
-    const magic = r.takeInt(u32, .little) catch return zstd.default_window_len;
-    if (magic != @backingInt(zstd.Decompress.Frame.Magic.zstandard)) return zstd.default_window_len;
-    const header = zstd.Decompress.Frame.Zstandard.Header.decode(&r) catch return zstd.default_window_len;
-    const needed = header.windowSize() orelse return zstd.default_window_len;
-    if (needed > max_window_len) return error.ArchiveWindowTooLarge;
-    return @intCast(@max(needed, zstd.default_window_len));
+    const magic = r.takeInt(u32, .little) catch return fallback;
+    if (magic != @backingInt(zstd.Decompress.Frame.Magic.zstandard)) return fallback;
+    const header = zstd.Decompress.Frame.Zstandard.Header.decode(&r) catch return fallback;
+    const needed = header.windowSize() orelse return fallback;
+    if (needed > cap) return error.ArchiveWindowTooLarge;
+    return @max(@as(u32, @intCast(needed)), fallback);
 }
 
 const StreamOnly = struct {
@@ -256,6 +324,10 @@ const Sink = struct {
 
     fn note(s: *Sink, entry_name: []const u8) error{ArchiveTooManyEntries}!void {
         if (s.report) |r| r.set(entry_name);
+        try s.count();
+    }
+
+    fn count(s: *Sink) error{ArchiveTooManyEntries}!void {
         s.entries += 1;
         if (s.entries > s.limits.max_entries) return error.ArchiveTooManyEntries;
     }
@@ -276,10 +348,12 @@ const Sink = struct {
         var it = std.mem.splitScalar(u8, rel, '/');
         while (it.next()) |comp| {
             if (comp.len == 0) continue;
-            cur.createDir(s.io, comp, .default_dir) catch |err| switch (err) {
+            if (cur.createDir(s.io, comp, .default_dir)) {
+                try s.count();
+            } else |err| switch (err) {
                 error.PathAlreadyExists => {},
                 else => return err,
-            };
+            }
             const next = cur.openDir(s.io, comp, .{ .follow_symlinks = false }) catch |err| switch (err) {
                 error.SymLinkLoop, error.NotDir => return error.ArchiveEntryThroughSymlink,
                 else => return err,
@@ -347,6 +421,16 @@ const Sink = struct {
 };
 
 fn extractTar(sink: *Sink, reader: *Io.Reader) !void {
+    if (sink.limits.max_bytes == std.math.maxInt(u64)) return extractTarFrom(sink, reader);
+    var buf: [16 * 1024]u8 = undefined;
+    var limited = reader.limited(.limited64(sink.limits.max_bytes), &buf);
+    extractTarFrom(sink, &limited.interface) catch |err| {
+        if (limited.remaining == .nothing) return error.ArchiveTooLarge;
+        return err;
+    };
+}
+
+fn extractTarFrom(sink: *Sink, reader: *Io.Reader) !void {
     var name_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var link_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     var clean_buf: [Io.Dir.max_path_bytes]u8 = undefined;
@@ -972,10 +1056,10 @@ test "extractWith limits refuse an archive over its byte, entry or zstd window b
     };
     const Case = struct { limits: Limits, err: ?anyerror, entry: ?[]const u8 = null };
     const cases = [_]Case{
-        .{ .limits = .{ .max_bytes = 1200, .max_entries = 3 }, .err = null },
-        .{ .limits = .{ .max_bytes = 1199 }, .err = error.ArchiveTooLarge, .entry = "m/b.txt" },
-        .{ .limits = .{ .max_bytes = 599 }, .err = error.ArchiveTooLarge, .entry = "m/a.txt" },
-        .{ .limits = .{ .max_entries = 2 }, .err = error.ArchiveTooManyEntries, .entry = "m/b.txt" },
+        .{ .limits = .{ .max_bytes = 1 << 20, .max_entries = 4, .max_xz_memory = 1 << 20 }, .err = null },
+        .{ .limits = .{ .max_bytes = 1199 }, .err = error.ArchiveTooLarge },
+        .{ .limits = .{ .max_bytes = 599 }, .err = error.ArchiveTooLarge },
+        .{ .limits = .{ .max_entries = 3 }, .err = error.ArchiveTooManyEntries, .entry = "m/b.txt" },
     };
     for ([_]Format{ .zip, .tar, .tar_gz, .tar_xz, .tar_zst }) |f| {
         const bytes = try buildArchive(gpa, f, &entries);
@@ -987,7 +1071,7 @@ test "extractWith limits refuse an archive over its byte, entry or zstd window b
             const got = extractBytesWith(&tmp, bytes, f, &report, .{ .limits = case.limits });
             if (case.err) |want| {
                 try testing.expectError(want, got);
-                try testing.expectEqualStrings(case.entry.?, report.name().?);
+                if (case.entry) |e| try testing.expectEqualStrings(e, report.name().?);
                 try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out/m/b.txt", .{}));
             } else {
                 try got;
@@ -1006,7 +1090,43 @@ test "extractWith limits refuse an archive over its byte, entry or zstd window b
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out/m/a.txt", .{}));
 }
 
-test "unverified limits refuse a zstd window over 128 MiB that the default limits accept" {
+test "extractWith limits charge the tar stream for skipped entries, the directories an entry creates and the xz decompressor's memory" {
+    const gpa = testing.allocator;
+    const big = [_]TestEntry{
+        .{ .name = "skip/big.bin", .data = &@as([8192]u8, @splat('x')) },
+        .{ .name = "m/a.txt", .data = "a" },
+    };
+    for ([_]Format{ .tar, .tar_gz, .tar_xz, .tar_zst }) |f| {
+        const bytes = try buildArchive(gpa, f, &big);
+        defer gpa.free(bytes);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try testing.expectError(error.ArchiveTooLarge, extractBytesWith(&tmp, bytes, f, null, .{ .exclude = &.{"skip/**"}, .limits = .{ .max_bytes = 4096 } }));
+        var fits = testing.tmpDir(.{});
+        defer fits.cleanup();
+        try extractBytesWith(&fits, bytes, f, null, .{ .exclude = &.{"skip/**"}, .limits = .{ .max_bytes = 1 << 20 } });
+    }
+
+    const deep = [_]TestEntry{.{ .name = "a/b/c/d/e/f.txt", .data = "f" }};
+    for ([_]Format{ .zip, .tar }) |f| {
+        const bytes = try buildArchive(gpa, f, &deep);
+        defer gpa.free(bytes);
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try testing.expectError(error.ArchiveTooManyEntries, extractBytesWith(&tmp, bytes, f, null, .{ .limits = .{ .max_entries = 5 } }));
+        var fits = testing.tmpDir(.{});
+        defer fits.cleanup();
+        try extractBytesWith(&fits, bytes, f, null, .{ .limits = .{ .max_entries = 6 } });
+    }
+
+    const xz = try buildArchive(gpa, .tar_xz, &big);
+    defer gpa.free(xz);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try testing.expectError(error.ArchiveTooLarge, extractBytesWith(&tmp, xz, .tar_xz, null, .{ .limits = .{ .max_xz_memory = 4096 } }));
+}
+
+test "zstdWindowLen refuses a window over its limit, never falls back past it, and the unverified limit refuses 256 MiB that the default accepts" {
     var head: [32]u8 = undefined;
     var w: Io.Writer = .fixed(&head);
     try w.writeInt(u32, 0xFD2FB528, .little);
@@ -1014,4 +1134,6 @@ test "unverified limits refuse a zstd window over 128 MiB that the default limit
     try w.writeByte((28 - 10) << 3);
     try testing.expectError(error.ArchiveWindowTooLarge, zstdWindowLen(w.buffered(), unverified_limits.max_zstd_window_len));
     try testing.expectEqual(@as(u32, 1 << 28), try zstdWindowLen(w.buffered(), (Limits{}).max_zstd_window_len));
+    try testing.expectEqual(@as(u32, 1024), try zstdWindowLen("not zstd", 1024));
+    try testing.expectEqual(@as(u32, zstd.default_window_len), try zstdWindowLen("not zstd", (Limits{}).max_zstd_window_len));
 }
