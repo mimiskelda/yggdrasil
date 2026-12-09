@@ -324,3 +324,14 @@ test "Download verifies the bytes it wrote and refuses more than the digest's si
     try wrong.write("hello_world");
     try std.testing.expect(!wrong.verified());
 }
+
+test "HttpBlobClient takes a bearer token only over https or to a loopback host" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.CleartextBearerToken, HttpBlobClient.init(gpa, "http://cache.example.com", .{ .bearer_token = "secret" }));
+    for ([_][]const u8{ "https://cache.example.com", "http://127.0.0.1:1", "http://[::1]:1", "http://localhost:8787" }) |endpoint| {
+        var client = try HttpBlobClient.init(gpa, endpoint, .{ .bearer_token = "secret" });
+        client.deinit();
+    }
+    var anonymous = try HttpBlobClient.init(gpa, "http://cache.example.com", .{});
+    anonymous.deinit();
+}

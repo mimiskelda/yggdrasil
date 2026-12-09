@@ -32,6 +32,11 @@ pub fn outputsMatch(outputs: []const []const u8, files: []const OutputFile) bool
         }
         if (count != 1) return false;
     }
+    for (files) |f| {
+        for (outputs) |o| {
+            if (std.mem.eql(u8, f.path, o)) break;
+        } else return false;
+    }
     return true;
 }
 
@@ -496,4 +501,6 @@ test "outputsMatch requires each declared output exactly once" {
     try std.testing.expect(!outputsMatch(&.{ "a", "c" }, &files));
     const dup = [_]OutputFile{ .{ .path = "a", .digest = d }, .{ .path = "a", .digest = d } };
     try std.testing.expect(!outputsMatch(&.{ "a", "b" }, &dup));
+    const undeclared = [_]OutputFile{ .{ .path = "a", .digest = d }, .{ .path = "undeclared", .digest = d } };
+    try std.testing.expect(!outputsMatch(&.{ "a", "a" }, &undeclared));
 }
