@@ -69,7 +69,7 @@ bun_lint_workspace "lint" {
     deps (keep)":install"
     srcs "bunfig.toml"
     paths "apps/sindri/bench" "apps/sindri/docs" "scripts" ".github/actions/sindri-build-events" \
-        "libs/zig/build-rules/scripts" "libs/zig/build-rules/buf-generate-routing.test.ts" "libs/zig/build-rules/buf-generate.test.ts" "libs/zig/build-rules/npm-package-checks.test.ts" "libs/zig/build-rules/npm-publish.test.ts" "libs/zig/build-rules/buf_breaking.test.mjs"
+        "libs/zig/build-rules/scripts" "libs/zig/build-rules/buf-generate-routing.test.ts" "libs/zig/build-rules/buf-generate.test.ts" "libs/zig/build-rules/npm-package-checks.test.ts" "libs/zig/build-rules/npm-publish.test.ts" "libs/zig/build-rules/buf_breaking.test.mjs" "libs/zig/build-rules/workspace-lock.test.ts"
 }
 
 bun_fmt "fmt" {
@@ -108,7 +108,7 @@ bun_test "test-build-rules" {
         "libs/zig/sindri-rule/src/zig.zig" "libs/zig/build-rules/zig_compile.zig" "libs/zig/build-rules/zig.test.mjs" \
         "libs/zig/sindri-rule/src/rust.zig" "libs/zig/build-rules/rust.test.mjs" \
         "libs/zig/build-rules/buf-generate-routing.test.ts" "libs/zig/build-rules/buf-generate.test.ts" "libs/zig/build-rules/npm-package-checks.test.ts" "libs/zig/build-rules/npm-publish.test.ts" \
-        "libs/zig/build-rules/rules-archive.ts" "libs/zig/build-rules/rules-archive.test.ts" {
+        "libs/zig/build-rules/rules-archive.ts" "libs/zig/build-rules/rules-archive.test.ts" "libs/zig/build-rules/workspace-lock.test.ts" {
         glob "libs/zig/build-rules/scripts/*.ts"
     }
     paths "libs/zig/build-rules"
