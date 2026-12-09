@@ -56,6 +56,10 @@ const Fixture = struct {
     }
 
     fn build(self: *Fixture, diag: ?*pipeline.Diagnostic) !pipeline.BuildSummary {
+        return self.buildLabels(&.{"//pkg:x"}, diag);
+    }
+
+    fn buildLabels(self: *Fixture, labels: []const []const u8, diag: ?*pipeline.Diagnostic) !pipeline.BuildSummary {
         const gpa = testing.allocator;
         var cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64");
         defer cfg.deinit();
@@ -64,7 +68,7 @@ const Fixture = struct {
         defer warn.deinit();
         return pipeline.buildTarget(testing.io, gpa, .{
             .workspace_root = self.root,
-            .target_labels = &.{"//pkg:x"},
+            .target_labels = labels,
             .config = &cfg,
             .rule_compiler = compiler.compiler(),
             .diagnostic = diag,
@@ -246,4 +250,55 @@ test "a label plugin that serves no store is not built by a build" {
     try testing.expectError(error.UnknownToolchain, fx.build(&diag));
     try testing.expectEqualStrings("rule for //pkg:x requested unknown toolchain 'pkgs' (not declared in WORKSPACE.kdl)", diag.get().?);
     try testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "sindri-out/tools/plugin.wasm", .{}));
+}
+
+test "a build of only store-serving label plugins builds them once, in the build itself" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(io, gpa,
+        \\workspace "w"
+        \\rules_dir "rules"
+        \\plugin "fixture" wasm="//tools:plugin" {
+        \\    store "pkgs" lockfile="registry.lock"
+        \\}
+        \\
+    , plugin_genrule);
+    defer fx.deinit(gpa);
+
+    var diag = pipeline.Diagnostic.init(gpa);
+    defer diag.deinit();
+    var first = try fx.buildLabels(&.{"//tools:plugin"}, &diag);
+    defer first.deinit();
+    try testing.expectEqual(@as(usize, 1), first.stats.executed);
+    const built = try fx.tmp.dir.readFileAlloc(io, "sindri-out/tools/plugin.wasm", gpa, .limited(1 << 20));
+    defer gpa.free(built);
+    try testing.expectEqualSlices(u8, store_fixture.wasm, built);
+
+    var second = try fx.buildLabels(&.{"//tools:plugin"}, &diag);
+    defer second.deinit();
+    try testing.expectEqual(@as(usize, 0), second.stats.executed);
+    try testing.expectEqual(@as(usize, 1), second.stats.cache_hits);
+}
+
+test "a build of only a label plugin whose own build needs its store still fails, naming the store, the plugin and the label" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(io, gpa,
+        \\workspace "w"
+        \\rules_dir "rules"
+        \\plugin "fixture" wasm="//tools:plugin" {
+        \\    store "pkgs" lockfile="registry.lock"
+        \\}
+        \\
+    , "store_user \"plugin\"\n");
+    defer fx.deinit(gpa);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "registry.lock", .data = "base http://127.0.0.1:1\n" });
+
+    var diag = pipeline.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.ToolchainUnavailableForPlatform, fx.buildLabels(&.{"//tools:plugin"}, &diag));
+    try testing.expectEqualStrings(
+        "rule for //tools:plugin requested store 'pkgs', but its plugin \"fixture\" is built from //tools:plugin, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path",
+        diag.get().?,
+    );
 }

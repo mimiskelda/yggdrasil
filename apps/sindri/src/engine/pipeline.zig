@@ -1677,6 +1677,7 @@ fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
         } else try labels.append(a, ps.module.label);
     }
     if (labels.items.len == 0) return &.{};
+    if (!opts.all_rules and onlyStorePluginLabels(opts.target_labels, labels.items)) return &.{};
     var remote = opts.remote;
     if (remote.download_outputs == .minimal) remote.download_outputs = .toplevel;
     const built = try buildWasmModules(io, gpa, a, .{
@@ -1704,6 +1705,18 @@ fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
         }
     }
     return paths;
+}
+
+fn onlyStorePluginLabels(targets: []const []const u8, plugin_labels: []const []const u8) bool {
+    if (targets.len == 0) return false;
+    for (targets) |t| {
+        const target = label_mod.Label.parseCanonical(t) catch return false;
+        for (plugin_labels) |l| {
+            const plugin_label = label_mod.Label.parseCanonical(l) catch continue;
+            if (target.eql(plugin_label)) break;
+        } else return false;
+    }
+    return true;
 }
 
 pub fn buildWasmModules(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions) anyerror![]const []const u8 {
@@ -2923,4 +2936,13 @@ test "computeRuleContextDigest asks zig for its version and reports a missing zi
     missing.zig_bin = "/nonexistent/sindri-test/zig";
     try std.testing.expectError(error.ZigNotFound, computeRuleContextDigest(io, gpa, missing, .{ .dir = "rules", .origin = "test" }, rules_abs));
     try std.testing.expectEqualStrings(rule_cache.zig_not_found_message ++ " (tried `/nonexistent/sindri-test/zig`)", diag.get().?);
+}
+
+test "onlyStorePluginLabels holds only when every target is one of the store plugins' labels" {
+    const plugins = [_][]const u8{ "//tools/go:wasm", "//tools/rust" };
+    try std.testing.expect(onlyStorePluginLabels(&.{"//tools/go:wasm"}, &plugins));
+    try std.testing.expect(onlyStorePluginLabels(&.{ "//tools/rust:rust", "//tools/go:wasm" }, &plugins));
+    try std.testing.expect(!onlyStorePluginLabels(&.{ "//tools/go:wasm", "//app:bin" }, &plugins));
+    try std.testing.expect(!onlyStorePluginLabels(&.{"//tools/..."}, &plugins));
+    try std.testing.expect(!onlyStorePluginLabels(&.{}, &plugins));
 }
