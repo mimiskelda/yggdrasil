@@ -124,20 +124,20 @@ pub const Fetcher = struct {
     }
 
     pub fn fetchPinned(self: *Fetcher, url: []const u8, comptime Hash: type, expected: [Hash.digest_length]u8) !Pinned {
-        return self.fetchIntoCas(url, Hash, expected);
+        return self.fetchIntoCas(url, Hash, expected, null);
     }
 
-    pub fn fetchOpen(self: *Fetcher, url: []const u8) !Pinned {
-        return self.fetchIntoCas(url, Sha256, null);
+    pub fn fetchOpen(self: *Fetcher, url: []const u8, max_bytes: u64) !Pinned {
+        return self.fetchIntoCas(url, Sha256, null, max_bytes);
     }
 
-    fn fetchIntoCas(self: *Fetcher, url: []const u8, comptime Hash: type, expected: ?[Hash.digest_length]u8) !Pinned {
+    fn fetchIntoCas(self: *Fetcher, url: []const u8, comptime Hash: type, expected: ?[Hash.digest_length]u8, max_bytes: ?u64) !Pinned {
         var tmp_name_buf: [64]u8 = undefined;
         const tmp_name = LocalCas.nextTempName("http", &tmp_name_buf);
         const tmp_file = try self.cas.tmp_dir.createFile(self.io, tmp_name, .{ .truncate = true });
         var cleanup_tmp = true;
         defer if (cleanup_tmp) self.cas.tmp_dir.deleteFile(self.io, tmp_name) catch {};
-        const got = try self.download(url, tmp_file, Hash);
+        const got = try self.download(url, tmp_file, Hash, max_bytes);
         if (expected) |e| if (!std.mem.eql(u8, &got.pin, &e)) return error.HashMismatch;
         const file = try self.cas.tmp_dir.openFile(self.io, tmp_name, .{});
         errdefer file.close(self.io);
@@ -179,7 +179,7 @@ pub const Fetcher = struct {
         var attempt: usize = 1;
         while (true) : (attempt += 1) {
             const tmp_file = try self.cas.tmp_dir.createFile(self.io, tmp_name, .{ .truncate = true });
-            if (self.download(url, tmp_file, Sha256)) |got| return got.digest else |err| {
+            if (self.download(url, tmp_file, Sha256, null)) |got| return got.digest else |err| {
                 self.last_failure.attempts = attempt;
                 if (attempt == download_attempts) return err;
                 try self.backoff(attempt);
@@ -191,12 +191,12 @@ pub const Fetcher = struct {
         return struct { digest: Digest, pin: [Pin.digest_length]u8 };
     }
 
-    fn download(self: *Fetcher, url: []const u8, file: Io.File, comptime Pin: type) !Downloaded(Pin) {
+    fn download(self: *Fetcher, url: []const u8, file: Io.File, comptime Pin: type, max_bytes: ?u64) !Downloaded(Pin) {
         defer file.close(self.io);
         var write_buf: [64 * 1024]u8 = undefined;
         var file_writer = file.writer(self.io, &write_buf);
         var hashers: Hashers(Pin) = .{};
-        const status = self.transfer(url, &file_writer.interface, .{ .observer = hashers.observer() }) catch |err| {
+        const status = self.transfer(url, &file_writer.interface, .{ .max_bytes = max_bytes, .observer = hashers.observer() }) catch |err| {
             if (err == error.WriteFailed) return file_writer.err orelse err;
             return err;
         };
@@ -640,11 +640,11 @@ test "Fetcher reports a stall on a reused connection as a stall, not a connect t
     var fetcher = Fetcher.init(io, gpa, &cas);
     fetcher.limits = .{ .low_speed_bytes_per_s = 1, .low_speed_time_s = 1 };
 
-    const got = try fetcher.download(url, try cas.tmp_dir.createFile(io, "first", .{}), Sha256);
+    const got = try fetcher.download(url, try cas.tmp_dir.createFile(io, "first", .{}), Sha256, null);
     try std.testing.expect(got.digest.eql(Digest.fromBytes("package-bytes")));
     var read_buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("package-bytes", try cas.tmp_dir.readFile(io, "first", &read_buf));
-    try std.testing.expectError(error.FetchStalled, fetcher.download(url, try cas.tmp_dir.createFile(io, "second", .{}), Sha256));
+    try std.testing.expectError(error.FetchStalled, fetcher.download(url, try cas.tmp_dir.createFile(io, "second", .{}), Sha256, null));
     try std.testing.expectEqual(Failure.Kind.stalled, fetcher.last_failure.kind);
     curl_pool.shared.drain();
     stub.join();
@@ -703,4 +703,39 @@ test "Fetcher fetchPinned checks a sha256 or sha512 pin and stores the download 
     try std.testing.expect(via256.digest.eql(via512.digest));
     try std.testing.expectEqual(@as(usize, 1), try cas.blobCount(io));
     try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
+}
+
+test "Fetcher fetchOpen stops a download over its byte limit and keeps nothing, and stores one within it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const payload = try gpa.alloc(u8, 300 * 1024 + 7);
+    defer gpa.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 2654435761);
+
+    const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    var http_fixture: LocalHttpFixture = .{ .server = server, .payload = payload, .request_count = .init(0), .io = io };
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/m.zip", .{server.socket.address.getPort()});
+    defer gpa.free(url);
+
+    var ws_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer ws_tmp.cleanup();
+    const ws_root = try ws_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws_root);
+    var cas = try LocalCas.init(io, gpa, ws_root);
+    defer cas.deinit(io);
+    var fetcher = Fetcher.init(io, gpa, &cas);
+
+    const t = try std.Thread.spawn(.{}, LocalHttpFixture.serveMany, .{ &http_fixture, 2 });
+    defer t.join();
+
+    try std.testing.expectError(error.ResponseTooLarge, fetcher.fetchOpen(url, payload.len - 1));
+    try std.testing.expectEqual(@as(usize, 0), try cas.blobCount(io));
+    try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
+
+    const got = try fetcher.fetchOpen(url, payload.len);
+    got.file.close(io);
+    try std.testing.expect(got.digest.eql(Digest.fromBytes(payload)));
+    try std.testing.expectEqual(@as(usize, 1), try cas.blobCount(io));
 }

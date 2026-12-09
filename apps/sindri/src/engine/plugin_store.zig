@@ -655,6 +655,12 @@ const Fill = struct {
         entry: archive.EntryReport = .{},
     };
 
+    fn reportOverBudget(f: *const Fill, j: ArchiveJob, err: anyerror) void {
+        const l = archive.unverified_limits;
+        const at = if (err == error.ResponseTooLarge) "its download" else if (j.entry.name()) |name| name else "its header";
+        f.who().report(f.diag, "archive {s} is pinned by \"checked\" and is unpacked before it is checked, so it may download and unpack at most {d} bytes in {d} entries with a zstd window of at most {d} bytes; it went over at {s} ({s})", .{ j.archive.url, l.max_bytes, l.max_entries, l.max_zstd_window_len, at, @errorName(err) });
+    }
+
     const Checked = struct {
         archive: Archive,
         key: [32]u8,
@@ -676,6 +682,8 @@ const Fill = struct {
                 f.who().report(f.diag, "{s} does not match {s} {s} from the lock file", .{ j.archive.url, j.archive.pinName(), j.archive.pinText() })
             else if (err == error.ArchiveLinkRefused)
                 f.who().report(f.diag, "archive {s} is pinned by \"checked\" but holds the link {s}; a checked archive may hold only regular files and directories", .{ j.archive.url, j.entry.name() orelse "?" })
+            else if (j.archive.checked != null and (err == error.ArchiveTooLarge or err == error.ArchiveTooManyEntries or err == error.ArchiveWindowTooLarge or err == error.ResponseTooLarge))
+                reportOverBudget(f, j, err)
             else
                 f.who().report(f.diag, "failed to {s} {s} into {s}: {s}{f}", .{ j.step, j.archive.url, j.archive.dest, @errorName(err), j.failure });
             return err;
@@ -694,7 +702,7 @@ const Fill = struct {
         const ar = job.archive;
         var fetcher = fetch_mod.Fetcher.init(io, f.gpa, f.cas);
         var file = if (ar.checkedKey()) |key| blk: {
-            const got = try package_store.openCheckedOrFetch(&fetcher, ar.url, key, &job.step, &job.failure);
+            const got = try package_store.openCheckedOrFetch(&fetcher, ar.url, key, archive.unverified_limits.max_bytes, &job.step, &job.failure);
             job.blob = got.digest;
             job.indexed = got.indexed;
             break :blk got.file;
@@ -723,7 +731,7 @@ const Fill = struct {
         defer dest.close(io);
         var read_buf: [64 * 1024]u8 = undefined;
         var reader = file.reader(io, &read_buf);
-        try archive.extractWith(io, f.gpa, &reader, format, dest, &job.entry, .{ .strip_components = ar.strip_components, .normalize = ar.normalize, .refuse_links = ar.checked != null });
+        try archive.extractWith(io, f.gpa, &reader, format, dest, &job.entry, .{ .strip_components = ar.strip_components, .normalize = ar.normalize, .refuse_links = ar.checked != null, .limits = if (ar.checked != null) archive.unverified_limits else .{} });
     }
 };
 
@@ -1558,6 +1566,32 @@ test "a checked archive that holds a symlink fails before the check round, namin
     const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = linked } };
     try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w, .diag = &diag, .expect = error.ArchiveLinkRefused }));
     const expected = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): archive {s}/alpha.zip is pinned by \"checked\" but holds the link alpha-1.0/injected.go; a checked archive may hold only regular files and directories", .{reg.base});
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, diag.get().?);
+    try testing.expect(!w.published());
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", null);
+}
+
+test "a checked archive whose entries declare more bytes than the unverified budget fails before writing them, naming the URL and the entry, and publishes and indexes nothing" {
+    const gpa = testing.allocator;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const bomb = try archive.buildArchive(gpa, .zip, &.{.{ .name = "alpha-1.0/a.go", .data = "package alpha" }});
+    defer gpa.free(bomb);
+    const declared: u32 = @intCast(archive.unverified_limits.max_bytes + 1);
+    const local = std.mem.find(u8, bomb, &std.zip.local_file_header_sig).?;
+    std.mem.writeInt(u32, bomb[local + 22 ..][0..4], declared, .little);
+    const central = std.mem.find(u8, bomb, &std.zip.central_file_header_sig).?;
+    std.mem.writeInt(u32, bomb[central + 24 ..][0..4], declared, .little);
+    const lock = try std.fmt.allocPrint(gpa, "base {s}\npkg alpha h1:alpha-sum checked\n", .{reg.base});
+    defer gpa.free(lock);
+    var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+    defer w.deinit();
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = bomb } };
+    try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w, .diag = &diag, .expect = error.ArchiveTooLarge }));
+    const expected = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): archive {s}/alpha.zip is pinned by \"checked\" and is unpacked before it is checked, so it may download and unpack at most 524288000 bytes in 262144 entries with a zstd window of at most 134217728 bytes; it went over at alpha-1.0/a.go (ArchiveTooLarge)", .{reg.base});
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, diag.get().?);
     try testing.expect(!w.published());

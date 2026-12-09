@@ -197,15 +197,15 @@ pub fn fetchPinnedRetrying(fetcher: *fetch_mod.Fetcher, url: []const u8, comptim
     return retrying(fetcher, failure, fetch_mod.Fetcher.fetchPinned, .{ fetcher, url, Hash, expected });
 }
 
-pub fn fetchOpenRetrying(fetcher: *fetch_mod.Fetcher, url: []const u8, failure: *fetch_mod.Failure) !fetch_mod.Fetcher.Pinned {
-    return retrying(fetcher, failure, fetch_mod.Fetcher.fetchOpen, .{ fetcher, url });
+pub fn fetchOpenRetrying(fetcher: *fetch_mod.Fetcher, url: []const u8, max_bytes: u64, failure: *fetch_mod.Failure) !fetch_mod.Fetcher.Pinned {
+    return retrying(fetcher, failure, fetch_mod.Fetcher.fetchOpen, .{ fetcher, url, max_bytes });
 }
 
 fn retrying(fetcher: *fetch_mod.Fetcher, failure: *fetch_mod.Failure, comptime fetch: anytype, args: anytype) !fetch_mod.Fetcher.Pinned {
     var attempt: usize = 1;
     while (true) : (attempt += 1) {
         if (@call(.auto, fetch, args)) |p| return p else |err| switch (err) {
-            error.HashMismatch, error.OutOfMemory => return err,
+            error.HashMismatch, error.OutOfMemory, error.ResponseTooLarge => return err,
             else => {
                 if (attempt == fetch_attempts or fetcher.last_failure.isClientError()) {
                     failure.* = fetcher.last_failure;
@@ -243,7 +243,7 @@ pub const Unverified = struct {
     indexed: bool,
 };
 
-pub fn openCheckedOrFetch(fetcher: *fetch_mod.Fetcher, url: []const u8, key: [32]u8, step: *[]const u8, failure: *fetch_mod.Failure) !Unverified {
+pub fn openCheckedOrFetch(fetcher: *fetch_mod.Fetcher, url: []const u8, key: [32]u8, max_bytes: u64, step: *[]const u8, failure: *fetch_mod.Failure) !Unverified {
     const io = fetcher.io;
     var root = try Io.Dir.openDirAbsolute(io, fetcher.cas.store_path, .{});
     defer root.close(io);
@@ -258,7 +258,7 @@ pub fn openCheckedOrFetch(fetcher: *fetch_mod.Fetcher, url: []const u8, key: [32
         step.* = "fetch";
     }
     root.deleteFile(io, rel) catch {};
-    const got = try fetchOpenRetrying(fetcher, url, failure);
+    const got = try fetchOpenRetrying(fetcher, url, max_bytes, failure);
     return .{ .file = got.file, .digest = got.digest, .indexed = false };
 }
 
