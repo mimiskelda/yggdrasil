@@ -1,0 +1,18 @@
+go_library "ids" {
+    srcs "ids.go"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+}
+go_test "test" {
+    srcs "ids.go" "ids_test.go"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+}
+go_vet "vet" {
+    srcs "ids.go" "ids_test.go"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+}
+go_fmt "fmt" {
+    srcs "ids.go" "ids_test.go"
+}
+go_fmt_check "fmt-check" {
+    srcs "ids.go" "ids_test.go"
+}

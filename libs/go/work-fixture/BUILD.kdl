@@ -1,0 +1,16 @@
+go_workspace "go-workspace" {
+    srcs "go.work" "ids/go.mod" "ids/go.sum" "quote/go.mod" "quote/go.sum" "shared/go.mod"
+    store "go_work_fixture"
+}
+go_deps "go-deps" {
+    deps ":go-workspace"
+    srcs {
+        glob "ids/*.go" "quote/*.go" "shared/*.go"
+    }
+}
+go_deps_check "go-deps-check" {
+    srcs "sindri-go-deps.json" {
+        glob "ids/*.go" "quote/*.go" "shared/*.go"
+    }
+    deps ":go-workspace"
+}

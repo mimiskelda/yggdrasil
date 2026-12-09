@@ -1,0 +1,18 @@
+go_binary "uuid-fixture" {
+    srcs "main.go"
+    deps "//:go-workspace" "//libs/go/greeting-fixture:greeting-fixture"
+}
+go_test "test" {
+    srcs "main.go" "main_test.go"
+    deps "//:go-workspace" "//libs/go/greeting-fixture:greeting-fixture"
+}
+go_vet "vet" {
+    srcs "main.go" "main_test.go"
+    deps "//:go-workspace" "//libs/go/greeting-fixture:greeting-fixture"
+}
+go_fmt "fmt" {
+    srcs "main.go" "main_test.go"
+}
+go_fmt_check "fmt-check" {
+    srcs "main.go" "main_test.go"
+}

@@ -57,6 +57,17 @@ To add a crate:
 
 A crate that a Zig binary links as a static library follows decision 0083's rules for them: `panic = "unwind"` with every exported function wrapped in `catch_unwind`, no LTO, and one umbrella Rust static library per Zig binary.
 
+## Go
+
+Go code lives under `libs/go/<name>` (applications under `apps/**`) in the root Go module: `go.mod` and `go.sum` at the repository root. Together they are the target `//:go-workspace`. A separate Go workspace (`go.work`, a `go.mod` and `go.sum` per module) works too, as [`libs/go/work-fixture`](libs/go/work-fixture/README.md) shows. Go is pinned in `mise.toml` and in `WORKSPACE.kdl`'s `toolchain "go"`; bump both together. Day to day, use plain `go` from mise. Sindri builds offline against the go plugin's stores (`plugin "go"` in `WORKSPACE.kdl`, [libs/zig/plugin-go](libs/zig/plugin-go/README.md)): `go_modules` for the root module, and one store per Go workspace that lists every `go.sum` (and `go.work.sum`) of it. Modules come from proxy.golang.org only. cgo is not supported (`CGO_ENABLED=0`). The rules are in [libs/zig/build-rules](libs/zig/build-rules/README.md#go).
+
+To add a package or change dependencies:
+
+1. Write the package and its `README.md`. For a module change, run `go get <module>@<version>` and `go mod tidy` (in each module of a `go.work`, then `go work sync`), and commit `go.mod` and `go.sum`.
+2. Run `./sindri sync`. Each package directory gets `go_library "<name>"` (or `go_binary` for `package main`), `go_test "test"` when it has tests, `go_vet "vet"`, `go_fmt "fmt"` and `go_fmt_check "fmt-check"`, with `srcs` and `deps` taken from the imports. Sync fails if a Go workspace's store does not list every `go.sum` it needs.
+3. Run `./sindri run //:go-deps` (or `//<root>:go-deps` for another Go workspace root) and commit `sindri-go-deps.json`. `:go-deps-check` fails in CI when the map is stale, and `--affected` falls back to every Go target that reads the changed lock file.
+4. For a new `libs/go/<name>`, add a `release-please.json` marker, run `./sindri run //:release-config`, commit `release-please-config.json`, and list it in the root `README.md` under Go.
+
 ## Remote cache
 
 CI reuses and uploads action results through Draupnir, the remote cache at `https://draupnir.mimiskelda.dev` ([decision 0084](docs/decisions/0084-draupnir-cache-in-ci.md)). Draupnir itself is developed and deployed outside this repository. CI uses this repository's own cache instance, `yggdrasil` (`remote-instance-name` of `.github/actions/setup-sindri`). The workflows read its tokens from the repository secrets `DRAUPNIR_TOKEN_CI_MAIN` (main's runs; reads and writes the instance `yggdrasil` only) and `DRAUPNIR_TOKEN_CI_PR` (branch runs; writes the instance `yggdrasil-branch` and reads `yggdrasil` through a fallback, so a branch's entries never reach main or releases; [decision](docs/decisions/2026-12-08-branch-cache-instance.md)). Without them the cache is off and everything builds locally.

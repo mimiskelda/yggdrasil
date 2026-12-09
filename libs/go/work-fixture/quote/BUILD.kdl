@@ -1,0 +1,18 @@
+go_library "quote" {
+    srcs "quote.go"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+}
+go_test "test" {
+    srcs "quote.go" "quote_test.go"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+}
+go_vet "vet" {
+    srcs "quote.go" "quote_test.go"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+}
+go_fmt "fmt" {
+    srcs "quote.go" "quote_test.go"
+}
+go_fmt_check "fmt-check" {
+    srcs "quote.go" "quote_test.go"
+}
