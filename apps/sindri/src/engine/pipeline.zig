@@ -17,6 +17,7 @@ const failure_report = @import("failure_report.zig");
 const digest_mod = @import("../cas/digest.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const source_cache = @import("../cas/source_cache.zig");
+const merkle = @import("../cas/merkle.zig");
 const action_cache = @import("../cas/action_cache.zig");
 const store_dir = @import("../cas/store_dir.zig");
 const depset_mod = @import("../depset/depset.zig");
@@ -434,7 +435,10 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
     defer backend.deinit();
     const remote_ptr = backend.executorPtr();
 
-    var state = try executeHermeticPhase(io, gpa, .{
+    var steps: Steps = .init(io, gpa, &opts, .run, &cas, remote_ptr);
+    defer steps.deinit();
+    var state: HermeticState = undefined;
+    try executeHermeticPhaseWith(io, gpa, .{
         .workspace_root = opts.workspace_root,
         .rules = opts.rules,
         .target_labels = opts.target_labels,
@@ -455,31 +459,9 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         .keep_going = opts.keep_going,
         .skip_incompatible = opts.skip_incompatible,
         .run_steps = true,
-    }, &cas, &ac, remote_ptr, backend.cachePtr());
+    }, &cas, &ac, remote_ptr, backend.cachePtr(), &steps, &state);
     defer state.deinit();
-
-    {
-        var not_runnable: std.ArrayList([]const u8) = .empty;
-        defer not_runnable.deinit(gpa);
-        for (state.root_labels) |label| {
-            const ro = state.rule_outputs.get(label) orelse return error.MissingBuiltOutput;
-            const rs = ro.run_spec orelse {
-                try not_runnable.append(gpa, label);
-                continue;
-            };
-            if (rs.entrypoint.len == 0) try not_runnable.append(gpa, label);
-        }
-        if (not_runnable.items.len > 0) {
-            const joined = try std.mem.join(gpa, ", ", not_runnable.items);
-            defer gpa.free(joined);
-            if (not_runnable.items.len == 1) {
-                diagnostic.report(opts.diagnostic, "target {s} is not runnable: its rule returned no run_spec with an entrypoint", .{joined});
-            } else {
-                diagnostic.report(opts.diagnostic, "{d} targets are not runnable (their rules returned no run_spec with an entrypoint): {s}", .{ not_runnable.items.len, joined });
-            }
-            return error.NotRunnableTarget;
-        }
-    }
+    steps.finish();
 
     const root_labels = try gpa.alloc([]u8, state.root_labels.len);
     var labels_done: usize = 0;
@@ -492,41 +474,19 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         labels_done += 1;
     }
 
-    const order = try runOrder(gpa, state.root_labels, &state.target_deps, &state.rule_outputs);
-    defer gpa.free(order);
-    const running = try stepsToRun(gpa, &state, order);
-    defer if (running.ptr != order.ptr) gpa.free(running);
-    try checkBehaviours(gpa, order, running, &state.rule_outputs, opts.dry_run, opts.diagnostic);
-
-    var book: RunBook = .{
-        .gpa = gpa,
-        .opts = &opts,
-        .blocked = .{ .gpa = gpa, .state = &state },
-        .check_blocked = opts.keep_going or state.incompatible.count() > 0,
-    };
+    try steps.firstError();
+    var book: RunBook = .{ .gpa = gpa, .opts = &opts };
     defer book.deinit();
-    var i: usize = 0;
-    while (i < order.len) {
-        const end = if (opts.run_output != null and opts.extra_args.len == 0) try checkBatchEnd(gpa, &state, order, i) else i + 1;
-        if (end - i > 1) {
-            const stop = try runCheckBatch(io, gpa, opts, &state, &cas, remote_ptr, order[i..end], &book);
-            i = end;
-            if (stop) break;
-            continue;
+    for (steps.slots) |*slot| {
+        switch (slot.blocked) {
+            .no => {},
+            .failed => try book.skipped_runs.append(gpa, slot.step.label),
+            .incompatible => try book.incompatible_runs.append(gpa, slot.step.label),
         }
-        const step = order[i];
-        i += 1;
-        if (try book.skip(step.label)) continue;
-        if (opts.progress) |p| p.stop();
-        const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
-        const step_opts = stepOptions(opts, &state, step);
-        const t_run = if (opts.trace != null or opts.build_events != null) trace_mod.now(io) else 0;
-        const timeout_s = state.target_timeouts.get(step.label).?;
-        if (opts.build_events) |e| e.runStepStarted(step.label, 1);
-        const res = try runTargetStep(io, gpa, step_opts, &state, &cas, remote_ptr, step.label, run_spec, timeout_s);
-        if (opts.trace) |t| t.span(step.label, .run, t_run, trace_mod.now(io), .{ .target = step.label });
-        if (opts.build_events) |e| e.runStepFinished(runStepEvent(step.label, res.exit_code, res.timed_out, trace_mod.now(io) - t_run, res.log));
-        if (try book.record(step.label, res, timeout_s)) break;
+        const outcome = slot.outcome orelse continue;
+        slot.outcome = null;
+        const res = outcome catch unreachable;
+        if (try book.record(slot.step.label, res, state.target_timeouts.get(slot.step.label).?)) break;
     }
 
     if (opts.keep_going) {
@@ -571,8 +531,6 @@ fn stepOptions(opts: RunOptions, state: *HermeticState, step: RunStep) RunOption
 const RunBook = struct {
     gpa: Allocator,
     opts: *const RunOptions,
-    blocked: RunBlocked,
-    check_blocked: bool,
     results: std.ArrayList(RunResult) = .empty,
     first_failure: i32 = 0,
     failed_runs: std.ArrayList(keep_going_mod.RunFailure) = .empty,
@@ -585,25 +543,6 @@ const RunBook = struct {
         self.failed_runs.deinit(self.gpa);
         self.skipped_runs.deinit(self.gpa);
         self.incompatible_runs.deinit(self.gpa);
-        self.blocked.deinit();
-    }
-
-    fn skip(self: *RunBook, label: []const u8) !bool {
-        if (!self.check_blocked) return false;
-        switch (try self.blocked.depsBad(label)) {
-            .no => return false,
-            .failed => {
-                try self.blocked.bad.put(self.gpa, label, .failed);
-                try self.skipped_runs.append(self.gpa, label);
-                if (self.opts.build_events) |e| e.runStepSkipped(label, .dependency_failed);
-            },
-            .incompatible => {
-                try self.blocked.bad.put(self.gpa, label, .incompatible);
-                try self.incompatible_runs.append(self.gpa, label);
-                if (self.opts.build_events) |e| e.runStepSkipped(label, .incompatible);
-            },
-        }
-        return true;
     }
 
     fn record(self: *RunBook, label: []const u8, res: RunResult, timeout_s: ?u64) !bool {
@@ -619,7 +558,6 @@ const RunBook = struct {
         }
         self.results.appendAssumeCapacity(owned);
         if (owned.timed_out) {
-            try self.blocked.bad.put(self.gpa, label, .failed);
             try self.failed_runs.append(self.gpa, .{ .label = label, .exit_code = null });
             if (self.first_failure == 0) self.first_failure = 1;
             return false;
@@ -627,18 +565,11 @@ const RunBook = struct {
         if (owned.exit_code != 0) {
             if (self.first_failure == 0) self.first_failure = owned.exit_code;
             if (!self.opts.keep_going) return true;
-            try self.blocked.bad.put(self.gpa, label, .failed);
             try self.failed_runs.append(self.gpa, .{ .label = label, .exit_code = owned.exit_code });
-        } else if (self.check_blocked) {
-            try self.blocked.bad.put(self.gpa, label, .no);
         }
         return false;
     }
 };
-
-fn isCheck(state: *const HermeticState, label: []const u8) bool {
-    return behaviourOfOutput(state.rule_outputs.getPtr(label).?) == .check;
-}
 
 fn worksOnWorkspace(state: *const HermeticState, label: []const u8) bool {
     for (state.rule_outputs.getPtr(label).?.providers) |p| {
@@ -647,106 +578,263 @@ fn worksOnWorkspace(state: *const HermeticState, label: []const u8) bool {
     return false;
 }
 
-fn checkBatchEnd(gpa: Allocator, state: *const HermeticState, order: []const RunStep, start: usize) !usize {
-    var members: std.StringHashMapUnmanaged(void) = .empty;
-    defer members.deinit(gpa);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    defer seen.deinit(gpa);
-    var stack: std.ArrayList([]const u8) = .empty;
-    defer stack.deinit(gpa);
-    var end = start;
-    batch: while (end < order.len and isCheck(state, order[end].label)) : (end += 1) {
-        const label = order[end].label;
-        if (members.count() > 0) {
-            seen.clearRetainingCapacity();
-            stack.clearRetainingCapacity();
-            try stack.append(gpa, label);
-            while (stack.pop()) |at| {
-                const ds = state.target_deps.get(at) orelse continue;
-                for (ds) |d| {
-                    if (members.contains(d)) break :batch;
-                    if ((try seen.getOrPut(gpa, d)).found_existing) continue;
-                    try stack.append(gpa, d);
-                }
-            }
-        }
-        try members.put(gpa, label, {});
-    }
-    return @max(end, start + 1);
-}
+pub const workspace_lock = "workspace";
 
-const CheckJob = struct {
+const StepMode = enum { run, @"test" };
+
+const StepSlot = struct {
     step: RunStep,
-    prep: ?PreparedRun = null,
-    timeout_s: ?u64,
+    alone: bool = false,
+    terminal: bool = false,
+    locks: []const []const u8 = &.{},
+    blocked: test_report.Blocked = .no,
     outcome: ?anyerror!RunResult = null,
-    started_ns: i96 = 0,
-    finished_ns: i96 = 0,
+    err: ?anyerror = null,
+    dependency_failure: ?test_report.Result = null,
 };
 
-const CheckBatch = struct {
+const TestRun = struct {
+    arena: Allocator,
+    results: []test_report.Result = &.{},
+    index: std.StringHashMapUnmanaged(usize) = .empty,
+
+    fn prepare(self: *TestRun, gpa: Allocator, labels: []const []const u8) !void {
+        self.results = try self.arena.alloc(test_report.Result, labels.len);
+        for (labels, self.results, 0..) |label, *r, i| {
+            r.* = .{ .label = try self.arena.dupe(u8, label), .status = .passed };
+            try self.index.put(gpa, label, i);
+        }
+    }
+};
+
+const Steps = struct {
     io: Io,
     gpa: Allocator,
     opts: *const RunOptions,
-    jobs: []CheckJob,
-    lanes: []const []const usize,
-    next: std.atomic.Value(usize) = .init(0),
-    stop: std.atomic.Value(bool) = .init(false),
-    output_mutex: Io.Mutex = .init,
+    mode: StepMode,
+    cas: *LocalCas,
+    remote_ptr: ?*remote_exec.RemoteExecutor,
+    state: *HermeticState = undefined,
+    order: []RunStep = &.{},
+    slots: []StepSlot = &.{},
+    first: usize = 0,
+    blocked: RunBlocked,
+    mutex: Io.Mutex = .init,
+    tests: ?*TestRun = null,
 
-    fn stopped(self: *CheckBatch) bool {
-        return !self.opts.keep_going and self.stop.load(.acquire);
+    fn init(io: Io, gpa: Allocator, opts: *const RunOptions, mode: StepMode, cas: *LocalCas, remote_ptr: ?*remote_exec.RemoteExecutor) Steps {
+        return .{ .io = io, .gpa = gpa, .opts = opts, .mode = mode, .cas = cas, .remote_ptr = remote_ptr, .blocked = .{ .gpa = gpa, .state = undefined } };
     }
 
-    fn worker(self: *CheckBatch, slot: usize) void {
-        while (!self.stopped()) {
-            const k = self.next.fetchAdd(1, .monotonic);
-            if (k >= self.lanes.len) return;
-            for (self.lanes[k]) |j| {
-                if (self.stopped()) return;
-                self.runJob(&self.jobs[j], slot);
-            }
+    fn deinit(self: *Steps) void {
+        for (self.slots) |*slot| if (slot.outcome) |outcome| if (outcome) |r| {
+            var owned = r;
+            owned.deinit(self.gpa);
+        } else |_| {};
+        self.gpa.free(self.slots);
+        self.gpa.free(self.order);
+        self.blocked.deinit();
+    }
+
+    fn finish(self: *Steps) void {
+        self.blocked.live = null;
+    }
+
+    fn firstError(self: *const Steps) !void {
+        for (self.slots) |slot| {
+            if (slot.err) |err| return err;
+            if (slot.outcome) |outcome| _ = outcome catch |err| return err;
         }
     }
 
-    fn runJob(self: *CheckBatch, job: *CheckJob, slot: usize) void {
-        const label = job.step.label;
-        if (self.opts.progress) |p| p.stepStarted(slot, label);
-        defer if (self.opts.progress) |p| p.stepFinished(slot);
-        const timed = self.opts.trace != null or self.opts.build_events != null;
-        if (timed) job.started_ns = trace_mod.now(self.io);
-        if (self.opts.build_events) |e| e.runStepStarted(label, 1);
-        job.outcome = self.execJob(job);
-        if (timed) job.finished_ns = trace_mod.now(self.io);
-        if (self.opts.build_events) |e| if (job.outcome.?) |r| e.runStepFinished(runStepEvent(label, r.exit_code, r.timed_out, job.finished_ns - job.started_ns, r.log)) else |_| {};
-        const failed = if (job.outcome.?) |r| r.timed_out or r.exit_code != 0 else |_| true;
-        if (failed) self.stop.store(true, .release);
+    fn hook(self: *Steps) scheduler_mod.StepHook {
+        return .{ .ptr = self, .runFn = runNode };
     }
 
-    fn execJob(self: *CheckBatch, job: *CheckJob) !RunResult {
+    fn plan(
+        self: *Steps,
+        state: *HermeticState,
+        nodes: *std.ArrayList(scheduler_mod.ScheduledAction),
+        producing: *const std.StringHashMapUnmanaged([]const usize),
+    ) !void {
         const gpa = self.gpa;
-        const capture = self.opts.capture_output;
-        var res = try job.prep.?.exec(self.io, gpa, .capture, job.timeout_s, !capture);
-        defer res.deinit(self.io, gpa);
-        if (self.opts.run_output) |w| {
-            self.output_mutex.lockUncancelable(self.io);
-            defer self.output_mutex.unlock(self.io);
-            scheduler_mod.writeActionOutputStreams(self.io, w, job.step.label, false, res.stdout, res.stderr) catch {};
+        self.state = state;
+        self.blocked.state = state;
+        if (self.mode == .run) try checkRunnable(gpa, state, self.opts.diagnostic);
+        if (self.tests) |tr| try tr.prepare(gpa, state.root_labels);
+        self.order = try runOrder(gpa, state.root_labels, &state.target_deps, &state.rule_outputs);
+        if (self.mode == .run) {
+            const running = try stepsToRun(gpa, state, self.order);
+            defer if (running.ptr != self.order.ptr) gpa.free(running);
+            try checkBehaviours(gpa, self.order, running, &state.rule_outputs, self.opts.dry_run, self.opts.diagnostic);
+        }
+        self.slots = try gpa.alloc(StepSlot, self.order.len);
+        for (self.order, self.slots) |step, *slot| slot.* = .{ .step = step };
+        const a = state.arena.allocator();
+        self.first = nodes.items.len;
+        var index: std.StringHashMapUnmanaged(usize) = .empty;
+        defer index.deinit(gpa);
+        for (self.order, 0..) |step, i| try index.put(gpa, step.label, i);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(gpa);
+        var stack: std.ArrayList([]const u8) = .empty;
+        defer stack.deinit(gpa);
+        var deps: std.ArrayList(usize) = .empty;
+        defer deps.deinit(gpa);
+        for (self.slots) |*slot| {
+            try self.decide(a, slot);
+            const label = slot.step.label;
+            deps.clearRetainingCapacity();
+            try deps.appendSlice(gpa, producing.get(label) orelse &.{});
+            seen.clearRetainingCapacity();
+            stack.clearRetainingCapacity();
+            try stack.appendSlice(gpa, state.target_deps.get(label) orelse &.{});
+            while (stack.pop()) |d| {
+                if ((try seen.getOrPut(gpa, d)).found_existing) continue;
+                if (index.get(d)) |j| {
+                    try deps.append(gpa, self.first + j);
+                    continue;
+                }
+                try stack.appendSlice(gpa, state.target_deps.get(d) orelse &.{});
+            }
+            try nodes.append(gpa, .{
+                .id = label,
+                .action = scheduler_mod.no_action,
+                .depends_on = try a.dupe(usize, deps.items),
+                .step = true,
+                .locks = slot.locks,
+                .alone = slot.alone,
+            });
+        }
+    }
+
+    fn decide(self: *Steps, a: Allocator, slot: *StepSlot) !void {
+        const out = self.state.rule_outputs.getPtr(slot.step.label).?;
+        const b = behaviourOfOutput(out);
+        const with_args = slot.step.is_root and self.opts.extra_args.len > 0;
+        const solo = b == .fix or b == .publish or b == .serve or with_args;
+        switch (self.mode) {
+            .@"test" => slot.alone = solo,
+            .run => {
+                const captures = self.opts.run_output != null or self.opts.capture_output;
+                const root_runnable = slot.step.is_root and b != .check and b != .@"test";
+                slot.terminal = !captures or solo or root_runnable or self.order.len == 1;
+                slot.alone = slot.terminal;
+            },
+        }
+        const declared = out.run_spec.?.locks;
+        if (!worksOnWorkspace(self.state, slot.step.label)) {
+            slot.locks = declared;
+            return;
+        }
+        for (declared) |l| if (std.mem.eql(u8, l, workspace_lock)) {
+            slot.locks = declared;
+            return;
+        };
+        const locks = try a.alloc([]const u8, declared.len + 1);
+        @memcpy(locks[0..declared.len], declared);
+        locks[declared.len] = workspace_lock;
+        slot.locks = locks;
+    }
+
+    fn runNode(ptr: *anyopaque, node: usize, slot_no: usize, ctx: scheduler_mod.StepContext) scheduler_mod.StepVerdict {
+        const self: *Steps = @ptrCast(@alignCast(ptr));
+        const slot = &self.slots[node - self.first];
+        const blocked = self.blockedBy(slot.step.label, ctx) catch |err| {
+            slot.err = err;
+            return .halt;
+        };
+        if (blocked != .no) {
+            slot.blocked = blocked;
+            if (self.opts.build_events) |e| e.runStepSkipped(slot.step.label, if (blocked == .failed) .dependency_failed else .incompatible);
+            if (self.mode == .@"test") self.testSkipped(slot, blocked, ctx) catch |err| {
+                slot.err = err;
+                return .halt;
+            };
+            return .ok;
+        }
+        const ok = switch (self.mode) {
+            .run => self.runStep(slot, slot_no, ctx),
+            .@"test" => self.testStep(slot, slot_no, ctx),
+        } catch |err| {
+            slot.err = err;
+            return .halt;
+        };
+        self.markDone(slot.step.label, ok) catch |err| {
+            slot.err = err;
+            return .halt;
+        };
+        if (ok) return .ok;
+        return if (self.mode == .run and !self.opts.keep_going) .halt else .failed;
+    }
+
+    fn blockedBy(self: *Steps, label: []const u8, ctx: scheduler_mod.StepContext) Allocator.Error!test_report.Blocked {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.blocked.live = ctx.outcomes();
+        const b = try self.blocked.depsBad(label);
+        if (b != .no) try self.blocked.bad.put(self.gpa, label, b);
+        return b;
+    }
+
+    fn markDone(self: *Steps, label: []const u8, ok: bool) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        try self.blocked.bad.put(self.gpa, label, if (ok) .no else .failed);
+    }
+
+    fn runStep(self: *Steps, slot: *StepSlot, slot_no: usize, ctx: scheduler_mod.StepContext) !bool {
+        const io = self.io;
+        const opts = self.opts;
+        const label = slot.step.label;
+        const run_spec = self.state.rule_outputs.get(label).?.run_spec.?;
+        const step_opts = stepOptions(opts.*, self.state, slot.step);
+        const timeout_s = self.state.target_timeouts.get(label).?;
+        const timed = opts.trace != null or opts.build_events != null;
+        if (slot.terminal) {
+            if (opts.progress) |p| p.stop();
+        } else if (opts.progress) |p| p.stepStarted(slot_no, label);
+        defer if (!slot.terminal) if (opts.progress) |p| p.stepFinished(slot_no);
+        const t_run = if (timed) trace_mod.now(io) else 0;
+        if (opts.build_events) |e| e.runStepStarted(label, 1);
+        const res = if (slot.terminal)
+            try runTargetStep(io, self.gpa, step_opts, self.state, self.cas, self.remote_ptr, label, run_spec, timeout_s, ctx)
+        else
+            try self.runCaptured(step_opts, label, run_spec, timeout_s, ctx);
+        slot.outcome = res;
+        const t_ran = if (timed) trace_mod.now(io) else 0;
+        if (opts.trace) |t| t.span(label, .run, t_run, t_ran, .{ .target = label });
+        if (opts.build_events) |e| e.runStepFinished(runStepEvent(label, res.exit_code, res.timed_out, t_ran - t_run, res.log));
+        return !res.timed_out and res.exit_code == 0;
+    }
+
+    fn runCaptured(self: *Steps, opts: RunOptions, label: []const u8, run_spec: ir.RunSpec, timeout_s: ?u64, ctx: scheduler_mod.StepContext) !RunResult {
+        const io = self.io;
+        const gpa = self.gpa;
+        const capture = opts.capture_output;
+        var run_parent = try openRunParent(io, opts.workspace_root);
+        defer run_parent.close(io);
+        var prep = try prepareRun(io, gpa, opts, self.state, self.cas, self.remote_ptr, run_spec, run_parent, ctx);
+        defer prep.deinit(io, gpa);
+        var res = try prep.exec(io, gpa, .capture, timeout_s, !capture);
+        defer res.deinit(io, gpa);
+        if (opts.run_output) |w| {
+            scheduler_mod.writeActionOutputStreams(io, w, label, false, res.stdout, res.stderr) catch {};
             w.flush() catch {};
         }
         const exit_code = exitCodeOf(res.term);
-        const log = if (self.opts.build_events != null and (res.timed_out or exit_code != 0))
-            try saveRunOutput(self.io, gpa, self.opts.workspace_root, job.step.label, res.stdout, res.stderr)
+        const log = if (opts.build_events != null and (res.timed_out or exit_code != 0))
+            try saveRunOutput(io, gpa, opts.workspace_root, label, res.stdout, res.stderr)
         else
             null;
         errdefer if (log) |l| gpa.free(l);
-        const label = try gpa.dupe(u8, job.step.label);
-        errdefer gpa.free(label);
+        const label_copy = try gpa.dupe(u8, label);
+        errdefer gpa.free(label_copy);
         const stdout: []u8 = if (capture) @constCast(res.stdout.take().bytes) else &.{};
         errdefer gpa.free(stdout);
         const stderr: []u8 = if (capture) @constCast(res.stderr.take().bytes) else &.{};
         return .{
-            .label = label,
+            .label = label_copy,
             .exit_code = exit_code,
             .stdout = stdout,
             .stderr = stderr,
@@ -754,100 +842,151 @@ const CheckBatch = struct {
             .log = log,
         };
     }
+
+    fn testSkipped(self: *Steps, slot: *StepSlot, blocked: test_report.Blocked, ctx: scheduler_mod.StepContext) !void {
+        const tr = self.tests.?;
+        const k = tr.index.get(slot.step.label) orelse return;
+        const r = &tr.results[k];
+        const own = try liveBuildState(tr.arena, self.state, slot.step.label, ctx);
+        r.status = own.status(blocked).?;
+        r.failed_attempts = own.failed_attempts;
+        try emitTestResult(self.opts.build_events, tr.arena, r, null);
+    }
+
+    fn testStep(self: *Steps, slot: *StepSlot, slot_no: usize, ctx: scheduler_mod.StepContext) !bool {
+        const io = self.io;
+        const gpa = self.gpa;
+        const opts = self.opts;
+        const tr = self.tests.?;
+        const a = tr.arena;
+        const step = slot.step;
+        const state = self.state;
+        const own = try liveBuildState(a, state, step.label, ctx);
+        const result: ?*test_report.Result = if (tr.index.get(step.label)) |k| &tr.results[k] else null;
+        const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
+        var step_opts = opts.*;
+        step_opts.capture_output = true;
+        if (!step.is_root) step_opts.extra_args = &.{};
+        const attempts = if (result != null) state.test_attempts.get(step.label) orelse 1 else 1;
+        if (opts.progress) |p| p.stepStarted(slot_no, step.label);
+        defer if (opts.progress) |p| p.stepFinished(slot_no);
+        var tries: std.ArrayList(test_report.Attempt) = .empty;
+        try tries.appendSlice(a, own.failed_attempts);
+        var number: u32 = 1;
+        var last_log: ?[]const u8 = null;
+        const outcome: test_report.Result = while (true) : (number += 1) {
+            const t_run = if (opts.trace != null or opts.build_events != null) trace_mod.now(io) else 0;
+            if (opts.build_events) |e| e.runStepStarted(step.label, number);
+            var res = try runOne(io, gpa, step_opts, state, self.cas, self.remote_ptr, run_spec, state.target_timeouts.get(step.label).?, true, null, ctx);
+            defer res.deinit(io, gpa);
+            const t_ran = trace_mod.now(io);
+            if (opts.trace) |t| t.span(step.label, .run, t_run, t_ran, .{ .target = step.label });
+            const exit_code = exitCodeOf(res.term);
+            var step_event: build_events.RunStepFinished = .{
+                .target = step.label,
+                .attempt = number,
+                .exit_code = if (res.timed_out) null else exit_code,
+                .timed_out = res.timed_out,
+                .duration_ms = build_events.millis(t_ran - t_run),
+            };
+            defer if (opts.build_events) |e| e.runStepFinished(step_event);
+            if (!res.timed_out and exit_code == 0) break .{
+                .label = step.label,
+                .status = if (tries.items.len > 0) .flaky else .passed,
+                .cached = own.allCached() and step_opts.extra_args.len == 0 and tries.items.len == 0,
+            };
+            var failed: test_report.Result = .{
+                .label = try a.dupe(u8, step.label),
+                .status = if (res.timed_out) .timed_out else .failed,
+                .ran = true,
+                .exit_code = if (res.timed_out) null else exit_code,
+                .output = .{ .captured = .{ res.stdout, res.stderr } },
+            };
+            if (number >= attempts) {
+                const captured = failed;
+                failed.output = try keepRunOutput(io, a, opts.workspace_root, failed.label, res.stdout, res.stderr);
+                if (failed.output == .saved) {
+                    step_event.log = failed.output.saved.path;
+                } else if (opts.build_events != null) {
+                    step_event.log = try writeRunAttemptLog(io, a, opts.workspace_root, captured, number);
+                    last_log = step_event.log;
+                }
+                break failed;
+            }
+            const attempt_log = try writeRunAttemptLog(io, a, opts.workspace_root, failed, number);
+            step_event.log = attempt_log;
+            try tries.append(a, .{ .log_path = attempt_log });
+        };
+        if (result) |r| {
+            r.status = outcome.status;
+            r.cached = outcome.cached;
+            r.ran = outcome.ran;
+            r.exit_code = outcome.exit_code;
+            r.output = outcome.output;
+            r.failed_attempts = tries.items;
+            try emitTestResult(opts.build_events, a, r, last_log);
+        } else if (!outcome.ok()) slot.dependency_failure = outcome;
+        return outcome.ok();
+    }
 };
 
-fn runCheckBatch(
-    io: Io,
-    gpa: Allocator,
-    opts: RunOptions,
-    state: *HermeticState,
-    cas: *LocalCas,
-    remote_ptr: ?*remote_exec.RemoteExecutor,
-    steps: []const RunStep,
-    book: *RunBook,
-) !bool {
-    var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
-    defer ws_dir.close(io);
-    try ws_dir.createDirPath(io, ".sindri/run");
-    var run_parent = try ws_dir.openDir(io, ".sindri/run", .{ .iterate = true });
-    defer run_parent.close(io);
-    var jobs: std.ArrayList(CheckJob) = .empty;
-    defer {
-        for (jobs.items) |*job| {
-            if (job.outcome) |outcome| if (outcome) |r| {
-                var owned = r;
-                owned.deinit(gpa);
-            } else |_| {};
-            if (job.prep) |*prep| prep.deinit(io, gpa);
-        }
-        jobs.deinit(gpa);
-    }
-    for (steps) |step| {
-        if (try book.skip(step.label)) continue;
-        try jobs.append(gpa, .{ .step = step, .timeout_s = state.target_timeouts.get(step.label).? });
-        const job = &jobs.items[jobs.items.len - 1];
-        const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
-        job.prep = try prepareRun(io, gpa, stepOptions(opts, state, step), state, cas, remote_ptr, run_spec, run_parent);
-    }
-    if (opts.progress) |p| p.setPhase(.run, jobs.items.len);
+fn liveBuildState(arena: Allocator, state: *const HermeticState, label: []const u8, ctx: scheduler_mod.StepContext) Allocator.Error!test_report.BuildState {
+    var s: test_report.BuildState = .{};
+    const outcomes = ctx.outcomes();
+    const tries = ctx.failedAttempts();
+    for (state.own_actions.get(label) orelse &.{}) |idx| try test_report.addAction(arena, &s, outcomes[idx], tries[idx]);
+    return s;
+}
 
-    var serial: std.ArrayList(usize) = .empty;
-    defer serial.deinit(gpa);
-    var lanes: std.ArrayList([]const usize) = .empty;
-    defer lanes.deinit(gpa);
-    const singles = try gpa.alloc(usize, jobs.items.len);
-    defer gpa.free(singles);
-    for (jobs.items, 0..) |job, j| {
-        singles[j] = j;
-        if (worksOnWorkspace(state, job.step.label)) try serial.append(gpa, j);
+fn checkRunnable(gpa: Allocator, state: *const HermeticState, diag: ?*Diagnostic) !void {
+    var not_runnable: std.ArrayList([]const u8) = .empty;
+    defer not_runnable.deinit(gpa);
+    for (state.root_labels) |label| {
+        const ro = state.rule_outputs.get(label) orelse return error.MissingBuiltOutput;
+        const rs = ro.run_spec orelse {
+            try not_runnable.append(gpa, label);
+            continue;
+        };
+        if (rs.entrypoint.len == 0) try not_runnable.append(gpa, label);
     }
-    if (serial.items.len > 0) try lanes.append(gpa, serial.items);
-    for (jobs.items, 0..) |job, j| {
-        if (!worksOnWorkspace(state, job.step.label)) try lanes.append(gpa, singles[j .. j + 1]);
+    if (not_runnable.items.len == 0) return;
+    const joined = try std.mem.join(gpa, ", ", not_runnable.items);
+    defer gpa.free(joined);
+    if (not_runnable.items.len == 1) {
+        diagnostic.report(diag, "target {s} is not runnable: its rule returned no run_spec with an entrypoint", .{joined});
+    } else {
+        diagnostic.report(diag, "{d} targets are not runnable (their rules returned no run_spec with an entrypoint): {s}", .{ not_runnable.items.len, joined });
     }
-
-    var batch: CheckBatch = .{ .io = io, .gpa = gpa, .opts = &opts, .jobs = jobs.items, .lanes = lanes.items };
-    const max_jobs = opts.max_jobs orelse (std.Thread.getCpuCount() catch 4);
-    const workers = @min(@max(max_jobs, 1), lanes.items.len);
-    var group: Io.Group = .init;
-    var started: usize = 0;
-    while (started < workers) : (started += 1) {
-        group.concurrent(io, CheckBatch.worker, .{ &batch, started }) catch break;
-    }
-    if (started == 0) batch.worker(0);
-    group.await(io) catch |err| {
-        group.cancel(io);
-        return err;
-    };
-
-    if (opts.trace) |t| for (jobs.items) |job| {
-        if (job.outcome != null) t.span(job.step.label, .run, job.started_ns, job.finished_ns, .{ .target = job.step.label });
-    };
-    for (jobs.items) |*job| {
-        const outcome = job.outcome orelse continue;
-        _ = outcome catch |err| return err;
-    }
-    for (jobs.items) |*job| {
-        const outcome = job.outcome orelse continue;
-        job.outcome = null;
-        const res = outcome catch unreachable;
-        if (try book.record(job.step.label, res, job.timeout_s)) return true;
-    }
-    return false;
+    return error.NotRunnableTarget;
 }
 
 const RunBlocked = struct {
     gpa: Allocator,
     state: *const HermeticState,
+    live: ?[]const scheduler_mod.Outcome = null,
     bad: std.StringHashMapUnmanaged(test_report.Blocked) = .empty,
 
     fn deinit(self: *RunBlocked) void {
         self.bad.deinit(self.gpa);
     }
 
-    fn depsBad(self: *RunBlocked, label: []const u8) Allocator.Error!test_report.Blocked {
-        if (self.state.broken.contains(label)) return .failed;
+    fn own(self: *const RunBlocked, label: []const u8) test_report.Blocked {
+        const outcomes = self.live orelse {
+            if (self.state.broken.contains(label)) return .failed;
+            return if (self.state.incompatible.contains(label)) .incompatible else .no;
+        };
         var worst: test_report.Blocked = if (self.state.incompatible.contains(label)) .incompatible else .no;
+        for (self.state.own_actions.get(label) orelse &.{}) |idx| switch (outcomes[idx]) {
+            .failed, .timed_out, .skipped => return .failed,
+            .incompatible => worst = .incompatible,
+            .succeeded, .cached => {},
+        };
+        return worst;
+    }
+
+    fn depsBad(self: *RunBlocked, label: []const u8) Allocator.Error!test_report.Blocked {
+        var worst = self.own(label);
+        if (worst == .failed) return .failed;
         const ds = self.state.target_deps.get(label) orelse return worst;
         for (ds) |d| switch (try self.isBad(d)) {
             .no => {},
@@ -908,7 +1047,18 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
     defer backend.deinit();
     const remote_ptr = backend.executorPtr();
 
-    var state = try executeHermeticPhase(io, gpa, .{
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+
+    var tests: TestRun = .{ .arena = a };
+    defer tests.index.deinit(gpa);
+    var steps: Steps = .init(io, gpa, &opts, .@"test", &cas, remote_ptr);
+    defer steps.deinit();
+    steps.tests = &tests;
+
+    var state: HermeticState = undefined;
+    try executeHermeticPhaseWith(io, gpa, .{
         .workspace_root = opts.workspace_root,
         .rules = opts.rules,
         .target_labels = opts.target_labels,
@@ -931,113 +1081,23 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         .skip_incompatible = opts.skip_incompatible,
         .run_steps = true,
         .action_output = opts.action_output,
-    }, &cas, &ac, remote_ptr, backend.cachePtr());
+    }, &cas, &ac, remote_ptr, backend.cachePtr(), &steps, &state);
     defer state.deinit();
+    steps.finish();
+    try steps.firstError();
 
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
-    const a = arena.allocator();
-
-    const results = try a.alloc(test_report.Result, state.root_labels.len);
-    var index: std.StringHashMapUnmanaged(usize) = .empty;
-    defer index.deinit(gpa);
-    for (state.root_labels, results, 0..) |label, *r, i| {
-        r.* = .{ .label = try a.dupe(u8, label), .status = .passed };
-        try index.put(gpa, label, i);
-    }
     var dependency_failures: std.ArrayList(test_report.Result) = .empty;
-
-    const order = try runOrder(gpa, state.root_labels, &state.target_deps, &state.rule_outputs);
-    defer gpa.free(order);
     var decided: std.StringHashMapUnmanaged(void) = .empty;
     defer decided.deinit(gpa);
-    var blocked: RunBlocked = .{ .gpa = gpa, .state = &state };
-    defer blocked.deinit();
-    if (opts.progress) |p| p.setPhase(.@"test", order.len);
-    for (order) |step| {
-        defer if (opts.progress) |p| p.phaseStep();
-        const own = state.build_states.get(step.label) orelse test_report.BuildState{};
-        const result: ?*test_report.Result = if (index.get(step.label)) |i| &results[i] else null;
-        try decided.put(gpa, step.label, {});
-        const deps = try blocked.depsBad(step.label);
-        if (deps != .no) {
-            try blocked.bad.put(gpa, step.label, deps);
-            if (opts.build_events) |e| e.runStepSkipped(step.label, if (deps == .failed) .dependency_failed else .incompatible);
-            if (result) |r| {
-                r.status = own.status(deps).?;
-                r.failed_attempts = try dupeAttempts(a, own.failed_attempts);
-                try emitTestResult(opts.build_events, a, r, null);
-            }
-            continue;
-        }
-        const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
-        var step_opts = opts;
-        step_opts.capture_output = true;
-        if (!step.is_root) step_opts.extra_args = &.{};
-        const attempts = if (result != null) state.test_attempts.get(step.label) orelse 1 else 1;
-        var tries: std.ArrayList(test_report.Attempt) = .empty;
-        try tries.appendSlice(a, try dupeAttempts(a, own.failed_attempts));
-        var number: u32 = 1;
-        var last_log: ?[]const u8 = null;
-        const outcome: test_report.Result = while (true) : (number += 1) {
-            const t_run = if (opts.trace != null or opts.build_events != null) trace_mod.now(io) else 0;
-            if (opts.build_events) |e| e.runStepStarted(step.label, number);
-            var res = try runOne(io, gpa, step_opts, &state, &cas, remote_ptr, run_spec, state.target_timeouts.get(step.label).?, true, null);
-            defer res.deinit(io, gpa);
-            const t_ran = trace_mod.now(io);
-            if (opts.trace) |t| t.span(step.label, .run, t_run, t_ran, .{ .target = step.label });
-            const exit_code = exitCodeOf(res.term);
-            var step_event: build_events.RunStepFinished = .{
-                .target = step.label,
-                .attempt = number,
-                .exit_code = if (res.timed_out) null else exit_code,
-                .timed_out = res.timed_out,
-                .duration_ms = build_events.millis(t_ran - t_run),
-            };
-            defer if (opts.build_events) |e| e.runStepFinished(step_event);
-            if (!res.timed_out and exit_code == 0) break .{
-                .label = step.label,
-                .status = if (tries.items.len > 0) .flaky else .passed,
-                .cached = own.allCached() and step_opts.extra_args.len == 0 and tries.items.len == 0,
-            };
-            var failed: test_report.Result = .{
-                .label = try a.dupe(u8, step.label),
-                .status = if (res.timed_out) .timed_out else .failed,
-                .ran = true,
-                .exit_code = if (res.timed_out) null else exit_code,
-                .output = .{ .captured = .{ res.stdout, res.stderr } },
-            };
-            if (number >= attempts) {
-                const captured = failed;
-                failed.output = try keepRunOutput(io, a, opts.workspace_root, failed.label, res.stdout, res.stderr);
-                if (failed.output == .saved) {
-                    step_event.log = failed.output.saved.path;
-                } else if (opts.build_events != null) {
-                    step_event.log = try writeRunAttemptLog(io, a, opts.workspace_root, captured, number);
-                    last_log = step_event.log;
-                }
-                break failed;
-            }
-            const attempt_log = try writeRunAttemptLog(io, a, opts.workspace_root, failed, number);
-            step_event.log = attempt_log;
-            try tries.append(a, .{ .log_path = attempt_log });
-        };
-        try blocked.bad.put(gpa, step.label, if (outcome.ok()) .no else .failed);
-        if (result) |r| {
-            r.status = outcome.status;
-            r.cached = outcome.cached;
-            r.ran = outcome.ran;
-            r.exit_code = outcome.exit_code;
-            r.output = outcome.output;
-            r.failed_attempts = tries.items;
-            try emitTestResult(opts.build_events, a, r, last_log);
-        } else if (!outcome.ok()) try dependency_failures.append(a, outcome);
+    for (steps.slots) |slot| {
+        try decided.put(gpa, slot.step.label, {});
+        if (slot.dependency_failure) |f| try dependency_failures.append(a, f);
     }
-    for (state.root_labels, results) |label, *r| {
+    for (state.root_labels, tests.results) |label, *r| {
         if (decided.contains(label)) continue;
         const own = state.build_states.get(label) orelse test_report.BuildState{};
         r.failed_attempts = try dupeAttempts(a, own.failed_attempts);
-        if (own.status(try blocked.depsBad(label))) |st| {
+        if (own.status(try steps.blocked.depsBad(label))) |st| {
             r.status = st;
         } else if (own.failed_attempts.len > 0) {
             r.status = .flaky;
@@ -1049,7 +1109,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
 
     return .{
         .arena = arena,
-        .results = results,
+        .results = tests.results,
         .dependency_failures = try dependency_failures.toOwnedSlice(a),
         .build_stats = state.stats,
     };
@@ -1316,6 +1376,7 @@ fn runTargetStep(
     label: []const u8,
     run_spec: ir.RunSpec,
     timeout_s: ?u64,
+    ctx: ?scheduler_mod.StepContext,
 ) !RunResult {
     const label_copy = try gpa.dupe(u8, label);
     errdefer gpa.free(label_copy);
@@ -1325,7 +1386,7 @@ fn runTargetStep(
         _ = t.finish(io, gpa, false);
     };
     const tee_files: ?process_group.Tee = if (tee) |t| .{ .stdout = output[0], .stderr = output[1], .log = t.file } else null;
-    var res = try runOne(io, gpa, opts, state, cas, remote_ptr, run_spec, timeout_s, false, tee_files);
+    var res = try runOne(io, gpa, opts, state, cas, remote_ptr, run_spec, timeout_s, false, tee_files, ctx);
     errdefer res.deinit(io, gpa);
     const exit_code = exitCodeOf(res.term);
     const failed = res.timed_out or exit_code != 0;
@@ -1357,16 +1418,21 @@ fn runOne(
     timeout_s: ?u64,
     spool: bool,
     tee: ?process_group.Tee,
+    ctx: ?scheduler_mod.StepContext,
 ) !process_group.CapturedResult {
-    var ws_dir = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{});
-    defer ws_dir.close(io);
-    try ws_dir.createDirPath(io, ".sindri/run");
-    var run_parent = try ws_dir.openDir(io, ".sindri/run", .{ .iterate = true });
+    var run_parent = try openRunParent(io, opts.workspace_root);
     defer run_parent.close(io);
-    var prep = try prepareRun(io, gpa, opts, state, cas, remote_ptr, run_spec, run_parent);
+    var prep = try prepareRun(io, gpa, opts, state, cas, remote_ptr, run_spec, run_parent, ctx);
     defer prep.deinit(io, gpa);
     const stdio: process_group.Stdio = if (opts.capture_output) .capture else if (tee) |t| .{ .tee = t } else .inherit;
     return prep.exec(io, gpa, stdio, timeout_s, spool);
+}
+
+fn openRunParent(io: Io, ws_root: []const u8) !Io.Dir {
+    var ws_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
+    defer ws_dir.close(io);
+    try ws_dir.createDirPath(io, ".sindri/run");
+    return ws_dir.openDir(io, ".sindri/run", .{ .iterate = true });
 }
 
 const PreparedRun = struct {
@@ -1411,20 +1477,16 @@ fn prepareRun(
     remote_ptr: ?*remote_exec.RemoteExecutor,
     run_spec: ir.RunSpec,
     run_parent: Io.Dir,
+    ctx: ?scheduler_mod.StepContext,
 ) !PreparedRun {
-    if (remote_ptr) |re| {
-        const run_ids = try state.depsets.flatten(gpa, run_spec.input_depset);
-        defer gpa.free(run_ids);
-        for (run_ids) |aid| {
-            if (state.artifacts.get(aid)) |entry| {
-                if (entry.digest) |d| {
-                    try re.ensureBlobInLocalCas(io, gpa, d);
-                }
-            }
-        }
-    }
+    const run_ids = try state.depsets.flatten(gpa, run_spec.input_depset);
+    defer gpa.free(run_ids);
+    const entries = try gpa.alloc(merkle.TreeEntry, run_ids.len);
+    defer gpa.free(entries);
+    if (ctx) |c| try c.treeEntries(run_ids, entries) else try state.artifacts.treeEntries(run_ids, entries);
+    if (remote_ptr) |re| for (entries) |e| try re.ensureBlobInLocalCas(io, gpa, e.digest);
 
-    var run_tree = try state.artifacts.buildMerkleTreeForDepset(gpa, &state.depsets, run_spec.input_depset);
+    var run_tree = try merkle.buildTree(gpa, entries);
     defer run_tree.deinit();
     const run_root_digest = try run_tree.storeInto(io, cas);
 
@@ -1697,8 +1759,11 @@ const HermeticState = struct {
     incompatible: std.StringHashMapUnmanaged(void) = .empty,
     build_states: std.StringHashMapUnmanaged(test_report.BuildState) = .empty,
     test_attempts: std.StringHashMapUnmanaged(u32) = .empty,
+    own_actions: std.StringHashMapUnmanaged([]const usize) = .empty,
+    incompatible_steps: std.StringHashMapUnmanaged(void) = .empty,
 
     fn deinit(self: *HermeticState) void {
+        self.own_actions.deinit(self.gpa);
         self.broken.deinit(self.gpa);
         self.incompatible.deinit(self.gpa);
         self.toolchains.deinit();
@@ -1723,6 +1788,23 @@ fn executeHermeticPhase(
     remote_ptr: ?*remote_exec.RemoteExecutor,
     cache: ?*cache_client.CacheClient,
 ) !HermeticState {
+    var state: HermeticState = undefined;
+    try executeHermeticPhaseWith(io, gpa, opts, cas, ac, remote_ptr, cache, null, &state);
+    return state;
+}
+
+fn executeHermeticPhaseWith(
+    io: Io,
+    gpa: Allocator,
+    opts: BuildOptions,
+    cas: *LocalCas,
+    ac: *ActionCache,
+    remote_ptr: ?*remote_exec.RemoteExecutor,
+    cache: ?*cache_client.CacheClient,
+    steps: ?*Steps,
+    out: *HermeticState,
+) !void {
+    var handed_over = false;
     const ws_path = try Io.Dir.path.join(gpa, &.{ opts.workspace_root, fs_mod.workspace_filename });
     defer gpa.free(ws_path);
     const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(fs_mod.max_kdl_bytes));
@@ -1746,7 +1828,7 @@ fn executeHermeticPhase(
         .{ .os = opts.config.os, .arch = opts.config.arch },
         opts.diagnostic,
     );
-    errdefer toolchains.deinit();
+    errdefer if (!handed_over) toolchains.deinit();
     toolchains.attach(opts.workspace_root, cas);
     if (remote_ptr) |r| try r.setPlatformProperties(if (toolchains.execution.chosen) |c| c.properties else &.{});
     const ws_config: *const workspace_mod.WorkspaceConfig = toolchains.ws_config;
@@ -1779,24 +1861,24 @@ fn executeHermeticPhase(
     errdefer if (!analysis_traced) if (opts.trace) |t| t.span("analysis", .phase, t_analysis, trace_mod.now(io), .{});
 
     var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
+    errdefer if (!handed_over) arena.deinit();
     const a = arena.allocator();
 
     const root_labels = try canonicalRootLabels(a, opts.target_labels);
     if (opts.build_events) |e| e.targetsSelected(root_labels);
 
     var depsets = DepsetStore.init(gpa);
-    errdefer depsets.deinit();
+    errdefer if (!handed_over) depsets.deinit();
 
     var artifacts = ArtifactRegistry.init(gpa);
-    errdefer artifacts.deinit();
+    errdefer if (!handed_over) artifacts.deinit();
 
     var rule_outputs: std.StringHashMapUnmanaged(ir.RuleOutput) = .empty;
-    errdefer {
+    errdefer if (!handed_over) {
         var it = rule_outputs.valueIterator();
         while (it.next()) |ro| ro.deinit();
         rule_outputs.deinit(gpa);
-    }
+    };
 
     var target_map: std.StringHashMapUnmanaged(*const Target) = .empty;
     defer target_map.deinit(gpa);
@@ -1880,9 +1962,11 @@ fn executeHermeticPhase(
     var target_action_indices: std.StringHashMapUnmanaged([]const usize) = .empty;
     defer target_action_indices.deinit(gpa);
     var target_deps: std.StringHashMapUnmanaged([]const []const u8) = .empty;
-    errdefer target_deps.deinit(gpa);
+    errdefer if (!handed_over) target_deps.deinit(gpa);
     var target_timeouts: std.StringHashMapUnmanaged(?u64) = .empty;
-    errdefer target_timeouts.deinit(gpa);
+    errdefer if (!handed_over) target_timeouts.deinit(gpa);
+    var own_actions: std.StringHashMapUnmanaged([]const usize) = .empty;
+    errdefer if (!handed_over) own_actions.deinit(gpa);
 
     const EvalCtx = struct {
         io: Io,
@@ -1911,6 +1995,7 @@ fn executeHermeticPhase(
         toolchains: *ToolchainSets,
         target_deps: *std.StringHashMapUnmanaged([]const []const u8),
         target_timeouts: *std.StringHashMapUnmanaged(?u64),
+        own_actions: *std.StringHashMapUnmanaged([]const usize),
         decls: *rule_decls.Cache,
         runs_target: bool,
         target_is_host: bool,
@@ -2033,6 +2118,7 @@ fn executeHermeticPhase(
             for (target.deps, deps_copy) |d, *dst| dst.* = try ctx.arena.dupe(u8, d);
             try ctx.target_deps.put(ctx.gpa, label_copy, deps_copy);
             try ctx.target_timeouts.put(ctx.gpa, label_copy, timeout_s);
+            try ctx.own_actions.put(ctx.gpa, label_copy, try ctx.arena.dupe(usize, my_indices.items));
             const producing = if (my_indices.items.len == 0) base_deps else try ctx.arena.dupe(usize, my_indices.items);
             try ctx.target_action_indices.put(ctx.gpa, label_copy, producing);
             try ctx.rule_outputs.put(ctx.gpa, label_copy, rule_out);
@@ -2067,6 +2153,7 @@ fn executeHermeticPhase(
         .toolchains = &toolchains,
         .target_deps = &target_deps,
         .target_timeouts = &target_timeouts,
+        .own_actions = &own_actions,
         .decls = &decls,
         .runs_target = execution_platform.runsTarget(toolchains.execution, target_platform),
         .target_is_host = isHost(target_platform),
@@ -2145,6 +2232,38 @@ fn executeHermeticPhase(
         }
     }
 
+    var incompatible_steps: std.StringHashMapUnmanaged(void) = .empty;
+    for (incompatible.run_steps) |t| try incompatible_steps.put(a, t, {});
+
+    out.* = .{
+        .gpa = gpa,
+        .arena = arena,
+        .root_labels = built_roots,
+        .depsets = depsets,
+        .artifacts = artifacts,
+        .rule_outputs = rule_outputs,
+        .stats = .{},
+        .rule_stats = engine.stats,
+        .rules_compiled = rules_compiled,
+        .toolchains = toolchains,
+        .remote_cache = .{},
+        .target_deps = target_deps,
+        .target_timeouts = target_timeouts,
+        .test_attempts = test_attempts,
+        .own_actions = own_actions,
+        .incompatible_steps = incompatible_steps,
+    };
+    handed_over = true;
+    errdefer out.deinit();
+    const sa = out.arena.allocator();
+
+    for (incompatible.run_steps) |t| try out.incompatible.put(gpa, t, {});
+    for (incompatible.actions) |t| try out.incompatible.put(gpa, t, {});
+    const action_count = scheduled_nodes.items.len;
+    if (steps) |st| try st.plan(out, &scheduled_nodes, &target_action_indices);
+    const all_nodes: []const scheduler_mod.ScheduledAction = scheduled_nodes.items;
+    const action_nodes = all_nodes[0..action_count];
+
     var maybe_sb: ?executor_mod.SandboxExecutor = null;
     defer if (maybe_sb) |*sb| sb.deinit(io);
 
@@ -2153,7 +2272,7 @@ fn executeHermeticPhase(
     else blk: {
         maybe_sb = try executor_mod.SandboxExecutor.init(io, gpa, opts.workspace_root, cas, ac);
         maybe_sb.?.warn_writer = opts.warn_writer;
-        if (opts.remote.require_sandbox and nodes.len > 0) if (maybe_sb.?.unsandboxedReason()) |reason| {
+        if (opts.remote.require_sandbox and action_count > 0) if (maybe_sb.?.unsandboxedReason()) |reason| {
             if (opts.diagnostic) |d| d.set("SINDRI_REQUIRE_SANDBOX is set, but actions cannot run in the sandbox: {s}", .{reason});
             return error.SandboxUnavailable;
         };
@@ -2172,7 +2291,7 @@ fn executeHermeticPhase(
         .diagnostic = opts.diagnostic,
         .log_root = opts.workspace_root,
         .truncate_failure_output = !opts.remote.ci_mode,
-        .toolchains = toolchains.exec(),
+        .toolchains = out.toolchains.exec(),
         .trace = opts.trace,
         .keep_going = opts.keep_going,
         .action_output = opts.action_output,
@@ -2180,14 +2299,16 @@ fn executeHermeticPhase(
         .remote_execution = remote_ptr != null,
         .child_progress = opts.progress,
         .incompatible = incompatible_nodes,
+        .steps = if (steps) |st| st.hook() else null,
     });
     if (opts.progress) |p| p.setPhase(.execute, 0);
     const t_exec = trace_mod.now(io);
-    var report = sched.run(io, nodes, &depsets, &artifacts) catch |err| {
+    var report = sched.run(io, all_nodes, &out.depsets, &out.artifacts) catch |err| {
         if (opts.trace) |t| t.span("execute", .phase, t_exec, trace_mod.now(io), .{});
         return err;
     };
     defer report.deinit();
+    const outcomes = report.outcomes[0..action_count];
     prof.execute = trace_mod.now(io) - t_exec;
     const remote_cache: RemoteCacheCounters = if (maybe_caching) |*c| .{
         .hits = c.stats.remote_hits.load(.monotonic),
@@ -2196,9 +2317,9 @@ fn executeHermeticPhase(
         .blobs_uploaded = c.client.stats.blobsUploaded(),
     } else .{};
     if (opts.trace) |t| t.span("execute", .phase, t_exec, t_exec + prof.execute, .{});
-    if (opts.profile.enabled()) try profile_mod.emit(profileSink(opts.profile, toolchains.execution), profile_mod.BuildCounters{
+    if (opts.profile.enabled()) try profile_mod.emit(profileSink(opts.profile, out.toolchains.execution), profile_mod.BuildCounters{
         .targets = resolved.targets.len,
-        .actions = nodes.len,
+        .actions = action_count,
         .actions_executed = report.stats.executed,
         .action_cache_hits = report.stats.cache_hits,
         .actions_incompatible = report.stats.incompatible,
@@ -2217,15 +2338,9 @@ fn executeHermeticPhase(
         .remote_blobs_uploaded = remote_cache.blobs_uploaded,
     }, prof);
 
-    var summary: keep_going_mod.Summary = .{};
-    var broken: std.StringHashMapUnmanaged(void) = .empty;
-    errdefer broken.deinit(gpa);
-    var incompatible_targets: std.StringHashMapUnmanaged(void) = .empty;
-    errdefer incompatible_targets.deinit(gpa);
-    for (incompatible.run_steps) |t| try incompatible_targets.put(gpa, t, {});
     if (report.stats.failed > 0 or report.stats.incompatible > 0) {
-        const targets = try keep_going_mod.failedTargets(a, nodes, report.outcomes);
-        summary = .{
+        const targets = try keep_going_mod.failedTargets(sa, action_nodes, outcomes);
+        out.summary = .{
             .failed_actions = report.stats.failed,
             .skipped_actions = report.stats.skipped,
             .failed_targets = targets.failed,
@@ -2233,32 +2348,15 @@ fn executeHermeticPhase(
             .incompatible_actions = report.stats.incompatible,
             .incompatible_targets = targets.incompatible,
         };
-        for (targets.failed) |t| try broken.put(gpa, t, {});
-        for (targets.skipped) |t| try broken.put(gpa, t, {});
-        for (targets.incompatible) |t| try incompatible_targets.put(gpa, t, {});
+        for (targets.failed) |t| try out.broken.put(gpa, t, {});
+        for (targets.skipped) |t| try out.broken.put(gpa, t, {});
+        for (targets.incompatible) |t| try out.incompatible.put(gpa, t, {});
     }
 
-    const build_states: std.StringHashMapUnmanaged(test_report.BuildState) = if (opts.tests_only) try test_report.buildStates(a, nodes, report.outcomes, report.failed_attempts) else .empty;
-    return .{
-        .gpa = gpa,
-        .arena = arena,
-        .root_labels = built_roots,
-        .depsets = depsets,
-        .artifacts = artifacts,
-        .rule_outputs = rule_outputs,
-        .stats = report.stats,
-        .rule_stats = engine.stats,
-        .rules_compiled = rules_compiled,
-        .toolchains = toolchains,
-        .remote_cache = remote_cache,
-        .target_deps = target_deps,
-        .target_timeouts = target_timeouts,
-        .summary = summary,
-        .broken = broken,
-        .incompatible = incompatible_targets,
-        .build_states = build_states,
-        .test_attempts = test_attempts,
-    };
+    if (opts.tests_only) out.build_states = try test_report.buildStates(sa, action_nodes, outcomes, report.failed_attempts[0..action_count]);
+    out.stats = report.stats;
+    out.rule_stats = engine.stats;
+    out.remote_cache = remote_cache;
 }
 
 fn targetActions(arena: Allocator, nodes: []const scheduler_mod.ScheduledAction) Allocator.Error![]const usize {

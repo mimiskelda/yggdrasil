@@ -196,7 +196,6 @@ pub const Tree = struct {
 
     pub fn stepFinished(self: *Tree, slot: usize) void {
         if (slot < max_slots) self.slots[slot].finish();
-        self.phaseStep();
     }
 
     pub fn childPipe(self: *Tree, slot: usize) ?ChildPipe {

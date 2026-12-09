@@ -1131,7 +1131,13 @@ fn expectRunSteps(sum: *const pipeline.RunSummary, expected: []const [2][]const 
     }
 }
 
-test "sindri run runs runnable dependencies once, deps first in label order, and passes args only to the root" {
+fn expectOneOf(got: []const u8, allowed: []const []const u8) !void {
+    for (allowed) |want| if (std.mem.eql(u8, got, want)) return;
+    std.debug.print("unexpected: {s}\n", .{got});
+    return error.TestUnexpectedResult;
+}
+
+test "sindri run runs runnable dependencies once, each after its own dependencies, reports in run order, and passes args only to the root" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var fx = try RunDepsFixture.init(io, gpa);
@@ -1149,7 +1155,7 @@ test "sindri run runs runnable dependencies once, deps first in label order, and
         });
         const log = try fx.log(io, gpa);
         defer gpa.free(log);
-        try std.testing.expectEqualStrings("C\nA\nB\nR\n", log);
+        try expectOneOf(log, &.{ "C\nA\nB\nR\n", "C\nB\nA\nR\n" });
         const store = try fx.tmp.dir.readFileAlloc(io, "store.txt", gpa, .limited(4096));
         defer gpa.free(store);
         const want = try std.fmt.allocPrint(gpa, "{s}/.sindri", .{fx.root});
@@ -1222,12 +1228,12 @@ test "sindri run stops at a failing dependency and never runs its dependents" {
     var sum = try fx.run(io, gpa, &.{"//stacks/r:run"}, &.{"up"});
     defer sum.deinit();
     try std.testing.expectEqual(@as(i32, 5), sum.exit_code);
-    try std.testing.expectEqual(@as(usize, 3), sum.results.len);
-    try std.testing.expectEqualStrings("//stacks/b:run", sum.results[2].label);
-    try std.testing.expectEqual(@as(i32, 5), sum.results[2].exit_code);
+    const last = sum.results[sum.results.len - 1];
+    try std.testing.expectEqualStrings("//stacks/b:run", last.label);
+    try std.testing.expectEqual(@as(i32, 5), last.exit_code);
     const log = try fx.log(io, gpa);
     defer gpa.free(log);
-    try std.testing.expectEqualStrings("C\nA\nB\n", log);
+    try expectOneOf(log, &.{ "C\nB\n", "C\nA\nB\n", "C\nB\nA\n" });
 }
 
 test "sindri run with two roots sharing a runnable dependency runs it once, without the args" {

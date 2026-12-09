@@ -31,7 +31,7 @@ genrule "wasm" {
 bun_test "sync-test" {
     hermetic #false
     srcs "sync.test.ts"
-    deps ":wasm"
+    deps ":wasm" (keep)"//:install"
     paths "libs/zig/plugin-terraform/sync.test.ts"
     pass_through_env "SINDRI_LAUNCHER_OPTIMIZE"
 }
