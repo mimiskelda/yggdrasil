@@ -1,0 +1,1 @@
+{"label":"//apps/hello:go-workspace","package":"apps/hello","name":"go-workspace","rule":"go_workspace","srcs":["go.mod"],"src_artifact_ids":[1],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

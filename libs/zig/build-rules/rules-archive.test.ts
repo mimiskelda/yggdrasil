@@ -15,7 +15,15 @@ const sources: Entry[] = [
 ];
 
 test('the archive carries the Zig rules, the Zig rule library sources and the scripts only', () => {
-  const packaged = ['concat_files.zig', 'sindri-rule/src/root.zig', 'sindri-rule/src/protocol.zig', 'scripts/buf-generate.ts', 'scripts/nested/helper.ts'];
+  const packaged = [
+    'concat_files.zig',
+    'sindri-rule/src/root.zig',
+    'sindri-rule/src/protocol.zig',
+    'sindri-rule/src/go_deps/main.go',
+    'sindri-rule/src/go_deps/go.mod',
+    'scripts/buf-generate.ts',
+    'scripts/nested/helper.ts',
+  ];
   const left = [
     'README.md',
     'CHANGELOG.md',
@@ -30,6 +38,11 @@ test('the archive carries the Zig rules, the Zig rule library sources and the sc
     'sindri-rule/build.zig',
     'sindri-rule/README.md',
     'sindri-rule/src/testdata/x.zig',
+    'sindri-rule/src/testdata/x.go',
+    'sindri-rule/src/go_deps.go',
+    'sindri-rule/src/go_deps/main_test.go',
+    'sindri-rule/src/go_deps/deeper/x.go',
+    'go_deps.go',
     'consumer.test.ts',
     'zig.test.mjs',
     'testdata/consumer/BUILD.fixture.kdl',

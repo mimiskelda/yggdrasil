@@ -1,0 +1,1 @@
+{"error":"more than one dep provides GoWorkspaceInfo: //libs/go:go-workspace and //:go-workspace"}

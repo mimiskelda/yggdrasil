@@ -1,0 +1,1 @@
+{"label":"//libs/go/greeting:vet","package":"libs/go/greeting","name":"vet","rule":"go_vet","srcs":["greeting.go"],"src_artifact_ids":[1],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

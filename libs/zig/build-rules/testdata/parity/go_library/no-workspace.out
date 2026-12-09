@@ -1,0 +1,1 @@
+{"error":"no dep provides GoWorkspaceInfo: add //<R>:go-workspace to this target's deps, where <R> is the directory of the go.work or go.mod of this package's Go workspace"}

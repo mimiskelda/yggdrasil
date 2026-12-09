@@ -1,0 +1,1 @@
+{"label":"//libs/go/it's:fmt-check","package":"libs/go/it's","name":"fmt-check","rule":"go_fmt_check","srcs":["a b.go"],"src_artifact_ids":[1],"deps":[],"attrs":{},"externals":{},"depset_files":{}}
