@@ -652,6 +652,7 @@ const Fill = struct {
         step: []const u8 = "",
         blob: ?Digest = null,
         indexed: bool = false,
+        entry: archive.EntryReport = .{},
     };
 
     const Checked = struct {
@@ -673,6 +674,8 @@ const Fill = struct {
             const err = j.err orelse continue;
             if (err == error.HashMismatch)
                 f.who().report(f.diag, "{s} does not match {s} {s} from the lock file", .{ j.archive.url, j.archive.pinName(), j.archive.pinText() })
+            else if (err == error.ArchiveLinkRefused)
+                f.who().report(f.diag, "archive {s} is pinned by \"checked\" but holds the link {s}; a checked archive may hold only regular files and directories", .{ j.archive.url, j.entry.name() orelse "?" })
             else
                 f.who().report(f.diag, "failed to {s} {s} into {s}: {s}{f}", .{ j.step, j.archive.url, j.archive.dest, @errorName(err), j.failure });
             return err;
@@ -697,6 +700,7 @@ const Fill = struct {
             break :blk got.file;
         } else try package_store.openPinned(&fetcher, ar.url, ar.pin() orelse return error.PluginProtocol, &job.step, &job.failure);
         defer file.close(io);
+        errdefer if (job.indexed) package_store.dropCheckedPin(io, f.cas.store_path, ar.checkedKey().?);
 
         job.step = "unpack";
         const format = ar.format.unpacked() orelse {
@@ -719,7 +723,7 @@ const Fill = struct {
         defer dest.close(io);
         var read_buf: [64 * 1024]u8 = undefined;
         var reader = file.reader(io, &read_buf);
-        try archive.extractWith(io, f.gpa, &reader, format, dest, null, .{ .strip_components = ar.strip_components, .normalize = ar.normalize });
+        try archive.extractWith(io, f.gpa, &reader, format, dest, &job.entry, .{ .strip_components = ar.strip_components, .normalize = ar.normalize, .refuse_links = ar.checked != null });
     }
 };
 
@@ -1531,6 +1535,61 @@ test "a failed check drops the checked-pin index entries the install read, so th
     w.spec.dest_rel = "toolchains/again";
     w.spec.marker = "again-key";
     try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
+    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", reg.alpha);
+}
+
+test "a checked archive that holds a symlink fails before the check round, naming the URL and the entry, and publishes and indexes nothing" {
+    const gpa = testing.allocator;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const linked = try archive.buildArchive(gpa, .zip, &.{
+        .{ .name = "alpha-1.0/a.go", .data = "package alpha" },
+        .{ .name = "alpha-1.0/injected.go", .data = "a.go", .kind = .symlink },
+    });
+    defer gpa.free(linked);
+    const lock = try std.fmt.allocPrint(gpa, "base {s}\npkg alpha h1:alpha-sum checked\n", .{reg.base});
+    defer gpa.free(lock);
+    var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+    defer w.deinit();
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = linked } };
+    try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w, .diag = &diag, .expect = error.ArchiveLinkRefused }));
+    const expected = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): archive {s}/alpha.zip is pinned by \"checked\" but holds the link alpha-1.0/injected.go; a checked archive may hold only regular files and directories", .{reg.base});
+    defer gpa.free(expected);
+    try testing.expectEqualStrings(expected, diag.get().?);
+    try testing.expect(!w.published());
+    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", null);
+}
+
+test "an indexed checked blob that fails to unpack has its index entry dropped, so the next install downloads the archive" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const lock = try std.fmt.allocPrint(gpa, "base {s}\npkg alpha h1:alpha-sum checked\n", .{reg.base});
+    defer gpa.free(lock);
+    var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+    defer w.deinit();
+    const junk = "not a zip archive";
+    const blob = try w.ws.cas.putBytes(io, junk);
+    try package_store.indexCheckedPin(io, w.ws.cas.store_path, package_store.checkedPinKey("h1:alpha-sum", "zip"), blob);
+    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", junk);
+
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha } };
+    var index_only: TestRegistry = .{ .server = reg.server, .io = io, .requests = 1, .routes = &routes };
+    const t = try std.Thread.spawn(.{}, TestRegistry.run, .{&index_only});
+    const result = w.installStore(&diag);
+    t.join();
+    try testing.expect(std.meta.isError(result));
+    try testing.expect(std.mem.find(u8, diag.get().?, "failed to unpack") != null);
+    try testing.expect(!w.published());
+    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", null);
+
+    try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
+    try expectContents(w.ws.store, "toolchains/store/pkgs/alpha/README", "alpha");
     try expectCheckedIndex(&w, "h1:alpha-sum", "zip", reg.alpha);
 }
 

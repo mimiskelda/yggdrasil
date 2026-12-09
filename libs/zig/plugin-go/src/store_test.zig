@@ -214,3 +214,21 @@ test "the check round rejects a listing hash that is not sha256 hex" {
     listing[1].sha256 = "xyz";
     try expectError(.{ .request = "check", .lockfiles = check_locks, .listing = &listing }, "store listing: invalid sha256 \"xyz\" for " ++ lib_dir ++ "/go.mod");
 }
+
+test "the check round rejects a module file whose name contains a newline, even when the forged hash matches" {
+    const forged = "go.mod\n" ++ x_go_sha256 ++ "  example.com/Mixed/lib@v1.0.0-RC.1/internal/x/x.go";
+    var files = [_]Entry{
+        .{ .path = "example.com/Mixed/lib@v1.0.0-RC.1/" ++ forged, .sha256 = lib_go_mod_sha256 },
+        .{ .path = "example.com/Mixed/lib@v1.0.0-RC.1/lib.go", .sha256 = lib_go_sha256 },
+    };
+    const forged_hash = try store.hash1(testing.allocator, &files);
+    defer testing.allocator.free(forged_hash);
+    try testing.expectEqualStrings(lib_zip, forged_hash);
+    const listing = [_]Entry{ lib_listing[0], .{ .path = lib_dir ++ "/" ++ forged, .sha256 = lib_go_mod_sha256 }, lib_listing[3], lib_listing[6] };
+    try expectError(.{ .request = "check", .lockfiles = check_locks, .listing = &listing }, "example.com/Mixed/lib v1.0.0-RC.1: the store's " ++ lib_dir ++ " has a file whose name contains a newline: \"" ++ lib_dir ++ "/go.mod\\n" ++ x_go_sha256 ++ "  example.com/Mixed/lib@v1.0.0-RC.1/internal/x/x.go\"");
+}
+
+test "the check round rejects the store when any listed file name contains a newline" {
+    const listing = lib_listing ++ [_]Entry{.{ .path = "cache/download/evil\nname", .sha256 = lib_go_sha256 }};
+    try expectError(.{ .request = "check", .lockfiles = check_locks, .listing = &listing }, "store listing: a file name contains a newline: \"cache/download/evil\\nname\"");
+}

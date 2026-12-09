@@ -197,6 +197,8 @@ pub fn verify(a: Allocator, modules: []const Module, listing: []const Entry, mes
                 const prefix = try std.fmt.allocPrint(a, "{s}/", .{d});
                 var i = lowerBound(sorted, prefix);
                 while (i < sorted.len and std.mem.startsWith(u8, sorted[i].path, prefix)) : (i += 1) {
+                    if (std.mem.findScalar(u8, sorted[i].path, '\n') != null)
+                        return fail(a, message, "{s}: the store's {s} has a file whose name contains a newline: \"{f}\"", .{ try m.label(a), d, std.zig.fmtString(sorted[i].path) });
                     const name = try std.fmt.allocPrint(a, "{s}@{s}/{s}", .{ m.module, m.version, sorted[i].path[prefix.len..] });
                     try files.append(a, .{ .path = name, .sha256 = try sha256Hex(a, sorted[i], message) });
                 }
@@ -206,6 +208,10 @@ pub fn verify(a: Allocator, modules: []const Module, listing: []const Entry, mes
         if (!std.mem.eql(u8, actual, m.hash))
             return fail(a, message, "{s}: {s}:{d} pins {s} but the store's {s} hashes to {s}", .{ try m.label(a), m.lockfile, m.line, m.hash, d, actual });
         v.* = d;
+    }
+    for (sorted) |e| {
+        if (std.mem.findScalar(u8, e.path, '\n') != null)
+            return fail(a, message, "store listing: a file name contains a newline: \"{f}\"", .{std.zig.fmtString(e.path)});
     }
     return verified;
 }
