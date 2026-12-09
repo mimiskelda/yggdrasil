@@ -488,7 +488,7 @@ Cost: `--affected` loads (parses, never rule-evaluates) the graph of the candida
 Filters select **roots**. A selected target's dependencies are always built, even when they are untagged, excluded, or do not provide the selected providers. `sindri query` prints the selected roots:
 
 - `--output=label` (default): sorted, one per line.
-- `--output=json`: `{"targets":[...],"stats":{...},"affected":{"base_ref","merge_base","global_input","bun_inputs":[{"path","changed_packages","targets","fallback"}],"workspace_targets":[...],"changed_files":[...]}}`.
+- `--output=json`: `{"targets":[...],"stats":{...},"affected":{"base_ref","merge_base","global_input","bun_inputs":[{"path","changed_packages","targets","fallback"}],"plugin_inputs":[{"plugin","files","packages","named_targets","targets","fallback"}],"workspace_targets":[...],"changed_files":[...]}}`.
 - `--output=graph`: the resolved graph JSON of the roots and their dependencies.
 - `--output=dot`: [Graphviz DOT](https://graphviz.org/doc/info/lang.html) of the roots and the dependency edges between them (`| dot -Tsvg > graph.svg`).
 

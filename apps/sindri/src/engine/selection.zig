@@ -478,8 +478,12 @@ fn narrowToAffected(
         var runtime: ?*PluginRuntime = null;
         defer if (runtime) |r| r.deinit(io);
         for (ws_config.affected_plugins, 0..) |spec, pi| {
-            const files = if (pi < claimed.len) claimed[pi] else &.{};
-            if (files.len == 0) continue;
+            const listed = if (pi < claimed.len) claimed[pi] else &.{};
+            if (listed.len == 0) continue;
+            const files = try s.dupe(affected_mod.ChangedFile, listed);
+            for (files) |*cf| if (cf.kind == .deleted) {
+                cf.owner_package = try ownerPackage(io, s, workspace_root, cf.path);
+            };
             const paths = try a.alloc([]const u8, files.len);
             for (paths, files) |*p, cf| p.* = try a.dupe(u8, cf.path);
             var input: PluginInput = .{ .plugin = try a.dupe(u8, spec.name), .files = paths };
@@ -489,7 +493,7 @@ fn narrowToAffected(
                 .narrowed => |n| {
                     input.packages = try dupeStrings(a, n.packages);
                     input.named_targets = try dupeStrings(a, n.targets);
-                    input.targets = try dupeStrings(a, try affected_mod.pluginAffected(s, index_targets, paths, n.packages, n.targets));
+                    input.targets = try dupeStrings(a, try affected_mod.pluginAffected(s, index_targets, files, n.packages, n.targets));
                     try direct.appendSlice(s, input.targets);
                     for (paths) |p| try narrowed.put(s, p, {});
                 },
@@ -593,7 +597,11 @@ fn runAffectedPlugin(
     defer local.deinit();
     return runAffectedPluginInner(ctx, spec, claimed, changed, targets, &local) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => .{ .fallback = try ctx.s.dupe(u8, local.get() orelse @errorName(err)) },
+        else => {
+            var why: Io.Writer.Allocating = .init(ctx.s);
+            diagnostic.writeMessage(ctx.io, &why.writer, local.get() orelse @errorName(err)) catch return error.OutOfMemory;
+            return .{ .fallback = why.written() };
+        },
     };
 }
 
@@ -656,9 +664,7 @@ fn runAffectedPluginInner(
         }
     }
 
-    const inputs = try s.alloc([]const u8, claimed.len);
-    for (inputs, claimed) |*i, cf| i.* = cf.path;
-    const readers = try affected_mod.readersOf(s, targets, inputs);
+    const readers = try affected_mod.readersOf(s, targets, claimed);
     const candidates = try s.alloc(affected_plugin.Candidate, readers.len);
     for (candidates, readers) |*c, r| {
         const t = targets[r.target];
@@ -693,10 +699,14 @@ fn callAffected(s: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Modu
 
 fn listWorkspaceFiles(io: Io, a: Allocator, ws_root: []const u8, diag: *Diagnostic) ![]const []const u8 {
     const out = try git(io, a, ws_root, &.{ "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).sindri", ":(exclude)sindri-out" }, diag);
-    const listed = try affected_mod.parseNulPathsZ(a, out, .added);
-    const paths = try a.alloc([]const u8, listed.len);
-    for (paths, listed) |*p, l| p.* = l.path;
-    return paths;
+    const missing_out = try git(io, a, ws_root, &.{ "ls-files", "--deleted", "-z", "--", ".", ":(exclude).sindri", ":(exclude)sindri-out" }, diag);
+    var missing: std.StringHashMapUnmanaged(void) = .empty;
+    for (try affected_mod.parseNulPathsZ(a, missing_out, .deleted)) |m| try missing.put(a, m.path, {});
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (try affected_mod.parseNulPathsZ(a, out, .added)) |l| {
+        if (!missing.contains(l.path)) try paths.append(a, l.path);
+    }
+    return paths.items;
 }
 
 const OverlayChange = union(enum) { none, rule: []const u8, global };
@@ -1769,6 +1779,9 @@ fn affectedPluginFixture(module: []const u8) !Fixture {
         .{ "mods/y/BUILD.kdl", "lib \"test\" {\n    srcs \"deps.lock\" \"uses.txt\"\n}\n" },
         .{ "mods/y/deps.lock", "m9 1\nm8 1\n" },
         .{ "mods/y/uses.txt", "m9\n" },
+        .{ "mods/z/BUILD.kdl", "lib \"test\" {\n    srcs \"uses.txt\" {\n        glob \"*.lock\"\n    }\n}\n" },
+        .{ "mods/z/deps.lock", "m9 1\n" },
+        .{ "mods/z/uses.txt", "m9\n" },
         .{ "libs/zig/k/BUILD.kdl", "zig_test \"test\" {\n    srcs \"k.zig\"\n}\n" },
         .{ "libs/zig/k/k.zig", "test {}\n" },
     };
@@ -1891,4 +1904,18 @@ test "--affected: with a lockfile per module, a plugin narrows each change to th
     try fx.write("mods/y/deps.lock", "m9 1\nm8 1\n");
     try fx.write("deps.lock", "m1 2\nm2 1\n");
     try fx.expectLabels(plugin_req, &.{ "//:all", "//apps/a:test", "//mods/x:test" });
+}
+
+test "--affected: a plugin narrows a deleted claimed file that a target reads through a srcs glob" {
+    var fx = try affectedPluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    try fx.tmp.dir.deleteFile(std.testing.io, "mods/z/deps.lock");
+    var sel = try fx.run("", plugin_req);
+    defer sel.deinit();
+    try expectStrings(&.{"//mods/z:test"}, sel.labels);
+    const pi = sel.affected.?.plugin_inputs[0];
+    try std.testing.expect(pi.fallback == null);
+    try expectStrings(&.{"mods/z"}, pi.packages);
 }

@@ -242,24 +242,13 @@ pub fn parseAffectedReply(a: Allocator, json: []const u8, candidates: []const Ca
         error.OutOfMemory => return error.OutOfMemory,
         error.NotStrings => return broke(a, "\"targets\" is not an array of strings", .{}),
     };
-    for (packages) |p| if (!validDir(p)) return broke(a, "package \"{s}\" is not a normalized workspace-relative directory", .{p});
+    for (packages) |p| if (!fs_mod.isNormalizedDir(p)) return broke(a, "package \"{s}\" is not a normalized workspace-relative directory", .{p});
     for (targets) |t| {
         for (candidates) |c| {
             if (std.mem.eql(u8, c.label, t)) break;
         } else return broke(a, "target \"{s}\" is not one of the targets it was sent", .{t});
     }
     return .{ .narrowed = .{ .packages = packages, .targets = targets } };
-}
-
-fn validDir(dir: []const u8) bool {
-    if (dir.len == 0) return true;
-    if (dir[0] == '/' or dir[dir.len - 1] == '/') return false;
-    var it = std.mem.splitScalar(u8, dir, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
-        if (std.mem.findAny(u8, seg, ":\\") != null) return false;
-    }
-    return true;
 }
 
 const testing = std.testing;

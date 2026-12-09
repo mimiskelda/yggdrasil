@@ -193,6 +193,17 @@ pub fn isBuildFile(path: []const u8) bool {
     return std.mem.eql(u8, path, build_filename) or std.mem.endsWith(u8, path, "/" ++ build_filename);
 }
 
+pub fn isNormalizedDir(dir: []const u8) bool {
+    if (dir.len == 0) return true;
+    if (dir[0] == '/' or dir[dir.len - 1] == '/') return false;
+    var it = std.mem.splitScalar(u8, dir, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        if (std.mem.findAny(u8, seg, ":\\") != null) return false;
+    }
+    return true;
+}
+
 pub fn containsStr(list: []const []const u8, s: []const u8) bool {
     for (list) |item| if (std.mem.eql(u8, item, s)) return true;
     return false;

@@ -406,6 +406,7 @@ const Context = struct {
     const Options = struct {
         only: ?sindri.rule_decl.Behaviour = null,
         notice: ?*Io.Writer = null,
+        warn: ?*Io.Writer = null,
         select: bool = true,
         check_visibility: bool = true,
     };
@@ -447,7 +448,7 @@ const Context = struct {
         var affected = args.affected;
         if (affected) |*aff| {
             aff.plugins.store_root = ctx.store_root;
-            if (opts.notice) |notice| {
+            if (opts.warn) |warn| {
                 builder = .{
                     .io = io,
                     .gpa = gpa,
@@ -457,8 +458,8 @@ const Context = struct {
                     .cfg = &ctx.cfg,
                     .jobs = args.jobs,
                     .bins = RuleBins.resolve(env),
-                    .warn_writer = notice,
-                    .remote = remoteConfig(args, env, diag) catch .{},
+                    .warn_writer = warn,
+                    .remote = remoteConfigOrDefault(args, env),
                     .profile = .{},
                     .trace = trace,
                     .build_events = null,
@@ -504,6 +505,7 @@ fn runQuery(
     diag: *sindri.Diagnostic,
     stdout_writer: *Io.Writer,
     stderr_writer: *Io.Writer,
+    shared_stderr: *Io.Writer,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
     progress: ?*sindri.progress.Tree,
@@ -516,10 +518,10 @@ fn runQuery(
     if (progress) |p| p.setPhase(.load, 0);
     if (sindri.query.isExpression(args.patterns)) {
         if (progress) |p| p.stop();
-        return runQueryExpression(io, gpa, args, env, diag, stdout_writer, stderr_writer, profile, trace);
+        return runQueryExpression(io, gpa, args, env, diag, stdout_writer, stderr_writer, shared_stderr, profile, trace);
     }
     const t_select = Io.Timestamp.now(io, .awake).nanoseconds;
-    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .check_visibility = false });
+    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .warn = shared_stderr, .check_visibility = false });
     defer ctx.deinit();
     const sel = &ctx.selection;
     if (progress) |p| if (args.output == .label or args.output == .json) p.stop();
@@ -623,6 +625,7 @@ fn runQueryExpression(
     diag: *sindri.Diagnostic,
     stdout_writer: *Io.Writer,
     stderr_writer: *Io.Writer,
+    shared_stderr: *Io.Writer,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
 ) !void {
@@ -653,8 +656,8 @@ fn runQueryExpression(
         .cfg = &cfg,
         .jobs = args.jobs,
         .bins = RuleBins.resolve(env),
-        .warn_writer = stderr_writer,
-        .remote = remoteConfig(args, env, diag) catch .{},
+        .warn_writer = shared_stderr,
+        .remote = remoteConfigOrDefault(args, env),
         .profile = .{},
         .trace = trace,
         .build_events = null,
@@ -806,6 +809,12 @@ fn printError(io: Io, writer: *Io.Writer, err: anyerror, diag: *const sindri.Dia
     try writer.flush();
 }
 
+fn remoteConfigOrDefault(args: CliArgs, env: *const std.process.Environ.Map) sindri.pipeline.RemoteConfig {
+    var local = sindri.Diagnostic.init(std.heap.page_allocator);
+    defer local.deinit();
+    return remoteConfig(args, env, &local) catch .{};
+}
+
 fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{InvalidRemoteCacheTransport}!sindri.pipeline.RemoteConfig {
     const from_env = args.remote_executor == null;
     const cache_endpoint: ?[]const u8 = args.remote_cache orelse if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE")) else null;
@@ -895,7 +904,7 @@ fn runBuild(
 ) !?sindri.BuildSummary {
     defer if (progress) |p| p.stop();
     if (progress) |p| p.setPhase(.load, 0);
-    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .select = !args.all_rules or selectsTargets(args) });
+    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .warn = shared_stderr, .select = !args.all_rules or selectsTargets(args) });
     defer ctx.deinit();
     try printAffectedNotes(selectionBunInputs(&ctx.selection), selectionPluginInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0 and !args.all_rules) {
@@ -982,7 +991,7 @@ fn runRun(
 ) !?sindri.RunSummary {
     defer if (progress) |p| p.stop();
     if (progress) |p| p.setPhase(.load, 0);
-    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = if (args.command == .check) .check else null, .notice = stderr_writer });
+    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = if (args.command == .check) .check else null, .notice = stderr_writer, .warn = shared_stderr });
     defer ctx.deinit();
     try printAffectedNotes(selectionBunInputs(&ctx.selection), selectionPluginInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0 and args.dry_run) {
@@ -1039,7 +1048,7 @@ fn runTest(
 ) !?sindri.TestSummary {
     defer if (progress) |p| p.stop();
     if (progress) |p| p.setPhase(.load, 0);
-    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = .@"test", .notice = stderr_writer });
+    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = .@"test", .notice = stderr_writer, .warn = shared_stderr });
     defer ctx.deinit();
     try printAffectedNotes(selectionBunInputs(&ctx.selection), selectionPluginInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0) {
@@ -1183,6 +1192,8 @@ const ResolverBuilder = struct {
 
     fn build(ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*sindri.Diagnostic) anyerror![]const []const u8 {
         const self: *ResolverBuilder = @ptrCast(@alignCast(ctx));
+        var remote = self.remote;
+        if (remote.download_outputs == .minimal) remote.download_outputs = .toplevel;
         return sindri.pipeline.buildWasmModules(self.io, self.gpa, a, .{
             .workspace_root = self.workspace_root,
             .store_root = self.store_root,
@@ -1193,7 +1204,7 @@ const ResolverBuilder = struct {
             .zig_bin = self.bins.zig,
             .diagnostic = diag,
             .warn_writer = self.warn_writer,
-            .remote = self.remote,
+            .remote = remote,
             .profile = self.profile,
             .trace = self.trace,
             .build_events = self.build_events,
@@ -1463,7 +1474,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
 
     const exit_code: u8 = switch (parsed.command) {
         .query => blk: {
-            runQuery(io, gpa, parsed, env, &diag, stdout_writer, stderr_writer, profile, trace_ptr, progress) catch |err| {
+            runQuery(io, gpa, parsed, env, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
                 failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
@@ -2327,7 +2338,7 @@ fn runQueryStreamsForTest(io: Io, gpa: Allocator, argv: []const []const u8) !Que
     defer diag.deinit();
     var notes: Io.Writer.Allocating = .init(gpa);
     defer notes.deinit();
-    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, &notes.writer, .{}, null, null);
     const stdout = try out.toOwnedSlice();
     errdefer gpa.free(stdout);
     return .{ .stdout = stdout, .stderr = try notes.toOwnedSlice() };
@@ -2584,7 +2595,7 @@ test "runQuery discovers workspace root from nested subdir and writes determinis
     defer trace.deinit();
     var notes: Io.Writer.Allocating = .init(gpa);
     defer notes.deinit();
-    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, &trace, null);
+    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, &notes.writer, .{}, &trace, null);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
     defer parsed.deinit();
@@ -2710,7 +2721,7 @@ test "runQuery reads an expression from the selectors and writes DOT for express
         defer env.deinit();
         var diag = sindri.Diagnostic.init(gpa);
         defer diag.deinit();
-        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, &notes.writer, .{}, null, null);
         try std.testing.expectEqualStrings(c.want, out.written());
     }
 }
@@ -2830,7 +2841,7 @@ test "query --rules prints each rule's source as text and as JSON" {
         defer env.deinit();
         var diag = sindri.Diagnostic.init(gpa);
         defer diag.deinit();
-        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, &notes.writer, .{}, null, null);
         try std.testing.expectEqualStrings(c.want, out.written());
     }
 }
