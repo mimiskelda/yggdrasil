@@ -42,7 +42,7 @@ test "Sandbox required (SINDRI_REQUIRE_SANDBOX): a build that would run actions 
         .remote = .{ .require_sandbox = true },
     };
 
-    if (probe.unsandboxedReason()) |reason| {
+    if (try probe.unsandboxedReason(io)) |reason| {
         try std.testing.expectError(error.SandboxUnavailable, pipeline.buildTarget(io, gpa, opts));
         const want = try std.fmt.allocPrint(gpa, "SINDRI_REQUIRE_SANDBOX is set, but actions cannot run in the sandbox: {s}", .{reason});
         defer gpa.free(want);

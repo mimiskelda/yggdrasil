@@ -90,9 +90,7 @@ pub const SandboxExecutor = struct {
     action_cache: *ActionCache,
     warn_writer: ?*Io.Writer = null,
     warned_fallback: std.atomic.Value(bool) = .init(false),
-    bwrap_path: ?[]u8 = null,
-    fallback_warning: []u8 = &.{},
-    fallback_reason: []u8 = &.{},
+    probe: *BwrapProbe = &process_bwrap_probe,
 
     pub fn init(
         io: Io,
@@ -109,16 +107,6 @@ pub const SandboxExecutor = struct {
         errdefer sandbox_parent_dir.close(io);
 
         const sandbox_parent_abs = try Io.Dir.path.join(allocator, &.{ monorepo_root, ".sindri", "sandbox" });
-        errdefer allocator.free(sandbox_parent_abs);
-
-        const choice: BwrapChoice = if (builtin.os.tag == .linux)
-            try chooseBwrap(io, allocator, &bwrap_candidates, sandbox_parent_abs)
-        else
-            .{
-                .path = null,
-                .fallback_warning = try allocator.dupe(u8, "warning: " ++ macos_reason ++ "; executing action in isolated temp-dir sandbox\n"),
-                .fallback_reason = try allocator.dupe(u8, macos_reason),
-            };
 
         return .{
             .allocator = allocator,
@@ -126,17 +114,11 @@ pub const SandboxExecutor = struct {
             .sandbox_parent_abs = sandbox_parent_abs,
             .cas = cas,
             .action_cache = ac,
-            .bwrap_path = choice.path,
-            .fallback_warning = choice.fallback_warning,
-            .fallback_reason = choice.fallback_reason,
         };
     }
 
     pub fn deinit(self: *SandboxExecutor, io: Io) void {
         self.sandbox_parent_dir.close(io);
-        if (self.bwrap_path) |p| self.allocator.free(p);
-        self.allocator.free(self.fallback_warning);
-        self.allocator.free(self.fallback_reason);
         self.allocator.free(self.sandbox_parent_abs);
         self.* = undefined;
     }
@@ -173,6 +155,7 @@ pub const SandboxExecutor = struct {
             if (isBelowMountDir(out_path)) return error.InvalidOutputPath;
         }
         std.debug.assert(req.toolchains.len == req.action.toolchains.len);
+        const choice = try self.probe.get(io, self.sandbox_parent_abs);
 
         var name_buf: [64]u8 = undefined;
         const id = global_sandbox_counter.fetchAdd(1, .monotonic);
@@ -195,7 +178,7 @@ pub const SandboxExecutor = struct {
             .fresh_dest = true,
         });
 
-        const use_bwrap = builtin.os.tag == .linux and self.bwrap_path != null;
+        const use_bwrap = builtin.os.tag == .linux and choice.path != null;
         const mount_ctx: MountContext = .{ .sandbox_abs = sandbox_abs, .fixed = use_bwrap };
         if (req.toolchains.len > 0) {
             try sandbox_dir.createDirPath(io, toolchains_mod.mount_dir);
@@ -249,7 +232,7 @@ pub const SandboxExecutor = struct {
         }
 
         if (builtin.os.tag == .linux) {
-            if (self.bwrap_path) |bwrap| {
+            if (choice.path) |bwrap| {
                 var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
                 for (req.toolchains) |m| {
                     try mount_args.append(allocator, try allocator.dupe(u8, m.root_abs));
@@ -257,12 +240,12 @@ pub const SandboxExecutor = struct {
                 }
                 try appendBwrapArgs(&spawn_argv, allocator, bwrap, sandbox_abs, mount_args.items, requiresNetwork(req.action), progress_fd, argv);
             } else {
-                self.warnFallbackOnce();
+                self.warnFallbackOnce(choice.fallback_warning);
                 try spawn_argv.appendSlice(allocator, env_prefix);
                 try spawn_argv.appendSlice(allocator, argv);
             }
         } else {
-            self.warnFallbackOnce();
+            self.warnFallbackOnce(choice.fallback_warning);
             try spawn_argv.appendSlice(allocator, env_prefix);
             try spawn_argv.appendSlice(allocator, argv);
         }
@@ -318,13 +301,17 @@ pub const SandboxExecutor = struct {
         return result;
     }
 
-    pub fn unsandboxedReason(self: *const SandboxExecutor) ?[]const u8 {
-        if (builtin.os.tag == .linux and self.bwrap_path != null) return null;
-        return self.fallback_reason;
+    pub fn unsandboxedReason(self: *const SandboxExecutor, io: Io) Allocator.Error!?[]const u8 {
+        const choice = try self.probe.get(io, self.sandbox_parent_abs);
+        if (builtin.os.tag == .linux and choice.path != null) return null;
+        return choice.fallback_reason;
     }
 
-    fn warnFallbackOnce(self: *SandboxExecutor) void {
-        const msg = self.fallback_warning;
+    pub fn fallbackWarning(self: *const SandboxExecutor, io: Io) Allocator.Error![]const u8 {
+        return (try self.probe.get(io, self.sandbox_parent_abs)).fallback_warning;
+    }
+
+    fn warnFallbackOnce(self: *SandboxExecutor, msg: []const u8) void {
         if (self.warned_fallback.swap(true, .acq_rel)) return;
         if (self.warn_writer) |w| {
             w.writeAll(msg) catch {};
@@ -572,7 +559,44 @@ const BwrapChoice = struct {
     path: ?[]u8,
     fallback_warning: []u8,
     fallback_reason: []u8,
+
+    fn deinit(self: BwrapChoice, allocator: Allocator) void {
+        if (self.path) |p| allocator.free(p);
+        allocator.free(self.fallback_warning);
+        allocator.free(self.fallback_reason);
+    }
 };
+
+pub const BwrapProbe = struct {
+    allocator: Allocator,
+    candidates: ?[]const []const u8 = null,
+    mutex: Io.Mutex = .init,
+    choice: ?BwrapChoice = null,
+
+    pub fn get(self: *BwrapProbe, io: Io, probe_dir: []const u8) Allocator.Error!*const BwrapChoice {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.choice) |*c| return c;
+        self.choice = if (self.candidates) |cands|
+            try chooseBwrap(io, self.allocator, cands, probe_dir)
+        else if (builtin.os.tag == .linux)
+            try chooseBwrap(io, self.allocator, &bwrap_candidates, probe_dir)
+        else
+            .{
+                .path = null,
+                .fallback_warning = try self.allocator.dupe(u8, "warning: " ++ macos_reason ++ "; executing action in isolated temp-dir sandbox\n"),
+                .fallback_reason = try self.allocator.dupe(u8, macos_reason),
+            };
+        return &self.choice.?;
+    }
+
+    pub fn deinit(self: *BwrapProbe) void {
+        if (self.choice) |c| c.deinit(self.allocator);
+        self.* = undefined;
+    }
+};
+
+var process_bwrap_probe: BwrapProbe = .{ .allocator = std.heap.page_allocator };
 
 const fallback_consequence = "falling back to isolated temp-dir execution without network namespace";
 const macos_reason = "bubblewrap sandbox unavailable on macOS";
@@ -828,18 +852,16 @@ test "SandboxExecutor warns once, with the reason, when it runs actions without 
     defer ac.deinit(io);
     var warn_buf: Io.Writer.Allocating = .init(gpa);
     defer warn_buf.deinit();
+    const missing = try Io.Dir.path.join(gpa, &.{ root, "no-bwrap" });
+    defer gpa.free(missing);
+    var probe: BwrapProbe = .{ .allocator = gpa, .candidates = &.{missing} };
+    defer probe.deinit();
     var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
     defer sb.deinit(io);
     sb.warn_writer = &warn_buf.writer;
-    if (sb.bwrap_path) |p| {
-        gpa.free(p);
-        sb.bwrap_path = null;
-        gpa.free(sb.fallback_warning);
-        sb.fallback_warning = try gpa.dupe(u8, "warning: `/usr/bin/bwrap` cannot create a sandbox (exit code 1: denied); falling back\n");
-        gpa.free(sb.fallback_reason);
-        sb.fallback_reason = try gpa.dupe(u8, "`/usr/bin/bwrap` cannot create a sandbox (exit code 1: denied)");
-    }
-    try std.testing.expect(std.mem.find(u8, sb.fallback_warning, sb.unsandboxedReason().?) != null);
+    if (builtin.os.tag == .linux) sb.probe = &probe;
+    const fallback_warning = try sb.fallbackWarning(io);
+    try std.testing.expect(std.mem.find(u8, fallback_warning, (try sb.unsandboxedReason(io)).?) != null);
 
     var tree = try merkle.buildTree(gpa, &.{});
     defer tree.deinit();
@@ -859,8 +881,70 @@ test "SandboxExecutor warns once, with the reason, when it runs actions without 
         });
         res.deinit();
     }
-    try std.testing.expect(sb.fallback_warning.len > 0);
-    try std.testing.expectEqualStrings(sb.fallback_warning, warn_buf.written());
+    try std.testing.expect(fallback_warning.len > 0);
+    try std.testing.expectEqualStrings(fallback_warning, warn_buf.written());
+}
+
+test "SandboxExecutor probes bwrap on its first action, once for every executor that shares the probe" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const log = try Io.Dir.path.join(gpa, &.{ root, "probes.log" });
+    defer gpa.free(log);
+    const script = try std.fmt.allocPrint(gpa, "#!/bin/sh\necho probed >> '{s}'\necho 'bwrap: denied' >&2\nexit 1\n", .{log});
+    defer gpa.free(script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake-bwrap", .data = script, .flags = .{ .permissions = .executable_file } });
+    const fake = try Io.Dir.path.join(gpa, &.{ root, "fake-bwrap" });
+    defer gpa.free(fake);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var warn_buf: Io.Writer.Allocating = .init(gpa);
+    defer warn_buf.deinit();
+    var probe: BwrapProbe = .{ .allocator = gpa, .candidates = &.{fake} };
+    defer probe.deinit();
+
+    var outer = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer outer.deinit(io);
+    outer.probe = &probe;
+    outer.warn_writer = &warn_buf.writer;
+    var nested = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer nested.deinit(io);
+    nested.probe = &probe;
+    nested.warn_writer = &warn_buf.writer;
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "probes.log", .{}));
+
+    var tree = try merkle.buildTree(gpa, &.{});
+    defer tree.deinit();
+    const input_root = try tree.storeInto(io, &cas);
+    const action: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "true" },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{},
+        .platform_properties = &.{},
+    };
+    for ([_]*SandboxExecutor{ &outer, &nested, &outer }) |sb| {
+        var res = try sb.executor().execute(io, gpa, .{
+            .action = action,
+            .action_digest = try action_cache.computeActionDigest(gpa, action, input_root),
+            .input_root_digest = input_root,
+        });
+        res.deinit();
+    }
+    const probes = try tmp.dir.readFileAlloc(io, "probes.log", gpa, .limited(1024));
+    defer gpa.free(probes);
+    try std.testing.expectEqualStrings("probed\n", probes);
+    const reason = try std.fmt.allocPrint(gpa, "`{s}` cannot create a sandbox (exit code 1: bwrap: denied)", .{fake});
+    defer gpa.free(reason);
+    try std.testing.expectEqualStrings(reason, (try nested.unsandboxedReason(io)) orelse "");
 }
 
 test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a sandbox: no network, no host files, no host processes" {
@@ -884,12 +968,12 @@ test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a 
     defer sb.deinit(io);
     sb.warn_writer = &warn_buf.writer;
 
-    if (sb.bwrap_path == null) {
+    if (try sb.unsandboxedReason(io)) |reason| {
         if (std.mem.eql(u8, std.testing.environ.getPosix(sandbox_env_key) orelse "", "bwrap")) {
-            std.debug.print("this test runs inside Sindri's bwrap sandbox, yet cannot create one: {s}\n", .{sb.unsandboxedReason().?});
+            std.debug.print("this test runs inside Sindri's bwrap sandbox, yet cannot create one: {s}\n", .{reason});
             return error.NestedBwrapUnusable;
         }
-        std.log.warn("skipping the bwrap sandbox test, the Linux sandbox is not exercised: {s}", .{std.mem.trimEnd(u8, sb.fallback_warning, "\n")});
+        std.log.warn("skipping the bwrap sandbox test, the Linux sandbox is not exercised: {s}", .{std.mem.trimEnd(u8, try sb.fallbackWarning(io), "\n")});
         return error.SkipZigTest;
     }
 
@@ -1183,7 +1267,7 @@ test "SandboxExecutor mounts a pinned toolchain read-only, ahead of the host PAT
 
     const out = try cas.getBytes(io, gpa, res.output_files[0].digest);
     defer gpa.free(out);
-    const how = if (builtin.os.tag == .linux and sb.bwrap_path != null) "fixed" else "installed";
+    const how = if (builtin.os.tag == .linux and try sb.unsandboxedReason(io) == null) "fixed" else "installed";
     const expected = try std.fmt.allocPrint(gpa, "pinned\npath-first\nroot-var\n{s}\nsame\nread-only\n", .{how});
     defer gpa.free(expected);
     try std.testing.expectEqualStrings(expected, out);
