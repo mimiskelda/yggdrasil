@@ -377,8 +377,8 @@ describe('./sindri launcher', () => {
     write(join(ws.root, 'apps/sindri/src/main.zig'), 'pub fn main() void { _ = 1; }\n');
     assert.equal((await launch(ws, ['b'], { SINDRI_LAUNCHER_KEEP: '1' })).stdout, 'compiled b\n');
     assert.deepEqual(entries(), [`${await sourceHash(ws)}-${PLATFORM}`]);
-    for (const keep of ['1d;e touch pwned', '-1', 'eight']) {
-      const bad = await launch(ws, ['c'], { SINDRI_LAUNCHER_KEEP: keep });
+    const bads = await Promise.all(['1d;e touch pwned', '-1', 'eight'].map((keep) => launch(ws, ['c'], { SINDRI_LAUNCHER_KEEP: keep })));
+    for (const bad of bads) {
       assert.equal(bad.code, 1);
       assert.equal(bad.stdout, '');
       assert.match(bad.stderr, /SINDRI_LAUNCHER_KEEP must be a number/);
