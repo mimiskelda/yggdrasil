@@ -907,12 +907,11 @@ test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a 
     const outer_uts_ns = uts_ns_buf[0..try Io.Dir.readLinkAbsolute(io, "/proc/self/ns/uts", &uts_ns_buf)];
     var pid_buf: [16]u8 = undefined;
     const outer_pid = try std.fmt.bufPrint(&pid_buf, "{d}", .{std.c.getpid()});
-    const outer_cmdline = try Io.Dir.cwd().readFileAlloc(io, "/proc/self/cmdline", gpa, .limited(1 << 16));
-    defer gpa.free(outer_cmdline);
-    const outer_argv0 = outer_cmdline[0 .. std.mem.indexOfScalar(u8, outer_cmdline, 0) orelse outer_cmdline.len];
+    var exe_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const outer_exe = exe_buf[0..try Io.Dir.readLinkAbsolute(io, "/proc/self/exe", &exe_buf)];
     const action: Action = .{
-        .argv = &.{ "/bin/sh", "-c", "sed -n '3,$s/:.*//p' /proc/net/dev | tr -d ' '; [ \"$(readlink /proc/self/ns/net)\" = \"$OUTER_NET\" ] && echo same-netns || echo new-netns; cat \"$SECRET\" 2>/dev/null || echo hidden; echo \"$SINDRI_SANDBOX\"; for ns in pid ipc uts; do eval outer=\\$OUTER_$ns; [ \"$(readlink /proc/self/ns/$ns)\" = \"$outer\" ] && echo same-$ns || echo new-$ns; done; [ \"$(tr '\\0' '\\n' < /proc/$OUTER_PID/cmdline 2>/dev/null | head -n 1)\" = \"$OUTER_ARGV0\" ] && echo host-process || echo no-host-process" },
-        .env = &.{ .{ .key = "PATH", .value = "/usr/bin:/bin" }, .{ .key = "SECRET", .value = secret }, .{ .key = "OUTER_NET", .value = outer_net }, .{ .key = "OUTER_pid", .value = outer_pid_ns }, .{ .key = "OUTER_ipc", .value = outer_ipc_ns }, .{ .key = "OUTER_uts", .value = outer_uts_ns }, .{ .key = "OUTER_PID", .value = outer_pid }, .{ .key = "OUTER_ARGV0", .value = outer_argv0 } },
+        .argv = &.{ "/bin/sh", "-c", "sed -n '3,$s/:.*//p' /proc/net/dev | tr -d ' '; [ \"$(readlink /proc/self/ns/net)\" = \"$OUTER_NET\" ] && echo same-netns || echo new-netns; cat \"$SECRET\" 2>/dev/null || echo hidden; echo \"$SINDRI_SANDBOX\"; for ns in pid ipc uts; do eval outer=\\$OUTER_$ns; [ \"$(readlink /proc/self/ns/$ns)\" = \"$outer\" ] && echo same-$ns || echo new-$ns; done; [ \"$(readlink /proc/$OUTER_PID/exe 2>/dev/null)\" = \"$OUTER_EXE\" ] && echo host-process || echo no-host-process" },
+        .env = &.{ .{ .key = "PATH", .value = "/usr/bin:/bin" }, .{ .key = "SECRET", .value = secret }, .{ .key = "OUTER_NET", .value = outer_net }, .{ .key = "OUTER_pid", .value = outer_pid_ns }, .{ .key = "OUTER_ipc", .value = outer_ipc_ns }, .{ .key = "OUTER_uts", .value = outer_uts_ns }, .{ .key = "OUTER_PID", .value = outer_pid }, .{ .key = "OUTER_EXE", .value = outer_exe } },
         .input_depset = 0,
         .outputs = &.{},
         .platform_properties = &.{},
