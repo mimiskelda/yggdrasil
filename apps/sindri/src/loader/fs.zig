@@ -11,6 +11,20 @@ pub const DiscoveryError = error{
     WorkspaceNotFound,
 } || Allocator.Error || Io.Dir.AccessError || Io.Dir.OpenError || Io.Dir.RealPathFileAllocError;
 
+pub fn isCleanRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+pub fn isWithinRoot(root_real: []const u8, real: []const u8) bool {
+    if (std.mem.eql(u8, root_real, "/")) return real.len > 1 and real[0] == '/';
+    return real.len > root_real.len + 1 and std.mem.startsWith(u8, real, root_real) and real[root_real.len] == '/';
+}
+
 pub fn findWorkspaceRoot(io: Io, allocator: Allocator, start_dir: []const u8) DiscoveryError![]u8 {
     const initial = try Io.Dir.cwd().realPathFileAlloc(io, start_dir, allocator);
     defer allocator.free(initial);

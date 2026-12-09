@@ -2027,10 +2027,14 @@ fn executeHermeticPhaseWith(
                     try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ target.package, src });
                 defer ctx.gpa.free(rel_path);
 
-                const src_file = ctx.sources.ingest(ctx.io, ctx.cas, ctx.ws_dir, rel_path) catch |err| switch (err) {
+                const src_file = ctx.sources.ingestWithin(ctx.io, ctx.cas, ctx.ws_dir, rel_path) catch |err| switch (err) {
                     error.FileNotFound => {
                         diagnostic.report(ctx.diag, "source file {s} of {s} not found", .{ rel_path, target.label });
                         return error.SourceFileNotFound;
+                    },
+                    error.SourceOutsideWorkspace => {
+                        diagnostic.report(ctx.diag, "source file {s} of {s} is outside the workspace", .{ rel_path, target.label });
+                        return err;
                     },
                     else => return err,
                 };

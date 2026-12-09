@@ -1215,8 +1215,15 @@ fn hasBuildFile(io: Io, a: Allocator, root_dir: Io.Dir, pkg: []const u8) !bool {
 }
 
 fn readWorkspaceFile(io: Io, a: Allocator, ws_root: []const u8, rel: []const u8, limit: usize) ![]const u8 {
-    const path = try Io.Dir.path.join(a, &.{ ws_root, rel });
-    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(limit));
+    if (!fs_mod.isCleanRelativePath(rel)) return error.FileOutsideWorkspace;
+    var root_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
+    defer root_dir.close(io);
+    const root_real = try root_dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+    const real = try root_dir.realPathFileAlloc(io, rel, a);
+    defer a.free(real);
+    if (!fs_mod.isWithinRoot(root_real, real)) return error.FileOutsideWorkspace;
+    return Io.Dir.cwd().readFileAlloc(io, real, a, .limited(limit));
 }
 
 fn readBuildFile(io: Io, a: Allocator, ws_root: []const u8, pkg: []const u8) ![]const u8 {
@@ -2430,4 +2437,31 @@ test "--affected neither builds a plugin nor creates its store unless a file it 
     try fx.expectLabels(req, &.{ "//apps/a:test", "//apps/b:test", "//libs/zig/k:test" });
     try std.testing.expectEqual(@as(usize, 1), builder.calls);
     try std.testing.expect(exists(&fx, try storePath(arena.allocator(), lock, externals.marker_name)));
+}
+
+test "readWorkspaceFile reads a file or an in-workspace link and refuses one that resolves outside the workspace" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "ws/pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "host secret" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "ws/pkg/real.txt", .data = "inside" });
+    var ws = try tmp.dir.openDir(io, "ws", .{});
+    defer ws.close(io);
+    try ws.symLink(io, "../../secret.txt", "pkg/leak.txt", .{});
+    try ws.symLink(io, "../..", "pkg/host", .{ .is_directory = true });
+    try ws.symLink(io, "..", "pkg/root", .{ .is_directory = true });
+    try ws.symLink(io, "real.txt", "pkg/alias.txt", .{});
+    const root = try ws.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+
+    for ([_][]const u8{ "pkg/real.txt", "pkg/alias.txt", "pkg/root/pkg/real.txt" }) |rel| {
+        const got = try readWorkspaceFile(io, gpa, root, rel, 1024);
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings("inside", got);
+    }
+    for ([_][]const u8{ "pkg/leak.txt", "pkg/host/secret.txt", "../secret.txt", "/etc/hosts" }) |rel| {
+        try std.testing.expectError(error.FileOutsideWorkspace, readWorkspaceFile(io, gpa, root, rel, 1024));
+    }
 }
