@@ -82,7 +82,12 @@ fn respond(input: []const u8) ![]const u8 {
         try jws.beginArray();
         try jws.write(base);
         if (request.object.get("stores")) |stores| for (stores.array.items) |store| {
-            try jws.write(try std.fmt.allocPrint(gpa, "store:{s}:{s}", .{ store.object.get("name").?.string, store.object.get("lockfile").?.string }));
+            var lockfiles: std.ArrayList(u8) = .empty;
+            for (store.object.get("lockfiles").?.array.items, 0..) |lockfile, i| {
+                if (i > 0) try lockfiles.append(gpa, '+');
+                try lockfiles.appendSlice(gpa, lockfile.string);
+            }
+            try jws.write(try std.fmt.allocPrint(gpa, "store:{s}:{s}:{s}", .{ store.object.get("name").?.string, store.object.get("lockfile").?.string, lockfiles.items }));
         };
         try jws.endArray();
         try jws.objectField("provides");

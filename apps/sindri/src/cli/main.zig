@@ -2437,6 +2437,36 @@ test "pattern and expression queries print the same --affected notes on stderr" 
     try std.testing.expectEqualStrings(pattern.stdout, expression.stdout);
 }
 
+test "pattern and expression queries print a plugin's --affected fallback as a note on stderr" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try gitWorkspaceForTest(io, gpa, &tmp, &.{
+        .{ "WORKSPACE.kdl", "plugin \"deps\" wasm=\"tools/garbage.wasm\" {\n    affected \"**/deps.lock\"\n}\n" },
+        .{ "tools/garbage.wasm", "not a wasm module" },
+        .{ "deps.lock", "m1 1\n" },
+        .{ "BUILD.kdl", "lib \"lock\" {\n    srcs \"deps.lock\"\n}\n" },
+        .{ "libs/b/BUILD.kdl", "lib \"b\" {\n}\n" },
+    });
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "deps.lock", .data = "m1 2\n" });
+
+    const pattern = try runQueryStreamsForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, "--affected=HEAD", "//..." });
+    defer gpa.free(pattern.stdout);
+    defer gpa.free(pattern.stderr);
+    const expression = try runQueryStreamsForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, "affected(HEAD)" });
+    defer gpa.free(expression.stdout);
+    defer gpa.free(expression.stderr);
+
+    try std.testing.expect(std.mem.startsWith(u8, pattern.stderr, "note: --affected: plugin \"deps\": deps.lock: "));
+    try std.testing.expect(std.mem.endsWith(u8, pattern.stderr, "; every target that reads it is affected\n"));
+    try std.testing.expectEqualStrings("//:lock\n", pattern.stdout);
+    try std.testing.expectEqualStrings(pattern.stderr, expression.stderr);
+    try std.testing.expectEqualStrings(pattern.stdout, expression.stdout);
+}
+
 test "runQuery --affected writes the same graph and dot as querying the affected targets" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

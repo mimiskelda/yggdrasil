@@ -1878,6 +1878,45 @@ test "--affected loads no plugin unless a file it claims changed, and falls back
     }
 }
 
+test "--affected builds a plugin named by a label only when a file it claims changed, and narrows with the built module" {
+    var fx = try affectedPluginFixture("//tools:plugin");
+    defer fx.deinit();
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    const Builder = struct {
+        calls: usize = 0,
+        labels: std.ArrayList(u8) = .empty,
+        fn build(ctx: *anyopaque, a: std.mem.Allocator, labels: []const []const u8, _: ?*Diagnostic) anyerror![]const []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            const paths = try a.alloc([]const u8, labels.len);
+            for (labels, paths) |label, *path| {
+                try self.labels.print(std.testing.allocator, "{s};", .{label});
+                path.* = "tools/affected.wasm";
+            }
+            return paths;
+        }
+    };
+    var builder: Builder = .{};
+    defer builder.labels.deinit(std.testing.allocator);
+    var req = plugin_req;
+    req.affected = .{ .base_ref = "HEAD", .plugins = .{ .module_builder = .{ .ctx = &builder, .buildFn = Builder.build } } };
+
+    try fx.write("libs/zig/k/k.zig", "test { _ = 1; }\n");
+    try fx.expectLabels(req, &.{"//libs/zig/k:test"});
+    try std.testing.expectEqual(@as(usize, 0), builder.calls);
+
+    try fx.write("deps.lock", "m1 1\nm2 2\n");
+    var sel = try fx.run("", req);
+    defer sel.deinit();
+    try std.testing.expectEqual(@as(usize, 1), builder.calls);
+    try std.testing.expectEqualStrings("//tools:plugin;", builder.labels.items);
+    try expectStrings(&.{ "//:all", "//apps/b:test", "//apps/c:deploy", "//libs/zig/k:test" }, sel.labels);
+    const pi = sel.affected.?.plugin_inputs[0];
+    try std.testing.expect(pi.fallback == null);
+    try expectStrings(&.{"apps/b"}, pi.packages);
+}
+
 test "--affected: with a lockfile per module, a plugin narrows each change to the packages of that module" {
     var fx = try affectedPluginFixture("tools/affected.wasm");
     defer fx.deinit();
