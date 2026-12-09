@@ -360,7 +360,7 @@ const RootSide = struct {
     zips: Versions,
     mods: std.StringHashMapUnmanaged([]const u8),
     requires: Versions,
-    replaced: std.StringHashMapUnmanaged(Replacement),
+    replaced: std.StringHashMapUnmanaged(std.ArrayList(Replacement)),
     excluded: std.StringHashMapUnmanaged(void),
     pruned: bool,
     lockfiles: []const []const u8,
@@ -567,11 +567,6 @@ fn loadSideInner(a: Allocator, fm: *const FileMap, dir: []const u8, message: *[]
     var mains: std.ArrayList(Main) = .empty;
     var directives: std.ArrayList([]const u8) = .empty;
     var all_requires: std.ArrayList(go_mod.Requirement) = .empty;
-    if (r.work) {
-        const work_path = try path.join(a, dir, "go.work");
-        const work = try @import("go_work.zig").parse(a, work_path, fm.get(work_path).?, message);
-        for (work.replaces) |rep| try addReplace(a, rs, &directives, "", dir, rep);
-    }
     for (r.modules) |mdir| {
         const mod_path = try path.join(a, mdir, "go.mod");
         const mod = try go_mod.parse(a, mod_path, fm.get(mod_path).?, message);
@@ -585,13 +580,22 @@ fn loadSideInner(a: Allocator, fm: *const FileMap, dir: []const u8, message: *[]
         }
         for (mod.replaces) |rep| try addReplace(a, rs, &directives, mdir, mdir, rep);
     }
+    if (r.work) {
+        const work_path = try path.join(a, dir, "go.work");
+        const work = try @import("go_work.zig").parse(a, work_path, fm.get(work_path).?, message);
+        for (work.replaces) |rep| try addReplace(a, rs, &directives, "", dir, rep);
+    }
     rs.mains = mains.items;
     var locals: std.ArrayList(Main) = .empty;
     var rit = rs.replaced.iterator();
-    while (rit.next()) |e| switch (e.value_ptr.target) {
-        .local => |d| try locals.append(a, .{ .dir = d, .module = e.key_ptr.* }),
-        .module => {},
-    };
+    while (rit.next()) |e| {
+        const last = e.value_ptr.items[e.value_ptr.items.len - 1];
+        if (last.old_version != null) continue;
+        switch (last.target) {
+            .local => |d| try locals.append(a, .{ .dir = d, .module = e.key_ptr.* }),
+            .module => {},
+        }
+    }
     rs.locals = locals.items;
     rs.directives = try path.sortedUnique(a, directives.items);
     for (r.replace_dirs) |rd| {
@@ -634,7 +638,20 @@ fn addReplace(a: Allocator, rs: *RootSide, directives: *std.ArrayList([]const u8
         const d = (try path.resolve(a, base_dir, rep.new_path)) orelse rep.new_path;
         break :blk .{ .local = d };
     } else .{ .module = .{ .path = rep.new_path, .version = rep.new_version.? } };
-    try rs.replaced.put(a, rep.old_path, .{ .old_version = rep.old_version, .target = target });
+    const entry = try rs.replaced.getOrPut(a, rep.old_path);
+    if (!entry.found_existing) entry.value_ptr.* = .empty;
+    try entry.value_ptr.append(a, .{ .old_version = rep.old_version, .target = target });
+}
+
+fn effectiveReplacement(reps: []const Replacement, version: []const u8) ?Replacement {
+    var exact: ?Replacement = null;
+    var any: ?Replacement = null;
+    for (reps) |r| {
+        if (r.old_version) |ov| {
+            if (std.mem.eql(u8, ov, version)) exact = r;
+        } else any = r;
+    }
+    return exact orelse any;
 }
 
 fn addVersion(a: Allocator, map: *Versions, key: []const u8, value: []const u8) Allocator.Error!void {
@@ -719,8 +736,16 @@ fn analyze(an: *Analysis, base: *const FileMap, head: *const FileMap, stores: []
         var ex = rs.excluded.keyIterator();
         while (ex.next()) |k| try an.known_paths.put(a, k.*, {});
     }
+    for (b.mains) |bm| {
+        const same = for (h.mains) |hm| {
+            if (std.mem.eql(u8, bm.dir, hm.dir) and std.mem.eql(u8, bm.module, hm.module)) break true;
+        } else false;
+        if (!same) {
+            an.all = try std.fmt.allocPrint(a, "the module path of {s} in the Go workspace at {s} changed", .{ bm.dir, go_root.describe(an.dir) });
+            return;
+        }
+    }
     for (h.mains) |m| _ = an.known_paths.remove(m.module);
-    for (b.mains) |m| _ = an.known_paths.remove(m.module);
 
     try buildGraph(an);
     if (an.all != null) return;
@@ -740,8 +765,9 @@ const Loaded = union(enum) {
 fn loadMod(an: *Analysis, rs: *const RootSide, n: Node, from_base: bool) Error!Loaded {
     const a = an.a;
     var node = n;
-    if (rs.replaced.get(n.path)) |rep| {
-        if (rep.old_version == null or std.mem.eql(u8, rep.old_version.?, n.version)) switch (rep.target) {
+    if (rs.replaced.get(n.path)) |reps| {
+        const effective = effectiveReplacement(reps.items, n.version);
+        if (effective) |rep| switch (rep.target) {
             .local => return .{ .fail = try std.fmt.allocPrint(a, "{s} is replaced by a local directory", .{n.path}) },
             .module => |m| node = .{ .path = m.path, .version = m.version },
         };
@@ -882,7 +908,10 @@ fn stableInner(an: *Analysis, x: []const u8) Allocator.Error!Tri {
     const b = an.base.?;
     const h = an.head.?;
     if (h.excluded.contains(x) or b.excluded.contains(x)) return .no;
-    if (h.replaced.get(x)) |r| return if (r.target == .local) .yes else .no;
+    if (h.replaced.get(x)) |reps| {
+        for (reps.items) |r| if (r.old_version != null or r.target != .local) return .no;
+        return .yes;
+    }
     if (b.replaced.contains(x)) return .no;
     const zb = listOf(&b.zips, x);
     const zh = listOf(&h.zips, x);
@@ -937,11 +966,6 @@ fn keepsIn(a: Allocator, an: *Analysis, t: Candidate) Error!Tri {
     const with_tests = std.mem.eql(u8, t.rule, "go_test") or std.mem.eql(u8, t.rule, "go_vet");
     return closure(a, an, t.package, with_tests);
 }
-
-const Item = union(enum) {
-    ws: []const u8,
-    ext: []const u8,
-};
 
 fn wsImports(a: Allocator, an: *Analysis, dir: []const u8, with_tests: bool) Error!?[]const []const u8 {
     if (!with_tests) if (an.ws_imports.get(dir)) |cached| return cached;

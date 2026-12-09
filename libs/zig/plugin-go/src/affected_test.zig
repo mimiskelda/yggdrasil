@@ -184,6 +184,7 @@ const Single = struct {
     m3: []const u8 = "v1.0.0",
     go: []const u8 = "1.24",
     extra_sum: []const []const u8 = &.{},
+    replace: []const u8 = "",
 };
 
 fn single(a: Allocator, s: Single) ![]Pair {
@@ -193,7 +194,7 @@ fn single(a: Allocator, s: Single) ![]Pair {
     try mods.appendSlice(a, &.{ m1, "example.com/m2@v1.0.0", m3, "example.com/m4@v1.0.0" });
     try mods.appendSlice(a, s.extra_sum);
     return a.dupe(Pair, &.{
-        .{ .path = "go.mod", .contents = try std.fmt.allocPrint(a, "module example.com/mono\n\ngo {s}\n\nrequire (\n\texample.com/m1 {s}\n\texample.com/m2 v1.0.0\n\texample.com/m4 v1.0.0\n)\n\nrequire example.com/m3 {s} // indirect\n", .{ s.go, s.m1, s.m3 }) },
+        .{ .path = "go.mod", .contents = try std.fmt.allocPrint(a, "module example.com/mono\n\ngo {s}\n\nrequire (\n\texample.com/m1 {s}\n\texample.com/m2 v1.0.0\n\texample.com/m4 v1.0.0\n)\n\nrequire example.com/m3 {s} // indirect\n{s}", .{ s.go, s.m1, s.m3, s.replace }) },
         .{ .path = "go.sum", .contents = try pins(a, mods.items) },
         .{ .path = "apps/a/main.go", .contents = "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/m1/x\"\n\t\"example.com/mono/libs/s\"\n)\n\nfunc main() { fmt.Println(x.X, s.S) }\n" },
         .{ .path = "apps/a/main_test.go", .contents = "package main\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n" },
@@ -203,6 +204,10 @@ fn single(a: Allocator, s: Single) ![]Pair {
         .{ .path = "libs/s/s.go", .contents = "package s\n\nconst S = \"s\"\n" },
         .{ .path = "testdata/x/go.mod", .contents = "module example.com/ignored\n" },
     });
+}
+
+fn withLocal(a: Allocator, files: []Pair) ![]Pair {
+    return std.mem.concat(a, Pair, &.{ files, &.{.{ .path = "m1local/go.mod", .contents = "module example.com/m1\n\ngo 1.24\n" }} });
 }
 
 fn singleStore(a: Allocator, s: Single, extra: []const Module) ![]const Pair {
@@ -260,6 +265,16 @@ test "a test-only import makes the test target, not the library, affected" {
     };
     const o = try run(a, base_files, head_files, try singleStore(a, .{}, &.{}), &single_targets);
     try expectTargets(o, &.{ "//:lock-digest", "//apps/c:test" });
+}
+
+test "a local replacement of another version does not hide a bump of the replaced module" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const versioned = "\nreplace example.com/m1 v1.0.0 => ./m1local\n";
+    const head: Single = .{ .m1 = "v1.2.0", .replace = versioned };
+    const o = try run(a, try withLocal(a, try single(a, .{ .m1 = "v1.1.0", .replace = versioned })), try withLocal(a, try single(a, head)), try singleStore(a, head, &.{}), &single_targets);
+    try expectTargets(o, &.{ "//:lock-digest", "//apps/a:a", "//apps/a:test" });
 }
 
 test "a go directive change keeps every Go target of the module" {
@@ -335,6 +350,8 @@ const work_targets = [_]affected.Candidate{
 const Work = struct {
     m4: []const u8 = "v1.0.0",
     i_imports_m6: bool = false,
+    old_mod: bool = false,
+    sh_module: []const u8 = "example.com/sh",
 };
 
 fn work(a: Allocator, w: Work) ![]Pair {
@@ -342,22 +359,26 @@ fn work(a: Allocator, w: Work) ![]Pair {
     return a.dupe(Pair, &.{
         .{ .path = "go.work", .contents = "go 1.24\n\nuse (\n\t./i\n\t./q\n\t./sh\n)\n" },
         .{ .path = "q/go.mod", .contents = try std.fmt.allocPrint(a, "module example.com/q\n\ngo 1.24\n\nrequire example.com/m4 {s}\n", .{w.m4}) },
-        .{ .path = "q/go.sum", .contents = try pins(a, &.{ m4, "example.com/m6@v1.0.0", "example.com/m6@v1.1.0" }) },
+        .{ .path = "q/go.sum", .contents = try std.mem.concat(a, u8, &.{ try pins(a, &.{ m4, "example.com/m6@v1.1.0" }), if (w.old_mod) try std.fmt.allocPrint(a, "example.com/m4 v1.0.0/go.mod {s}\n", .{try h1(a, "example.com/m4@v1.0.0/go.mod")}) else "" }) },
         .{ .path = "q/main.go", .contents = "package main\n\nimport (\n\t\"example.com/m4/z\"\n\t\"example.com/sh\"\n)\n\nfunc main() { z.Z(sh.Sh) }\n" },
         .{ .path = "i/go.mod", .contents = "module example.com/i\n\ngo 1.24\n\nrequire example.com/m5 v1.0.0\n" },
         .{ .path = "i/go.sum", .contents = try pins(a, &.{"example.com/m5@v1.0.0"}) },
         .{ .path = "i/i.go", .contents = if (w.i_imports_m6) "package i\n\nimport (\n\t\"example.com/m5\"\n\t\"example.com/m6\"\n)\n" else "package i\n\nimport (\n\t\"example.com/m5\"\n\t\"example.com/sh\"\n)\n" },
-        .{ .path = "sh/go.mod", .contents = "module example.com/sh\n\ngo 1.24\n" },
+        .{ .path = "sh/go.mod", .contents = try std.fmt.allocPrint(a, "module {s}\n\ngo 1.24\n", .{w.sh_module}) },
         .{ .path = "sh/sh.go", .contents = "package sh\n\nconst Sh = \"sh\"\n" },
     });
 }
 
-fn workStore(a: Allocator, m4_requires_m6: []const []const u8, versions: []const []const u8) ![]const Pair {
+const M4 = struct {
+    version: []const u8,
+    requires: []const []const u8 = &.{},
+};
+
+fn workStore(a: Allocator, m4s: []const M4) ![]const Pair {
     var mods: std.ArrayList(Module) = .empty;
-    for (versions) |v| try mods.append(a, .{ .at = try std.mem.concat(a, u8, &.{ "example.com/m4@", v }), .requires = m4_requires_m6, .packages = &.{.{ .path = "z/z.go", .contents = "package z\n\nfunc Z(string) {}\n" }} });
+    for (m4s) |m| try mods.append(a, .{ .at = try std.mem.concat(a, u8, &.{ "example.com/m4@", m.version }), .requires = m.requires, .packages = &.{.{ .path = "z/z.go", .contents = "package z\n\nfunc Z(string) {}\n" }} });
     try mods.appendSlice(a, &.{
         .{ .at = "example.com/m5@v1.0.0", .packages = &.{.{ .path = "m5.go", .contents = "package m5\n" }} },
-        .{ .at = "example.com/m6@v1.0.0", .packages = &.{.{ .path = "m6.go", .contents = "package m6\n" }} },
         .{ .at = "example.com/m6@v1.1.0", .packages = &.{.{ .path = "m6.go", .contents = "package m6\n" }} },
     });
     return storeFiles(a, mods.items);
@@ -367,7 +388,7 @@ test "go.work: a bump in one module keeps only the packages that import the bump
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const o = try run(a, try work(a, .{}), try work(a, .{ .m4 = "v1.1.0" }), try workStore(a, &.{}, &.{"v1.1.0"}), &work_targets);
+    const o = try run(a, try work(a, .{}), try work(a, .{ .m4 = "v1.1.0" }), try workStore(a, &.{.{ .version = "v1.1.0" }}), &work_targets);
     try expectTargets(o, &.{"//q:q"});
 }
 
@@ -376,20 +397,32 @@ test "go.work: a package reaching a module whose selection can move with the bum
     defer arena.deinit();
     const a = arena.allocator();
     const base_files = try work(a, .{ .i_imports_m6 = true });
-    const head_files = try work(a, .{ .m4 = "v1.1.0", .i_imports_m6 = true });
-    const with_req = try run(a, base_files, head_files, try workStore(a, &.{"example.com/m6@v1.1.0"}, &.{"v1.1.0"}), &work_targets);
-    try expectTargets(with_req, &.{ "//i:i", "//q:q" });
+    const head_files = try work(a, .{ .m4 = "v1.1.0", .i_imports_m6 = true, .old_mod = true });
+    const raised = try run(a, base_files, head_files, try workStore(a, &.{ .{ .version = "v1.0.0" }, .{ .version = "v1.1.0", .requires = &.{"example.com/m6@v1.1.0"} } }), &work_targets);
+    try expectTargets(raised, &.{ "//i:i", "//q:q" });
+    const dropped = try run(a, base_files, head_files, try workStore(a, &.{ .{ .version = "v1.0.0", .requires = &.{"example.com/m6@v1.1.0"} }, .{ .version = "v1.1.0" } }), &work_targets);
+    try expectTargets(dropped, &.{ "//i:i", "//q:q" });
+    const untouched = try run(a, base_files, head_files, try workStore(a, &.{ .{ .version = "v1.0.0" }, .{ .version = "v1.1.0" } }), &work_targets);
+    try expectTargets(untouched, &.{"//q:q"});
 }
 
 test "go.work: when the old version's go.mod is not in the store, unrequired modules are kept and required ones are not" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const store = try workStore(a, &.{}, &.{"v1.1.0"});
-    const unknown_m6 = try run(a, try work(a, .{ .i_imports_m6 = true }), try work(a, .{ .m4 = "v1.1.0", .i_imports_m6 = true }), store, &work_targets);
+    const store = try workStore(a, &.{.{ .version = "v1.1.0" }});
+    const unknown_m6 = try run(a, try work(a, .{ .i_imports_m6 = true }), try work(a, .{ .m4 = "v1.1.0", .i_imports_m6 = true, .old_mod = true }), store, &work_targets);
     try expectTargets(unknown_m6, &.{ "//i:i", "//q:q" });
     const rooted = try run(a, try work(a, .{}), try work(a, .{ .m4 = "v1.1.0" }), store, &work_targets);
     try expectTargets(rooted, &.{"//q:q"});
+}
+
+test "go.work: renaming a workspace module keeps every Go target of the workspace" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const o = try run(a, try work(a, .{}), try work(a, .{ .sh_module = "example.com/shared" }), try workStore(a, &.{.{ .version = "v1.0.0" }}), &work_targets);
+    try expectTargets(o, &.{ "//i:i", "//q:q", "//sh:sh" });
 }
 
 test "editing go.work keeps every Go target of the workspace" {
@@ -400,7 +433,7 @@ test "editing go.work keeps every Go target of the workspace" {
     for (head) |*f| if (std.mem.eql(u8, f.path, "go.work")) {
         f.contents = try std.mem.concat(a, u8, &.{ f.contents, "\ntoolchain go1.24.1\n" });
     };
-    const o = try run(a, try work(a, .{}), head, try workStore(a, &.{}, &.{"v1.0.0"}), &work_targets);
+    const o = try run(a, try work(a, .{}), head, try workStore(a, &.{.{ .version = "v1.0.0" }}), &work_targets);
     try expectTargets(o, &.{ "//i:i", "//q:q", "//sh:sh" });
 }
 

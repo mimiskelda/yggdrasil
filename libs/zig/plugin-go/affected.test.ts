@@ -122,15 +122,9 @@ function query(): Affected {
   return { targets: [...json.targets].sort(), plugin: json.affected.plugin_inputs.find((p) => p.plugin === 'go'), err: result.err };
 }
 
-function timed(name: string): Affected {
-  const before = materialised();
-  const t0 = performance.now();
+function queryTwice(): Affected {
   const cold = query();
-  const t1 = performance.now();
   const warm = query();
-  const t2 = performance.now();
-  const added = materialised().filter((s) => !before.includes(s)).length;
-  console.log(`timing ${name}: first ${(t1 - t0).toFixed(0)} ms (${added} store(s) materialised), second ${(t2 - t1).toFixed(0)} ms`);
   expect(warm.targets).toEqual(cold.targets);
   expect(warm.plugin?.fallback ?? null).toEqual(cold.plugin?.fallback ?? null);
   return cold;
@@ -196,7 +190,7 @@ test('the base commit has every expected Go target', () => {
 
 test('editing a library source affects it and its dependents without loading the plugin or materialising a store', () => {
   write('libs/s/s.go', 'package s\n\nfunc S() string {\n\treturn "t"\n}\n');
-  const result = timed('root .go edit');
+  const result = queryTwice();
   expect(result.targets).toEqual(
     sorted([...pkg('libs/s', 's', 'test', 'vet', 'fmt', 'fmt-check'), ...pkg('apps/a', 'a', 'test', 'vet'), ...pkg('apps/b', 'b', 'test', 'vet')]),
   );
@@ -206,7 +200,7 @@ test('editing a library source affects it and its dependents without loading the
 
 test('editing a go.work module source affects it and its dependents without materialising a store', () => {
   write('work/sh/sh.go', 'package sh\n\nfunc Sh() string {\n\treturn "t"\n}\n');
-  const result = timed('go.work .go edit');
+  const result = queryTwice();
   expect(result.targets).toEqual(
     sorted([...pkg('work/sh', 'sh', 'vet', 'fmt', 'fmt-check'), ...pkg('work/q', 'q', 'test', 'vet'), ...pkg('work/i', 'i', 'vet')]),
   );
@@ -217,7 +211,7 @@ test('editing a go.work module source affects it and its dependents without mate
 test('bumping a directly imported module affects only its importer and what reads go.sum outside Go packages', () => {
   write('go.mod', rootGoMod({ uuid: 'v1.5.0' }));
   write('go.sum', rootGoSum.replace(lines(pins.uuid160, pins.uuid160Mod), lines(pins.uuid150, pins.uuid150Mod)));
-  const result = timed('root uuid bump');
+  const result = queryTwice();
   expect(result.targets).toEqual(sorted([...pkg('', 'lock-digest'), ...pkg('apps/a', 'a', 'test', 'vet')]));
   expect(result.plugin?.fallback).toBeNull();
   expect(result.plugin?.rounds).toBeGreaterThan(0);
@@ -227,34 +221,34 @@ test('bumping a directly imported module affects only its importer and what read
 test('bumping a module reached only transitively affects the packages that reach it and their dependents', () => {
   write('go.mod', rootGoMod({ sampler: 'v1.3.1' }));
   write('go.sum', rootGoSum.replace(lines(pins.sampler130, pins.sampler130Mod), lines(pins.sampler130Mod, pins.sampler131, pins.sampler131Mod)));
-  const result = timed('root sampler bump');
+  const result = queryTwice();
   expect(result.targets).toEqual(sorted([...pkg('', 'lock-digest'), ...pkg('libs/greet', 'greet', 'vet'), ...pkg('apps/b', 'b', 'test', 'vet')]));
   expect(result.plugin?.fallback).toBeNull();
 }, 600_000);
 
 test('adding or removing go.sum pins of a module no package reaches affects no Go target', () => {
   write('go.sum', rootGoSum + lines(pins.qr, pins.qrMod));
-  const added = timed('root unused pins added');
+  const added = queryTwice();
   expect(added.targets).toEqual(pkg('', 'lock-digest'));
   expect(added.plugin?.fallback).toBeNull();
 
   git('commit', '-q', '-am', 'pin rsc.io/qr');
   write('go.sum', rootGoSum);
-  const removed = timed('root unused pins removed');
+  const removed = queryTwice();
   expect(removed.targets).toEqual(pkg('', 'lock-digest'));
   expect(removed.plugin?.fallback).toBeNull();
 }, 600_000);
 
 test('removing the zip pin of a directly imported module affects its importer', () => {
   write('go.sum', rootGoSum.replace(lines(pins.uuid160), ''));
-  const result = timed('root zip pin removed');
+  const result = queryTwice();
   expect(result.targets).toEqual(sorted([...pkg('', 'lock-digest'), ...pkg('apps/a', 'a', 'test', 'vet')]));
   expect(result.plugin?.fallback).toBeNull();
 }, 600_000);
 
 test('a store that cannot be installed falls back to every target that reads go.sum', () => {
   write('go.sum', rootGoSum.replace(pins.uuid160, pins.uuid160.replace('h1:NIvaJDMO', 'h1:AAAAAAAA')));
-  const result = timed('root wrong h1');
+  const result = queryTwice();
   expect(result.targets).toEqual(sorted([...rootGoReaders, ...pkg('', 'go-workspace', 'lock-digest')]));
   expect(result.plugin?.fallback).toContain('check failed: github.com/google/uuid v1.6.0');
   expect(result.err).toContain('every target that reads it is affected');
@@ -262,7 +256,7 @@ test('a store that cannot be installed falls back to every target that reads go.
 
 test('a go directive change affects every Go target of the module', () => {
   write('go.mod', rootGoMod({ goVersion: '1.25' }));
-  const result = timed('root go directive');
+  const result = queryTwice();
   expect(result.targets).toEqual(sorted(rootGoReaders));
   expect(result.plugin?.fallback).toBeNull();
 }, 600_000);
@@ -270,7 +264,7 @@ test('a go directive change affects every Go target of the module', () => {
 test('bumping a directly imported module in one go.work module affects only that module', () => {
   write('work/q/go.mod', quoteGoMod({ quote: 'v3.0.0' }));
   write('work/q/go.sum', quoteGoSum.replace(lines(pins.quote310, pins.quote310Mod), lines(pins.quote300, pins.quote300Mod)));
-  const result = timed('go.work quote bump');
+  const result = queryTwice();
   expect(result.targets).toEqual(sorted(pkg('work/q', 'q', 'test', 'vet')));
   expect(result.plugin?.fallback).toBeNull();
 }, 600_000);
@@ -278,27 +272,27 @@ test('bumping a directly imported module in one go.work module affects only that
 test('bumping a module one go.work module reaches only transitively affects only that module', () => {
   write('work/q/go.mod', quoteGoMod({ sampler: 'v1.3.1' }));
   write('work/q/go.sum', quoteGoSum.replace(lines(pins.sampler130, pins.sampler130Mod), lines(pins.sampler130Mod, pins.sampler131, pins.sampler131Mod)));
-  const result = timed('go.work sampler bump');
+  const result = queryTwice();
   expect(result.targets).toEqual(sorted(pkg('work/q', 'q', 'test', 'vet')));
   expect(result.plugin?.fallback).toBeNull();
 }, 600_000);
 
 test('adding or removing go.sum pins no go.work package reaches affects no target', () => {
   write('work/i/go.sum', idsGoSum + lines(pins.qr, pins.qrMod));
-  const added = timed('go.work unused pins added');
+  const added = queryTwice();
   expect(added.targets).toEqual([]);
   expect(added.plugin?.fallback).toBeNull();
 
   git('commit', '-q', '-am', 'pin rsc.io/qr');
   write('work/i/go.sum', idsGoSum);
-  const removed = timed('go.work unused pins removed');
+  const removed = queryTwice();
   expect(removed.targets).toEqual([]);
   expect(removed.plugin?.fallback).toBeNull();
 }, 600_000);
 
 test('a go.work store that cannot be installed falls back to every target that reads the lock files', () => {
   write('work/i/go.sum', idsGoSum.replace(pins.uuid160, pins.uuid160.replace('h1:NIvaJDMO', 'h1:AAAAAAAA')));
-  const result = timed('go.work wrong h1');
+  const result = queryTwice();
   expect(result.targets).toEqual(sorted([...workGoReaders, ...pkg('work', 'go-workspace')]));
   expect(result.plugin?.fallback).toContain('check failed: github.com/google/uuid v1.6.0');
   expect(result.err).toContain('every target that reads it is affected');

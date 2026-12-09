@@ -51,10 +51,6 @@ const Scanned = struct {
     source: go_source.Source,
 };
 
-const RootPackages = struct {
-    root: go_root.Root,
-};
-
 pub fn isGoFile(p: []const u8) bool {
     const base = path.basename(p);
     return std.mem.endsWith(u8, base, ".go") and base.len > 3 and base[0] != '.' and base[0] != '_' and !path.ignoredDir(path.dirname(p));
@@ -74,7 +70,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
     }
 
     var root_of: std.StringHashMapUnmanaged([]const u8) = .empty;
-    var roots: std.StringArrayHashMapUnmanaged(*RootPackages) = .empty;
+    var roots: std.StringArrayHashMapUnmanaged(go_root.Root) = .empty;
     for (files) |f| {
         if (!std.mem.eql(u8, path.basename(f.path), "go.work") or path.ignoredDir(path.dirname(f.path))) continue;
         const dir = path.dirname(f.path);
@@ -160,8 +156,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
         try out.append(a, try fileTarget(a, dir, "go_fmt_check", "fmt-check", all.items, null, false));
     }
 
-    for (roots.values()) |rp| {
-        const r = rp.root;
+    for (roots.values()) |r| {
         try out.append(a, .{
             .dir = r.dir,
             .rule = "go_workspace",
@@ -180,10 +175,8 @@ fn targetLessThan(_: void, x: Target, y: Target) bool {
     return std.mem.lessThan(u8, x.dir, y.dir);
 }
 
-fn addRoot(a: Allocator, roots: *std.StringArrayHashMapUnmanaged(*RootPackages), r: go_root.Root) Allocator.Error!void {
-    const rp = try a.create(RootPackages);
-    rp.* = .{ .root = r };
-    try roots.put(a, r.dir, rp);
+fn addRoot(a: Allocator, roots: *std.StringArrayHashMapUnmanaged(go_root.Root), r: go_root.Root) Allocator.Error!void {
+    try roots.put(a, r.dir, r);
 }
 
 fn nearestModule(modules: *const std.StringHashMapUnmanaged([]const u8), dir: []const u8) ?[]const u8 {

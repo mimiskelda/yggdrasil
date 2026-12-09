@@ -843,7 +843,7 @@ fn readStore(
         }
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            if (entry.kind != .file or !affected_plugin.nameMatches(pat, entry.name)) continue;
+            if ((entry.kind != .file and entry.kind != .unknown) or !affected_plugin.nameMatches(pat, entry.name)) continue;
             _ = try reader.readOne(dir, pat.dir, entry.name);
         }
     }
