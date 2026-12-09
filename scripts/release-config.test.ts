@@ -220,6 +220,46 @@ describe('generateConfig over a fake build root', () => {
     assert.doesNotThrow(() => generate((root) => crate(root, 'fixture', 'simple', ['version.workspace = true', 'publish = false'])));
   });
 
+  test('a fixture directory is never a component', () => {
+    const { text } = generate((root) => {
+      nodeProject(root, 'apps/tool', '@example/tool');
+      nodeProject(root, 'apps/tool/web-fixture', '@example/web-fixture');
+      nodeProject(root, 'libs/ts/bun-fixture', '@example/bun-fixture');
+      write(root, 'libs/go/greeting-fixture/greeting.go', 'package greeting\n');
+    });
+    assert.deepEqual(Object.keys(packages(text)), ['apps/tool']);
+  });
+
+  test('a fixture with a release-please.json fails', () => {
+    throwsWith(() => generate((root) => crate(root, 'library-fixture', 'simple')), 'libs/rust/library-fixture: a test fixture');
+    throwsWith(
+      () =>
+        generate((root) => {
+          nodeProject(root, 'apps/tool', '@example/tool');
+          write(root, `apps/tool/testdata/cli-fixture/${EXPLICIT_MARKER}`, { 'release-type': 'simple', component: 'cli-fixture' });
+        }),
+      'apps/tool/testdata/cli-fixture: a test fixture',
+    );
+  });
+
+  test('a registered fixture must be removed from the config by hand', () => {
+    throwsWith(
+      () =>
+        generate((root) => {
+          write(root, 'libs/go/quote-fixture/main.go', 'package main\n');
+          write(root, CONFIG_FILENAME, { packages: { 'libs/go/quote-fixture': { component: 'go-quote-fixture', 'release-type': 'simple' } } });
+        }),
+      'no matching project root: libs/go/quote-fixture',
+    );
+  });
+
+  test('a fixture crate still needs publish = false', () => {
+    const fixtureCrate = (fields: string[]) => (root: string) =>
+      write(root, `libs/rust/binary-fixture/${CARGO_MANIFEST}`, ['[package]', 'name = "binary-fixture"', ...fields, ''].join('\n'));
+    throwsWith(() => generate(fixtureCrate(['version = "0.0.0"'])), "set 'publish = false'");
+    assert.doesNotThrow(() => generate(fixtureCrate(['version.workspace = true', 'publish = false'])));
+  });
+
   test('a rust package needs a crate manifest', () => {
     throwsWith(
       () => generate((root) => write(root, `libs/rust/core/${EXPLICIT_MARKER}`, { 'release-type': 'rust', component: 'core' })),

@@ -7,6 +7,7 @@ export const EXPLICIT_MARKER = 'release-please.json';
 export const CARGO_MANIFEST = 'Cargo.toml';
 export const RUST_RELEASE_TYPE = 'rust';
 export const CARGO_WORKSPACE_PLUGIN = 'cargo-workspace';
+export const FIXTURE_SUFFIX = '-fixture';
 
 export const BOOTSTRAP_SHA = 'af6015e886e1eab40764289b3fabafb78ba3be38';
 
@@ -20,6 +21,10 @@ const SKIPPED_PROJECT_ROOT_NAMES: ReadonlySet<string> = new Set(['node_modules',
 
 export function isAlwaysSkippedDirname(name: string): boolean {
   return name.startsWith('.') || SKIPPED_PROJECT_ROOT_NAMES.has(name);
+}
+
+export function isFixtureDirname(name: string): boolean {
+  return name.endsWith(FIXTURE_SUFFIX);
 }
 
 const SEGMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
@@ -47,7 +52,8 @@ type JsonObject = Record<string, unknown>;
 
 export function generateConfig(snapshot: Snapshot): { text: string; projects: Project[] } {
   const tree = indexTree(snapshot);
-  const projects = discoverProjects(tree);
+  const fixtures: string[] = [];
+  const projects = discoverProjects(tree, fixtures);
   const existing = loadExistingConfig(tree);
 
   const existingPackages = 'packages' in existing ? existing['packages'] : {};
@@ -80,7 +86,10 @@ export function generateConfig(snapshot: Snapshot): { text: string; projects: Pr
   }
 
   checkCollisions(packages);
-  checkCargoManifests(tree, packages);
+  checkCargoManifests(tree, [
+    ...Object.entries(packages).map(([path, settings]) => ({ path, releaseType: settings['release-type'] })),
+    ...fixtures.map((path) => ({ path, releaseType: undefined })),
+  ]);
 
   const { 'bootstrap-sha': _bootstrapSha, packages: _owned, ...rest } = existing;
   if (Object.values(packages).some((settings) => settings['release-type'] === RUST_RELEASE_TYPE)) {
@@ -117,17 +126,30 @@ function childDirs(tree: Tree, dir: string): readonly string[] {
   return tree.children.get(dir) ?? [];
 }
 
-function discoverProjects(tree: Tree): Project[] {
-  return [...discoverApps(tree), ...discoverTwoLevel(tree, LIBS_DIR, '<lang>'), ...discoverTwoLevel(tree, INFRA_DIR, '<provider>')];
+function discoverProjects(tree: Tree, fixtures: string[]): Project[] {
+  return [
+    ...discoverApps(tree, fixtures),
+    ...discoverTwoLevel(tree, LIBS_DIR, '<lang>', fixtures),
+    ...discoverTwoLevel(tree, INFRA_DIR, '<provider>', fixtures),
+  ];
 }
 
-function discoverApps(tree: Tree): Project[] {
+function requireUnreleasedFixture(tree: Tree, relpath: string): void {
+  if (markerFiles(tree, relpath).explicit) {
+    throw new ReleaseConfigError(
+      `${relpath}: a test fixture (a directory named *${FIXTURE_SUFFIX}) is never a release-please component; ` +
+        `remove its ${EXPLICIT_MARKER}, or rename the directory if it is a project to release.`,
+    );
+  }
+}
+
+function discoverApps(tree: Tree, fixtures: string[]): Project[] {
   const projects: Project[] = [];
   if (!tree.children.has(APPS_DIR)) return projects;
   for (const name of childDirs(tree, APPS_DIR)) {
     if (isAlwaysSkippedDirname(name)) continue;
     const child = `${APPS_DIR}/${name}`;
-    if (!scanAppsDir(tree, child, projects)) {
+    if (!scanAppsDir(tree, child, projects, fixtures)) {
       throw new ReleaseConfigError(
         `${child}: no project found under ${APPS_DIR}/; this directory tree contains neither ${NODE_MARKER} nor ${EXPLICIT_MARKER}. ` +
           'Add a release marker at a project root (or inside each nested project) or remove the directory.',
@@ -137,7 +159,12 @@ function discoverApps(tree: Tree): Project[] {
   return projects;
 }
 
-function scanAppsDir(tree: Tree, dir: string, projects: Project[]): boolean {
+function scanAppsDir(tree: Tree, dir: string, projects: Project[], fixtures: string[]): boolean {
+  if (isFixtureDirname(dir.slice(dir.lastIndexOf('/') + 1))) {
+    requireUnreleasedFixture(tree, dir);
+    fixtures.push(dir);
+    return false;
+  }
   const { node, explicit } = markerFiles(tree, dir);
   let found = node || explicit;
   if (found) {
@@ -146,12 +173,12 @@ function scanAppsDir(tree: Tree, dir: string, projects: Project[]): boolean {
   }
   for (const name of childDirs(tree, dir)) {
     if (name.startsWith('.') || SKIPPED_DIRNAMES.has(name)) continue;
-    if (scanAppsDir(tree, `${dir}/${name}`, projects)) found = true;
+    if (scanAppsDir(tree, `${dir}/${name}`, projects, fixtures)) found = true;
   }
   return found;
 }
 
-function discoverTwoLevel(tree: Tree, top: string, groupLabel: string): Project[] {
+function discoverTwoLevel(tree: Tree, top: string, groupLabel: string, fixtures: string[]): Project[] {
   const projects: Project[] = [];
   if (!tree.children.has(top)) return projects;
   for (const groupName of childDirs(tree, top)) {
@@ -162,6 +189,11 @@ function discoverTwoLevel(tree: Tree, top: string, groupLabel: string): Project[
       if (isAlwaysSkippedDirname(name)) continue;
       const relpath = `${group}/${name}`;
       requireSafeSegments(relpath);
+      if (isFixtureDirname(name)) {
+        requireUnreleasedFixture(tree, relpath);
+        fixtures.push(relpath);
+        continue;
+      }
       const { node, explicit } = markerFiles(tree, relpath);
       if (!node && !explicit) {
         throw new ReleaseConfigError(
@@ -291,10 +323,10 @@ function checkCollisions(packages: Readonly<Record<string, JsonObject>>): void {
   }
 }
 
-function checkCargoManifests(tree: Tree, packages: Readonly<Record<string, JsonObject>>): void {
-  for (const [path, settings] of Object.entries(packages)) {
+function checkCargoManifests(tree: Tree, roots: readonly { path: string; releaseType: unknown }[]): void {
+  for (const { path, releaseType } of roots) {
     const context = `${path}/${CARGO_MANIFEST}`;
-    const isRust = settings['release-type'] === RUST_RELEASE_TYPE;
+    const isRust = releaseType === RUST_RELEASE_TYPE;
     const text = tree.files.get(context);
     if (text === undefined) {
       if (isRust) {

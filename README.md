@@ -30,7 +30,7 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 
 ### Go (`libs/go/`)
 
-One root Go module (`go.mod`, `go.sum`; the target `//:go-workspace`) and a `go.work` fixture, built offline through Sindri against the go plugin's module stores ([Go rules](libs/zig/build-rules/README.md#go)). `./sindri sync` derives each package's `go_library` or `go_binary`, `:test`, `:vet`, `:fmt` and `:fmt-check` targets from the imports. The Go plugin narrows a `go.mod`/`go.sum` change under `--affected` by reading the imports its packages reach from its own module store, with no generated file to commit ([plugin-go](libs/zig/plugin-go/README.md)). [Adding a Go package](CONTRIBUTING.md#go).
+One root Go module (`go.mod`, `go.sum`; the target `//:go-workspace`) and a `go.work` fixture, built offline through Sindri against the go plugin's module stores ([Go rules](libs/zig/build-rules/README.md#go)). The fixtures below are not released. `./sindri sync` derives each package's `go_library` or `go_binary`, `:test`, `:vet`, `:fmt` and `:fmt-check` targets from the imports. The Go plugin narrows a `go.mod`/`go.sum` change under `--affected` by reading the imports its packages reach from its own module store, with no generated file to commit ([plugin-go](libs/zig/plugin-go/README.md)). [Adding a Go package](CONTRIBUTING.md#go).
 
 - [Greeting fixture](libs/go/greeting-fixture/README.md) (a shared Go library of the root module)
 - [Quote fixture](libs/go/quote-fixture/README.md) (a Go binary on `rsc.io/quote/v3` and its transitive modules)
@@ -39,7 +39,7 @@ One root Go module (`go.mod`, `go.sum`; the target `//:go-workspace`) and a `go.
 
 ### Rust (`libs/rust/`)
 
-One root Cargo workspace (`Cargo.toml`, `Cargo.lock`; the target `//:cargo-workspace`), built offline through Sindri ([Rust rules](libs/zig/build-rules/README.md#rust)). Each crate has `:test`, `:fmt-check` and `:clippy` targets, and `//:cargo-lock` checks the lockfile. Crates are released with release-please and never published to crates.io (`publish = false`). [Adding a crate](CONTRIBUTING.md#rust-crates).
+One root Cargo workspace (`Cargo.toml`, `Cargo.lock`; the target `//:cargo-workspace`), built offline through Sindri ([Rust rules](libs/zig/build-rules/README.md#rust)). Each crate has `:test`, `:fmt-check` and `:clippy` targets, and `//:cargo-lock` checks the lockfile. Crates are released with release-please and never published to crates.io (`publish = false`); the test fixtures (`*-fixture`) are not released. [Adding a crate](CONTRIBUTING.md#rust-crates).
 
 - [Binary fixture](libs/rust/binary-fixture/README.md) (test fixture of the `rust_binary` and `rust_test` rules)
 - [Cross fixture](libs/rust/cross-fixture/README.md) (test fixture of Rust cross-compilation, `cc`-crate C sources and Rust release assets)

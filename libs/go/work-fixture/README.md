@@ -6,7 +6,7 @@ A Go workspace (`go.work`) of three modules, the second shape the Go plugin supp
 - `quote`: a library on `shared` (a cross-module import) and `rsc.io/quote/v3`.
 - `ids`: a library on `shared` and `github.com/google/uuid`.
 
-A bump in `quote/go.mod` affects only the `quote` targets: the Go plugin narrows a lock-file change by reading the imports its packages reach from its own module store ([plugin-go](../../zig/plugin-go/README.md)). `release-please.json` registers it as a `simple` component only because every `libs/<lang>/<name>` needs a release marker.
+A bump in `quote/go.mod` affects only the `quote` targets: the Go plugin narrows a lock-file change by reading the imports its packages reach from its own module store ([plugin-go](../../zig/plugin-go/README.md)). As a `*-fixture`, it is not a release-please component.
 
 ```sh
 ./sindri test //libs/go/work-fixture/...
