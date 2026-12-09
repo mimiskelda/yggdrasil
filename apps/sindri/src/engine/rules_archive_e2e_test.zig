@@ -23,14 +23,14 @@ fn rulesArchive(io: Io, gpa: std.mem.Allocator) ![]u8 {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try wat_fixture.writeStubRules(io, tmp.dir, "r");
-    const genrule = try tmp.dir.readFileAlloc(io, "r/genrule.roc", gpa, .unlimited);
+    const genrule = try tmp.dir.readFileAlloc(io, "r/genrule.zig", gpa, .unlimited);
     defer gpa.free(genrule);
-    const stack_run = try tmp.dir.readFileAlloc(io, "r/stack_run.roc", gpa, .unlimited);
+    const stack_run = try tmp.dir.readFileAlloc(io, "r/stack_run.zig", gpa, .unlimited);
     defer gpa.free(stack_run);
     return archive_mod.buildArchive(gpa, .tar_gz, &.{
-        .{ .name = "genrule.roc", .data = genrule },
-        .{ .name = "stack_run.roc", .data = stack_run },
-        .{ .name = "platform/Rule.roc", .data = wat_fixture.rule_protocol_source },
+        .{ .name = "genrule.zig", .data = genrule },
+        .{ .name = "stack_run.zig", .data = stack_run },
+        .{ .name = "sindri-rule/src/protocol.zig", .data = wat_fixture.zig_protocol_source },
         .{ .name = "scripts/helper.ts", .data = "export {};\n" },
         .{ .name = "README.md", .data = "stub rules\n" },
     });
@@ -205,7 +205,7 @@ test "worktrees build from a pinned rules archive extracted once, then offline f
     defer tree.close(io);
     _ = try tree.statFile(io, "scripts/helper.ts", .{});
     if (Io.File.Permissions.has_executable_bit) {
-        const st = try tree.statFile(io, "genrule.roc", .{});
+        const st = try tree.statFile(io, "genrule.zig", .{});
         try testing.expect(st.permissions.toMode() & 0o222 == 0);
     }
     var main_dir = try Io.Dir.openDirAbsolute(io, roots[0], .{});
@@ -304,4 +304,52 @@ test "the override builds with a local rules checkout instead of the pinned arch
     const line = notice.written();
     try testing.expect(std.mem.find(u8, line, "SINDRI_RULES_DIR ../checkout/rules") != null);
     try testing.expect(std.mem.find(u8, line, url) != null);
+}
+
+test "a pinned rules archive or a rules override with Roc rules fails naming the Roc file and the fix" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "store");
+    const store = try tmp.dir.realPathFileAlloc(io, "store", gpa);
+    defer gpa.free(store);
+    defer externals.deleteTreeForce(io, tmp.dir, "store/" ++ rules_source.store_subdir);
+
+    const archive = try archive_mod.buildArchive(gpa, .tar_gz, &.{
+        .{ .name = "genrule.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\"", wat_fixture.genrule_template) },
+        .{ .name = "zig_test.roc", .data = "app [rule] {}\n" },
+        .{ .name = "bun_build.roc", .data = "app [rule] {}\n" },
+        .{ .name = "platform/Rule.roc", .data = "Rule :: [].{\n\tprotocol_version = 4\n}\n" },
+    });
+    defer gpa.free(archive);
+    var server: Server = undefined;
+    try server.start(archive);
+    defer server.stop();
+    var url_buf: [128]u8 = undefined;
+    const pinned = std.fmt.bytesToHex(sha256Of(archive), .lower);
+    const root = try makeRoot(io, gpa, tmp.dir, "ws", try server.url(&url_buf), &pinned);
+    defer gpa.free(root);
+
+    const tail = "/bun_build.roc; this Sindri runs Zig rules only (bun_build.zig): update the rules pin to a build-rules release without Roc rules (build-rules 7.0.0 or later; `sindri pin rules <url>`), or port the rule to Zig";
+    {
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try testing.expectError(error.RocRules, build(io, gpa, root, store, null, &diag));
+        const msg = diag.get().?;
+        const tree = try std.fmt.allocPrint(gpa, "{s}/" ++ rules_source.store_subdir ++ "/{s}", .{ store, &pinned });
+        defer gpa.free(tree);
+        const want = try std.fmt.allocPrint(gpa, "rules at {s} (the rules archive pinned in WORKSPACE.kdl) contain a Roc rule, {s}" ++ tail, .{ tree, tree });
+        defer gpa.free(want);
+        try testing.expectEqualStrings(want, msg);
+    }
+
+    try tmp.dir.createDirPath(io, "checkout/rules");
+    try tmp.dir.writeFile(io, .{ .sub_path = "checkout/rules/bun_build.roc", .data = "app [rule] {}\n" });
+    var rules = rules_source.Resolver.init(gpa, root, store, rules_source.Override.select(null, "../checkout/rules"));
+    defer rules.deinit();
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.RocRules, build(io, gpa, root, store, &rules, &diag));
+    try testing.expectEqualStrings("rules at ../checkout/rules (SINDRI_RULES_DIR) contain a Roc rule, ../checkout/rules" ++ tail, diag.get().?);
 }

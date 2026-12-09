@@ -791,7 +791,7 @@ const RemoteToolchainFixture = struct {
         self.repo = std.testing.tmpDir(.{ .iterate = true });
         self.root = try self.repo.dir.realPathFileAlloc(io, ".", gpa);
         try wat_fixture.writeRuleProtocol(io, self.repo.dir, "rules");
-        try self.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.roc", .data = wat_fixture.declared("\"DefaultInfo\"", remote_probe_rule) });
+        try self.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.zig", .data = wat_fixture.declared("\"DefaultInfo\"", remote_probe_rule) });
         try self.repo.dir.createDirPath(io, "pkg");
         try self.repo.dir.writeFile(io, .{ .sub_path = "pkg/BUILD.kdl", .data = "remote_probe \"x\" {\n    srcs\n}\n" });
         self.server_tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -904,7 +904,7 @@ test "a remote action that changes directory still finds its toolchain on PATH" 
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
     defer fx.deinit(gpa);
-    try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.roc", .data = wat_fixture.declared("\"DefaultInfo\"", remote_cd_probe_rule) });
+    try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.zig", .data = wat_fixture.declared("\"DefaultInfo\"", remote_cd_probe_rule) });
     const hex = try fx.seed(io, gpa, "from-pkg");
     try fx.pin(io, gpa, &.{.{ toolchains_mod.Platform.host, &hex }});
 
@@ -953,7 +953,7 @@ test "a remote action reads rule_scripts from the grafted input tree, on any rem
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
     defer fx.deinit(gpa);
-    try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.roc", .data = wat_fixture.declared("\"DefaultInfo\"", remote_rule_scripts_rule) });
+    try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.zig", .data = wat_fixture.declared("\"DefaultInfo\"", remote_rule_scripts_rule) });
     try fx.repo.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"remote-rule-scripts\"\nrules_dir \"rules\"\n" });
     try fx.repo.dir.createDirPath(io, "rules/scripts");
     try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/scripts/data.txt", .data = "from-rules-root\n" });
@@ -1077,7 +1077,7 @@ test "a remote action is sent the chosen platform's properties, and a conflictin
     const io = std.testing.io;
     const fx = try RemoteToolchainFixture.init(io, gpa);
     defer fx.deinit(gpa);
-    try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.roc", .data = wat_fixture.declared("\"DefaultInfo\"", propertiesRule("{\"key\":\"requires-network\",\"value\":\"true\"}")) });
+    try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.zig", .data = wat_fixture.declared("\"DefaultInfo\"", propertiesRule("{\"key\":\"requires-network\",\"value\":\"true\"}")) });
     try fx.repo.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data =
         \\workspace "remote-properties"
         \\rules_dir "rules"
@@ -1103,7 +1103,7 @@ test "a remote action is sent the chosen platform's properties, and a conflictin
     }
     try std.testing.expectEqual(@as(usize, 2), carrying);
 
-    try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.roc", .data = wat_fixture.declared("\"DefaultInfo\"", propertiesRule("{\"key\":\"ISA\",\"value\":\"other\"}")) });
+    try fx.repo.dir.writeFile(io, .{ .sub_path = "rules/remote_probe.zig", .data = wat_fixture.declared("\"DefaultInfo\"", propertiesRule("{\"key\":\"ISA\",\"value\":\"other\"}")) });
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.PlatformPropertyConflict, fx.build(io, gpa, null, &diag));

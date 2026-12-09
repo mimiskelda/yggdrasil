@@ -719,7 +719,7 @@ fn writeManyOutputsRule(io: Io, gpa: Allocator, dir: Io.Dir, name: []const u8, c
         \\"run_spec":null,"providers":[{{"name":"DefaultInfo","fields":[{{"key":"files","value":{{"type":"depset","value":1}}}}]}}]}}
     , .{ outs.written(), name, count, name, name, pad, pad, name, outs.written() });
     defer gpa.free(template);
-    const rule_path = try std.fmt.allocPrint(gpa, "rules/{s}.roc", .{name});
+    const rule_path = try std.fmt.allocPrint(gpa, "rules/{s}.zig", .{name});
     defer gpa.free(rule_path);
     const src = try wat_fixture.withMatchingDeclaration(gpa, template);
     defer gpa.free(src);

@@ -1,7 +1,7 @@
 // Copyright 2026 mimiskelda contributors.
 // Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-export type Language = 'js' | 'jsx' | 'zig' | 'roc' | 'rust' | 'lua';
+export type Language = 'js' | 'jsx' | 'zig' | 'rust' | 'lua';
 
 export interface Comment {
   start: number;
@@ -17,7 +17,7 @@ export interface Tally {
   ownLines: number;
 }
 
-const LANGUAGES: Record<string, Language> = { ts: 'js', tsx: 'jsx', mjs: 'js', zig: 'zig', roc: 'roc', rs: 'rust', lua: 'lua' };
+const LANGUAGES: Record<string, Language> = { ts: 'js', tsx: 'jsx', mjs: 'js', zig: 'zig', rs: 'rust', lua: 'lua' };
 
 const DIRECTIVE = /^(\/\/|\/\*|#|--)\s*(eslint-|oxlint-|@ts-(expect-error|ignore|nocheck)|zig fmt: (on|off)|\/ <reference )/;
 const LICENSE = /^(\/\/|#|--)\s*(Copyright \d{4} |Licensed under )/;
@@ -214,13 +214,6 @@ function zigSkip(src: string, i: number): number | undefined {
   return undefined;
 }
 
-function rocSkip(src: string, i: number): number | undefined {
-  if (src.startsWith('"""', i)) return closing(src, i + 3, '"""');
-  if (src[i] === '"') return quoted(src, i, '"');
-  if (src[i] === "'") return quoted(src, i, "'");
-  return undefined;
-}
-
 function rustSpans(src: string): Span[] {
   const spans: Span[] = [];
   let i = 0;
@@ -276,7 +269,6 @@ function luaSpans(src: string): Span[] {
 function spansOf(src: string, language: Language): Span[] {
   if (language === 'js' || language === 'jsx') return jsSpans(src, language === 'jsx');
   if (language === 'zig') return lineSpans(src, '//', zigSkip);
-  if (language === 'roc') return lineSpans(src, '#', rocSkip);
   if (language === 'rust') return rustSpans(src);
   return luaSpans(src);
 }

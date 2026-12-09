@@ -1,6 +1,5 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const rule_file = @import("rule_file.zig");
 
 pub const declaration = "declared_providers";
 
@@ -65,13 +64,6 @@ pub const ParseError = error{ MissingDeclaration, InvalidDeclaration, OutOfMemor
 
 pub const zig_declaration = "pub const " ++ declaration;
 
-pub fn parseFor(lang: rule_file.Lang, a: Allocator, source: []const u8) ParseError![]const []const u8 {
-    return switch (lang) {
-        .roc => parse(a, source),
-        .zig => parseZig(a, source),
-    };
-}
-
 fn lineStart(source: []const u8, head: []const u8) ?usize {
     if (std.mem.startsWith(u8, source, head)) return head.len;
     var from: usize = 0;
@@ -89,14 +81,6 @@ fn skipSpace(source: []const u8, from: usize) usize {
 }
 
 pub fn parse(a: Allocator, source: []const u8) ParseError![]const []const u8 {
-    const head = declaration ++ " =";
-    const at = skipSpace(source, lineStart(source, head) orelse return error.MissingDeclaration);
-    if (at == source.len or source[at] != '[') return error.InvalidDeclaration;
-    const list = try parseList(a, source, at + 1, ']');
-    return list.names;
-}
-
-pub fn parseZig(a: Allocator, source: []const u8) ParseError![]const []const u8 {
     const head = zig_declaration ++ " =";
     const at = skipSpace(source, lineStart(source, head) orelse return error.MissingDeclaration);
     if (!std.mem.startsWith(u8, source[at..], ".{")) return error.InvalidDeclaration;
@@ -154,33 +138,6 @@ pub fn firstDifference(comptime P: type, declared: []const []const u8, result: [
     return null;
 }
 
-test "parse reads the declaration wherever it starts a line, in one or several lines" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const expectNames = struct {
-        fn f(want: []const []const u8, got: []const []const u8) !void {
-            try std.testing.expectEqual(want.len, got.len);
-            for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
-        }
-    }.f;
-    try expectNames(&.{ "DefaultInfo", "TestInfo" }, try parse(a, "app [rule, declared_providers] {}\n\n## Doc.\ndeclared_providers = [\"DefaultInfo\", \"TestInfo\"]\n\nrule = |x| x\n"));
-    try expectNames(&.{"DefaultInfo"}, try parse(a, "declared_providers = [\"DefaultInfo\"]"));
-    try expectNames(&.{}, try parse(a, "x\ndeclared_providers = []\n"));
-    try expectNames(&.{ "A", "B" }, try parse(a, "x\ndeclared_providers = [\n\t\"A\",\n\t\"B\",\n]\n"));
-    try std.testing.expectError(error.MissingDeclaration, parse(a, "rule = |x| {\n\tdeclared_providers = [\"A\"]\n}\n"));
-    try std.testing.expectError(error.MissingDeclaration, parse(a, "my_declared_providers = [\"A\"]\n"));
-    for ([_][]const u8{
-        "declared_providers = Target.names",
-        "declared_providers = [Target.test_info]",
-        "declared_providers = [\"A\" \"B\"]",
-        "declared_providers = [\"A\",, \"B\"]",
-        "declared_providers = [\"esc\\\"aped\"]",
-        "declared_providers = [\"\"]",
-        "declared_providers = [\"A\"",
-    }) |source| try std.testing.expectError(error.InvalidDeclaration, parse(a, source));
-}
-
 test "behaviourOf finds the one built-in behaviour and rejects a second" {
     var conflict: BehaviourConflict = undefined;
     try std.testing.expectEqual(@as(?Behaviour, null), try behaviourOf(&.{ "DefaultInfo", "ExecutableInfo" }, &conflict));
@@ -203,22 +160,7 @@ test "firstDifference names an undeclared result provider, then a missing declar
     try std.testing.expect(missing.declared);
 }
 
-test "parse accepts any Roc whitespace between = and the list" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_][]const u8{
-        "declared_providers =\t[\"A\"]\n",
-        "x\ndeclared_providers =\n\t[\"A\"]\n",
-        "x\ndeclared_providers =\r\n\t[\"A\"]\n",
-    }) |source| {
-        const names = try parse(a, source);
-        try std.testing.expectEqual(@as(usize, 1), names.len);
-        try std.testing.expectEqualStrings("A", names[0]);
-    }
-}
-
-test "parseZig reads a top-level tuple of string literals in one or several lines" {
+test "parse reads a top-level tuple of string literals in one or several lines" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -228,16 +170,14 @@ test "parseZig reads a top-level tuple of string literals in one or several line
             for (want, got) |w, g| try std.testing.expectEqualStrings(w, g);
         }
     }.f;
-    try expectNames(&.{"DefaultInfo"}, try parseZig(a, "const std = @import(\"std\");\n\npub const declared_providers = .{\"DefaultInfo\"};\n\npub fn rule() void {}\n"));
-    try expectNames(&.{ "A", "B" }, try parseZig(a, "pub const declared_providers = .{\n    \"A\",\n    \"B\",\n};\n"));
-    try expectNames(&.{ "A", "B" }, try parseZig(a, "x\npub const declared_providers =\n    .{ \"A\", \"B\" } ;\n"));
-    try expectNames(&.{}, try parseZig(a, "x\npub const declared_providers = .{};\n"));
-    try expectNames(&.{"TestInfo"}, try parseFor(.zig, a, "pub const declared_providers = .{\"TestInfo\"};"));
-    try expectNames(&.{"TestInfo"}, try parseFor(.roc, a, "declared_providers = [\"TestInfo\"]"));
-    try std.testing.expectError(error.MissingDeclaration, parseZig(a, "declared_providers = [\"A\"]\n"));
-    try std.testing.expectError(error.MissingDeclaration, parseZig(a, "pub fn rule() void {\n    pub const declared_providers = .{\"A\"};\n}\n"));
-    try std.testing.expectError(error.MissingDeclaration, parseZig(a, "const declared_providers = .{\"A\"};\n"));
-    try std.testing.expectError(error.MissingDeclaration, parseZig(a, "pub const declared_providers_x = .{\"A\"};\n"));
+    try expectNames(&.{"DefaultInfo"}, try parse(a, "const std = @import(\"std\");\n\npub const declared_providers = .{\"DefaultInfo\"};\n\npub fn rule() void {}\n"));
+    try expectNames(&.{ "A", "B" }, try parse(a, "pub const declared_providers = .{\n    \"A\",\n    \"B\",\n};\n"));
+    try expectNames(&.{ "A", "B" }, try parse(a, "x\npub const declared_providers =\n    .{ \"A\", \"B\" } ;\n"));
+    try expectNames(&.{}, try parse(a, "x\npub const declared_providers = .{};\n"));
+    try std.testing.expectError(error.MissingDeclaration, parse(a, "declared_providers = [\"A\"]\n"));
+    try std.testing.expectError(error.MissingDeclaration, parse(a, "pub fn rule() void {\n    pub const declared_providers = .{\"A\"};\n}\n"));
+    try std.testing.expectError(error.MissingDeclaration, parse(a, "const declared_providers = .{\"A\"};\n"));
+    try std.testing.expectError(error.MissingDeclaration, parse(a, "pub const declared_providers_x = .{\"A\"};\n"));
     for ([_][]const u8{
         "pub const declared_providers = names;",
         "pub const declared_providers = .{names.a};",
@@ -248,5 +188,5 @@ test "parseZig reads a top-level tuple of string literals in one or several line
         "pub const declared_providers = .{\"\"};",
         "pub const declared_providers = .{\"A\"}",
         "pub const declared_providers = .{\"A\"",
-    }) |source| try std.testing.expectError(error.InvalidDeclaration, parseZig(a, source));
+    }) |source| try std.testing.expectError(error.InvalidDeclaration, parse(a, source));
 }

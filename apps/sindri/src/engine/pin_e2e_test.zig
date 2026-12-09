@@ -73,10 +73,10 @@ fn sha256Hex(bytes: []const u8) [64]u8 {
     return std.fmt.bytesToHex(out, .lower);
 }
 
-fn rulesArchive(gpa: Allocator, rule_roc: []const u8, readme: []const u8) ![]u8 {
+fn rulesArchive(gpa: Allocator, protocol_source: []const u8, readme: []const u8) ![]u8 {
     return archive_mod.buildArchive(gpa, .tar_gz, &.{
-        .{ .name = "genrule.roc", .data = "app [rule] { pf: platform \"platform/main.roc\" }\n" },
-        .{ .name = "platform/Rule.roc", .data = rule_roc },
+        .{ .name = "genrule.zig", .data = "pub const declared_providers = .{\"DefaultInfo\"};\n" },
+        .{ .name = "sindri-rule/src/protocol.zig", .data = protocol_source },
         .{ .name = "README.md", .data = readme },
     });
 }
@@ -181,7 +181,7 @@ fn expectOnlyReplaced(gpa: Allocator, before: []const u8, after: []const u8, pai
 
 test "pin rules to a version rewrites only the rules url and sha256, verified against the release's checksum file" {
     const gpa = testing.allocator;
-    const archive = try rulesArchive(gpa, wat_fixture.rule_protocol_source, "v2.10.0\n");
+    const archive = try rulesArchive(gpa, wat_fixture.zig_protocol_source, "v2.10.0\n");
     defer gpa.free(archive);
     const sha = sha256Hex(archive);
     const asset = "sindri-rules-" ++ hex64('c') ++ ".tar.gz";
@@ -230,7 +230,7 @@ test "pin rules to a version rewrites only the rules url and sha256, verified ag
 
 test "pin rules to a per-hash digest through the archive's sidecar, warning when this Sindri does not speak the new protocol" {
     const gpa = testing.allocator;
-    const archive = try rulesArchive(gpa, "Rule :: [].{\n\tprotocol_version = 99\n}\n", "digest\n");
+    const archive = try rulesArchive(gpa, "pub const protocol_version = 99;\n", "digest\n");
     defer gpa.free(archive);
     const sha = sha256Hex(archive);
     const digest = hex64('d');
@@ -263,18 +263,23 @@ test "pin rules to a per-hash digest through the archive's sidecar, warning when
     try expectOnlyReplaced(gpa, workspace_src, after, &.{ .{ old_rules_sha, &sha }, .{ old_rules_url, outcome.url } });
 }
 
-test "pin rules reports the protocol of each rule language the archive uses, and a Zig rule library without one" {
+test "pin rules reports the protocol of the Zig rule library, and warns that rules with Roc rules will be refused" {
     const gpa = testing.allocator;
-    const Case = struct { files: []const archive_mod.TestEntry, roc: ?pin.Protocol, zig: ?pin.Protocol, printed: []const u8, warned: ?[]const u8 };
+    const Case = struct { files: []const archive_mod.TestEntry, protocol: pin.Protocol, roc_file: ?[]const u8, printed: []const u8, warned: ?[]const u8 };
     const roc_rule: archive_mod.TestEntry = .{ .name = "lib.roc", .data = "app [rule] {}\n" };
     const zig_rule: archive_mod.TestEntry = .{ .name = "genrule.zig", .data = "pub const declared_providers = .{\"DefaultInfo\"};\n" };
-    const roc_protocol: archive_mod.TestEntry = .{ .name = "platform/Rule.roc", .data = wat_fixture.rule_protocol_source };
-    const zig_protocol: archive_mod.TestEntry = .{ .name = "sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 99;\n" };
+    const roc_protocol: archive_mod.TestEntry = .{ .name = "platform/Rule.roc", .data = "Rule :: [].{\n\tprotocol_version = 3\n}\n" };
+    const zig_protocol: archive_mod.TestEntry = .{ .name = "sindri-rule/src/protocol.zig", .data = wat_fixture.zig_protocol_source };
+    const zig_protocol_99: archive_mod.TestEntry = .{ .name = "sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 99;\n" };
     const speaks = std.fmt.comptimePrint("{d}", .{@import("../loader/rule_protocol.zig").supported.max});
+    const supported: pin.Protocol = .{ .speaks = @import("../loader/rule_protocol.zig").supported.max };
+    const roc_warning = "; this Sindri runs Zig rules only and will refuse to load them: pin a build-rules release without Roc rules (build-rules 7.0.0 or later)\n";
     const cases = [_]Case{
-        .{ .files = &.{ roc_rule, zig_rule, roc_protocol, zig_protocol }, .roc = .{ .speaks = @import("../loader/rule_protocol.zig").supported.max }, .zig = .{ .speaks = 99 }, .printed = "  rule protocol 99 (Zig rules, sindri-rule/src/protocol.zig); this Sindri speaks", .warned = "warning: the new rules speak rule protocol 99 (Zig rules, sindri-rule/src/protocol.zig)" },
-        .{ .files = &.{zig_rule}, .roc = null, .zig = .missing, .printed = "  rule protocol: none declared in sindri-rule/src/protocol.zig\n", .warned = "warning: the new rules declare no valid rule protocol in sindri-rule/src/protocol.zig; this Sindri will refuse to load them\n" },
-        .{ .files = &.{ roc_rule, roc_protocol }, .roc = .{ .speaks = @import("../loader/rule_protocol.zig").supported.max }, .zig = null, .printed = "  rule protocol " ++ speaks ++ "; this Sindri speaks", .warned = null },
+        .{ .files = &.{ zig_rule, zig_protocol_99 }, .protocol = .{ .speaks = 99 }, .roc_file = null, .printed = "  rule protocol 99; this Sindri speaks " ++ speaks ++ "\n", .warned = "warning: the new rules speak rule protocol 99; this Sindri speaks " ++ speaks ++ ": update Sindri before building with these rules\n" },
+        .{ .files = &.{zig_rule}, .protocol = .missing, .roc_file = null, .printed = "  rule protocol: none declared in sindri-rule/src/protocol.zig\n", .warned = "warning: the new rules declare no valid rule protocol in sindri-rule/src/protocol.zig; this Sindri will refuse to load them\n" },
+        .{ .files = &.{ roc_rule, zig_rule, roc_protocol, zig_protocol }, .protocol = supported, .roc_file = "lib.roc", .printed = "  rule protocol " ++ speaks ++ "; this Sindri speaks " ++ speaks ++ "\n", .warned = "warning: the new rules are Roc rules (lib.roc)" ++ roc_warning },
+        .{ .files = &.{roc_protocol}, .protocol = .missing, .roc_file = "platform/Rule.roc", .printed = "  rule protocol: none declared in sindri-rule/src/protocol.zig\n", .warned = "warning: the new rules are Roc rules (platform/Rule.roc)" ++ roc_warning },
+        .{ .files = &.{ zig_rule, zig_protocol }, .protocol = supported, .roc_file = null, .printed = "  rule protocol " ++ speaks ++ "; this Sindri speaks " ++ speaks ++ "\n", .warned = null },
     };
     for (cases) |c| {
         const archive = try archive_mod.buildArchive(gpa, .tar_gz, c.files);
@@ -298,10 +303,10 @@ test "pin rules reports the protocol of each rule language the archive uses, and
         runPin(gpa, &fx, .rules, url, null, &run);
         defer run.deinit();
         const outcome = try run.result;
-        try testing.expectEqual(c.roc, outcome.protocol);
-        try testing.expectEqual(c.zig, outcome.zig_protocol);
+        try testing.expectEqual(c.protocol, outcome.protocol.?);
+        if (c.roc_file) |f| try testing.expectEqualStrings(f, outcome.roc_file.?) else try testing.expect(outcome.roc_file == null);
         try testing.expect(std.mem.find(u8, run.out.written(), c.printed) != null);
-        if (c.warned) |w| try testing.expect(std.mem.find(u8, run.warn.written(), w) != null) else try testing.expectEqualStrings("", run.warn.written());
+        try testing.expectEqualStrings(c.warned orelse "", run.warn.written());
     }
 }
 
@@ -327,7 +332,7 @@ test "pin rules to an unknown version fails naming the checksum URL and leaves W
 
 test "pin refuses an archive that does not match its published checksum" {
     const gpa = testing.allocator;
-    const archive = try rulesArchive(gpa, wat_fixture.rule_protocol_source, "tampered\n");
+    const archive = try rulesArchive(gpa, wat_fixture.zig_protocol_source, "tampered\n");
     defer gpa.free(archive);
     const pointer = hex64('e') ++ "  sindri-rules-x.tar.gz\n";
     const routes = [_]Route{
@@ -474,7 +479,7 @@ test "pin plugin prints each capability's protocol, warns about each one this Si
 
 test "pin rules keeps the overlay and warns about each override the new rules no longer have" {
     const gpa = testing.allocator;
-    const archive = try rulesArchive(gpa, wat_fixture.rule_protocol_source, "v3\n");
+    const archive = try rulesArchive(gpa, wat_fixture.zig_protocol_source, "v3\n");
     defer gpa.free(archive);
     const sha = sha256Hex(archive);
     const asset = "sindri-rules-" ++ hex64('d') ++ ".tar.gz";

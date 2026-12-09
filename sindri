@@ -23,7 +23,7 @@
 #   --launcher-fetch  make a ready binary available without compiling; exit 1
 #                     when Sindri would have to be compiled
 # Environment: SINDRI_BUILD_FROM_SOURCE=1 skips prebuilt binaries;
-# SINDRI_ZIG, SINDRI_ROC and SINDRI_BUN override the tools; GH_TOKEN (or
+# SINDRI_ZIG and SINDRI_BUN override the tools; GH_TOKEN (or
 # GITHUB_TOKEN, or `gh auth token`) authorizes release asset downloads and
 # the lookup by source hash (skipped without a token).
 set -eu
@@ -69,7 +69,7 @@ else
 fi
 
 # Resolve zig (prefer mise so the pinned toolchain is used). It compiles Sindri
-# when no prebuilt binary fits, and the Roc rule platform host (below).
+# when no prebuilt binary fits, and goes first on PATH for the Zig build rules.
 ZIG=""
 if [ -n "${SINDRI_ZIG:-}" ]; then
     ZIG="$SINDRI_ZIG"
@@ -79,24 +79,10 @@ elif command -v zig >/dev/null 2>&1; then
     ZIG=$(command -v zig)
 fi
 
-# Resolve the pinned roc compiler used to compile build rules (libs/roc/build-rules)
-# to Wasm. Exported as SINDRI_ROC for the sindri binary. roc links the rule
-# platform host object that this script builds with zig (see below); the resolved
-# zig also goes first on PATH for the Zig build rules.
-if [ -z "${SINDRI_ROC:-}" ]; then
-    if command -v mise >/dev/null 2>&1 && mise which roc >/dev/null 2>&1; then
-        SINDRI_ROC=$(mise which roc)
-    elif command -v roc >/dev/null 2>&1; then
-        SINDRI_ROC=$(command -v roc)
-    fi
-fi
-if [ -n "${SINDRI_ROC:-}" ]; then
-    export SINDRI_ROC
-fi
 if [ -n "$ZIG" ]; then
     PATH="$(dirname "$ZIG"):$PATH"
 fi
-# The Bun build rules (libs/roc/build-rules/bun_*.roc) call `bun` from PATH, so
+# The Bun build rules (libs/roc/build-rules/bun_*.zig) call `bun` from PATH, so
 # put the mise-pinned Bun canary first, ahead of any other bun the user has.
 if [ -n "${SINDRI_BUN:-}" ]; then
     PATH="$(dirname "$SINDRI_BUN"):$PATH"
@@ -228,122 +214,6 @@ cached_binary() {
         return 1
     fi
 }
-
-# The local rules directory Sindri will use, resolved as Sindri resolves it:
-# --rules-dir (before a bare `--`; the last one wins), else $SINDRI_RULES_DIR,
-# else WORKSPACE.kdl's top-level `rules_dir`. Sets RULES_DIR to an absolute
-# path, or to "" for a `rules { … }` archive (Sindri fetches it, host object
-# included) or no rules source at all.
-resolve_rules_dir() {
-    RULES_DIR=""
-    want=""
-    for arg do
-        if [ -n "$want" ]; then
-            RULES_DIR=$arg
-            want=""
-            continue
-        fi
-        case "$arg" in
-            --) break ;;
-            --rules-dir=*) RULES_DIR=${arg#--rules-dir=} ;;
-            --rules-dir) want=1 ;;
-        esac
-    done
-    if [ -z "$RULES_DIR" ] && [ -n "${SINDRI_RULES_DIR:-}" ]; then
-        RULES_DIR=$SINDRI_RULES_DIR
-    fi
-    if [ -z "$RULES_DIR" ] && [ -f "$ROOT/WORKSPACE.kdl" ]; then
-        # Only top-level nodes count, so track brace depth outside strings and
-        # line comments.
-        RULES_DIR=$(awk '
-            {
-                line = $0
-                sub(/^[ \t]+/, "", line)
-                if (depth == 0 && line ~ /^rules_dir[ \t]/) {
-                    if (match(line, /"[^"]*"/)) print substr(line, RSTART + 1, RLENGTH - 2)
-                    else if (sub(/\/\/.*/, "", line) >= 0 && match(line, /^rules_dir[ \t]+[^ \t;{}"]+/)) {
-                        v = substr(line, RSTART, RLENGTH)
-                        sub(/^rules_dir[ \t]+/, "", v)
-                        print v
-                    }
-                    exit
-                }
-                if (depth == 0 && line ~ /^rules([ \t]|\{|$)/) exit
-                gsub(/"([^"\\]|\\.)*"/, "", line)
-                sub(/\/\/.*/, "", line)
-                depth += gsub(/\{/, "{", line) - gsub(/\}/, "}", line)
-            }' "$ROOT/WORKSPACE.kdl")
-    fi
-    case "$RULES_DIR" in
-        "" | /*) ;;
-        *) RULES_DIR="$ROOT/$RULES_DIR" ;;
-    esac
-}
-
-# The Roc rule platform links a prebuilt relocatable Wasm host object
-# (`platform/targets/wasm32/host.wasm`, git-ignored): `roc build` does not
-# compile host.zig itself. For a local rules directory with a host.zig, rebuild
-# it when host.zig or the zig version changes; a directory without host.zig
-# (an extracted rules archive) ships the object prebuilt.
-build_rules_host() {
-    resolve_rules_dir "$@"
-    [ -n "$RULES_DIR" ] || return 0
-    RULES_PLATFORM="$RULES_DIR/platform"
-    [ -f "$RULES_PLATFORM/host.zig" ] || return 0
-    HOST_OBJ="$RULES_PLATFORM/targets/wasm32/host.wasm"
-    BIN_DIR="$ROOT/.sindri/bin"
-    RULES_ID=$(cd "$RULES_DIR" && pwd -P | $SHA256 | cut -c 1-16)
-    HOST_STAMP="$BIN_DIR/rules-host-$RULES_ID.sha256"
-    if [ -z "$ZIG" ]; then
-        if [ -f "$HOST_OBJ" ]; then
-            return 0
-        fi
-        echo "sindri: zig not found on PATH (install zig or activate mise)" >&2
-        exit 1
-    fi
-    HOST_HASH=$(
-        {
-            printf 'zig=%s\n' "$("$ZIG" version 2>/dev/null || echo unknown)"
-            $SHA256 "$RULES_PLATFORM/host.zig" | cut -c 1-64
-        } | $SHA256 | cut -c 1-64
-    )
-    CACHED_HOST_HASH=""
-    if [ -f "$HOST_STAMP" ]; then
-        CACHED_HOST_HASH=$(cat "$HOST_STAMP" 2>/dev/null || true)
-    fi
-    if [ -f "$HOST_OBJ" ] && [ "$HOST_HASH" = "$CACHED_HOST_HASH" ]; then
-        return 0
-    fi
-    mkdir -p "$BIN_DIR" "$(dirname "$HOST_OBJ")"
-    HOST_LOCK="$BIN_DIR/.host-$RULES_ID.lock"
-    waited=0
-    while ! mkdir "$HOST_LOCK" 2>/dev/null; do
-        sleep 0.1
-        waited=$((waited + 1))
-        if [ "$waited" -ge 1200 ]; then
-            echo "sindri: timed out waiting for build lock $HOST_LOCK" >&2
-            exit 1
-        fi
-    done
-    # Dot-named so Sindri's rules-context digest (which skips dot-entries) never sees it.
-    tmp_obj="$(dirname "$HOST_OBJ")/.host.wasm.tmp.$$.wasm"
-    trap 'rm -f "$tmp_obj"; rmdir "$HOST_LOCK" 2>/dev/null || true' EXIT
-    trap 'exit 130' HUP INT TERM
-    CACHED_HOST_HASH=$(cat "$HOST_STAMP" 2>/dev/null || true)
-    if [ ! -f "$HOST_OBJ" ] || [ "$HOST_HASH" != "$CACHED_HOST_HASH" ]; then
-        (cd "$RULES_PLATFORM" && "$ZIG" build-obj host.zig -target wasm32-freestanding \
-            -O ReleaseSmall -fstrip -fPIC -ffunction-sections -fdata-sections \
-            -femit-bin="$tmp_obj") >&2
-        mv "$tmp_obj" "$HOST_OBJ"
-        printf '%s\n' "$HOST_HASH" >"$HOST_STAMP"
-    fi
-    rmdir "$HOST_LOCK" 2>/dev/null || true
-    trap - EXIT HUP INT TERM
-}
-
-if [ "${1:-}" != "--launcher-fetch" ]; then
-    build_rules_host "$@"
-fi
 
 if [ "${1:-}" != "--launcher-fetch" ] && BIN=$(cached_binary); then
     exec "$BIN" "$@"

@@ -298,10 +298,10 @@ pub const TemplateCompiler = struct {
         return .{ .ctx = self, .compileFn = compile };
     }
 
-    fn compile(ctx: *anyopaque, io: std.Io, allocator: Allocator, roc_source_path: []const u8) anyerror![]u8 {
+    fn compile(ctx: *anyopaque, io: std.Io, allocator: Allocator, source_path: []const u8) anyerror![]u8 {
         const self: *TemplateCompiler = @ptrCast(@alignCast(ctx));
         _ = @atomicRmw(usize, &self.compiles, .Add, 1, .monotonic);
-        const src = try std.Io.Dir.cwd().readFileAlloc(io, roc_source_path, allocator, .limited(1024 * 1024));
+        const src = try std.Io.Dir.cwd().readFileAlloc(io, source_path, allocator, .limited(1024 * 1024));
         defer allocator.free(src);
         const trimmed = std.mem.trimEnd(u8, withoutDeclaration(src), "\r\n");
         if (std.mem.startsWith(u8, trimmed, "crash ")) {
@@ -312,16 +312,12 @@ pub const TemplateCompiler = struct {
 };
 
 fn withoutDeclaration(src: []const u8) []const u8 {
-    if (!std.mem.startsWith(u8, src, "declared_providers ") and !std.mem.startsWith(u8, src, "pub const declared_providers ")) return src;
+    if (!std.mem.startsWith(u8, src, "pub const declared_providers ")) return src;
     const nl = std.mem.findScalar(u8, src, '\n') orelse return "";
     return src[nl + 1 ..];
 }
 
 pub fn declared(comptime providers: []const u8, comptime template: []const u8) []const u8 {
-    return "declared_providers = [" ++ providers ++ "]\n" ++ template;
-}
-
-pub fn zigDeclared(comptime providers: []const u8, comptime template: []const u8) []const u8 {
     return "pub const declared_providers = .{" ++ providers ++ "};\n" ++ template;
 }
 
@@ -330,7 +326,7 @@ pub const zig_protocol_source = std.fmt.comptimePrint("pub const protocol_versio
 pub fn withMatchingDeclaration(allocator: Allocator, template: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "declared_providers = [");
+    try out.appendSlice(allocator, "pub const declared_providers = .{");
     const marker = "{\"name\":\"";
     var rest = template;
     var first = true;
@@ -340,7 +336,7 @@ pub fn withMatchingDeclaration(allocator: Allocator, template: []const u8) Alloc
         try out.print(allocator, "{s}\"{s}\"", .{ if (first) "" else ", ", rest[0..end] });
         first = false;
     }
-    try out.appendSlice(allocator, "]\n");
+    try out.appendSlice(allocator, "};\n");
     try out.appendSlice(allocator, template);
     return out.toOwnedSlice(allocator);
 }
@@ -361,16 +357,16 @@ pub fn writeRuleProtocol(io: std.Io, dir: std.Io.Dir, rules_dir: []const u8) !vo
     try dir.createDirPath(io, rules_dir);
     var sub = try dir.openDir(io, rules_dir, .{});
     defer sub.close(io);
-    try sub.createDirPath(io, "platform");
-    try sub.writeFile(io, .{ .sub_path = "platform/Rule.roc", .data = rule_protocol_source });
+    try sub.createDirPath(io, rule_protocol_dir);
+    try sub.writeFile(io, .{ .sub_path = rule_protocol.source_path, .data = zig_protocol_source });
 }
 
-pub const rule_protocol_source = std.fmt.comptimePrint("Rule :: [].{{\n\tprotocol_version : U32\n\tprotocol_version = {d}\n}}\n", .{rule_protocol.supported.max});
+const rule_protocol_dir = "sindri-rule/src";
 
 pub fn writeStubRules(io: std.Io, dir: std.Io.Dir, rules_dir: []const u8) !void {
     try writeRuleProtocol(io, dir, rules_dir);
     var sub = try dir.openDir(io, rules_dir, .{});
     defer sub.close(io);
-    try sub.writeFile(io, .{ .sub_path = "genrule.roc", .data = comptime declared("\"DefaultInfo\"", genrule_template) });
-    try sub.writeFile(io, .{ .sub_path = "stack_run.roc", .data = comptime declared("\"DefaultInfo\"", stack_run_template) });
+    try sub.writeFile(io, .{ .sub_path = "genrule.zig", .data = comptime declared("\"DefaultInfo\"", genrule_template) });
+    try sub.writeFile(io, .{ .sub_path = "stack_run.zig", .data = comptime declared("\"DefaultInfo\"", stack_run_template) });
 }

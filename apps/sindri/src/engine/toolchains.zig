@@ -1193,7 +1193,7 @@ const RuleScriptsFixture = struct {
             try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&buf, "{s}/scripts/lib", .{root}));
             try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/scripts/gen.sh", .{root}), .data = "#!/bin/sh\necho gen\n", .flags = .{ .permissions = .executable_file } });
             try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/scripts/lib/util.ts", .{root}), .data = "export {};\n" });
-            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/genrule.roc", .{root}), .data = "rule\n" });
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/genrule.zig", .{root}), .data = "rule\n" });
         }
         const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
         defer gpa.free(tmp_root);
@@ -1284,7 +1284,7 @@ test "the rule_scripts key changes with a script's content or executable bit, no
     defer fx.deinit(io, gpa);
     const base = try fx.key();
 
-    try fx.ws_dir.writeFile(io, .{ .sub_path = "rules/genrule.roc", .data = "changed rule\n" });
+    try fx.ws_dir.writeFile(io, .{ .sub_path = "rules/genrule.zig", .data = "changed rule\n" });
     try fx.ws_dir.writeFile(io, .{ .sub_path = "rules/README.md", .data = "new\n" });
     try testing.expectEqualSlices(u8, &base, &(try fx.key()));
 

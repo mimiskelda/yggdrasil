@@ -725,13 +725,6 @@ fn printAffectedNotes(bun_inputs: []const sindri.selection.BunInput, writer: *Io
     try writer.flush();
 }
 
-fn resolveRocBin(env: *const std.process.Environ.Map) []const u8 {
-    if (env.get("SINDRI_ROC")) |v| {
-        if (v.len > 0) return v;
-    }
-    return "roc";
-}
-
 fn resolveZigBin(env: *const std.process.Environ.Map) []const u8 {
     if (env.get("SINDRI_ZIG")) |v| {
         if (v.len > 0) return v;
@@ -740,11 +733,10 @@ fn resolveZigBin(env: *const std.process.Environ.Map) []const u8 {
 }
 
 const RuleBins = struct {
-    roc: []const u8 = "roc",
     zig: []const u8 = "zig",
 
     fn resolve(env: *const std.process.Environ.Map) RuleBins {
-        return .{ .roc = resolveRocBin(env), .zig = resolveZigBin(env) };
+        return .{ .zig = resolveZigBin(env) };
     }
 };
 
@@ -862,7 +854,6 @@ fn runBuild(
         .preloaded_graph = ctx.preloaded(),
         .config = &ctx.cfg,
         .max_jobs = args.jobs,
-        .roc_bin = bins.roc,
         .zig_bin = bins.zig,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
@@ -956,7 +947,6 @@ fn runRun(
         .extra_args = args.run_args,
         .host_env = host_env,
         .max_jobs = args.jobs,
-        .roc_bin = bins.roc,
         .zig_bin = bins.zig,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
@@ -1010,7 +1000,6 @@ fn runTest(
         .extra_args = args.run_args,
         .host_env = host_env,
         .max_jobs = args.jobs,
-        .roc_bin = bins.roc,
         .zig_bin = bins.zig,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
@@ -1142,7 +1131,6 @@ const ResolverBuilder = struct {
             .target_labels = labels,
             .config = self.cfg,
             .max_jobs = self.jobs,
-            .roc_bin = self.bins.roc,
             .zig_bin = self.bins.zig,
             .diagnostic = diag,
             .warn_writer = self.warn_writer,
@@ -1617,7 +1605,7 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  skipped; the exit code is non-zero. Without it, the first failure stops everything.
         \\
         \\All rules (build): --all-rules compiles every rule in the rules root (each top-level
-        \\  <name>.roc or <name>.zig) besides the selected targets' rules, fetching them from the
+        \\  <name>.zig) besides the selected targets' rules, fetching them from the
         \\  remote cache first and uploading the ones it compiles; a rule that fails to compile
         \\  fails the build.
         \\  No selector is needed: `sindri build --all-rules` compiles the rules and builds nothing.
@@ -2248,17 +2236,6 @@ test "resolveZigBin prefers a non-empty SINDRI_ZIG over PATH zig" {
     try std.testing.expectEqualStrings("/opt/zig/zig", RuleBins.resolve(&env).zig);
 }
 
-test "resolveRocBin prefers a non-empty SINDRI_ROC over PATH roc" {
-    const gpa = std.testing.allocator;
-    var env = std.process.Environ.Map.init(gpa);
-    defer env.deinit();
-    try std.testing.expectEqualStrings("roc", resolveRocBin(&env));
-    try env.put("SINDRI_ROC", "");
-    try std.testing.expectEqualStrings("roc", resolveRocBin(&env));
-    try env.put("SINDRI_ROC", "/opt/roc/bin/roc");
-    try std.testing.expectEqualStrings("/opt/roc/bin/roc", resolveRocBin(&env));
-}
-
 fn runQueryForTest(io: Io, gpa: Allocator, argv: []const []const u8) ![]u8 {
     const streams = try runQueryStreamsForTest(io, gpa, argv);
     gpa.free(streams.stderr);
@@ -2757,18 +2734,18 @@ test "query --rules prints each rule's source as text and as JSON" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "rules/platform");
+    try tmp.dir.createDirPath(io, "rules/sindri-rule/src");
     try tmp.dir.createDirPath(io, "local");
     try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"w\"\nrules_dir \"rules\"\nrules_overlay \"local\" {\n    override \"stamp\"\n}\n" });
-    for ([_][]const u8{ "rules/genrule.roc", "rules/stamp.roc", "local/stamp.roc", "local/extra.roc", "local/Helper.roc" }) |path|
-        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "declared_providers = [\"DefaultInfo\"]\n" });
+    for ([_][]const u8{ "rules/genrule.zig", "rules/stamp.zig", "local/stamp.zig", "local/extra.zig", "local/Helper.zig" }) |path|
+        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "pub const declared_providers = .{\"DefaultInfo\"};\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
 
     const Case = struct { output: []const u8, want: []const u8 };
     const cases = [_]Case{
-        .{ .output = "--output=label", .want = "extra\toverlay (added)\tlocal/extra.roc\ngenrule\tbase\trules/genrule.roc\nstamp\toverlay (overrides base)\tlocal/stamp.roc\n" },
-        .{ .output = "--output=json", .want = "[{\"rule\":\"extra\",\"source\":\"overlay\",\"file\":\"local/extra.roc\"},{\"rule\":\"genrule\",\"source\":\"base\",\"file\":\"rules/genrule.roc\"},{\"rule\":\"stamp\",\"source\":\"override\",\"file\":\"local/stamp.roc\"}]\n" },
+        .{ .output = "--output=label", .want = "extra\toverlay (added)\tlocal/extra.zig\ngenrule\tbase\trules/genrule.zig\nstamp\toverlay (overrides base)\tlocal/stamp.zig\n" },
+        .{ .output = "--output=json", .want = "[{\"rule\":\"extra\",\"source\":\"overlay\",\"file\":\"local/extra.zig\"},{\"rule\":\"genrule\",\"source\":\"base\",\"file\":\"rules/genrule.zig\"},{\"rule\":\"stamp\",\"source\":\"override\",\"file\":\"local/stamp.zig\"}]\n" },
     };
     for (cases) |c| {
         var args = try parseArgs(gpa, &.{ "sindri", "query", "--rules", "--cwd", root, c.output });

@@ -114,37 +114,29 @@ bun_test "test-build-rules" {
     paths "libs/roc/build-rules"
 }
 
-bun_test "test-rules-readme" {
-    deps ":bun-workspace"
-    srcs "libs/roc/build-rules/README.md" "libs/roc/build-rules/readme-examples.test.ts" {
-        glob "libs/roc/build-rules/testdata/readme/*.roc.example"
-    }
-    paths "libs/roc/build-rules/readme-examples.test.ts"
-}
-
 // Builds a workspace outside this one (libs/roc/build-rules/testdata/consumer,
 // copied to a temporary directory) with these rules through `./sindri`, so it
 // runs in the workspace; srcs are what `--affected` selects it by.
 bun_test "test-rules-consumer" {
     hermetic #false
     deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-typescript:wasm"
-    srcs "sindri" "WORKSPACE.kdl" "libs/roc/build-rules/BUILD.kdl" "libs/roc/build-rules/consumer.test.ts" "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/tsconfig.json" "libs/roc/build-rules/platform/host.zig" {
-        glob "libs/roc/build-rules/*.roc" "libs/roc/build-rules/*.zig" "libs/roc/build-rules/platform/*.roc" "libs/roc/build-rules/scripts/*.ts" "libs/roc/build-rules/testdata/consumer/**" "libs/zig/sindri-rule/src/*.zig"
+    srcs "sindri" "WORKSPACE.kdl" "libs/roc/build-rules/BUILD.kdl" "libs/roc/build-rules/consumer.test.ts" "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/tsconfig.json" {
+        glob "libs/roc/build-rules/*.zig" "libs/roc/build-rules/scripts/*.ts" "libs/roc/build-rules/testdata/consumer/**" "libs/zig/sindri-rule/src/*.zig"
     }
     paths "libs/roc/build-rules/consumer.test.ts"
     // The launcher's resolved tools, for the inner `./sindri`: where mise does
     // not trust this checkout (CI), its shims refuse to run.
-    pass_through_env "SINDRI_ROC" "SINDRI_ZIG" "SINDRI_BUN" "SINDRI_REMOTE_CACHE" "SINDRI_REMOTE_CACHE_TRANSPORT" "SINDRI_REMOTE_INSTANCE_NAME" "SINDRI_REMOTE_CACHE_TOKEN" "SINDRI_LAUNCHER_OPTIMIZE"
+    pass_through_env "SINDRI_ZIG" "SINDRI_BUN" "SINDRI_REMOTE_CACHE" "SINDRI_REMOTE_CACHE_TRANSPORT" "SINDRI_REMOTE_INSTANCE_NAME" "SINDRI_REMOTE_CACHE_TOKEN" "SINDRI_LAUNCHER_OPTIMIZE"
 }
 
 bun_test "test-terraform-rules" {
     hermetic #false
     deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-terraform:wasm"
-    srcs "sindri" "WORKSPACE.kdl" "libs/roc/build-rules/terraform.test.ts" "libs/roc/build-rules/platform/host.zig" {
-        glob "libs/roc/build-rules/terraform*.roc" "libs/roc/build-rules/terraform*.zig" "libs/roc/build-rules/platform/*.roc" "libs/roc/build-rules/testdata/terraform/**" "libs/zig/sindri-rule/src/*.zig"
+    srcs "sindri" "WORKSPACE.kdl" "libs/roc/build-rules/terraform.test.ts" {
+        glob "libs/roc/build-rules/terraform*.zig" "libs/roc/build-rules/testdata/terraform/**" "libs/zig/sindri-rule/src/*.zig"
     }
     paths "libs/roc/build-rules/terraform.test.ts"
-    pass_through_env "SINDRI_ROC" "SINDRI_ZIG" "SINDRI_BUN" "SINDRI_REMOTE_CACHE" "SINDRI_REMOTE_CACHE_TRANSPORT" "SINDRI_REMOTE_INSTANCE_NAME" "SINDRI_REMOTE_CACHE_TOKEN" "SINDRI_LAUNCHER_OPTIMIZE"
+    pass_through_env "SINDRI_ZIG" "SINDRI_BUN" "SINDRI_REMOTE_CACHE" "SINDRI_REMOTE_CACHE_TRANSPORT" "SINDRI_REMOTE_INSTANCE_NAME" "SINDRI_REMOTE_CACHE_TOKEN" "SINDRI_LAUNCHER_OPTIMIZE"
 }
 
 bun_test "test-scripts" {

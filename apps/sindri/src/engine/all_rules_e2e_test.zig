@@ -10,7 +10,7 @@ const testing = std.testing;
 fn writeWorkspace(io: Io, dir: Io.Dir) !void {
     try dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"all-rules\"\nrules_dir \"rules\"\n" });
     try wat_fixture.writeStubRules(io, dir, "rules");
-    try dir.writeFile(io, .{ .sub_path = "rules/unused.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\"", wat_fixture.stack_run_template) ++ "\n\n" });
+    try dir.writeFile(io, .{ .sub_path = "rules/unused.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\"", wat_fixture.stack_run_template) ++ "\n\n" });
     try dir.writeFile(io, .{ .sub_path = "rules/README.md", .data = "rules\n" });
     try dir.createDirPath(io, "a");
     try dir.writeFile(io, .{ .sub_path = "a/src.txt", .data = "a" });
@@ -41,7 +41,7 @@ const FailingCompiler = struct {
             defer self.mutex.unlock(io);
             try self.compiled.append(testing.allocator, try testing.allocator.dupe(u8, Io.Dir.path.basename(path)));
         }
-        if (std.mem.endsWith(u8, path, "/broken.roc")) return error.RocCompileFailed;
+        if (std.mem.endsWith(u8, path, "/broken.zig")) return error.ZigCompileFailed;
         return self.inner.compiler().compileFn(&self.inner, io, allocator, path);
     }
 
@@ -85,7 +85,7 @@ test "build --all-rules with no target compiles every rule, unused ones included
     try testing.expectEqual(@as(usize, 0), summary.stats.total_actions);
     try testing.expectEqual(@as(usize, 3), summary.rules_compiled);
     try testing.expectEqual(@as(usize, 3), compiler.compiled.items.len);
-    for ([_][]const u8{ "genrule.roc", "stack_run.roc", "unused.roc" }) |name| try testing.expect(compiler.didCompile(name));
+    for ([_][]const u8{ "genrule.zig", "stack_run.zig", "unused.zig" }) |name| try testing.expect(compiler.didCompile(name));
 }
 
 test "build --all-rules builds the selection and compiles the rules it does not use" {
@@ -103,7 +103,7 @@ test "build --all-rules builds the selection and compiles the rules it does not 
     defer summary.deinit();
     try testing.expectEqual(@as(usize, 1), summary.root_labels.len);
     try testing.expectEqual(@as(usize, 3), summary.rules_compiled);
-    try testing.expect(compiler.didCompile("unused.roc"));
+    try testing.expect(compiler.didCompile("unused.zig"));
     const out = try tmp.dir.readFileAlloc(io, "sindri-out/a/gen.out", gpa, .limited(64));
     defer gpa.free(out);
     try testing.expectEqualStrings("a", out);
@@ -117,10 +117,10 @@ test "build --all-rules fails when a rule no target uses does not compile" {
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     try writeWorkspace(io, tmp.dir);
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/broken.roc", .data = "app [broken] {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/broken.zig", .data = "pub fn broken() void {}\n" });
 
     var compiler: FailingCompiler = .{};
     defer compiler.deinit();
-    try testing.expectError(error.RocCompileFailed, build(io, root, &.{"//a:gen"}, &compiler));
-    try testing.expect(compiler.didCompile("broken.roc"));
+    try testing.expectError(error.ZigCompileFailed, build(io, root, &.{"//a:gen"}, &compiler));
+    try testing.expect(compiler.didCompile("broken.zig"));
 }

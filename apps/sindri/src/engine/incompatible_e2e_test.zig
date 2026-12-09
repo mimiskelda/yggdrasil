@@ -20,8 +20,8 @@ const test_info = ",{\"name\":\"TestInfo\",\"fields\":[]}]}";
 fn writeWorkspace(io: Io, dir: Io.Dir) !void {
     try dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"incompatible\"\nrules_dir \"rules\"\n" });
     try wat_fixture.writeStubRules(io, dir, "rules");
-    try dir.writeFile(io, .{ .sub_path = "rules/test_genrule.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.genrule_template)) });
-    try dir.writeFile(io, .{ .sub_path = "rules/test_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.stack_run_template)) });
+    try dir.writeFile(io, .{ .sub_path = "rules/test_genrule.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.genrule_template)) });
+    try dir.writeFile(io, .{ .sub_path = "rules/test_run.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.stack_run_template)) });
     inline for (.{ "n", "m", "c", "ok", "bad", "r", "t" }) |pkg| {
         try dir.createDirPath(io, pkg);
         try dir.writeFile(io, .{ .sub_path = pkg ++ "/src.txt", .data = pkg });
@@ -368,7 +368,7 @@ test "a serve check ignores a run step --skip-incompatible skips" {
     var fx: Fixture = undefined;
     try fx.init(foreign);
     defer fx.deinit();
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/serve_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"ServeInfo\"", withServeInfo(wat_fixture.stack_run_template)) });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/serve_run.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"ServeInfo\"", withServeInfo(wat_fixture.stack_run_template)) });
     try fx.tmp.dir.createDirPath(io, "s");
     inline for (.{ "dev", "blocked" }) |name| try writeLogScript(io, fx.tmp.dir, "s", name, "run.log");
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "s/BUILD.kdl", .data = comptime logRun("serve_run", "s", "dev", "") ++

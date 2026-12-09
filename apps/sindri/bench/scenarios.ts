@@ -97,7 +97,7 @@ export const scenarios: readonly Scenario[] = [
   {
     name: 'rule-change-analysis',
     description:
-      'sindri build //... after the rule caches are dropped, as a rules_dir edit does: recompiles every rule with roc, recompiles their Wasm modules and re-runs every rule evaluation; actions still hit the action cache.',
+      'sindri build //... after the rule caches are dropped, as a rules_dir edit does: recompiles every rule with zig, recompiles their Wasm modules and re-runs every rule evaluation; actions still hit the action cache.',
     runner: 'sindri',
     args: ['build', '//...'],
     prepare: 'invalidate-rules',

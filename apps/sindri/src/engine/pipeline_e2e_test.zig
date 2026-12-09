@@ -393,7 +393,7 @@ const Fixture = struct {
 
     fn writeRule(self: *Fixture, io: Io, name: []const u8, template: []const u8) !void {
         var buf: [256]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buf, "rules/{s}.roc", .{name});
+        const path = try std.fmt.bufPrint(&buf, "rules/{s}.zig", .{name});
         const src = try wat_fixture.withMatchingDeclaration(std.testing.allocator, template);
         defer std.testing.allocator.free(src);
         try self.tmp.dir.writeFile(io, .{ .sub_path = path, .data = src });
@@ -424,7 +424,7 @@ test "unknown rule is a hard error naming the rule and the directory searched" {
     defer diag.deinit();
     try fx.expectBuildError(io, gpa, "//pkg:x", error.UnknownRule, &diag);
     try std.testing.expectEqualStrings(
-        "no rule 'mystery_rule' for target //pkg:x: rules/mystery_rule.roc not found (rules_dir from WORKSPACE.kdl: rules)",
+        "no rule 'mystery_rule' for target //pkg:x: rules/mystery_rule.zig not found (rules_dir from WORKSPACE.kdl: rules)",
         diag.get().?,
     );
 }
@@ -434,12 +434,12 @@ test "rules declaring another protocol fail the build before any rule is read, n
     const io = std.testing.io;
     var fx = try Fixture.init(io, gpa, "workspace \"w\"\nrules_dir \"rules\"\n", "genrule \"x\" {\n    srcs\n}\n");
     defer fx.deinit(gpa);
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/platform/Rule.roc", .data = "Rule :: [].{\n\tprotocol_version : U32\n\tprotocol_version = 5\n}\n" });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 5;\n" });
 
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try fx.expectBuildError(io, gpa, "//pkg:x", error.UnsupportedRuleProtocol, &diag);
-    try std.testing.expectEqualStrings("rules at rules speak rule protocol 5; this Sindri speaks 2 to 4: update Sindri, or pin rules for protocol 4", diag.get().?);
+    try std.testing.expectEqualStrings("rules at rules speak rule protocol 5; this Sindri speaks 4: update Sindri, or pin rules for protocol 4", diag.get().?);
 }
 
 test "rules without a protocol declaration fail the build, naming the file" {
@@ -448,12 +448,27 @@ test "rules without a protocol declaration fail the build, naming the file" {
     var fx = try Fixture.init(io, gpa, "workspace \"w\"\nrules_dir \"rules\"\n", "genrule \"x\" {\n    srcs\n}\n");
     defer fx.deinit(gpa);
     try fx.writeRule(io, "genrule", wat_fixture.genrule_template);
-    try fx.tmp.dir.deleteFile(io, "rules/platform/Rule.roc");
+    try fx.tmp.dir.deleteFile(io, "rules/sindri-rule/src/protocol.zig");
 
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try fx.expectBuildError(io, gpa, "//pkg:x", error.MissingRuleProtocol, &diag);
-    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "rules at rules declare no rule protocol: rules/platform/Rule.roc not found"));
+    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "rules at rules declare no rule protocol: rules/sindri-rule/src/protocol.zig not found"));
+}
+
+test "rules with a Roc rule fail the build before the protocol check, naming the Roc file and the fix" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fx = try Fixture.init(io, gpa, "workspace \"w\"\nrules_dir \"rules\"\n", "genrule \"x\" {\n    srcs\n}\n");
+    defer fx.deinit(gpa);
+    try fx.writeRule(io, "genrule", wat_fixture.genrule_template);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 3;\n" });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/zig_test.roc", .data = "app [rule] {}\n" });
+
+    var diag = pipeline.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try fx.expectBuildError(io, gpa, "//pkg:x", error.RocRules, &diag);
+    try std.testing.expectEqualStrings("rules at rules (rules_dir from WORKSPACE.kdl) contain a Roc rule, rules/zig_test.roc; this Sindri runs Zig rules only (zig_test.zig): update the rules pin to a build-rules release without Roc rules (build-rules 7.0.0 or later; `sindri pin rules <url>`), or port the rule to Zig", diag.get().?);
 }
 
 const OutsideRulesFixture = struct {
@@ -499,7 +514,7 @@ const OutsideRulesFixture = struct {
         defer gpa.free(src);
         try wat_fixture.writeRuleProtocol(io, self.tmp.dir, dir);
         var buf: [64]u8 = undefined;
-        try self.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/genrule.roc", .{dir}), .data = src });
+        try self.tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/genrule.zig", .{dir}), .data = src });
     }
 
     fn setRulesDir(self: *OutsideRulesFixture, io: Io, gpa: std.mem.Allocator, rules_dir: []const u8) !void {
@@ -565,7 +580,7 @@ test "rules_dir outside the workspace (`..` or absolute) builds, and rule caches
     try std.testing.expectError(error.UnknownRule, fx.build(io, gpa, "//pkg:y", &diag));
     const expected = try std.fmt.allocPrint(
         gpa,
-        "no rule 'mystery_rule' for target //pkg:y: {s}/rules_b/mystery_rule.roc not found (rules_dir from WORKSPACE.kdl: ../rules_b)",
+        "no rule 'mystery_rule' for target //pkg:y: {s}/rules_b/mystery_rule.zig not found (rules_dir from WORKSPACE.kdl: ../rules_b)",
         .{fx.tmp_root},
     );
     defer gpa.free(expected);
@@ -616,9 +631,9 @@ test "a rule result that disagrees with the rule's provider declaration fails, n
     var fx = try Fixture.init(io, gpa, "workspace \"w\"\nrules_dir \"rules\"\n", "claims_test \"a\" {\n    srcs\n}\nundeclared \"b\" {\n    srcs\n}\nsilent \"c\" {\n    srcs\n}\n");
     defer fx.deinit(gpa);
     const result = "{\"depsets\":[],\"actions\":[],\"run_spec\":null,\"providers\":[{\"name\":\"ExecutableInfo\",\"fields\":[]}]}";
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/claims_test.roc", .data = "declared_providers = [\"ExecutableInfo\", \"TestInfo\"]\n" ++ result });
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/undeclared.roc", .data = "declared_providers = []\n" ++ result });
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/silent.roc", .data = result });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/claims_test.zig", .data = "pub const declared_providers = .{\"ExecutableInfo\", \"TestInfo\"};\n" ++ result });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/undeclared.zig", .data = "pub const declared_providers = .{};\n" ++ result });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/silent.zig", .data = result });
 
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
@@ -627,7 +642,7 @@ test "a rule result that disagrees with the rule's provider declaration fails, n
     try fx.expectBuildError(io, gpa, "//pkg:b", error.InvalidRuleOutput, &diag);
     try std.testing.expectEqualStrings("rule 'undeclared' for //pkg:b: its result carries provider ExecutableInfo, which the rule's `declared_providers` does not list", diag.get().?);
     try fx.expectBuildError(io, gpa, "//pkg:c", error.InvalidRuleDeclaration, &diag);
-    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "rule 'silent' (rules/silent.roc) must declare its providers"));
+    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "rule 'silent' (rules/silent.zig) must declare its providers"));
 }
 
 test "a rule requesting an undeclared external fails with a diagnostic naming it" {
@@ -688,8 +703,8 @@ test "sindri run: rule sees the externals table and its requested http_archive i
     try tmp.dir.writeFile(io, .{ .sub_path = "pkg/BUILD.kdl", .data = "uses_tool \"x\" {\n    srcs\n}\n" });
     try wat_fixture.writeRuleProtocol(io, tmp.dir, "rules");
     try tmp.dir.writeFile(io, .{
-        .sub_path = "rules/uses_tool.roc",
-        .data = "declared_providers = []\n{\"depsets\":[{\"direct\":[],\"generated\":[],\"transitive\":[]}],\"actions\":[]," ++
+        .sub_path = "rules/uses_tool.zig",
+        .data = "pub const declared_providers = .{};\n{\"depsets\":[{\"direct\":[],\"generated\":[],\"transitive\":[]}],\"actions\":[]," ++
             "\"run_spec\":{\"entrypoint\":[\"/bin/sh\",\"-c\",\"cat \\\"$SINDRI_WORKSPACE_ROOT/$0/bin/tool\\\"\",\x01\"tool_a\":\x02]," ++
             "\"pass_through_env\":[],\"input_depset\":0},\"providers\":[],\"externals\":[\"tool_a\"]}",
     });
@@ -1062,8 +1077,8 @@ const RunDepsFixture = struct {
         try d.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"run-deps\"\nrules_dir \"rules\"\n" });
         try wat_fixture.writeStubRules(io, d, "rules");
         try d.writeFile(io, .{
-            .sub_path = "rules/filegroup.roc",
-            .data = "declared_providers = [\"DefaultInfo\"]\n{\"depsets\":[{\"direct\":\x01\"src_artifact_ids\":\x02,\"generated\":[],\"transitive\":[\x03]}],\"actions\":[],\"run_spec\":null," ++
+            .sub_path = "rules/filegroup.zig",
+            .data = "pub const declared_providers = .{\"DefaultInfo\"};\n{\"depsets\":[{\"direct\":\x01\"src_artifact_ids\":\x02,\"generated\":[],\"transitive\":[\x03]}],\"actions\":[],\"run_spec\":null," ++
                 "\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":0}}]}]}",
         });
         try d.createDirPath(io, "libs/grp");
@@ -1171,8 +1186,8 @@ test "sindri run --dry-run gives SINDRI_DRY_RUN=1 to publish run steps only" {
     defer fx.deinit(gpa);
     const d = fx.tmp.dir;
     try d.writeFile(io, .{
-        .sub_path = "rules/stack_publish.roc",
-        .data = "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n" ++ wat_fixture.stack_run_template[0 .. wat_fixture.stack_run_template.len - 2] ++ ",{\"name\":\"PublishInfo\",\"fields\":[]}]}",
+        .sub_path = "rules/stack_publish.zig",
+        .data = "pub const declared_providers = .{\"DefaultInfo\", \"PublishInfo\"};\n" ++ wat_fixture.stack_run_template[0 .. wat_fixture.stack_run_template.len - 2] ++ ",{\"name\":\"PublishInfo\",\"fields\":[]}]}",
     });
     try d.createDirPath(io, "stacks/p");
     try d.writeFile(io, .{ .sub_path = "stacks/p/run.sh", .data = "printf 'P:%s' \"${SINDRI_DRY_RUN:-}\"\n" });
@@ -1603,7 +1618,7 @@ test "rule_scripts: a rules_dir outside the workspace mounts its scripts/ and ke
     try wat_fixture.writeRuleProtocol(io, fx.tmp.dir, "rules");
     const src = try wat_fixture.withMatchingDeclaration(gpa, scripts_gen_template);
     defer gpa.free(src);
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/scripts_gen.roc", .data = src });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/scripts_gen.zig", .data = src });
     try writeGenScript(io, fx.tmp.dir, "rules/scripts/gen.sh", "outside-v1");
     try fx.setRulesDir(io, gpa, "../rules");
 

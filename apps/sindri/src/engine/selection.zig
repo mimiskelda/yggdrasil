@@ -298,7 +298,7 @@ pub fn select(
     return result;
 }
 
-const rules_global_inputs = [_][]const u8{ "**/*.roc", "*.zig", rule_file.zig_library_dir ++ "/**", "platform/host.zig", "platform/targets/**", "scripts/**" };
+const rules_global_inputs = [_][]const u8{ "*.zig", rule_file.zig_library_dir ++ "/**", "scripts/**" };
 
 fn zigLibraryInput(io: Io, a: Allocator, workspace_root: []const u8, rules_dir: []const u8) !?[]const u8 {
     const link = try Io.Dir.path.resolve(a, &.{ workspace_root, rules_dir, rule_file.zig_library_dir });
@@ -484,11 +484,11 @@ const OverlayChange = union(enum) { none, rule: []const u8, global };
 fn overlayChange(overlay_dir: []const u8, path: []const u8) OverlayChange {
     if (path.len <= overlay_dir.len + 1 or !std.mem.startsWith(u8, path, overlay_dir) or path[overlay_dir.len] != '/') return .none;
     const rest = path[overlay_dir.len + 1 ..];
-    if (rule_file.Lang.ofPath(rest) == null) return .none;
+    if (!std.mem.endsWith(u8, rest, rule_file.extension)) return .none;
     if (std.mem.findScalar(u8, rest, '/') != null) return .global;
-    const file = rule_file.split(rest) orelse return .none;
-    if (std.ascii.isUpper(file.name[0])) return .global;
-    return .{ .rule = file.name };
+    const name = rule_file.split(rest) orelse return .none;
+    if (std.ascii.isUpper(name[0])) return .global;
+    return .{ .rule = name };
 }
 
 fn joinPath(a: Allocator, dir: []const u8, rel: []const u8) ![]const u8 {
@@ -874,12 +874,12 @@ const Fixture = struct {
             .{ "stacks/projects/ledger/aws/dev/main.tf", "# ledger dev\n" },
             .{ "stacks/projects/billing/aws/prod/BUILD.kdl", "stack \"plan\" {\n    srcs \"main.tf\"\n    deps \"//modules/net:mod\"\n}\n" },
             .{ "stacks/projects/billing/aws/prod/main.tf", "# billing prod\n" },
-            .{ "rules/module.roc", "declared_providers = [\"DefaultInfo\"]\n" },
-            .{ "rules/platform/Rule.roc", wat_fixture.rule_protocol_source },
-            .{ "rules/stack.roc", "app [rule, declared_providers] {}\n\ndeclared_providers = [\n\t\"DefaultInfo\",\n\t\"StackInfo\",\n]\n" },
-            .{ "rules/publish.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n" },
-            .{ "rules/serve.roc", "declared_providers = [\"DefaultInfo\", \"ServeInfo\"]\n" },
-            .{ "rules/check.roc", "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" },
+            .{ "rules/module.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
+            .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
+            .{ "rules/stack.zig", "const sr = @import(\"sindri_rule\");\n\npub const declared_providers = .{\n\t\"DefaultInfo\",\n\t\"StackInfo\",\n};\n" },
+            .{ "rules/publish.zig", "pub const declared_providers = .{\"DefaultInfo\", \"PublishInfo\"};\n" },
+            .{ "rules/serve.zig", "pub const declared_providers = .{\"DefaultInfo\", \"ServeInfo\"};\n" },
+            .{ "rules/check.zig", "pub const declared_providers = .{\"DefaultInfo\", \"TestInfo\"};\n" },
             .{ "broken/BUILD.kdl", "this is {{{ not kdl \"" },
         };
         for (files) |f| {
@@ -1070,7 +1070,7 @@ test "only = check keeps the targets whose rule declares CheckInfo" {
     const gpa = std.testing.allocator;
     try std.testing.expectError(error.NoCheckTargets, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//stacks/..."}, .only = .check }, &diag));
     try std.testing.expectEqualStrings("none of the 4 selected targets is a check (a check's rule declares CheckInfo; pass --allow-empty to accept no checks)", diag.get().?);
-    try fx.write("rules/module.roc", "declared_providers = [\"DefaultInfo\", \"CheckInfo\"]\n");
+    try fx.write("rules/module.zig", "pub const declared_providers = .{\"DefaultInfo\", \"CheckInfo\"};\n");
     try fx.expectLabels(.{ .patterns = &.{"//..."}, .excludes = &.{"//broken/..."}, .only = .check }, &.{"//modules/net:mod"});
 }
 
@@ -1091,23 +1091,23 @@ test "only = test keeps the targets whose rule declares TestInfo and names a sel
 test "a rule without a declaration fails selection by provider, naming the rule" {
     var fx = try Fixture.create();
     defer fx.deinit();
-    try fx.write("rules/module.roc", "rule = 1\n");
+    try fx.write("rules/module.zig", "rule = 1\n");
     var diag = Diagnostic.init(std.testing.allocator);
     defer diag.deinit();
     const gpa = std.testing.allocator;
     try std.testing.expectError(error.InvalidRuleDeclaration, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."}, .providers = &.{"DefaultInfo"} }, &diag));
-    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "rule 'module' (rules/module.roc) must declare its providers"));
+    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "rule 'module' (rules/module.zig) must declare its providers"));
 }
 
 test "a wildcard selection checks the rules' protocol before reading a declaration; a named one reads nothing" {
     var fx = try Fixture.create();
     defer fx.deinit();
-    try fx.write("rules/platform/Rule.roc", "Rule :: [].{\n\tprotocol_version = 1\n}\n");
+    try fx.write("rules/sindri-rule/src/protocol.zig", "pub const protocol_version = 1;\n");
     var diag = Diagnostic.init(std.testing.allocator);
     defer diag.deinit();
     const gpa = std.testing.allocator;
     try std.testing.expectError(error.UnsupportedRuleProtocol, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."} }, &diag));
-    try std.testing.expectEqualStrings("rules at rules speak rule protocol 1; this Sindri speaks 2 to 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
+    try std.testing.expectEqualStrings("rules at rules speak rule protocol 1; this Sindri speaks 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
     try fx.expectLabels(.{ .patterns = &.{"//modules/net:mod"} }, &.{"//modules/net:mod"});
 }
 
@@ -1194,8 +1194,8 @@ test "--provides reads the overlay's declaration of an overridden or added rule"
     defer fx.deinit();
     try fx.write("WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nrules_overlay \"overlay\" {\n    override \"stack\"\n}\ntags {\n    tag \"slow\"\n    key \"owner\"\n    key \"env\" \"dev\" \"prod\"\n    key \"project\"\n    derive \"stacks/projects/{project}/aws/{env}\"\n}\n");
     try fx.tmp.dir.createDirPath(std.testing.io, "overlay");
-    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n");
-    try fx.write("overlay/smoke.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n");
+    try fx.write("overlay/stack.zig", "pub const declared_providers = .{\"DefaultInfo\", \"PublishInfo\"};\n");
+    try fx.write("overlay/smoke.zig", "pub const declared_providers = .{\"DefaultInfo\", \"PublishInfo\"};\n");
     try fx.write("modules/net/BUILD.kdl", "module \"mod\" {\n    srcs \"main.tf\"\n}\nsmoke \"smoke\" {}\n");
     try fx.expectLabels(.{ .patterns = &.{ "//stacks/projects/billing/...", "//modules/..." }, .providers = &.{"PublishInfo"} }, &.{
         "//modules/net:smoke",
@@ -1208,14 +1208,14 @@ test "--affected: an overlay rule file affects only the targets of that rule; an
     defer fx.deinit();
     try fx.write("WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nrules_overlay \"overlay\" {\n    override \"stack\"\n}\ntags {\n    tag \"slow\"\n    key \"owner\"\n    key \"env\" \"dev\" \"prod\"\n    key \"project\"\n    derive \"stacks/projects/{project}/aws/{env}\"\n}\n");
     try fx.tmp.dir.createDirPath(std.testing.io, "overlay");
-    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"StackInfo\"]\n");
-    try fx.write("overlay/extra.roc", "declared_providers = [\"DefaultInfo\"]\n");
-    try fx.write("overlay/Helper.roc", "Helper := {}\n");
+    try fx.write("overlay/stack.zig", "pub const declared_providers = .{\"DefaultInfo\", \"StackInfo\"};\n");
+    try fx.write("overlay/extra.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n");
+    try fx.write("overlay/Helper.zig", "pub const v = 1;\n");
     try fx.write("overlay/README.md", "# overlay\n");
     if (!try fx.gitInit()) return error.SkipZigTest;
     const req: Request = .{ .patterns = &.{ "//stacks/...", "//modules/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
 
-    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"StackInfo\"]\n\nv = 2\n");
+    try fx.write("overlay/stack.zig", "pub const declared_providers = .{\"DefaultInfo\", \"StackInfo\"};\n\nconst v = 2;\n");
     {
         var sel = try fx.run("", req);
         defer sel.deinit();
@@ -1226,65 +1226,32 @@ test "--affected: an overlay rule file affects only the targets of that rule; an
             "//stacks/projects/ledger/aws/prod:plan",
         }, sel.labels);
     }
-    try fx.write("overlay/stack.roc", "declared_providers = [\"DefaultInfo\", \"StackInfo\"]\n");
+    try fx.write("overlay/stack.zig", "pub const declared_providers = .{\"DefaultInfo\", \"StackInfo\"};\n");
 
-    try fx.write("overlay/extra.roc", "declared_providers = [\"DefaultInfo\"]\n\nv = 2\n");
+    try fx.write("overlay/extra.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n\nconst v = 2;\n");
     try fx.write("overlay/README.md", "# overlay v2\n");
     try fx.expectLabels(req, &.{});
-
-    try fx.write("overlay/Helper.roc", "Helper := {}.{ v = 2 }\n");
-    {
-        var sel = try fx.run("", req);
-        defer sel.deinit();
-        try std.testing.expectEqualStrings("overlay/Helper.roc", sel.affected.?.global_input.?);
-        var all = try fx.run("", .{ .patterns = req.patterns, .allow_empty = true });
-        defer all.deinit();
-        try expectStrings(all.labels, sel.labels);
-    }
-}
-
-test "--affected: an overlay Zig rule file affects only the targets of that rule; an overlay Zig module affects everything" {
-    var fx = try Fixture.create();
-    defer fx.deinit();
-    try fx.write("WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nrules_overlay \"overlay\" {\n    override \"stack\"\n}\ntags {\n    tag \"slow\"\n    key \"owner\"\n    key \"env\" \"dev\" \"prod\"\n    key \"project\"\n    derive \"stacks/projects/{project}/aws/{env}\"\n}\n");
-    try fx.tmp.dir.createDirPath(std.testing.io, "rules/sindri-rule/src");
-    try fx.write("rules/sindri-rule/src/protocol.zig", "pub const protocol_version = 3;\n");
-    try fx.tmp.dir.createDirPath(std.testing.io, "overlay");
-    try fx.write("overlay/stack.zig", "pub const declared_providers = .{ \"DefaultInfo\", \"StackInfo\" };\n");
-    try fx.write("overlay/Helper.zig", "pub const v = 1;\n");
-    if (!try fx.gitInit()) return error.SkipZigTest;
-    const req: Request = .{ .patterns = &.{ "//stacks/...", "//modules/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
-
-    try fx.write("overlay/stack.zig", "pub const declared_providers = .{ \"DefaultInfo\", \"StackInfo\" };\n\nconst v = 2;\n");
-    {
-        var sel = try fx.run("", req);
-        defer sel.deinit();
-        try std.testing.expect(sel.affected.?.global_input == null);
-        try expectStrings(&.{
-            "//stacks/projects/billing/aws/prod:plan",
-            "//stacks/projects/ledger/aws/dev:plan",
-            "//stacks/projects/ledger/aws/prod:plan",
-        }, sel.labels);
-    }
-    try fx.write("overlay/stack.zig", "pub const declared_providers = .{ \"DefaultInfo\", \"StackInfo\" };\n");
 
     try fx.write("overlay/Helper.zig", "pub const v = 2;\n");
     {
         var sel = try fx.run("", req);
         defer sel.deinit();
         try std.testing.expectEqualStrings("overlay/Helper.zig", sel.affected.?.global_input.?);
+        var all = try fx.run("", .{ .patterns = req.patterns, .allow_empty = true });
+        defer all.deinit();
+        try expectStrings(all.labels, sel.labels);
     }
 }
 
-test "--affected: under rules_dir only .roc files, top-level .zig rules, the Zig rule library, the platform host and scripts/ mark everything; other files there are package sources" {
+test "--affected: under rules_dir only top-level .zig rules, the Zig rule library and scripts/ mark everything; other files there are package sources" {
     var fx = try Fixture.create();
     defer fx.deinit();
     try fx.write("rules/BUILD.kdl", "check \"test\" {\n    srcs \"README.md\" \"stack.test.mjs\"\n}\n");
     try fx.write("rules/README.md", "# rules\n");
     try fx.write("rules/CHANGELOG.md", "# changelog\n");
     try fx.write("rules/stack.test.mjs", "// v1\n");
-    try fx.write("rules/platform/host.zig", "const v = 1;\n");
     try fx.write("rules/genrule.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n");
+    try fx.tmp.dir.deleteTree(std.testing.io, "rules/sindri-rule");
     try fx.tmp.dir.createDirPath(std.testing.io, "libs/zig/sindri-rule/src");
     try fx.write("libs/zig/sindri-rule/src/root.zig", "const v = 1;\n");
     try fx.write("libs/zig/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source);
@@ -1309,15 +1276,6 @@ test "--affected: under rules_dir only .roc files, top-level .zig rules, the Zig
         }
         try fx.write(path, original);
     }
-
-    try fx.write("rules/platform/host.zig", "const v = 2;\n");
-    {
-        var sel = try fx.run("", req);
-        defer sel.deinit();
-        try std.testing.expectEqualStrings("rules/platform/host.zig", sel.affected.?.global_input.?);
-        try std.testing.expectEqual(@as(usize, 5), sel.labels.len);
-    }
-    try fx.write("rules/platform/host.zig", "const v = 1;\n");
 
     try fx.tmp.dir.createDirPath(std.testing.io, "rules/scripts");
     try fx.write("rules/scripts/helper.ts", "export {};\n");
@@ -1345,11 +1303,11 @@ test "--affected: under rules_dir only .roc files, top-level .zig rules, the Zig
         try fx.write(path, original);
     }
 
-    try fx.write("rules/serve.roc", "declared_providers = [\"DefaultInfo\", \"ServeInfo\"]\n\n");
+    try fx.write("rules/serve.zig", "pub const declared_providers = .{\"DefaultInfo\", \"ServeInfo\"};\n\n");
     {
         var sel = try fx.run("", req);
         defer sel.deinit();
-        try std.testing.expectEqualStrings("rules/serve.roc", sel.affected.?.global_input.?);
+        try std.testing.expectEqualStrings("rules/serve.zig", sel.affected.?.global_input.?);
         try std.testing.expectEqual(@as(usize, 5), sel.labels.len);
     }
 }
@@ -1358,9 +1316,9 @@ test "the rules' global inputs cover top-level Zig rules and the Zig rule librar
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const patterns = try rulesGlobalInputs(arena.allocator(), "tools/rules/");
-    const global = [_][]const u8{ "tools/rules/genrule.zig", "tools/rules/sindri-rule/src/json.zig", "tools/rules/sindri-rule", "tools/rules/platform/host.zig", "tools/rules/x/y.roc" };
+    const global = [_][]const u8{ "tools/rules/genrule.zig", "tools/rules/sindri-rule/src/json.zig", "tools/rules/sindri-rule", "tools/rules/scripts/helper.ts" };
     for (global) |path| try std.testing.expectEqualStrings(path, affected_mod.firstGlobalInput(&.{.{ .path = path, .kind = .modified }}, &patterns).?);
-    for ([_][]const u8{ "tools/rules/testdata/fixture.zig", "tools/rules/platform/other.zig", "tools/genrule.zig" }) |path|
+    for ([_][]const u8{ "tools/rules/testdata/fixture.zig", "tools/rules/platform/host.zig", "tools/rules/x/y.roc", "tools/genrule.zig" }) |path|
         try std.testing.expect(affected_mod.firstGlobalInput(&.{.{ .path = path, .kind = .modified }}, &patterns) == null);
 }
 
@@ -1390,10 +1348,10 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
     ;
     const files = [_][2][]const u8{
         .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\" {\n    store \"bun_packages\" lockfile=\"bun.lock\"\n}\n" },
-        .{ "rules/platform/Rule.roc", wat_fixture.rule_protocol_source },
-        .{ "rules/bun_install.roc", "declared_providers = [\"DefaultInfo\", \"AllPackagesInfo\"]\n" },
-        .{ "rules/bun_check.roc", "declared_providers = [\"DefaultInfo\", \"CheckInfo\"]\n" },
-        .{ "rules/bun_test.roc", "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" },
+        .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
+        .{ "rules/bun_install.zig", "pub const declared_providers = .{\"DefaultInfo\", \"AllPackagesInfo\"};\n" },
+        .{ "rules/bun_check.zig", "pub const declared_providers = .{\"DefaultInfo\", \"CheckInfo\"};\n" },
+        .{ "rules/bun_test.zig", "pub const declared_providers = .{\"DefaultInfo\", \"TestInfo\"};\n" },
         .{
             "BUILD.kdl",
             \\lib "bun-workspace" {
@@ -1458,7 +1416,7 @@ test "--affected always selects the targets whose rule declares WorkspaceInfo, a
     var fx = try Fixture.create();
     defer fx.deinit();
     try fx.tmp.dir.createDirPath(std.testing.io, "tree");
-    try fx.write("rules/whole_tree.roc", "declared_providers = [\"DefaultInfo\", \"CheckInfo\", \"WorkspaceInfo\"]\n");
+    try fx.write("rules/whole_tree.zig", "pub const declared_providers = .{\"DefaultInfo\", \"CheckInfo\", \"WorkspaceInfo\"};\n");
     try fx.write("tree/BUILD.kdl", "whole_tree \"lint\" {}\nmodule \"after-lint\" {\n    deps \":lint\"\n}\nmodule \"other\" {}\n");
     if (!try fx.gitInit()) return error.SkipZigTest;
     const req: Request = .{ .patterns = &.{ "//tree/...", "//modules/..." }, .affected = .{ .base_ref = "HEAD" } };
@@ -1557,9 +1515,9 @@ test "--affected: a change of the rules pin marks everything, and an override ma
     for ([_][]const u8{ "module", "stack", "publish", "serve", "check" }) |rule| {
         var src_buf: [64]u8 = undefined;
         var dst_buf: [128]u8 = undefined;
-        const data = try fx.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&src_buf, "rules/{s}.roc", .{rule}), std.testing.allocator, .limited(4096));
+        const data = try fx.tmp.dir.readFileAlloc(io, try std.fmt.bufPrint(&src_buf, "rules/{s}.zig", .{rule}), std.testing.allocator, .limited(4096));
         defer std.testing.allocator.free(data);
-        try fx.write(try std.fmt.bufPrint(&dst_buf, tree ++ "/{s}.roc", .{rule}), data);
+        try fx.write(try std.fmt.bufPrint(&dst_buf, tree ++ "/{s}.zig", .{rule}), data);
     }
     {
         var installed = try fx.tmp.dir.openDir(io, tree, .{ .iterate = true });

@@ -21,8 +21,6 @@ pub const DepProviders = wasm_host.DepProviders;
 pub const Diagnostic = diagnostic.Diagnostic;
 
 pub const RuleCacheError = error{
-    RocCompileFailed,
-    RocNotFound,
     ZigCompileFailed,
     ZigNotFound,
 };
@@ -41,7 +39,7 @@ pub const CompileFn = *const fn (
     ctx: *anyopaque,
     io: Io,
     allocator: Allocator,
-    roc_source_path: []const u8,
+    source_path: []const u8,
 ) anyerror![]u8;
 
 pub const RuleCompiler = struct {
@@ -64,35 +62,9 @@ pub fn remoteRuleKey(compile_key: [32]u8) Digest {
 
 pub const max_concurrent_remote_fetches = 16;
 
-pub const roc_not_found_message = "roc not found; install the mise-pinned roc or set SINDRI_ROC";
-
 pub const zig_not_found_message = "zig not found; install the mise-pinned zig or set SINDRI_ZIG";
 
 pub const zig_cache_subdir = "zig-rules";
-
-pub const platform_inputs_prefix = "platform/targets/";
-
-pub fn isRuleCompileInput(rel_path: []const u8) bool {
-    return std.mem.endsWith(u8, rel_path, ".roc") or std.mem.startsWith(u8, rel_path, platform_inputs_prefix);
-}
-
-pub const RulesContextHasher = struct {
-    hasher: Sha256 = Sha256.init(.{}),
-
-    pub fn addFile(self: *RulesContextHasher, rel_path: []const u8, contents: []const u8) void {
-        self.hasher.update("file\x00");
-        updateLenPrefixed(&self.hasher, rel_path);
-        updateLenPrefixed(&self.hasher, contents);
-    }
-
-    pub fn finish(self: *RulesContextHasher, roc_version: []const u8) [32]u8 {
-        self.hasher.update("roc-version\x00");
-        updateLenPrefixed(&self.hasher, roc_version);
-        var out: [32]u8 = undefined;
-        self.hasher.final(&out);
-        return out;
-    }
-};
 
 fn updateLenPrefixed(hasher: *Sha256, bytes: []const u8) void {
     var len_buf: [8]u8 = undefined;
@@ -140,36 +112,6 @@ pub fn computeRulesContextDigest(
     io: Io,
     allocator: Allocator,
     rules_dir_abs: []const u8,
-    roc_version: []const u8,
-) ![32]u8 {
-    var dir = try Io.Dir.openDirAbsolute(io, rules_dir_abs, .{ .iterate = true });
-    defer dir.close(io);
-
-    var paths: std.ArrayList([]u8) = .empty;
-    defer {
-        for (paths.items) |p| allocator.free(p);
-        paths.deinit(allocator);
-    }
-    try collectCompileInputs(io, allocator, dir, "", &paths);
-    std.mem.sort([]u8, paths.items, {}, struct {
-        fn lt(_: void, a: []u8, b: []u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lt);
-
-    var hasher: RulesContextHasher = .{};
-    for (paths.items) |rel| {
-        const contents = try dir.readFileAlloc(io, rel, allocator, .unlimited);
-        defer allocator.free(contents);
-        hasher.addFile(rel, contents);
-    }
-    return hasher.finish(roc_version);
-}
-
-pub fn computeZigRulesContextDigest(
-    io: Io,
-    allocator: Allocator,
-    rules_dir_abs: []const u8,
     zig_version: []const u8,
 ) ![32]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -182,8 +124,8 @@ pub fn computeZigRulesContextDigest(
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
-        const file = rule_file.split(entry.name) orelse continue;
-        if (file.lang == .zig) try paths.append(a, try a.dupe(u8, entry.name));
+        if (rule_file.split(entry.name) == null) continue;
+        try paths.append(a, try a.dupe(u8, entry.name));
     }
     const library_src = rule_file.zig_library_dir ++ "/src";
     if (dir.openDir(io, library_src, .{ .iterate = true })) |src_dir| {
@@ -220,55 +162,6 @@ pub fn computeZigRulesContextDigest(
     return out;
 }
 
-fn collectCompileInputs(io: Io, allocator: Allocator, dir: Io.Dir, prefix: []const u8, out: *std.ArrayList([]u8)) !void {
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.name.len == 0 or entry.name[0] == '.') continue;
-        const rel = if (prefix.len == 0)
-            try allocator.dupe(u8, entry.name)
-        else
-            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prefix, entry.name });
-        switch (entry.kind) {
-            .directory => {
-                defer allocator.free(rel);
-                var sub = try dir.openDir(io, entry.name, .{ .iterate = true });
-                defer sub.close(io);
-                try collectCompileInputs(io, allocator, sub, rel, out);
-            },
-            .file, .sym_link => {
-                if (!isRuleCompileInput(rel)) {
-                    allocator.free(rel);
-                    continue;
-                }
-                out.append(allocator, rel) catch |err| {
-                    allocator.free(rel);
-                    return err;
-                };
-            },
-            else => allocator.free(rel),
-        }
-    }
-}
-
-pub fn queryRocVersion(io: Io, allocator: Allocator, roc_bin: []const u8, diag: ?*Diagnostic) ![]u8 {
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ roc_bin, "version" },
-    }) catch |err| switch (err) {
-        error.FileNotFound => {
-            diagnostic.report(diag, "{s} (tried `{s}`)", .{ roc_not_found_message, roc_bin });
-            return error.RocNotFound;
-        },
-        else => return err,
-    };
-    defer allocator.free(res.stderr);
-    errdefer allocator.free(res.stdout);
-    if (!res.term.success()) {
-        diagnostic.report(diag, "`{s} version` failed: {s}", .{ roc_bin, std.mem.trim(u8, res.stderr, " \t\r\n") });
-        return error.RocCompileFailed;
-    }
-    return res.stdout;
-}
-
 pub fn queryZigVersion(io: Io, allocator: Allocator, zig_bin: []const u8, diag: ?*Diagnostic) ![]u8 {
     const res = std.process.run(allocator, io, .{
         .argv = &.{ zig_bin, "version" },
@@ -298,13 +191,10 @@ pub const RuleEngine = struct {
     modules_cache_dir: Io.Dir,
     compiler: ?RuleCompiler = null,
     remote: ?RemoteRules = null,
-    roc_bin: []const u8 = "roc",
     zig_bin: []const u8 = "zig",
     context_digest: [32]u8 = @splat(0),
     overlay_root: ?[]const u8 = null,
     overlay_context_digest: [32]u8 = @splat(0),
-    zig_context_digest: [32]u8 = @splat(0),
-    zig_overlay_context_digest: [32]u8 = @splat(0),
     stats: CacheStats = .{},
     remote_missed: std.AutoHashMapUnmanaged([32]u8, void) = .empty,
     failed: std.StringHashMapUnmanaged(Failure) = .empty,
@@ -362,42 +252,38 @@ pub const RuleEngine = struct {
     }
 
     pub fn contextFor(self: *const RuleEngine, source_path: []const u8) [32]u8 {
-        const lang = rule_file.Lang.ofPath(source_path) orelse .roc;
         const in_overlay = if (self.overlay_root) |root|
             source_path.len > root.len and std.mem.startsWith(u8, source_path, root) and source_path[root.len] == '/'
         else
             false;
-        return switch (lang) {
-            .roc => if (in_overlay) self.overlay_context_digest else self.context_digest,
-            .zig => if (in_overlay) self.zig_overlay_context_digest else self.zig_context_digest,
-        };
+        return if (in_overlay) self.overlay_context_digest else self.context_digest;
     }
 
-    pub fn compileRule(self: *RuleEngine, roc_source_path: []const u8, diag: ?*Diagnostic) !Digest {
-        const context = self.contextFor(roc_source_path);
-        if (self.compiled.get(roc_source_path)) |entry| {
+    pub fn compileRule(self: *RuleEngine, source_path: []const u8, diag: ?*Diagnostic) !Digest {
+        const context = self.contextFor(source_path);
+        if (self.compiled.get(source_path)) |entry| {
             if (std.mem.eql(u8, &entry.context_digest, &context)) return entry.wasm;
         }
-        if (self.failed.get(roc_source_path)) |f| {
+        if (self.failed.get(source_path)) |f| {
             if (std.mem.eql(u8, &f.context_digest, &context)) {
                 if (f.message) |m| diagnostic.report(diag, "{s}", .{m});
                 return f.err;
             }
         }
-        const wasm = try self.compileRuleUncached(roc_source_path, diag);
-        try self.remember(roc_source_path, wasm);
+        const wasm = try self.compileRuleUncached(source_path, diag);
+        try self.remember(source_path, wasm);
         return wasm;
     }
 
-    fn remember(self: *RuleEngine, roc_source_path: []const u8, wasm: Digest) Allocator.Error!void {
-        const gop = try self.compiled.getOrPut(self.allocator, roc_source_path);
+    fn remember(self: *RuleEngine, source_path: []const u8, wasm: Digest) Allocator.Error!void {
+        const gop = try self.compiled.getOrPut(self.allocator, source_path);
         if (!gop.found_existing) {
-            gop.key_ptr.* = self.allocator.dupe(u8, roc_source_path) catch |err| {
+            gop.key_ptr.* = self.allocator.dupe(u8, source_path) catch |err| {
                 self.compiled.removeByPtr(gop.key_ptr);
                 return err;
             };
         }
-        gop.value_ptr.* = .{ .context_digest = self.contextFor(roc_source_path), .wasm = wasm };
+        gop.value_ptr.* = .{ .context_digest = self.contextFor(source_path), .wasm = wasm };
     }
 
     const Prefetch = struct {
@@ -407,11 +293,11 @@ pub const RuleEngine = struct {
         out_of_memory: bool = false,
     };
 
-    pub fn prefetchRemote(self: *RuleEngine, roc_source_paths: []const []const u8) Allocator.Error!void {
+    pub fn prefetchRemote(self: *RuleEngine, source_paths: []const []const u8) Allocator.Error!void {
         const remote = self.remote orelse return;
         var wanted: std.ArrayList(Prefetch) = .empty;
         defer wanted.deinit(self.allocator);
-        for (roc_source_paths) |path| {
+        for (source_paths) |path| {
             const context = self.contextFor(path);
             if (self.compiled.get(path)) |entry| {
                 if (std.mem.eql(u8, &entry.context_digest, &context)) continue;
@@ -485,7 +371,7 @@ pub const RuleEngine = struct {
         message: ?[]u8 = null,
     };
 
-    pub fn compileRules(self: *RuleEngine, roc_source_paths: []const []const u8) Allocator.Error!void {
+    pub fn compileRules(self: *RuleEngine, source_paths: []const []const u8) Allocator.Error!void {
         var items: std.ArrayList(Build) = .empty;
         defer {
             for (items.items) |b| {
@@ -494,7 +380,7 @@ pub const RuleEngine = struct {
             }
             items.deinit(self.allocator);
         }
-        for (roc_source_paths) |path| {
+        for (source_paths) |path| {
             const context = self.contextFor(path);
             if (self.failed.get(path)) |f| {
                 if (std.mem.eql(u8, &f.context_digest, &context)) continue;
@@ -548,8 +434,6 @@ pub const RuleEngine = struct {
                 try self.remember(b.path, wasm);
             } else if (b.err) |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.RocCompileFailed => try self.recordFailure(b, error.RocCompileFailed),
-                error.RocNotFound => try self.recordFailure(b, error.RocNotFound),
                 error.ZigCompileFailed => try self.recordFailure(b, error.ZigCompileFailed),
                 error.ZigNotFound => try self.recordFailure(b, error.ZigNotFound),
                 else => {},
@@ -628,16 +512,13 @@ pub const RuleEngine = struct {
 
     fn buildWasm(self: *const RuleEngine, source_path: []const u8, diag: ?*Diagnostic) ![]u8 {
         if (self.compiler) |comp| return comp.compileFn(comp.ctx, self.io, self.allocator, source_path);
-        return switch (rule_file.Lang.ofPath(source_path) orelse .roc) {
-            .roc => self.invokeRocBuildWasm(source_path, diag),
-            .zig => self.invokeZigBuildWasm(source_path, diag),
-        };
+        return self.invokeZigBuildWasm(source_path, diag);
     }
 
-    fn compileRuleUncached(self: *RuleEngine, roc_source_path: []const u8, diag: ?*Diagnostic) !Digest {
-        const src_bytes = try Io.Dir.cwd().readFileAlloc(self.io, roc_source_path, self.allocator, .unlimited);
+    fn compileRuleUncached(self: *RuleEngine, source_path: []const u8, diag: ?*Diagnostic) !Digest {
+        const src_bytes = try Io.Dir.cwd().readFileAlloc(self.io, source_path, self.allocator, .unlimited);
         defer self.allocator.free(src_bytes);
-        const key = computeCompileCacheKey(src_bytes, self.contextFor(roc_source_path));
+        const key = computeCompileCacheKey(src_bytes, self.contextFor(source_path));
         const key_hex = std.fmt.bytesToHex(key, .lower);
 
         if (self.readDigestIndex(self.rules_cache_dir, &key_hex)) |cached_wasm_digest| {
@@ -659,7 +540,7 @@ pub const RuleEngine = struct {
         };
 
         self.stats.compile_misses += 1;
-        const wasm_bytes = try self.buildWasm(roc_source_path, diag);
+        const wasm_bytes = try self.buildWasm(source_path, diag);
         defer self.allocator.free(wasm_bytes);
 
         const wasm_digest = try self.cas.putBytes(self.io, wasm_bytes);
@@ -764,49 +645,6 @@ pub const RuleEngine = struct {
         self.writeDigestIndex(self.modules_cache_dir, key_hex, digest);
     }
 
-    fn invokeRocBuildWasm(self: *const RuleEngine, roc_source_path: []const u8, diag: ?*Diagnostic) ![]u8 {
-        var tmp_name_buf: [64]u8 = undefined;
-        const tmp_base = LocalCas.nextTempName("roc-wasm", &tmp_name_buf);
-        const tmp_name = try std.fmt.allocPrint(self.allocator, "{s}.wasm", .{tmp_base});
-        defer self.allocator.free(tmp_name);
-        const tmp_wasm_path = try Io.Dir.path.join(self.allocator, &.{
-            self.cas.store_path,
-            "cas",
-            "tmp",
-            tmp_name,
-        });
-        defer self.allocator.free(tmp_wasm_path);
-        defer self.cas.tmp_dir.deleteFile(self.io, tmp_name) catch {};
-        const output_arg = try std.fmt.allocPrint(self.allocator, "--output={s}", .{tmp_wasm_path});
-        defer self.allocator.free(output_arg);
-
-        const res = std.process.run(self.allocator, self.io, .{
-            .argv = &.{ self.roc_bin, "build", "--target=wasm32", output_arg, roc_source_path },
-        }) catch |err| switch (err) {
-            error.FileNotFound => {
-                diagnostic.report(diag, "{s} (tried `{s}`)", .{ roc_not_found_message, self.roc_bin });
-                return error.RocNotFound;
-            },
-            else => return err,
-        };
-        defer self.allocator.free(res.stdout);
-        defer self.allocator.free(res.stderr);
-        if (!res.term.success()) {
-            const stderr_trimmed = std.mem.trim(u8, res.stderr, " \t\r\n");
-            const stdout_trimmed = std.mem.trim(u8, res.stdout, " \t\r\n");
-            diagnostic.report(diag, "roc failed to compile {s}:\n{s}", .{
-                roc_source_path,
-                if (stderr_trimmed.len > 0) stderr_trimmed else stdout_trimmed,
-            });
-            return error.RocCompileFailed;
-        }
-
-        return Io.Dir.cwd().readFileAlloc(self.io, tmp_wasm_path, self.allocator, .unlimited) catch |err| {
-            diagnostic.report(diag, "roc reported success but produced no {s}: {s}", .{ tmp_wasm_path, @errorName(err) });
-            return error.RocCompileFailed;
-        };
-    }
-
     fn invokeZigBuildWasm(self: *const RuleEngine, source_path: []const u8, diag: ?*Diagnostic) ![]u8 {
         const a = self.allocator;
         var tmp_name_buf: [64]u8 = undefined;
@@ -882,61 +720,6 @@ pub const RuleEngine = struct {
 
 const wat_fixture = @import("wat_fixture.zig");
 
-test "rules context digest covers .roc sources, the host object and roc version, nothing else" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "rules/platform/targets/wasm32");
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/genrule.roc", .data = "rule" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/platform/main.roc", .data = "platform v1" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/platform/Rule.roc", .data = "module v1" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/platform/targets/wasm32/host.wasm", .data = "host v1" });
-    const rules_abs = try tmp.dir.realPathFileAlloc(io, "rules", gpa);
-    defer gpa.free(rules_abs);
-
-    const base = try computeRulesContextDigest(io, gpa, rules_abs, "roc 1");
-
-    try tmp.dir.createDirPath(io, "rules/.cache");
-    try tmp.dir.createDirPath(io, "rules/scripts");
-    const non_inputs = [_][]const u8{
-        "rules/genrule.test.mjs",                              "rules/routing.test.ts",
-        "rules/README.md",                                     "rules/CHANGELOG.md",
-        "rules/BUILD.kdl",                                     "rules/rule-script.mjs",
-        "rules/scripts/helper.ts",                             "rules/platform/host.zig",
-        "rules/.cache/junk.roc",                               "rules/.genrule.roc.swp",
-        "rules/platform/targets/wasm32/.host.wasm.tmp.1.wasm",
-    };
-    for (non_inputs) |path| try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "x" });
-    try std.testing.expectEqualSlices(u8, &base, &(try computeRulesContextDigest(io, gpa, rules_abs, "roc 1")));
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/README.md", .data = "edited" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/CHANGELOG.md", .data = "edited" });
-    try std.testing.expectEqualSlices(u8, &base, &(try computeRulesContextDigest(io, gpa, rules_abs, "roc 1")));
-
-    try std.testing.expect(!std.mem.eql(u8, &base, &(try computeRulesContextDigest(io, gpa, rules_abs, "roc 2"))));
-
-    const inputs = [_][]const u8{
-        "rules/genrule.roc",
-        "rules/platform/main.roc",
-        "rules/platform/Rule.roc",
-        "rules/platform/targets/wasm32/host.wasm",
-    };
-    for (inputs) |path| {
-        const original = try tmp.dir.readFileAlloc(io, path, gpa, .unlimited);
-        defer gpa.free(original);
-        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "edited" });
-        try std.testing.expect(!std.mem.eql(u8, &base, &(try computeRulesContextDigest(io, gpa, rules_abs, "roc 1"))));
-        try tmp.dir.writeFile(io, .{ .sub_path = path, .data = original });
-    }
-    try std.testing.expectEqualSlices(u8, &base, &(try computeRulesContextDigest(io, gpa, rules_abs, "roc 1")));
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/platform/Extra.roc", .data = "" });
-    try std.testing.expect(!std.mem.eql(u8, &base, &(try computeRulesContextDigest(io, gpa, rules_abs, "roc 1"))));
-    try tmp.dir.deleteFile(io, "rules/platform/Extra.roc");
-    try tmp.dir.deleteFile(io, "rules/platform/targets/wasm32/host.wasm");
-    try std.testing.expect(!std.mem.eql(u8, &base, &(try computeRulesContextDigest(io, gpa, rules_abs, "roc 1"))));
-}
-
 test "rules context digest is independent of where the rules tree lives" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -944,15 +727,15 @@ test "rules context digest is independent of where the rules tree lives" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     for ([_][]const u8{ "local", "archive/extracted" }) |root| {
-        const platform_dir = try std.fmt.allocPrint(gpa, "{s}/platform/targets/wasm32", .{root});
-        defer gpa.free(platform_dir);
-        try tmp.dir.createDirPath(io, platform_dir);
-        const rule = try std.fmt.allocPrint(gpa, "{s}/genrule.roc", .{root});
+        const library_dir = try std.fmt.allocPrint(gpa, "{s}/sindri-rule/src", .{root});
+        defer gpa.free(library_dir);
+        try tmp.dir.createDirPath(io, library_dir);
+        const rule = try std.fmt.allocPrint(gpa, "{s}/genrule.zig", .{root});
         defer gpa.free(rule);
         try tmp.dir.writeFile(io, .{ .sub_path = rule, .data = "rule" });
-        const host = try std.fmt.allocPrint(gpa, "{s}/platform/targets/wasm32/host.wasm", .{root});
-        defer gpa.free(host);
-        try tmp.dir.writeFile(io, .{ .sub_path = host, .data = "host" });
+        const library = try std.fmt.allocPrint(gpa, "{s}/sindri-rule/src/root.zig", .{root});
+        defer gpa.free(library);
+        try tmp.dir.writeFile(io, .{ .sub_path = library, .data = "library" });
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "local/genrule.test.mjs", .data = "test" });
     const local_abs = try tmp.dir.realPathFileAlloc(io, "local", gpa);
@@ -961,8 +744,8 @@ test "rules context digest is independent of where the rules tree lives" {
     defer gpa.free(archive_abs);
     try std.testing.expectEqualSlices(
         u8,
-        &(try computeRulesContextDigest(io, gpa, local_abs, "roc 1")),
-        &(try computeRulesContextDigest(io, gpa, archive_abs, "roc 1")),
+        &(try computeRulesContextDigest(io, gpa, local_abs, "0.17.1")),
+        &(try computeRulesContextDigest(io, gpa, archive_abs, "0.17.1")),
     );
 }
 
@@ -976,12 +759,12 @@ test "RuleEngine recompiles when the context digest changes and memoizes evaluat
     defer gpa.free(root);
 
     try tmp.dir.writeFile(io, .{
-        .sub_path = "sample.roc",
+        .sub_path = "sample.zig",
         .data = "{\"depsets\":[{\"direct\":\x01\"src_artifact_ids\":\x02,\"generated\":[\"demo/out.txt\"],\"transitive\":[]}]," ++
             "\"actions\":[{\"argv\":[\"echo\",\"ok\"],\"env\":[],\"input_depset\":0,\"outputs\":[\"demo/out.txt\"],\"platform_properties\":[]}]," ++
             "\"run_spec\":null,\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":0}}]}]}",
     });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "sample.roc" });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "sample.zig" });
     defer gpa.free(rule_path);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1054,8 +837,8 @@ test "RuleEngine never memoizes rule errors" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "bad.roc", .data = "{\"error\":\"nope\"}" });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "bad.roc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "{\"error\":\"nope\"}" });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "bad.zig" });
     defer gpa.free(rule_path);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1100,11 +883,11 @@ test "RuleEngine compiles each rule module once per process, even when its .wasm
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.roc", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "b.roc", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[],\"externals\":[]}" });
-    const a_path = try Io.Dir.path.join(gpa, &.{ root, "a.roc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.zig", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[],\"externals\":[]}" });
+    const a_path = try Io.Dir.path.join(gpa, &.{ root, "a.zig" });
     defer gpa.free(a_path);
-    const b_path = try Io.Dir.path.join(gpa, &.{ root, "b.roc" });
+    const b_path = try Io.Dir.path.join(gpa, &.{ root, "b.zig" });
     defer gpa.free(b_path);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1148,70 +931,6 @@ test "RuleEngine compiles each rule module once per process, even when its .wasm
     try std.testing.expectEqual(@as(usize, 2), engine.stats.module_compiles);
 }
 
-test "RuleEngine reports a missing roc binary with an actionable diagnostic" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "r.roc", .data = "app" });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.roc" });
-    defer gpa.free(rule_path);
-
-    var cas = try LocalCas.init(io, gpa, root);
-    defer cas.deinit(io);
-    var host = try WasmHost.init(gpa);
-    defer host.deinit();
-    var engine = try RuleEngine.init(io, gpa, &cas, &host);
-    defer engine.deinit();
-    engine.roc_bin = "/nonexistent/sindri-test/roc";
-
-    var diag = Diagnostic.init(gpa);
-    defer diag.deinit();
-    try std.testing.expectError(error.RocNotFound, engine.compileRule(rule_path, &diag));
-    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, roc_not_found_message));
-
-    var diag2 = Diagnostic.init(gpa);
-    defer diag2.deinit();
-    try std.testing.expectError(error.RocNotFound, queryRocVersion(io, gpa, engine.roc_bin, &diag2));
-    try std.testing.expect(std.mem.startsWith(u8, diag2.get().?, roc_not_found_message));
-}
-
-test "RuleEngine surfaces roc's stderr when compilation fails" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "r.roc", .data = "app" });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "fake-roc",
-        .data = "#!/bin/sh\necho 'TYPE MISMATCH in r.roc' >&2\nexit 1\n",
-        .flags = .{ .permissions = .executable_file },
-    });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.roc" });
-    defer gpa.free(rule_path);
-    const fake_roc = try Io.Dir.path.join(gpa, &.{ root, "fake-roc" });
-    defer gpa.free(fake_roc);
-
-    var cas = try LocalCas.init(io, gpa, root);
-    defer cas.deinit(io);
-    var host = try WasmHost.init(gpa);
-    defer host.deinit();
-    var engine = try RuleEngine.init(io, gpa, &cas, &host);
-    defer engine.deinit();
-    engine.roc_bin = fake_roc;
-
-    var diag = Diagnostic.init(gpa);
-    defer diag.deinit();
-    try std.testing.expectError(error.RocCompileFailed, engine.compileRule(rule_path, &diag));
-    try std.testing.expect(std.mem.find(u8, diag.get().?, "TYPE MISMATCH in r.roc") != null);
-}
-
 test "RuleEngine reuses compiled modules across processes and recompiles a corrupt or incompatible one" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1220,8 +939,8 @@ test "RuleEngine reuses compiled modules across processes and recompiles a corru
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "a.roc", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
-    const a_path = try Io.Dir.path.join(gpa, &.{ root, "a.roc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
+    const a_path = try Io.Dir.path.join(gpa, &.{ root, "a.zig" });
     defer gpa.free(a_path);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1307,11 +1026,11 @@ test "RuleEngine memo hits when process-local artifact and depset ids differ (an
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     try tmp.dir.writeFile(io, .{
-        .sub_path = "lib.roc",
+        .sub_path = "lib.zig",
         .data = "{\"depsets\":[{\"direct\":\x01\"src_artifact_ids\":\x02,\"generated\":[],\"transitive\":[\x03]}],\"actions\":[]," ++
             "\"run_spec\":null,\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":0}}]}]}",
     });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "lib.roc" });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "lib.zig" });
     defer gpa.free(rule_path);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1379,8 +1098,8 @@ test "RuleEngine reads and looks up each rule source once per process" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "r.roc", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.roc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.zig", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.zig" });
     defer gpa.free(rule_path);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1393,7 +1112,7 @@ test "RuleEngine reads and looks up each rule source once per process" {
     defer engine.deinit();
     engine.compiler = stub.compiler();
     const first = try engine.compileRule(rule_path, null);
-    try tmp.dir.writeFile(io, .{ .sub_path = "r.roc", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[],\"externals\":[]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.zig", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[],\"externals\":[]}" });
     try std.testing.expect(first.eql(try engine.compileRule(rule_path, null)));
     try std.testing.expectEqual(@as(usize, 1), stub.compiles);
 
@@ -1412,8 +1131,8 @@ test "RuleEngine serves memo hits from the persisted pack without per-target ind
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "r.roc", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.roc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.zig", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.zig" });
     defer gpa.free(rule_path);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1528,8 +1247,8 @@ test "RuleEngine takes a rule's Wasm from the remote cache on a cold local cache
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    try tmp.dir.writeFile(io, .{ .sub_path = "r.roc", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.roc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.zig", .data = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.zig" });
     defer gpa.free(rule_path);
     for ([_][]const u8{ "a", "b", "c" }) |store| try tmp.dir.createDirPath(io, store);
     const store_a = try Io.Dir.path.join(gpa, &.{ root, "a" });
@@ -1599,8 +1318,8 @@ test "RuleEngine compiles a rule whose remote entry is not Wasm, and does not in
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     const src = "{\"actions\":[],\"run_spec\":null,\"providers\":[]}";
-    try tmp.dir.writeFile(io, .{ .sub_path = "r.roc", .data = src });
-    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.roc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "r.zig", .data = src });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "r.zig" });
     defer gpa.free(rule_path);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1635,7 +1354,7 @@ test "RuleEngine compiles a rule whose remote entry is not Wasm, and does not in
 fn writeRules(io: Io, gpa: Allocator, dir: Io.Dir, root: []const u8, paths: [][]const u8) !void {
     for (paths, 0..) |*path, i| {
         var name_buf: [16]u8 = undefined;
-        const name = try std.fmt.bufPrint(&name_buf, "r{d}.roc", .{i});
+        const name = try std.fmt.bufPrint(&name_buf, "r{d}.zig", .{i});
         var src_buf: [96]u8 = undefined;
         const src = try std.fmt.bufPrint(&src_buf, "{{\"actions\":[],\"run_spec\":null,\"providers\":[],\"n\":{d}}}", .{i});
         try dir.writeFile(io, .{ .sub_path = name, .data = src });
@@ -1719,7 +1438,7 @@ test "RuleEngine.prefetchRemote asks for every rule at once, and against a faili
     var paths: [5][]const u8 = undefined;
     try writeRules(io, gpa, tmp.dir, root, &paths);
     defer for (paths) |p| gpa.free(p);
-    const missing = try Io.Dir.path.join(gpa, &.{ root, "missing.roc" });
+    const missing = try Io.Dir.path.join(gpa, &.{ root, "missing.zig" });
     defer gpa.free(missing);
 
     var cas = try LocalCas.init(io, gpa, root);
@@ -1764,7 +1483,7 @@ fn indexListing(io: Io, gpa: Allocator, dir: Io.Dir) ![]u8 {
     return std.mem.join(gpa, "", lines.items);
 }
 
-test "RuleEngine.compileRules matches serial compiles: same Wasm, index entries and roc diagnostic" {
+test "RuleEngine.compileRules matches serial compiles: same Wasm, index entries and zig diagnostic" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1775,8 +1494,8 @@ test "RuleEngine.compileRules matches serial compiles: same Wasm, index entries 
     var good: [8][]const u8 = undefined;
     try writeRules(io, gpa, tmp.dir, root, &good);
     defer for (good) |p| gpa.free(p);
-    try tmp.dir.writeFile(io, .{ .sub_path = "bad.roc", .data = "app" });
-    const bad = try Io.Dir.path.join(gpa, &.{ root, "bad.roc" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "app" });
+    const bad = try Io.Dir.path.join(gpa, &.{ root, "bad.zig" });
     defer gpa.free(bad);
     var stub: wat_fixture.TemplateCompiler = .{};
     for (good) |p| {
@@ -1787,14 +1506,15 @@ test "RuleEngine.compileRules matches serial compiles: same Wasm, index entries 
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = wasm_path, .data = wasm });
     }
     try tmp.dir.writeFile(io, .{
-        .sub_path = "fake-roc",
-        .data = "#!/bin/sh\necho run >> \"$(dirname \"$4\")/runs\"\n" ++
-            "[ -f \"$4.wasm\" ] || { echo \"TYPE MISMATCH in $4\" >&2; exit 1; }\n" ++
-            "cp \"$4.wasm\" \"${3#--output=}\"\n",
+        .sub_path = "fake-zig",
+        .data = "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in -Mrule=*) src=\"${a#-Mrule=}\";; -femit-bin=*) out=\"${a#-femit-bin=}\";; esac; done\n" ++
+            "echo run >> \"$(dirname \"$src\")/runs\"\n" ++
+            "[ -f \"$src.wasm\" ] || { echo \"error in $src\" >&2; exit 1; }\n" ++
+            "cp \"$src.wasm\" \"$out\"\n",
         .flags = .{ .permissions = .executable_file },
     });
-    const fake_roc = try Io.Dir.path.join(gpa, &.{ root, "fake-roc" });
-    defer gpa.free(fake_roc);
+    const fake_zig = try Io.Dir.path.join(gpa, &.{ root, "fake-zig" });
+    defer gpa.free(fake_zig);
     var paths: [good.len + 1][]const u8 = undefined;
     @memcpy(paths[0..4], good[0..4]);
     paths[4] = bad;
@@ -1809,13 +1529,13 @@ test "RuleEngine.compileRules matches serial compiles: same Wasm, index entries 
     defer host_s.deinit();
     var serial = try RuleEngine.init(io, gpa, &cas_s, &host_s);
     defer serial.deinit();
-    serial.roc_bin = fake_roc;
+    serial.zig_bin = fake_zig;
     var wasms: [paths.len]?Digest = undefined;
     var serial_diag = Diagnostic.init(gpa);
     defer serial_diag.deinit();
     for (paths, &wasms) |p, *w| {
         w.* = serial.compileRule(p, &serial_diag) catch |err| blk: {
-            try std.testing.expectEqual(error.RocCompileFailed, err);
+            try std.testing.expectEqual(error.ZigCompileFailed, err);
             break :blk null;
         };
     }
@@ -1829,7 +1549,7 @@ test "RuleEngine.compileRules matches serial compiles: same Wasm, index entries 
     defer host_c.deinit();
     var concurrent = try RuleEngine.init(io, gpa, &cas_c, &host_c);
     defer concurrent.deinit();
-    concurrent.roc_bin = fake_roc;
+    concurrent.zig_bin = fake_zig;
     concurrent.max_jobs = 4;
     try concurrent.compileRules(&paths);
     try std.testing.expectEqual(@as(usize, paths.len), concurrent.stats.compile_misses);
@@ -1843,7 +1563,7 @@ test "RuleEngine.compileRules matches serial compiles: same Wasm, index entries 
             try std.testing.expect(got.eql(w));
             _ = try concurrent.loadModule(got, null);
         } else {
-            try std.testing.expectError(error.RocCompileFailed, concurrent.compileRule(p, &diag));
+            try std.testing.expectError(error.ZigCompileFailed, concurrent.compileRule(p, &diag));
             try std.testing.expectEqualStrings(serial_diag.get().?, diag.get().?);
         }
     }
@@ -1925,15 +1645,14 @@ test "RuleEngine.compileRules runs up to max_jobs compiles at once, and nothing 
     try std.testing.expectEqual(@as(usize, 0), engine.stats.module_compiles);
 }
 
-test "per-language rules context digests: Zig sources and the Zig rule library leave the Roc digest alone and vice versa" {
+test "rules context digest covers the Zig rules, the rule library's top-level sources and the zig version, nothing else" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     for ([_][2][]const u8{
-        .{ "rules/lib.roc", "roc rule" },
-        .{ "rules/platform/Rule.roc", "protocol_version = 3" },
         .{ "rules/genrule.zig", "zig rule" },
+        .{ "rules/README.md", "readme" },
         .{ "rules/testdata/fixture.zig", "fixture" },
         .{ "library/src/root.zig", "root v1" },
         .{ "library/src/sub/attr.zig", "attr v1" },
@@ -1948,42 +1667,25 @@ test "per-language rules context digests: Zig sources and the Zig rule library l
     const rules_abs = try Io.Dir.path.join(gpa, &.{ root, "rules" });
     defer gpa.free(rules_abs);
 
-    const Digests = struct {
-        roc: [32]u8,
-        zig: [32]u8,
-        fn of(dir: []const u8, zig_version: []const u8) !@This() {
-            return .{
-                .roc = try computeRulesContextDigest(std.testing.io, std.testing.allocator, dir, "roc 1"),
-                .zig = try computeZigRulesContextDigest(std.testing.io, std.testing.allocator, dir, zig_version),
-            };
-        }
-    };
-    const base = try Digests.of(rules_abs, "0.17.1");
-    try std.testing.expect(!std.mem.eql(u8, &base.zig, &(try Digests.of(rules_abs, "0.18.0")).zig));
+    const base = try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1");
+    try std.testing.expect(!std.mem.eql(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.18.0")));
 
-    const zig_inputs = [_][]const u8{ "rules/genrule.zig", "library/src/root.zig" };
-    for (zig_inputs) |path| {
+    for ([_][]const u8{ "rules/genrule.zig", "library/src/root.zig" }) |path| {
         const original = try tmp.dir.readFileAlloc(io, path, gpa, .limited(4096));
         defer gpa.free(original);
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "changed" });
-        const changed = try Digests.of(rules_abs, "0.17.1");
-        try std.testing.expectEqualSlices(u8, &base.roc, &changed.roc);
-        try std.testing.expect(!std.mem.eql(u8, &base.zig, &changed.zig));
+        try std.testing.expect(!std.mem.eql(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1")));
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = original });
     }
-    for ([_][]const u8{ "rules/testdata/fixture.zig", "library/build.zig", "library/src/sub/attr.zig" }) |path| {
+    for ([_][]const u8{ "rules/README.md", "rules/testdata/fixture.zig", "library/build.zig", "library/src/sub/attr.zig" }) |path| {
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "changed" });
-        const changed = try Digests.of(rules_abs, "0.17.1");
-        try std.testing.expectEqualSlices(u8, &base.roc, &changed.roc);
-        try std.testing.expectEqualSlices(u8, &base.zig, &changed.zig);
+        try std.testing.expectEqualSlices(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1"));
     }
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/lib.roc", .data = "changed" });
-    const roc_changed = try Digests.of(rules_abs, "0.17.1");
-    try std.testing.expect(!std.mem.eql(u8, &base.roc, &roc_changed.roc));
-    try std.testing.expectEqualSlices(u8, &base.zig, &roc_changed.zig);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/added.zig", .data = "" });
+    try std.testing.expect(!std.mem.eql(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1")));
 }
 
-test "RuleEngine.contextFor picks the context of the rule's language, in the base rules or the overlay" {
+test "RuleEngine.contextFor picks the overlay's context for a rule in the overlay and the base context otherwise" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1998,15 +1700,11 @@ test "RuleEngine.contextFor picks the context of the rule's language, in the bas
     defer engine.deinit();
     engine.context_digest = @splat(1);
     engine.overlay_context_digest = @splat(2);
-    engine.zig_context_digest = @splat(3);
-    engine.zig_overlay_context_digest = @splat(4);
     engine.overlay_root = "/s/rules/overlay-ab";
     const cases = [_]struct { path: []const u8, want: u8 }{
-        .{ .path = "/ws/rules/lib.roc", .want = 1 },
-        .{ .path = "/s/rules/overlay-ab/lib.roc", .want = 2 },
-        .{ .path = "/ws/rules/genrule.zig", .want = 3 },
-        .{ .path = "/s/rules/overlay-ab/genrule.zig", .want = 4 },
-        .{ .path = "/s/rules/overlay-abc/genrule.zig", .want = 3 },
+        .{ .path = "/ws/rules/genrule.zig", .want = 1 },
+        .{ .path = "/s/rules/overlay-ab/genrule.zig", .want = 2 },
+        .{ .path = "/s/rules/overlay-abc/genrule.zig", .want = 1 },
     };
     for (cases) |c| try std.testing.expectEqual(@as([32]u8, @splat(c.want)), engine.contextFor(c.path));
 }
@@ -2037,7 +1735,6 @@ test "RuleEngine compiles a Zig rule with zig, surfacing its stderr, and reports
     var engine = try RuleEngine.init(io, gpa, &cas, &host);
     defer engine.deinit();
     engine.zig_bin = fake_zig;
-    engine.roc_bin = "/nonexistent/sindri-test/roc";
 
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();

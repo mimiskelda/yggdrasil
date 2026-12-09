@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -50,7 +50,7 @@ function write(path: string, content: string, mode?: number): void {
 
 const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
 
-type Workspace = { root: string; env: Record<string, string>; compiles: () => number; hostBuilds: () => string[] };
+type Workspace = { root: string; env: Record<string, string>; compiles: () => number };
 
 function workspace(): Workspace {
   const dir = mkdtempSync(join(tmpdir(), 'sindri-launcher-test-'));
@@ -68,18 +68,11 @@ function workspace(): Workspace {
   copyFileSync(LAUNCHER, join(root, 'sindri'));
   chmodSync(join(root, 'sindri'), 0o755);
   const log = join(dir, 'zig.log');
-  const hostLog = join(dir, 'host.log');
   const zig = join(dir, 'tools/zig');
   write(
     zig,
     [
       '#!/bin/sh',
-      'if [ "$1" = version ]; then echo "${FAKE_ZIG_VERSION:-0.17.1}"; exit 0; fi',
-      'if [ "$1" = build-obj ]; then',
-      `  pwd -P >> '${hostLog}'`,
-      '  for a; do case "$a" in -femit-bin=*) echo host > "${a#-femit-bin=}" ;; esac; done',
-      '  exit 0',
-      'fi',
       `echo "$*" >> '${log}'`,
       'while [ $# -gt 0 ]; do if [ "$1" = --prefix ]; then prefix=$2; fi; shift; done',
       'mkdir -p "$prefix/bin"',
@@ -92,15 +85,13 @@ function workspace(): Workspace {
     HOME: join(dir, 'home'),
     XDG_CACHE_HOME: join(dir, 'cache'),
     SINDRI_ZIG: zig,
-    SINDRI_ROC: '/usr/bin/true',
     SINDRI_BUN: '/usr/bin/true',
     SINDRI_GITHUB_API: base,
     SINDRI_PREBUILT_REPO: 'acme/repo',
     GH_CONFIG_DIR: join(dir, 'gh'),
   };
   const compiles = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').length : 0);
-  const hostBuilds = () => (existsSync(hostLog) ? readFileSync(hostLog, 'utf8').trim().split('\n') : []);
-  return { root, env, compiles, hostBuilds };
+  return { root, env, compiles };
 }
 
 type Result = { code: number | null; stdout: string; stderr: string };
@@ -494,95 +485,5 @@ describe('./sindri launcher', () => {
       assert.ok(!seen.has(next), `${path} changes the hash`);
       seen.add(next);
     }
-  });
-
-  describe('rule platform host object', () => {
-    function rulesDir(ws: Workspace, rel: string, { hostZig = true } = {}): string {
-      const platform = join(ws.root, rel, 'platform');
-      write(join(platform, hostZig ? 'host.zig' : 'Host.roc'), '// host\n');
-      return realpathSync(platform);
-    }
-    const hostObject = (platform: string) => join(platform, 'targets/wasm32/host.wasm');
-    const stamps = (ws: Workspace) =>
-      existsSync(join(ws.root, '.sindri/bin')) ? readdirSync(join(ws.root, '.sindri/bin')).filter((f) => f.endsWith('.sha256')) : [];
-
-    test('builds the host for the rules_dir WORKSPACE.kdl names, and rebuilds it only when host.zig or zig changes', async () => {
-      const ws = workspace();
-      write(join(ws.root, 'WORKSPACE.kdl'), 'workspace "test"\n// rules_dir "commented/out"\nlint {\n    rules_dir "nested"\n}\nrules_dir "tools/my rules"\n');
-      const platform = rulesDir(ws, 'tools/my rules');
-      assert.equal((await launch(ws, ['query'])).stdout, 'compiled query\n');
-      assert.deepEqual(ws.hostBuilds(), [platform]);
-      assert.ok(existsSync(hostObject(platform)));
-      assert.equal(stamps(ws).length, 1);
-      assert.match(stamps(ws)[0] ?? '', /^rules-host-[0-9a-f]{16}\.sha256$/);
-
-      await launch(ws, ['query']);
-      assert.equal(ws.hostBuilds().length, 1);
-      write(join(platform, 'host.zig'), '// host, edited\n');
-      await launch(ws, ['query']);
-      assert.equal(ws.hostBuilds().length, 2);
-      await launch(ws, ['query'], { FAKE_ZIG_VERSION: '0.18.0' });
-      assert.equal(ws.hostBuilds().length, 3);
-      rmSync(hostObject(platform));
-      await launch(ws, ['query'], { FAKE_ZIG_VERSION: '0.18.0' });
-      assert.equal(ws.hostBuilds().length, 4);
-    });
-
-    test('SINDRI_RULES_DIR overrides WORKSPACE.kdl, relative to the workspace root or absolute, with a stamp per directory', async () => {
-      const ws = workspace();
-      write(join(ws.root, 'WORKSPACE.kdl'), 'workspace "test"\nrules_dir "tools/rules"\n');
-      rulesDir(ws, 'tools/rules');
-      const relative = rulesDir(ws, 'checkout/rules');
-      await launch(ws, ['query'], { SINDRI_RULES_DIR: 'checkout/rules' });
-      assert.deepEqual(ws.hostBuilds(), [relative]);
-
-      const outside = join(dirname(ws.root), 'yggdrasil', 'rules');
-      write(join(outside, 'platform/host.zig'), '// host\n');
-      await launch(ws, ['query'], { SINDRI_RULES_DIR: outside });
-      assert.deepEqual(ws.hostBuilds(), [relative, realpathSync(join(outside, 'platform'))]);
-      assert.equal(stamps(ws).length, 2);
-      await launch(ws, ['query'], { SINDRI_RULES_DIR: 'checkout/rules' });
-      assert.equal(ws.hostBuilds().length, 2);
-    });
-
-    test('--rules-dir, in either form, overrides SINDRI_RULES_DIR, but not after a bare --', async () => {
-      const ws = workspace();
-      write(join(ws.root, 'WORKSPACE.kdl'), 'workspace "test"\nrules_dir "tools/rules"\n');
-      const fromWorkspace = rulesDir(ws, 'tools/rules');
-      rulesDir(ws, 'env/rules');
-      const joined = rulesDir(ws, 'flag/joined');
-      const separate = rulesDir(ws, 'flag/separate');
-      const env = { SINDRI_RULES_DIR: 'env/rules' };
-      assert.equal((await launch(ws, ['build', '--rules-dir=flag/joined', '//...'], env)).stdout, 'compiled build --rules-dir=flag/joined //...\n');
-      await launch(ws, ['build', '--rules-dir', 'flag/separate', '//...'], env);
-      await launch(ws, ['run', '//:x', '--', '--rules-dir=flag/joined']);
-      assert.deepEqual(ws.hostBuilds(), [joined, separate, fromWorkspace]);
-    });
-
-    test('builds nothing for a rules archive, in one line or several', async () => {
-      const ws = workspace();
-      rulesDir(ws, 'libs/roc/build-rules');
-      for (const rules of [
-        'rules { http_archive url="https://example.com/rules.tar.gz" sha256="00" }',
-        'rules {\n    http_archive url="https://example.com/rules.tar.gz" \\\n        sha256="00"\n}',
-      ]) {
-        write(join(ws.root, 'WORKSPACE.kdl'), `workspace "test"\n${rules}\nrules_dir "libs/roc/build-rules"\n`);
-        // eslint-disable-next-line no-await-in-loop -- each case rewrites WORKSPACE.kdl
-        assert.equal((await launch(ws, ['query'])).stdout, 'compiled query\n');
-      }
-      assert.deepEqual(ws.hostBuilds(), []);
-    });
-
-    test('builds nothing for a local rules directory without platform/host.zig, or with no rules source', async () => {
-      const ws = workspace();
-      write(join(ws.root, 'WORKSPACE.kdl'), 'workspace "test"\nrules_dir "extracted"\n');
-      rulesDir(ws, 'extracted', { hostZig: false });
-      await publish(ws);
-      assert.equal((await launch(ws, ['query'], { SINDRI_ZIG: '' })).stdout, 'prebuilt query\n');
-      write(join(ws.root, 'WORKSPACE.kdl'), 'workspace "test"\n');
-      rulesDir(ws, 'libs/roc/build-rules');
-      await launch(ws, ['query']);
-      assert.deepEqual(ws.hostBuilds(), []);
-    });
   });
 });

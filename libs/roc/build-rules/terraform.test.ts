@@ -43,7 +43,6 @@ function workspace(t: TestContext, extra: string[] = []): string {
 }
 
 const inheritedSindriEnv = new Set([
-  'SINDRI_ROC',
   'SINDRI_ZIG',
   'SINDRI_BUN',
   'SINDRI_CACHE_DIR',

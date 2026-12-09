@@ -1,3 +1,0 @@
-# Prebuilt host object for `roc build --target=wasm32`; the ./sindri launcher
-# builds it from host.zig.
-targets/

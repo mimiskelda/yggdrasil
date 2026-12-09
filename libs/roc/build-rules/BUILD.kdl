@@ -1,23 +1,5 @@
 // Formatting and checks for the build rules themselves.
 
-roc_format "fmt" {
-    srcs {
-        glob "*.roc" "platform/*.roc"
-    }
-}
-
-roc_format_check "fmt-check" {
-    srcs {
-        glob "*.roc" "platform/*.roc"
-    }
-}
-
-roc_check "check" {
-    srcs {
-        glob "*.roc" "platform/*.roc" "testdata/readme/*.roc.example"
-    }
-}
-
 // The Zig rules and their parity fixtures, for //libs/roc/build-rules/zig-tests:test.
 zig_library "zig-rules" {
     srcs {
@@ -38,11 +20,11 @@ zig_fmt_check "zig-fmt-check" {
 }
 
 genrule "archive" {
-    srcs "rules-archive.ts" "platform/host.zig" {
-        glob "*.roc" "*.zig" "platform/*.roc" "scripts/**"
+    srcs "rules-archive.ts" {
+        glob "*.zig" "scripts/*.ts"
     }
     deps "//libs/zig/sindri-rule:lib"
-    toolchains "bun" "zig"
+    toolchains "bun"
     outs "sindri-rules.tar.gz" "sindri-rules.hash"
     cmd "bun libs/roc/build-rules/rules-archive.ts pack --rules libs/roc/build-rules --zig-library libs/zig/sindri-rule --out libs/roc/build-rules/sindri-rules.tar.gz --hash-out libs/roc/build-rules/sindri-rules.hash"
 }

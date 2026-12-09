@@ -2,16 +2,7 @@ import fs from 'node:fs';
 
 export function ruleLines(file, name) {
   const source = fs.readFileSync(new URL(file, import.meta.url), 'utf8');
-  if (file.endsWith('.zig')) return zigScriptLines(file, source, name);
-  const start = source.indexOf(`\n${name} = [\n`);
-  const end = source.indexOf('\n]\n', start);
-  if (start < 0 || end < start) throw new Error(`${file} does not define \`${name}\` as a list of string literals`);
-  return source
-    .slice(start, end)
-    .split('\n')
-    .map((line) => /^\t"(.*)",$/.exec(line))
-    .filter(Boolean)
-    .map(([, literal]) => literal.replace(/\\(["\\$])/g, '$1'));
+  return zigScriptLines(file, source, name);
 }
 
 function zigScriptLines(file, source, name) {
