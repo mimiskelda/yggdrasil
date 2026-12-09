@@ -144,6 +144,9 @@ pub fn run(
             .named_targets = try dupeStrings(a, pi.named_targets),
             .targets = try dupeStrings(a, pi.targets),
             .fallback = if (pi.fallback) |f| try a.dupe(u8, f) else null,
+            .rounds = pi.rounds,
+            .store_files = pi.store_files,
+            .store_bytes = pi.store_bytes,
         });
         stats.selections += 1;
         try affected_labels.put(a, key, ls);

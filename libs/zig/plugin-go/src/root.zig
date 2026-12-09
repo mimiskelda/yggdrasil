@@ -4,7 +4,8 @@ pub const go_sum = @import("go_sum.zig");
 pub const go_mod = @import("go_mod.zig");
 pub const go_work = @import("go_work.zig");
 pub const go_source = @import("go_source.zig");
-pub const deps_map = @import("deps_map.zig");
+pub const go_root = @import("go_root.zig");
+pub const semver = @import("semver.zig");
 pub const module_path = @import("module_path.zig");
 pub const store = @import("store.zig");
 pub const sync = @import("sync.zig");
@@ -117,4 +118,5 @@ test {
     _ = @import("go_source_test.zig");
     _ = @import("sync_test.zig");
     _ = @import("affected_test.zig");
+    _ = @import("semver_test.zig");
 }

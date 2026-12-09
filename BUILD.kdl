@@ -121,7 +121,7 @@ bun_test "test-rules-consumer" {
     hermetic #false
     deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-typescript:wasm"
     srcs "sindri" "WORKSPACE.kdl" "libs/zig/build-rules/BUILD.kdl" "libs/zig/build-rules/consumer.test.ts" "libs/zig/build-rules/rules-archive.ts" "libs/zig/build-rules/tsconfig.json" {
-        glob "libs/zig/build-rules/*.zig" "libs/zig/build-rules/scripts/*.ts" "libs/zig/build-rules/testdata/consumer/**" "libs/zig/sindri-rule/src/*.zig" "libs/zig/sindri-rule/src/go_deps/*.go" "libs/zig/sindri-rule/src/go_deps/go.mod"
+        glob "libs/zig/build-rules/*.zig" "libs/zig/build-rules/scripts/*.ts" "libs/zig/build-rules/testdata/consumer/**" "libs/zig/sindri-rule/src/*.zig"
     }
     paths "libs/zig/build-rules/consumer.test.ts"
     // The launcher's resolved tools, for the inner `./sindri`: where mise does
@@ -133,7 +133,7 @@ bun_test "test-terraform-rules" {
     hermetic #false
     deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-terraform:wasm"
     srcs "sindri" "WORKSPACE.kdl" "libs/zig/build-rules/terraform.test.ts" {
-        glob "libs/zig/build-rules/terraform*.zig" "libs/zig/build-rules/testdata/terraform/**" "libs/zig/sindri-rule/src/*.zig" "libs/zig/sindri-rule/src/go_deps/*.go" "libs/zig/sindri-rule/src/go_deps/go.mod"
+        glob "libs/zig/build-rules/terraform*.zig" "libs/zig/build-rules/testdata/terraform/**" "libs/zig/sindri-rule/src/*.zig"
     }
     paths "libs/zig/build-rules/terraform.test.ts"
     pass_through_env "SINDRI_ZIG" "SINDRI_BUN" "SINDRI_REMOTE_CACHE" "SINDRI_REMOTE_CACHE_TRANSPORT" "SINDRI_REMOTE_INSTANCE_NAME" "SINDRI_REMOTE_CACHE_TOKEN" "SINDRI_LAUNCHER_OPTIMIZE"
@@ -206,16 +206,4 @@ run_test "rust-toolchain-check" {
 go_workspace "go-workspace" {
     srcs "go.mod" "go.sum"
     store "go_modules"
-}
-go_deps "go-deps" {
-    deps ":go-workspace"
-    srcs {
-        glob "libs/go/greeting-fixture/*.go" "libs/go/quote-fixture/*.go" "libs/go/uuid-fixture/*.go"
-    }
-}
-go_deps_check "go-deps-check" {
-    srcs "sindri-go-deps.json" {
-        glob "libs/go/greeting-fixture/*.go" "libs/go/quote-fixture/*.go" "libs/go/uuid-fixture/*.go"
-    }
-    deps ":go-workspace"
 }

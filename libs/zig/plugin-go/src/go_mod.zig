@@ -18,8 +18,16 @@ pub const Replace = struct {
     line: usize,
 };
 
+pub const Requirement = struct {
+    path: []const u8,
+    version: []const u8,
+};
+
 pub const GoMod = struct {
     module: []const u8,
+    go: ?[]const u8 = null,
+    requires: []const Requirement = &.{},
+    excludes: []const Requirement = &.{},
     replaces: []const Replace,
     fingerprint: []const u8,
 };
@@ -217,6 +225,9 @@ fn want(a: Allocator, message: *[]const u8, path: []const u8, line: Line, n: usi
 pub fn parse(a: Allocator, path: []const u8, contents: []const u8, message: *[]const u8) Error!GoMod {
     const lines = try lex(a, path, contents, message);
     var module: ?[]const u8 = null;
+    var go: ?[]const u8 = null;
+    var requires: std.ArrayList(Requirement) = .empty;
+    var excludes: std.ArrayList(Requirement) = .empty;
     var replaces: std.ArrayList(Replace) = .empty;
     var fingerprint: std.ArrayList(u8) = .empty;
     for (lines) |line| {
@@ -227,8 +238,11 @@ pub fn parse(a: Allocator, path: []const u8, contents: []const u8, message: *[]c
             module = line.args[0];
         } else if (std.mem.eql(u8, verb, "go") or std.mem.eql(u8, verb, "toolchain")) {
             try want(a, message, path, line, 1, if (verb.len == 2) "go <version>" else "toolchain <name>");
+            if (verb.len == 2) go = line.args[0];
         } else if (std.mem.eql(u8, verb, "require") or std.mem.eql(u8, verb, "exclude")) {
             try want(a, message, path, line, 2, if (verb[0] == 'r') "require <module> <version>" else "exclude <module> <version>");
+            const r: Requirement = .{ .path = line.args[0], .version = line.args[1] };
+            try (if (verb[0] == 'r') &requires else &excludes).append(a, r);
             continue;
         } else if (std.mem.eql(u8, verb, "replace")) {
             try replaces.append(a, try parseReplace(a, path, line, message));
@@ -245,9 +259,28 @@ pub fn parse(a: Allocator, path: []const u8, contents: []const u8, message: *[]c
     }
     return .{
         .module = module orelse return failFile(a, message, path, "no module directive"),
+        .go = go,
+        .requires = requires.items,
+        .excludes = excludes.items,
         .replaces = replaces.items,
         .fingerprint = fingerprint.items,
     };
+}
+
+pub const Summary = struct {
+    go: ?[]const u8,
+    requires: []const Requirement,
+};
+
+pub fn summarize(a: Allocator, path: []const u8, contents: []const u8, message: *[]const u8) Error!Summary {
+    const lines = try lex(a, path, contents, message);
+    var go: ?[]const u8 = null;
+    var requires: std.ArrayList(Requirement) = .empty;
+    for (lines) |line| {
+        if (std.mem.eql(u8, line.verb, "go") and line.args.len == 1) go = line.args[0];
+        if (std.mem.eql(u8, line.verb, "require") and line.args.len == 2) try requires.append(a, .{ .path = line.args[0], .version = line.args[1] });
+    }
+    return .{ .go = go, .requires = requires.items };
 }
 
 pub fn fail(a: Allocator, message: *[]const u8, path: []const u8, line: usize, comptime fmt: []const u8, args: anytype) Error {

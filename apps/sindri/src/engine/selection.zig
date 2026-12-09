@@ -21,6 +21,9 @@ const affected_plugin = @import("affected_plugin.zig");
 const wasm_host = @import("../rule_host/wasm_host.zig");
 const rule_cache = @import("../rule_host/rule_cache.zig");
 const LocalCas = @import("../cas/local_cas.zig").LocalCas;
+const toolchains_mod = @import("toolchains.zig");
+const plugin_store = @import("plugin_store.zig");
+const externals = @import("externals.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
@@ -65,6 +68,9 @@ pub const PluginInput = struct {
     named_targets: []const []const u8 = &.{},
     targets: []const []const u8 = &.{},
     fallback: ?[]const u8 = null,
+    rounds: u32 = 0,
+    store_files: usize = 0,
+    store_bytes: usize = 0,
 };
 
 pub const BunInput = struct {
@@ -487,7 +493,7 @@ fn narrowToAffected(
             const paths = try a.alloc([]const u8, files.len);
             for (paths, files) |*p, cf| p.* = try a.dupe(u8, cf.path);
             var input: PluginInput = .{ .plugin = try a.dupe(u8, spec.name), .files = paths };
-            const ctx: PluginCall = .{ .io = io, .gpa = gpa, .s = s, .workspace_root = workspace_root, .merge_base = merge_base, .plugins = plugins, .runtime = &runtime };
+            const ctx: PluginCall = .{ .io = io, .gpa = gpa, .s = s, .workspace_root = workspace_root, .merge_base = merge_base, .plugins = plugins, .plugin_stores = ws_config.plugin_stores, .runtime = &runtime, .input = &input };
             switch (try runAffectedPlugin(ctx, spec, files, changed, index_targets)) {
                 .fallback => |why| input.fallback = try a.dupe(u8, why),
                 .narrowed => |n| {
@@ -547,13 +553,21 @@ fn dupeStrings(a: Allocator, items: []const []const u8) ![]const []const u8 {
     return out;
 }
 
+const StoreBudget = struct {
+    files: usize = 0,
+    bytes: usize = 0,
+};
+
 const PluginRuntime = struct {
     cas: LocalCas,
     host: wasm_host.WasmHost,
     engine: rule_cache.RuleEngine,
+    store_roots: std.StringHashMapUnmanaged([]const u8) = .empty,
+    budget: StoreBudget = .{},
 
     fn create(io: Io, gpa: Allocator, s: Allocator, workspace_root: []const u8, store_root: ?[]const u8) !*PluginRuntime {
         const r = try s.create(PluginRuntime);
+        r.* = .{ .cas = undefined, .host = undefined, .engine = undefined };
         r.cas = try LocalCas.openFor(io, gpa, workspace_root, store_root);
         errdefer r.cas.deinit(io);
         r.host = try wasm_host.WasmHost.init(gpa);
@@ -576,7 +590,9 @@ const PluginCall = struct {
     workspace_root: []const u8,
     merge_base: []const u8,
     plugins: AffectedPlugins,
+    plugin_stores: []const workspace_mod.PluginStoreSpec,
     runtime: *?*PluginRuntime,
+    input: *PluginInput,
 };
 
 const PluginOutcome = union(enum) {
@@ -584,7 +600,7 @@ const PluginOutcome = union(enum) {
     fallback: []const u8,
 };
 
-const max_plugin_file_bytes = 16 * 1024 * 1024;
+const max_plugin_file_bytes = affected_plugin.max_file_bytes;
 
 fn runAffectedPlugin(
     ctx: PluginCall,
@@ -605,6 +621,14 @@ fn runAffectedPlugin(
     };
 }
 
+fn pluginStoreDecls(s: Allocator, stores: []const workspace_mod.PluginStoreSpec, plugin_name: []const u8) ![]const affected_plugin.StoreDecl {
+    var out: std.ArrayList(affected_plugin.StoreDecl) = .empty;
+    for (stores) |ps| {
+        if (std.mem.eql(u8, ps.plugin, plugin_name)) try out.append(s, .{ .name = ps.name, .lockfiles = ps.lockfiles });
+    }
+    return out.items;
+}
+
 fn runAffectedPluginInner(
     ctx: PluginCall,
     spec: workspace_mod.AffectedPluginSpec,
@@ -619,8 +643,12 @@ fn runAffectedPluginInner(
         ctx.runtime.* = r;
         break :blk r;
     };
+    var module_path: ?[]const u8 = null;
     const source: plugin.ModuleSource = switch (spec.module) {
-        .path => |p| .{ .path = .{ .path = p } },
+        .path => |p| blk: {
+            module_path = p;
+            break :blk .{ .path = .{ .path = p } };
+        },
         .http => |pin| .{ .http = pin },
         .label => |label| blk: {
             const b = ctx.plugins.module_builder orelse {
@@ -628,6 +656,7 @@ fn runAffectedPluginInner(
                 return error.PluginModuleUnsupported;
             };
             const built = try b.buildFn(b.ctx, s, &.{label}, diag);
+            module_path = built[0];
             break :blk .{ .path = .{ .path = built[0] } };
         },
     };
@@ -641,7 +670,7 @@ fn runAffectedPluginInner(
     const globs = switch (try affected_plugin.parseFilesReply(s, files_reply)) {
         .files => |g| g,
         .fallback => |why| return .{ .fallback = why },
-        .narrowed => unreachable,
+        .narrowed, .read => unreachable,
     };
     const head_paths: []const []const u8 = if (globs.len == 0) &.{} else try listWorkspaceFiles(ctx.io, s, ctx.workspace_root, diag);
     const refs = try affected_plugin.fileRefs(s, globs, head_paths, changed, claimed);
@@ -670,13 +699,217 @@ fn runAffectedPluginInner(
         const t = targets[r.target];
         c.* = .{ .label = t.label, .package = t.package, .rule = t.rule, .srcs = t.srcs, .reads = r.reads };
     }
-    const reply = try callAffected(s, &rt.host, module, try affected_plugin.affectedRequestJson(s, claimed, files, candidates), diag);
-    return switch (try affected_plugin.parseAffectedReply(s, reply, candidates)) {
-        .narrowed => |n| .{ .narrowed = n },
-        .fallback => |why| .{ .fallback = why },
-        .files => unreachable,
-    };
+    const stores = try pluginStoreDecls(s, ctx.plugin_stores, spec.name);
+    var req: affected_plugin.AffectedRequest = .{ .changed = claimed, .files = files, .stores = stores, .candidates = candidates };
+    var prev = std.heap.ArenaAllocator.init(ctx.gpa);
+    defer prev.deinit();
+    while (true) {
+        var cur = std.heap.ArenaAllocator.init(ctx.gpa);
+        var keep_cur = false;
+        defer if (!keep_cur) cur.deinit();
+        const c = cur.allocator();
+        const reply = try callAffected(c, &rt.host, module, try affected_plugin.affectedRequestJson(c, req), diag);
+        switch (try affected_plugin.parseAffectedReply(c, reply, candidates, stores)) {
+            .narrowed => |n| return .{ .narrowed = .{ .packages = try dupeStrings(s, n.packages), .targets = try dupeStrings(s, n.targets) } },
+            .fallback => |why| return .{ .fallback = try s.dupe(u8, why) },
+            .files => unreachable,
+            .read => |r| {
+                if (ctx.input.rounds >= affected_plugin.max_read_rounds) {
+                    diag.set("the plugin asked to read its store in round {d}; at most {d} read rounds are allowed", .{ req.round + 1, affected_plugin.max_read_rounds });
+                    return error.TooManyReadRounds;
+                }
+                ctx.input.rounds += 1;
+                const store_root = try ensurePluginStore(ctx, rt, spec, module_path, r.store, diag);
+                req.store = try readStore(ctx.io, c, store_root, r.store, r.paths, &rt.budget, ctx.input, diag);
+                req.state = r.state;
+                req.round += 1;
+                prev.deinit();
+                prev = cur;
+                keep_cur = true;
+            },
+        }
+    }
 }
+
+fn ensurePluginStore(
+    ctx: PluginCall,
+    rt: *PluginRuntime,
+    spec: workspace_mod.AffectedPluginSpec,
+    module_path: ?[]const u8,
+    name: []const u8,
+    diag: *Diagnostic,
+) ![]const u8 {
+    if (rt.store_roots.get(name)) |root| return root;
+    const s = ctx.s;
+    const ps = for (ctx.plugin_stores) |ps| {
+        if (std.mem.eql(u8, ps.name, name) and std.mem.eql(u8, ps.plugin, spec.name)) break ps;
+    } else unreachable;
+    var ws_dir = try Io.Dir.openDirAbsolute(ctx.io, ctx.workspace_root, .{});
+    defer ws_dir.close(ctx.io);
+    const locks = try s.alloc(plugin_store.Lockfile, ps.lockfiles.len);
+    const sums = try s.alloc([32]u8, ps.lockfiles.len);
+    for (ps.lockfiles, locks, sums) |path, *lf, *sum| {
+        sum.* = sha256File(ctx.io, s, ws_dir, path) catch |err| {
+            diag.set("cannot read lock file {s} of store \"{s}\" ({s})", .{ path, name, @errorName(err) });
+            return err;
+        };
+        lf.* = .{ .path = path, .sha256 = sum.* };
+    }
+    const module: workspace_mod.PluginModule = switch (ps.module) {
+        .http => ps.module,
+        .path, .label => .{ .path = module_path.? },
+    };
+    const file_sha256: ?[32]u8 = if (module_path) |path| sha256File(ctx.io, s, ws_dir, path) catch |err| {
+        diag.set("cannot read the plugin module {s} ({s})", .{ path, @errorName(err) });
+        return err;
+    } else null;
+    const module_sha256 = toolchains_mod.pluginModuleSha256(ps.module, file_sha256) orelse {
+        diag.set("plugin \"{s}\" has no usable module sha256", .{spec.name});
+        return error.PluginModuleUnsupported;
+    };
+    const host = toolchains_mod.Platform.host;
+    const digest = toolchains_mod.pluginStoreDigest(module_sha256, name, toolchains_mod.lockfilesDigest(ps.lockfiles, sums), host.os, host.arch);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const dest_rel = try std.fmt.allocPrint(s, toolchains_mod.store_dir ++ "/{s}", .{&hex});
+    try plugin_store.install(ctx.io, ctx.gpa, ctx.workspace_root, &rt.cas, .{
+        .name = name,
+        .plugin = ps.plugin,
+        .module = module,
+        .module_sha256 = module_sha256,
+        .lockfiles = locks,
+        .os = host.os,
+        .arch = host.arch,
+        .dest_rel = dest_rel,
+        .marker = &hex,
+    }, diag);
+    if (Io.Dir.openDirAbsolute(ctx.io, rt.cas.store_path, .{})) |store_val| {
+        var store = store_val;
+        defer store.close(ctx.io);
+        store.setTimestampsNow(ctx.io, dest_rel, .{}) catch {};
+    } else |_| {}
+    const root = try Io.Dir.path.join(s, &.{ rt.cas.store_path, dest_rel });
+    try rt.store_roots.put(s, try s.dupe(u8, name), root);
+    return root;
+}
+
+fn sha256File(io: Io, a: Allocator, dir: Io.Dir, rel: []const u8) ![32]u8 {
+    const bytes = try dir.readFileAlloc(io, rel, a, .limited(64 * 1024 * 1024));
+    var out: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+fn openStoreDir(io: Io, root: Io.Dir, rel: []const u8) !Io.Dir {
+    var dir = try root.openDir(io, ".", .{ .iterate = true });
+    if (rel.len == 0) return dir;
+    var it = std.mem.splitScalar(u8, rel, '/');
+    while (it.next()) |seg| {
+        const next = dir.openDir(io, seg, .{ .iterate = true, .follow_symlinks = false });
+        dir.close(io);
+        dir = try next;
+    }
+    return dir;
+}
+
+fn readStore(
+    io: Io,
+    a: Allocator,
+    root_abs: []const u8,
+    name: []const u8,
+    patterns: []const []const u8,
+    budget: *StoreBudget,
+    input: *PluginInput,
+    diag: *Diagnostic,
+) !affected_plugin.StoreAnswer {
+    var root = try Io.Dir.openDirAbsolute(io, root_abs, .{});
+    defer root.close(io);
+    var found: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    var missing: std.ArrayList([]const u8) = .empty;
+    var seen_missing: std.StringHashMapUnmanaged(void) = .empty;
+    const reader: StoreReader = .{ .io = io, .a = a, .store = name, .budget = budget, .input = input, .found = &found, .diag = diag };
+    for (patterns) |p| {
+        const pat = affected_plugin.splitPattern(p);
+        var dir = openStoreDir(io, root, pat.dir) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => {
+                try addMissing(a, &missing, &seen_missing, p);
+                continue;
+            },
+            else => return err,
+        };
+        defer dir.close(io);
+        if (!pat.wildcard) {
+            if (!try reader.readOne(dir, pat.dir, pat.name)) try addMissing(a, &missing, &seen_missing, p);
+            continue;
+        }
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file or !affected_plugin.nameMatches(pat, entry.name)) continue;
+            _ = try reader.readOne(dir, pat.dir, entry.name);
+        }
+    }
+    const files = try a.alloc(affected_plugin.StoreFile, found.count());
+    for (files, found.keys(), found.values()) |*f, path, contents| f.* = .{ .path = path, .contents = contents };
+    affected_plugin.sortStoreFiles(files);
+    return .{ .name = name, .files = files, .missing = missing.items };
+}
+
+fn addMissing(a: Allocator, missing: *std.ArrayList([]const u8), seen: *std.StringHashMapUnmanaged(void), pattern: []const u8) !void {
+    if ((try seen.getOrPut(a, pattern)).found_existing) return;
+    try missing.append(a, pattern);
+}
+
+const StoreReader = struct {
+    io: Io,
+    a: Allocator,
+    store: []const u8,
+    budget: *StoreBudget,
+    input: *PluginInput,
+    found: *std.StringArrayHashMapUnmanaged([]const u8),
+    diag: *Diagnostic,
+
+    fn readOne(r: StoreReader, dir: Io.Dir, dir_rel: []const u8, file_name: []const u8) !bool {
+        if (dir_rel.len == 0 and std.mem.eql(u8, file_name, externals.marker_name)) return false;
+        const st = dir.statFile(r.io, file_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return false,
+            else => return err,
+        };
+        if (st.kind != .file) return false;
+        const path = if (dir_rel.len == 0) try r.a.dupe(u8, file_name) else try std.fmt.allocPrint(r.a, "{s}/{s}", .{ dir_rel, file_name });
+        if (r.found.contains(path)) return true;
+        if (st.size > max_plugin_file_bytes) {
+            r.diag.set("store file {s} of store \"{s}\" is larger than 16 MiB", .{ path, r.store });
+            return error.FileTooBig;
+        }
+        if (r.budget.files + 1 > affected_plugin.max_store_files) {
+            r.diag.set("the plugin read more than {d} store files in one run", .{affected_plugin.max_store_files});
+            return error.StoreReadTooLarge;
+        }
+        const bytes = dir.readFileAlloc(r.io, file_name, r.a, .limited(max_plugin_file_bytes + 1)) catch |err| switch (err) {
+            error.StreamTooLong => {
+                r.diag.set("store file {s} of store \"{s}\" is larger than 16 MiB", .{ path, r.store });
+                return error.FileTooBig;
+            },
+            else => {
+                r.diag.set("cannot read store file {s} of store \"{s}\" ({s})", .{ path, r.store, @errorName(err) });
+                return err;
+            },
+        };
+        if (r.budget.bytes + bytes.len > affected_plugin.max_store_bytes) {
+            r.diag.set("the plugin read more than {d} bytes (256 MiB) of store files in one run", .{affected_plugin.max_store_bytes});
+            return error.StoreReadTooLarge;
+        }
+        if (!std.unicode.utf8ValidateSlice(bytes)) {
+            r.diag.set("store file {s} of store \"{s}\" is not UTF-8 text", .{ path, r.store });
+            return error.InvalidSourceFile;
+        }
+        r.budget.files += 1;
+        r.budget.bytes += bytes.len;
+        r.input.store_files += 1;
+        r.input.store_bytes += bytes.len;
+        try r.found.put(r.a, path, bytes);
+        return true;
+    }
+};
 
 fn checkText(diag: *Diagnostic, path: []const u8, where: []const u8, bytes: []const u8) ![]const u8 {
     if (bytes.len > max_plugin_file_bytes) {
@@ -1957,4 +2190,244 @@ test "--affected: a plugin narrows a deleted claimed file that a target reads th
     const pi = sel.affected.?.plugin_inputs[0];
     try std.testing.expect(pi.fallback == null);
     try expectStrings(&.{"mods/z"}, pi.packages);
+}
+
+fn storePluginFixture(module: []const u8) !Fixture {
+    var fx = try Fixture.create();
+    errdefer fx.deinit();
+    const ws = try std.fmt.allocPrint(std.testing.allocator, "workspace \"t\"\nrules_dir \"rules\"\nplugin \"deps\" wasm=\"{s}\" {{\n    store \"deps_store\" lockfile=\"store.lock\"\n    affected \"store.lock\"\n}}\n", .{module});
+    defer std.testing.allocator.free(ws);
+    const files = [_][2][]const u8{
+        .{ "WORKSPACE.kdl", ws },
+        .{ "tools/affected.wasm", affected_fixture.wasm },
+        .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
+        .{ "rules/lib.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
+        .{ "rules/zig_test.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
+        .{ "BUILD.kdl", "lib \"lock\" {\n    srcs \"store.lock\"\n}\n" },
+        .{ "store.lock", "app1 1 lib1\nlib1 1 core\ncore 1\nother 1\n" },
+        .{ "apps/a/BUILD.kdl", "lib \"test\" {\n    deps \"//:lock\"\n}\n" },
+        .{ "apps/a/uses.txt", "app1\n" },
+        .{ "apps/b/BUILD.kdl", "lib \"test\" {\n    deps \"//:lock\"\n}\n" },
+        .{ "apps/b/uses.txt", "other\n" },
+        .{ "libs/zig/k/BUILD.kdl", "zig_test \"test\" {\n    srcs \"k.zig\"\n}\n" },
+        .{ "libs/zig/k/k.zig", "test {}\n" },
+    };
+    for (files) |f| {
+        if (Io.Dir.path.dirname(f[0])) |d| try fx.tmp.dir.createDirPath(std.testing.io, d);
+        try fx.write(f[0], f[1]);
+    }
+    return fx;
+}
+
+const store_req: Request = .{ .patterns = &.{ "//:lock", "//apps/...", "//libs/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
+const store_readers = [_][]const u8{ "//:lock", "//apps/a:test", "//apps/b:test" };
+
+const store_dir_rel = ".sindri/" ++ toolchains_mod.store_dir;
+
+fn fixtureStoreHex(lock: []const u8) [64]u8 {
+    var module: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(affected_fixture.wasm, &module, .{});
+    var lock_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(lock, &lock_sha, .{});
+    const host = toolchains_mod.Platform.host;
+    return std.fmt.bytesToHex(toolchains_mod.pluginStoreDigest(module, "deps_store", lock_sha, host.os, host.arch), .lower);
+}
+
+fn storePath(a: Allocator, lock: []const u8, rel: []const u8) ![]const u8 {
+    const hex = fixtureStoreHex(lock);
+    return if (rel.len == 0) std.fmt.allocPrint(a, store_dir_rel ++ "/{s}", .{&hex}) else std.fmt.allocPrint(a, store_dir_rel ++ "/{s}/{s}", .{ &hex, rel });
+}
+
+fn exists(fx: *Fixture, rel: []const u8) bool {
+    fx.tmp.dir.access(std.testing.io, rel, .{}) catch return false;
+    return true;
+}
+
+fn expectStoreFallback(fx: *Fixture, why: []const u8) !void {
+    var sel = try fx.run("", store_req);
+    defer sel.deinit();
+    try expectStrings(&store_readers, sel.labels);
+    const pi = sel.affected.?.plugin_inputs[0];
+    errdefer std.debug.print("fallback: {s}\n", .{pi.fallback orelse "(none)"});
+    try std.testing.expect(std.mem.find(u8, pi.fallback.?, why) != null);
+    try std.testing.expectEqual(@as(usize, 0), pi.targets.len);
+}
+
+test "--affected: a plugin follows dependencies through its own store over several read rounds, materialising the store on its first read" {
+    var fx = try storePluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    defer externals.deleteTreeForce(std.testing.io, fx.tmp.dir, store_dir_rel);
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lock = "app1 1 lib1\nlib1 1 core\ncore 2\nother 1\n";
+    try fx.write("store.lock", lock);
+    try std.testing.expect(!exists(&fx, store_dir_rel));
+    {
+        var sel = try fx.run("", store_req);
+        defer sel.deinit();
+        try expectStrings(&.{"//apps/a:test"}, sel.labels);
+        const pi = sel.affected.?.plugin_inputs[0];
+        try std.testing.expect(pi.fallback == null);
+        try expectStrings(&.{"apps/a"}, pi.packages);
+        try std.testing.expectEqual(@as(u32, 3), pi.rounds);
+        try std.testing.expectEqual(@as(usize, 4), pi.store_files);
+        try std.testing.expectEqual(@as(usize, "lib1\n".len + "core\n".len), pi.store_bytes);
+    }
+    try std.testing.expect(exists(&fx, try storePath(a, lock, externals.marker_name)));
+    try std.testing.expect(exists(&fx, try storePath(a, lock, "core@2/deps.txt")));
+
+    try fx.write("store.lock", "app1 1 lib1\nlib1 1 core\ncore 1\nother 2\n");
+    try fx.expectLabels(store_req, &.{"//apps/b:test"});
+
+    try fx.write("store.lock", "app1 1 lib1\nlib1 1 core\ncore 1\nother 1\nunused 1\n");
+    try fx.expectLabels(store_req, &.{});
+}
+
+test "--affected: a store file the plugin needs that is missing falls back to every target that reads the lock file" {
+    var fx = try storePluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    defer externals.deleteTreeForce(std.testing.io, fx.tmp.dir, store_dir_rel);
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    try fx.write("store.lock", "app1 1 lib1\nlib1 1 core\ncore 2\nother 1\nnostore lib1\n");
+    try expectStoreFallback(&fx, "store file lib1@1/*.txt is missing");
+}
+
+test "--affected: more read rounds or patterns than the caps allow fall back, naming the cap" {
+    var fx = try storePluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    defer externals.deleteTreeForce(std.testing.io, fx.tmp.dir, store_dir_rel);
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    var chain: std.ArrayList(u8) = .empty;
+    defer chain.deinit(std.testing.allocator);
+    try chain.appendSlice(std.testing.allocator, "app1 1 c0\nother 1\n");
+    for (0..70) |i| try chain.print(std.testing.allocator, "c{d} 1 c{d}\n", .{ i, i + 1 });
+    try chain.appendSlice(std.testing.allocator, "c70 2\n");
+    try fx.write("store.lock", chain.items);
+    {
+        var sel = try fx.run("", store_req);
+        defer sel.deinit();
+        try expectStrings(&store_readers, sel.labels);
+        const pi = sel.affected.?.plugin_inputs[0];
+        try std.testing.expect(std.mem.find(u8, pi.fallback.?, "at most 64 read rounds are allowed") != null);
+        try std.testing.expectEqual(@as(u32, affected_plugin.max_read_rounds), pi.rounds);
+    }
+
+    try fx.write("store.lock", "wide 4097\napp1 2\n");
+    try expectStoreFallback(&fx, "asked to read 4097 store patterns at once; at most 4096 are allowed");
+}
+
+test "--affected: a read of an unknown store or a malformed pattern breaks the protocol and touches no store" {
+    var fx = try storePluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    defer externals.deleteTreeForce(std.testing.io, fx.tmp.dir, store_dir_rel);
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    const cases = [_]struct { lock: []const u8, why: []const u8 }{
+        .{ .lock = "echo other a@1/deps.txt\n", .why = "store \"other\" is not one of the stores it was sent" },
+        .{ .lock = "echo deps_store a@1/**/deps.txt\n", .why = "read pattern \"a@1/**/deps.txt\" uses **" },
+        .{ .lock = "echo deps_store a@1/../x\n", .why = "has an empty, \".\" or \"..\" segment" },
+        .{ .lock = "echo deps_store /etc/passwd\n", .why = "read pattern \"/etc/passwd\" is absolute" },
+        .{ .lock = "echo deps_store */deps.txt\n", .why = "has a wildcard outside its last segment" },
+    };
+    for (cases) |c| {
+        try fx.write("store.lock", c.lock);
+        try expectStoreFallback(&fx, "broke the affected protocol 2");
+        try expectStoreFallback(&fx, c.why);
+    }
+    try std.testing.expect(!exists(&fx, store_dir_rel));
+}
+
+test "--affected: a store already on disk is read as it is, one file per path, without symlinks, directories or its marker" {
+    var fx = try storePluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    defer externals.deleteTreeForce(std.testing.io, fx.tmp.dir, store_dir_rel);
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const lock = "echo deps_store a@1/*.txt a@1/deps.txt b@1/deps.txt a@1/sub a@1/link.txt zz/*.txt a@1/*.none top.txt .extracted\n";
+    try fx.tmp.dir.createDirPath(io, try storePath(a, lock, "a@1/sub"));
+    try fx.write(try storePath(a, lock, "a@1/deps.txt"), "x\n");
+    try fx.write(try storePath(a, lock, "a@1/extra.txt"), "y\n");
+    try fx.write(try storePath(a, lock, "a@1/sub/inner.txt"), "z\n");
+    try fx.write(try storePath(a, lock, "top.txt"), "t\n");
+    try fx.tmp.dir.symLink(io, "deps.txt", try storePath(a, lock, "a@1/link.txt"), .{});
+    try fx.write(try storePath(a, lock, externals.marker_name), &fixtureStoreHex(lock));
+    try fx.write("store.lock", lock);
+
+    var sel = try fx.run("", store_req);
+    defer sel.deinit();
+    try expectStrings(&store_readers, sel.labels);
+    const pi = sel.affected.?.plugin_inputs[0];
+    try std.testing.expectEqualStrings(
+        "the plugin failed: {\"name\":\"deps_store\",\"files\":[{\"path\":\"a@1/deps.txt\",\"contents\":\"x\\n\"},{\"path\":\"a@1/extra.txt\",\"contents\":\"y\\n\"},{\"path\":\"top.txt\",\"contents\":\"t\\n\"}]," ++
+            "\"missing\":[\"b@1/deps.txt\",\"a@1/sub\",\"a@1/link.txt\",\"zz/*.txt\",\".extracted\"]}",
+        pi.fallback.?,
+    );
+    try std.testing.expectEqual(@as(u32, 1), pi.rounds);
+    try std.testing.expectEqual(@as(usize, 3), pi.store_files);
+}
+
+test "--affected: a store file that is not UTF-8 falls back, naming the file" {
+    var fx = try storePluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    defer externals.deleteTreeForce(std.testing.io, fx.tmp.dir, store_dir_rel);
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lock = "echo deps_store a@1/*.bin\n";
+    try fx.tmp.dir.createDirPath(std.testing.io, try storePath(a, lock, "a@1"));
+    try fx.write(try storePath(a, lock, "a@1/blob.bin"), "\xff\xfe");
+    try fx.write(try storePath(a, lock, externals.marker_name), &fixtureStoreHex(lock));
+    try fx.write("store.lock", lock);
+    try expectStoreFallback(&fx, "store file a@1/blob.bin of store \"deps_store\" is not UTF-8 text");
+}
+
+test "--affected neither builds a plugin nor creates its store unless a file it claims changed, and keys the store on the built module" {
+    var fx = try storePluginFixture("//tools:plugin");
+    defer fx.deinit();
+    defer externals.deleteTreeForce(std.testing.io, fx.tmp.dir, store_dir_rel);
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    const Builder = struct {
+        calls: usize = 0,
+        fn build(ctx: *anyopaque, a: std.mem.Allocator, labels: []const []const u8, _: ?*Diagnostic) anyerror![]const []const u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            const paths = try a.alloc([]const u8, labels.len);
+            for (paths) |*path| path.* = "tools/affected.wasm";
+            return paths;
+        }
+    };
+    var builder: Builder = .{};
+    var req = store_req;
+    req.affected = .{ .base_ref = "HEAD", .plugins = .{ .module_builder = .{ .ctx = &builder, .buildFn = Builder.build } } };
+
+    try fx.write("libs/zig/k/k.zig", "test { _ = 1; }\n");
+    try fx.write("apps/a/uses.txt", "other\n");
+    {
+        var sel = try fx.run("", req);
+        defer sel.deinit();
+        try expectStrings(&.{"//libs/zig/k:test"}, sel.labels);
+        try std.testing.expectEqual(@as(usize, 0), sel.affected.?.plugin_inputs.len);
+    }
+    try std.testing.expectEqual(@as(usize, 0), builder.calls);
+    try std.testing.expect(!exists(&fx, store_dir_rel));
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const lock = "app1 1 lib1\nlib1 1 core\ncore 1\nother 2\n";
+    try fx.write("store.lock", lock);
+    try fx.expectLabels(req, &.{ "//apps/a:test", "//apps/b:test", "//libs/zig/k:test" });
+    try std.testing.expectEqual(@as(usize, 1), builder.calls);
+    try std.testing.expect(exists(&fx, try storePath(arena.allocator(), lock, externals.marker_name)));
 }

@@ -2,14 +2,14 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const go_mod = @import("go_mod.zig");
 const go_source = @import("go_source.zig");
-const deps_map = @import("deps_map.zig");
+const go_root = @import("go_root.zig");
 const path = @import("path.zig");
 
 pub const file_globs = [_][]const u8{ "**/*.go", "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum" };
 
 pub const workspace_target = "go-workspace";
 
-const reserved = [_][]const u8{ "test", "vet", "fmt", "fmt-check", workspace_target, "go-deps", "go-deps-check" };
+const reserved = [_][]const u8{ "test", "vet", "fmt", "fmt-check", workspace_target };
 
 pub const File = struct {
     path: []const u8,
@@ -52,13 +52,7 @@ const Scanned = struct {
 };
 
 const RootPackages = struct {
-    root: deps_map.Root,
-};
-
-const PackageFiles = struct {
-    dir: []const u8,
-    module_dir: []const u8,
-    names: []const []const u8,
+    root: go_root.Root,
 };
 
 pub fn isGoFile(p: []const u8) bool {
@@ -67,7 +61,7 @@ pub fn isGoFile(p: []const u8) bool {
 }
 
 pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message: *[]const u8) Error![]const Target {
-    var fm: deps_map.FileMap = .empty;
+    var fm: go_root.FileMap = .empty;
     for (files) |f| {
         if (!path.ignoredDir(path.dirname(f.path))) try fm.put(a, f.path, f.contents);
     }
@@ -84,10 +78,10 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
     for (files) |f| {
         if (!std.mem.eql(u8, path.basename(f.path), "go.work") or path.ignoredDir(path.dirname(f.path))) continue;
         const dir = path.dirname(f.path);
-        const r = try deps_map.root(a, &fm, dir, message);
+        const r = try go_root.root(a, &fm, dir, message);
         for (r.modules) |m| {
             if (root_of.get(m)) |other| {
-                message.* = try std.fmt.allocPrint(a, "the module at {s} is used by both {s} and {s}", .{ deps_map.describe(m), try path.join(a, other, "go.work"), f.path });
+                message.* = try std.fmt.allocPrint(a, "the module at {s} is used by both {s} and {s}", .{ go_root.describe(m), try path.join(a, other, "go.work"), f.path });
                 return error.InvalidInput;
             }
             try root_of.put(a, m, dir);
@@ -99,7 +93,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
         const dir = path.dirname(f.path);
         if (root_of.contains(dir)) continue;
         try root_of.put(a, dir, dir);
-        try addRoot(a, &roots, try deps_map.root(a, &fm, dir, message));
+        try addRoot(a, &roots, try go_root.root(a, &fm, dir, message));
     }
 
     var by_dir: std.StringArrayHashMapUnmanaged(std.ArrayList(File)) = .empty;
@@ -112,7 +106,6 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
     }
 
     var out: std.ArrayList(Target) = .empty;
-    var package_files: std.ArrayList(PackageFiles) = .empty;
     for (by_dir.keys(), by_dir.values()) |dir, dir_files| {
         var all: std.ArrayList(Scanned) = .empty;
         var non_test: std.ArrayList(Scanned) = .empty;
@@ -140,9 +133,6 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
         const module_dir = nearestModule(&modules, dir).?;
         const module = modules.get(module_dir).?;
         const root_dir = root_of.get(module_dir).?;
-        var names: std.ArrayList([]const u8) = .empty;
-        for (all.items) |s| try names.append(a, s.name);
-        try package_files.append(a, .{ .dir = dir, .module_dir = module_dir, .names = names.items });
 
         const ws: Dep = .{ .target = .{ .dir = root_dir, .name = workspace_target } };
         if (package_name) |pkg| {
@@ -172,7 +162,6 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
 
     for (roots.values()) |rp| {
         const r = rp.root;
-        const ws_dep = try a.dupe(Dep, &.{.{ .target = .{ .dir = r.dir, .name = workspace_target } }});
         try out.append(a, .{
             .dir = r.dir,
             .rule = "go_workspace",
@@ -180,30 +169,6 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
             .srcs = r.inputs,
             .files = r.inputs,
             .attrs = try storeAttrs(a, r, stores, message),
-        });
-        var globs: std.ArrayList([]const u8) = .empty;
-        var rel_files: std.ArrayList([]const u8) = .empty;
-        for (package_files.items) |pf| {
-            const own = std.mem.eql(u8, root_of.get(pf.module_dir).?, r.dir);
-            if (!own and !contains(r.replace_dirs, pf.module_dir)) continue;
-            const rel = path.under(r.dir, pf.dir) orelse continue;
-            try globs.append(a, try path.join(a, rel, "*.go"));
-            for (pf.names) |n| try rel_files.append(a, try path.join(a, rel, n));
-        }
-        const go_globs = try path.sortedUnique(a, globs.items);
-        const go_files = try path.sortedUnique(a, rel_files.items);
-        try out.append(a, .{ .dir = r.dir, .rule = "go_deps", .name = "go-deps", .globs = go_globs, .files = go_files, .deps = ws_dep });
-        var check_files: std.ArrayList([]const u8) = .empty;
-        try check_files.append(a, deps_map.name);
-        try check_files.appendSlice(a, go_files);
-        try out.append(a, .{
-            .dir = r.dir,
-            .rule = "go_deps_check",
-            .name = "go-deps-check",
-            .srcs = try a.dupe([]const u8, &.{deps_map.name}),
-            .globs = go_globs,
-            .files = try path.sortedUnique(a, check_files.items),
-            .deps = ws_dep,
         });
     }
 
@@ -215,7 +180,7 @@ fn targetLessThan(_: void, x: Target, y: Target) bool {
     return std.mem.lessThan(u8, x.dir, y.dir);
 }
 
-fn addRoot(a: Allocator, roots: *std.StringArrayHashMapUnmanaged(*RootPackages), r: deps_map.Root) Allocator.Error!void {
+fn addRoot(a: Allocator, roots: *std.StringArrayHashMapUnmanaged(*RootPackages), r: go_root.Root) Allocator.Error!void {
     const rp = try a.create(RootPackages);
     rp.* = .{ .root = r };
     try roots.put(a, r.dir, rp);
@@ -269,7 +234,7 @@ fn contains(list: []const []const u8, item: []const u8) bool {
     return false;
 }
 
-pub fn storeAttrs(a: Allocator, r: deps_map.Root, stores: []const Store, message: *[]const u8) Error![]const Attr {
+pub fn storeAttrs(a: Allocator, r: go_root.Root, stores: []const Store, message: *[]const u8) Error![]const Attr {
     var locks: std.ArrayList([]const u8) = .empty;
     for (r.inputs) |input| {
         const base = path.basename(input);
@@ -282,7 +247,7 @@ pub fn storeAttrs(a: Allocator, r: deps_map.Root, stores: []const Store, message
         for (locks.items) |l| {
             if (!contains(list, l)) continue;
             if (found) |prev| {
-                message.* = try std.fmt.allocPrint(a, "the Go workspace at {s} is pinned by both store \"{s}\" and store \"{s}\"; list its lock files in one store", .{ deps_map.describe(r.dir), prev.name, s.name });
+                message.* = try std.fmt.allocPrint(a, "the Go workspace at {s} is pinned by both store \"{s}\" and store \"{s}\"; list its lock files in one store", .{ go_root.describe(r.dir), prev.name, s.name });
                 return error.InvalidInput;
             }
             found = s;
@@ -293,7 +258,7 @@ pub fn storeAttrs(a: Allocator, r: deps_map.Root, stores: []const Store, message
     const s = found orelse return &.{};
     for (locks.items) |l| {
         if (!contains(found_list, l)) {
-            message.* = try std.fmt.allocPrint(a, "store \"{s}\" must list \"{s}\": the Go workspace at {s} pins modules in it", .{ s.name, l, deps_map.describe(r.dir) });
+            message.* = try std.fmt.allocPrint(a, "store \"{s}\" must list \"{s}\": the Go workspace at {s} pins modules in it", .{ s.name, l, go_root.describe(r.dir) });
             return error.InvalidInput;
         }
     }

@@ -26,17 +26,6 @@ function h1(seed: string): string {
   return `h1:${new Bun.CryptoHasher('sha256').update(seed).digest('base64')}`;
 }
 
-function sha256(contents: string): string {
-  return new Bun.CryptoHasher('sha256').update(contents).digest('hex');
-}
-
-function depsMap(files: Record<string, string>, inputs: string[], packages: string[]): string {
-  const sorted = [...inputs].sort();
-  const digest = sha256(sorted.map((p) => `${p}\0${sha256(files[p] ?? '')}\n`).join(''));
-  const entries = Object.fromEntries([...packages].sort().map((p) => [p, { build: [], test: [] }]));
-  return `${JSON.stringify({ sindri_go_deps: 1, digest, inputs: sorted, platforms: ['linux/amd64'], packages: entries }, null, 2)}\n`;
-}
-
 function sum(...modules: string[]): string {
   return modules.map((m) => `${m} ${h1(m)}\n${m}/go.mod ${h1(`${m}/go.mod`)}\n`).join('');
 }
@@ -89,7 +78,6 @@ const single: Record<string, string> = {
   'libs/winonly/winonly.go': 'package winonly\n\nvar X = 1\n',
   'libs/genonly/genonly.go': 'package genonly\n\nfunc Run() {}\n',
 };
-single['sindri-go-deps.json'] = depsMap(single, ['go.mod', 'go.sum'], ['apps/one', 'apps/two', 'libs/genonly', 'libs/shared', 'libs/testutil', 'libs/winonly']);
 
 function block(build: string, header: string): string {
   const start = build.indexOf(`${header} {\n`);
@@ -114,11 +102,6 @@ test('sync --check reports drift in a single-module workspace, and sync writes i
   const ws = block(rootBuild, 'go_workspace "go-workspace"');
   expect(ws).toContain('srcs "go.mod" "go.sum"');
   expect(ws).toContain('store "go_modules"');
-  expect(block(rootBuild, 'go_deps "go-deps"')).toContain('deps ":go-workspace"');
-  const check = block(rootBuild, 'go_deps_check "go-deps-check"');
-  expect(check).toContain('srcs "sindri-go-deps.json" {');
-  expect(check).toContain('glob "apps/one/*.go" "apps/two/*.go" "libs/genonly/*.go" "libs/shared/*.go" "libs/testutil/*.go" "libs/winonly/*.go"');
-  expect(check).toContain('deps ":go-workspace"');
 
   const one = readFileSync(join(dir, 'apps/one/BUILD.kdl'), 'utf8');
   const oneBin = block(one, 'go_binary "one"');
@@ -166,11 +149,6 @@ test('sync turns a cross-module import in a go.work workspace into a dep', () =>
     'gamma/go.mod': 'module example.com/gamma\n\ngo 1.24\n',
     'gamma/gamma.go': 'package gamma\n',
   };
-  files['sindri-go-deps.json'] = depsMap(
-    files,
-    ['alpha/go.mod', 'beta/go.mod', 'beta/go.sum', 'gamma/go.mod', 'go.work', 'go.work.sum'],
-    ['alpha', 'beta/cmd/beta', 'gamma'],
-  );
   const dir = workspace(files);
 
   expect(sindri(dir, 'sync', '--check').code).toBe(1);
