@@ -71,6 +71,11 @@ const CliArgs = struct {
 };
 
 fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
+    var bare_word: ?[]const u8 = null;
+    return parseArgsReporting(allocator, argv, &bare_word);
+}
+
+fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word: *?[]const u8) !CliArgs {
     if (argv.len < 2) return error.MissingCommand;
     const cmd: Command = if (std.mem.eql(u8, argv[1], "query"))
         .query
@@ -253,9 +258,10 @@ fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
             if (cmd != .@"test") return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
             flaky_attempts = sindri.attempts.parse(val) catch return error.InvalidFlagValue;
-        } else if (std.mem.startsWith(u8, arg, "--jobs=")) {
+        } else if (std.mem.startsWith(u8, arg, "--jobs=") or parseShortJobs(arg) != null) {
             if (cmd == .query) return error.UnknownFlag;
-            const parsed_j = std.fmt.parseInt(usize, arg["--jobs=".len..], 10) catch return error.InvalidFlagValue;
+            const value = parseShortJobs(arg) orelse arg["--jobs=".len..];
+            const parsed_j = std.fmt.parseInt(usize, value, 10) catch return error.InvalidFlagValue;
             if (parsed_j == 0) return error.InvalidFlagValue;
             jobs = parsed_j;
         } else if (std.mem.startsWith(u8, arg, "--")) {
@@ -264,6 +270,9 @@ fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
             try patterns.append(allocator, arg);
         } else if (cmd == .query and std.mem.eql(u8, arg, "-")) {
             try patterns.append(allocator, arg);
+        } else if (isBareDashWord(arg)) {
+            bare_word.* = arg;
+            return error.BareDashWord;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
@@ -341,8 +350,30 @@ fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
 
 fn isExclusionPattern(arg: []const u8) bool {
     if (arg.len < 3 or arg[0] != '-') return false;
+    const body = arg[1..];
+    const c = body[0];
+    if (!(c == '/' or c == ':' or c == '*' or c == '.' or c == '_' or std.ascii.isAlphanumeric(c))) return false;
+    if (std.mem.eql(u8, body, "...")) return true;
+    for (body) |ch| {
+        if (ch == '/' or ch == ':' or ch == '*') return true;
+        if (ch == '=') return false;
+    }
+    return false;
+}
+
+fn isBareDashWord(arg: []const u8) bool {
+    if (arg.len < 3 or arg[0] != '-') return false;
     const c = arg[1];
-    return c == '/' or c == ':' or c == '*' or c == '.' or c == '_' or std.ascii.isAlphanumeric(c);
+    if (!(c == '.' or c == '_' or std.ascii.isAlphanumeric(c))) return false;
+    for (arg[1..]) |ch| if (ch == '=' or ch == '/' or ch == ':' or ch == '*') return false;
+    return true;
+}
+
+fn parseShortJobs(arg: []const u8) ?[]const u8 {
+    if (arg.len < 3 or !std.mem.startsWith(u8, arg, "-j")) return null;
+    const value = arg[2..];
+    for (value) |ch| if (!std.ascii.isDigit(ch)) return null;
+    return value;
 }
 
 fn parseWire(value: []const u8) ?sindri.remote.grpc.Wire {
@@ -1415,7 +1446,14 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
         return code;
     }
 
-    var parsed = parseArgs(gpa, argv) catch |err| {
+    var bare_word: ?[]const u8 = null;
+    var parsed = parseArgsReporting(gpa, argv, &bare_word) catch |err| {
+        if (err == error.BareDashWord) {
+            const word = bare_word.?;
+            try stderr_writer.print("error: unknown flag `{s}`; to exclude the package `{s}`, write `--exclude {s}`\n", .{ word, word[1..], word[1..] });
+            try stderr_writer.flush();
+            return 2;
+        }
         try stderr_writer.print("error: {s}\n", .{@errorName(err)});
         try printUsage(stderr_writer);
         try stderr_writer.flush();
@@ -1620,11 +1658,11 @@ fn printUsage(writer: *Io.Writer) !void {
         \\Usage:
         \\  sindri query [selectors... | expression] [--output=label|json|graph|dot] [config flags]
         \\  sindri query --rules [--output=label|json]
-        \\  sindri build [selectors...] [-j|--jobs <N>] [-k] [--skip-incompatible] [--all-rules] [remote flags] [config flags]
-        \\  sindri run   [selectors...] [-j|--jobs <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
-        \\  sindri check [selectors...] [-j|--jobs <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
-        \\  sindri test  [selectors...] [-j|--jobs <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
-        \\  sindri sync  [patterns...] [--check] [-j|--jobs <N>] [remote cache flags] [config flags]
+        \\  sindri build [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [--all-rules] [remote flags] [config flags]
+        \\  sindri run   [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
+        \\  sindri check [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
+        \\  sindri test  [selectors...] [-j <N>|-j<N>|--jobs <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
+        \\  sindri sync  [patterns...] [--check] [-j <N>|-j<N>|--jobs <N>] [remote cache flags] [config flags]
         \\  sindri cache info | gc --max-size=<N>[K|M|G]
         \\  sindri pin   rules <source> | plugin <name> <source> [--from=<URL template>]
         \\  sindri help | -h | --help
@@ -1636,6 +1674,7 @@ fn printUsage(writer: *Io.Writer) !void {
         \\  //a/*/b/...             `*` matches exactly one path segment
         \\  :t, sub:t, sub/...      relative to --cwd (default: current directory)
         \\  -<pattern>              exclude (also --exclude <pattern>); order does not matter
+        \\                          needs a `/`, `:` or `*` (or `-...`); else use --exclude <pattern>
         \\  --tags <filter>         `,` = AND, `!` = NOT, `|` = OR within a term, e.g.
         \\                          --tags 'tier=1|2,owner=payments,!slow'; repeat to AND more
         \\  --provides <provider>   keep targets whose rule declares the provider (repeatable = OR),
@@ -1869,6 +1908,34 @@ test "parseArgs accepts --trace <file> on every command and rejects an empty pat
     }
     try std.testing.expectError(error.MissingFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--trace" }));
     try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--trace=" }));
+}
+
+test "parseArgs rejects single-dash words that name no package or target instead of excluding nothing" {
+    const gpa = std.testing.allocator;
+    for ([_][]const u8{ "-ci", "-help", "-dry-run", "-foo", "-jx", "-j4x" }) |word| {
+        var bare_word: ?[]const u8 = null;
+        try std.testing.expectError(error.BareDashWord, parseArgsReporting(gpa, &.{ "sindri", "build", "//a:b", word }, &bare_word));
+        try std.testing.expectEqualStrings(word, bare_word.?);
+    }
+    for ([_][]const u8{ "-affected=origin/main", "-exclude=//a:c", "-cwd=x" }) |word| {
+        try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "build", "//a:b", word }));
+    }
+    for ([_][]const u8{ "-//a:c", "-:c", "-sub/...", "-sub:c", "-...", "-*/x" }) |word| {
+        var args = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", word });
+        defer args.deinit(gpa);
+        try std.testing.expectEqual(@as(usize, 2), args.patterns.len);
+        try std.testing.expectEqualStrings(word, args.patterns[1]);
+    }
+}
+
+test "parseArgs reads -j<N> as --jobs <N>" {
+    const gpa = std.testing.allocator;
+    var args = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "-j12" });
+    defer args.deinit(gpa);
+    try std.testing.expectEqual(@as(?usize, 12), args.jobs);
+    try std.testing.expectEqual(@as(usize, 1), args.patterns.len);
+    try std.testing.expectError(error.InvalidFlagValue, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "-j0" }));
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "query", "//a:b", "-j4" }));
 }
 
 test "parseArgs takes sync with no pattern, --check, --exclude, --trace and the remote cache flags, and rejects selection and executor flags" {

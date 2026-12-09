@@ -348,7 +348,7 @@ A glob never enters `node_modules/` or `sindri-out/`, and never matches a symlin
 | `//pkg/...:name` | targets named `name` in `pkg` or beneath it |
 | `//stacks/projects/*/aws/prod/...` | `*` matches exactly one path segment; partial wildcards (`foo*`) and `**` are rejected |
 | `:t`, `sub/pkg:t`, `sub/...`, `*/x:y` | relative to `--cwd` (default: the current directory) |
-| `-<pattern>`, `--exclude <pattern>` | excluded; the result is the union of includes minus the union of excludes, so order does not matter |
+| `-<pattern>`, `--exclude <pattern>` | excluded; the result is the union of includes minus the union of excludes, so order does not matter. A `-<pattern>` must hold a `/`, `:` or `*` or be `-...`: a bare single-dash word such as `-ci` or `-foo` is an unknown flag, so exclude a single-segment relative package with `--exclude foo` or `-foo:foo` ([decision](../../docs/decisions/2026-12-09-sindri-exclusions-need-a-separator.md)) |
 
 Packages are discovered by walking only the directories a pattern can still match (hidden directories, `node_modules` and `sindri-out` are skipped), and excluded subtrees are never opened. A literal package without a `BUILD.kdl`, a literally named target that doesn't exist, and a wildcard pattern matching no package are errors, the last unless `--allow-empty` is given.
 
