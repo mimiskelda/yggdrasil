@@ -70,40 +70,61 @@ fi
 
 # Resolve zig (prefer mise so the pinned toolchain is used). It compiles Sindri
 # when no prebuilt binary fits, and goes first on PATH for the Zig build rules.
-ZIG=""
-if [ -n "${SINDRI_ZIG:-}" ]; then
-    ZIG="$SINDRI_ZIG"
-elif command -v mise >/dev/null 2>&1 && mise which zig >/dev/null 2>&1; then
-    ZIG=$(mise which zig)
-elif command -v zig >/dev/null 2>&1; then
+# The Bun build rules (libs/zig/build-rules/bun_*.zig) call `bun` from PATH, so
+# the mise-pinned Bun canary goes first too, ahead of any other bun the user has.
+ZIG=${SINDRI_ZIG:-}
+BUN=${SINDRI_BUN:-}
+if { [ -z "$ZIG" ] || [ -z "$BUN" ]; } && command -v mise >/dev/null 2>&1 && mise_bins=$(mise bin-paths 2>/dev/null); then
+    mise_zig=""
+    mise_bun=""
+    old_ifs=$IFS
+    IFS='
+'
+    for dir in $mise_bins; do
+        if [ -z "$mise_zig" ] && [ -f "$dir/zig" ] && [ -x "$dir/zig" ]; then
+            mise_zig="$dir/zig"
+        fi
+        if [ -z "$mise_bun" ] && [ -f "$dir/bun" ] && [ -x "$dir/bun" ]; then
+            mise_bun="$dir/bun"
+        fi
+    done
+    IFS=$old_ifs
+    ZIG=${ZIG:-$mise_zig}
+    BUN=${BUN:-$mise_bun}
+fi
+if [ -z "$ZIG" ] && command -v zig >/dev/null 2>&1; then
     ZIG=$(command -v zig)
 fi
 
-if [ -n "$ZIG" ]; then
-    PATH="$(dirname "$ZIG"):$PATH"
-fi
-# The Bun build rules (libs/zig/build-rules/bun_*.zig) call `bun` from PATH, so
-# put the mise-pinned Bun canary first, ahead of any other bun the user has.
-if [ -n "${SINDRI_BUN:-}" ]; then
-    PATH="$(dirname "$SINDRI_BUN"):$PATH"
-elif command -v mise >/dev/null 2>&1 && BUN=$(mise which bun 2>/dev/null); then
-    PATH="$(dirname "$BUN"):$PATH"
-fi
+for tool in "$ZIG" "$BUN"; do
+    case "$tool" in
+        "") ;;
+        /*/*) PATH="${tool%/*}:$PATH" ;;
+        /*) PATH="/:$PATH" ;;
+        */*) PATH="${tool%/*}:$PATH" ;;
+        *) PATH=".:$PATH" ;;
+    esac
+done
 export PATH
 
 # Workspace-relative directories of the Zig path dependencies declared in
-# <pkg>/build.zig.zon, transitively. Prints one directory per line.
+# <pkg>/build.zig.zon, transitively, in ZIG_DEPS (one per line). Runs in the
+# workspace root and returns there.
 zig_deps() {
     pending=$1
     seen=" $1 "
+    ZIG_DEPS=""
     while [ -n "$pending" ]; do
         pkg=${pending%% *}
         pending=${pending#"$pkg"}
         pending=${pending# }
-        printf '%s\n' "$pkg"
-        [ -f "$ROOT/$pkg/build.zig.zon" ] || continue
-        for rel in $(sed -n 's/.*\.path[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/$pkg/build.zig.zon"); do
-            abs=$(cd "$ROOT/$pkg/$rel" 2>/dev/null && pwd -P) || continue
+        ZIG_DEPS="$ZIG_DEPS$pkg
+"
+        [ -f "$pkg/build.zig.zon" ] || continue
+        for rel in $(sed -n 's/.*\.path[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$pkg/build.zig.zon"); do
+            CDPATH= cd -P "$ROOT/$pkg/$rel" >/dev/null 2>&1 || continue
+            abs=$PWD
+            cd "$ROOT"
             case "$abs" in
                 "$ROOT"/*) dep=${abs#"$ROOT"/} ;;
                 *) continue ;;
@@ -123,30 +144,48 @@ zig_deps() {
 # Sindri source file (the build files and src/ of apps/sindri and its deps),
 # of apps/sindri/BUILD.kdl (the release flags: CPU, minimum OS/glibc) and of
 # the zig_compile rule that runs the release build (with the rule library's
-# rust module, whose zigLinks gives its Rust link arguments).
+# rust module, whose zigLinks gives its Rust link arguments). It runs in a
+# command substitution's subshell, so it changes directory freely.
 compute_hash() {
-    (
-        cd "$ROOT"
-        zig_pin=$(sed -n 's/^zig[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' mise.toml 2>/dev/null | head -n 1)
-        wasmtime_pin=""
-        if [ -f apps/sindri/wasmtime.version ]; then
-            wasmtime_pin=$(tr -d ' \t\r\n' <apps/sindri/wasmtime.version)
-        fi
+    cd "$ROOT"
+    zig_pin=""
+    if [ -f mise.toml ]; then
+        zig_pin=$(sed -n '/^zig[[:space:]]*=[[:space:]]*"\([^"]*\)".*/{s//\1/p;q;}' mise.toml)
+    fi
+    wasmtime_pin=""
+    if [ -f apps/sindri/wasmtime.version ]; then
+        wasmtime_pin=$(tr -d ' \t\r\n' <apps/sindri/wasmtime.version)
+    fi
+    zig_deps apps/sindri
+    files=""
+    for f in apps/sindri/wasmtime.version apps/sindri/BUILD.kdl libs/zig/build-rules/zig_compile.zig libs/zig/sindri-rule/src/rust.zig; do
+        [ -f "$f" ] && files="$files$f
+"
+    done
+    srcs=""
+    old_ifs=$IFS
+    IFS='
+'
+    for pkg in $ZIG_DEPS; do
+        for f in "$pkg/build.zig" "$pkg/build.zig.zon"; do
+            [ -f "$f" ] && files="$files$f
+"
+        done
+        [ -d "$pkg/src" ] && srcs="$srcs$pkg/src
+"
+    done
+    set -f
+    set -- $srcs
+    set +f
+    IFS=$old_ifs
+    sum=$({
+        printf 'sindri-source-hash 4\nzig %s\nwasmtime %s\n' "$zig_pin" "$wasmtime_pin"
         {
-            printf 'sindri-source-hash 4\nzig %s\nwasmtime %s\n' "$zig_pin" "$wasmtime_pin"
-            {
-                for f in apps/sindri/wasmtime.version apps/sindri/BUILD.kdl libs/zig/build-rules/zig_compile.zig libs/zig/sindri-rule/src/rust.zig; do
-                    [ -f "$f" ] && printf '%s\n' "$f"
-                done
-                for pkg in $(zig_deps apps/sindri); do
-                    for f in "$pkg/build.zig" "$pkg/build.zig.zon"; do
-                        [ -f "$f" ] && printf '%s\n' "$f"
-                    done
-                    [ -d "$pkg/src" ] && find "$pkg/src" -type f
-                done
-            } | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 $SHA256
-        } | $SHA256 | cut -c 1-64
-    )
+            printf '%s' "$files"
+            [ $# -gt 0 ] && find "$@" -type f
+        } | LC_ALL=C sort -u | tr '\n' '\0' | xargs -0 $SHA256
+    } | $SHA256)
+    printf '%s\n' "${sum%% *}"
 }
 
 HASH=$(compute_hash)
