@@ -60,7 +60,7 @@ A crate that a Zig binary links as a static library follows decision 0083's rule
 
 ## Remote cache
 
-CI reuses and uploads action results through Draupnir, the remote cache at `https://draupnir.mimiskelda.dev` ([decision 0084](docs/decisions/0084-draupnir-cache-in-ci.md)). Draupnir itself is developed and deployed outside this repository. CI uses this repository's own cache instance, `yggdrasil` (`remote-instance-name` of `.github/actions/setup-sindri`). The workflows read its tokens from the repository secrets `DRAUPNIR_TOKEN_CI_MAIN` (main's runs; reads and writes the instance `yggdrasil` only) and `DRAUPNIR_TOKEN_CI_PR` (dispatched pull request runs; reads it only). Without them the cache is off and everything builds locally.
+CI reuses and uploads action results through Draupnir, the remote cache at `https://draupnir.mimiskelda.dev` ([decision 0084](docs/decisions/0084-draupnir-cache-in-ci.md)). Draupnir itself is developed and deployed outside this repository. CI uses this repository's own cache instance, `yggdrasil` (`remote-instance-name` of `.github/actions/setup-sindri`). The workflows read its tokens from the repository secrets `DRAUPNIR_TOKEN_CI_MAIN` (main's runs; reads and writes the instance `yggdrasil` only) and `DRAUPNIR_TOKEN_CI_PR` (branch runs; writes the instance `yggdrasil-branch` and reads `yggdrasil` through a fallback, so a branch's entries never reach main or releases; [decision](docs/decisions/2026-12-08-branch-cache-instance.md)). Without them the cache is off and everything builds locally.
 
 Locally, the owner can point Sindri at it with a personal token kept in a password manager, never in a file:
 

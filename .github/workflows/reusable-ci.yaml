@@ -44,6 +44,13 @@ on:
         required: false
         type: boolean
         default: false
+      remote-instance-name:
+        description: >-
+          The remote cache instance: `yggdrasil` for main's code and
+          `yggdrasil-branch` for branches.
+        required: false
+        type: string
+        default: yggdrasil
     secrets:
       remote-cache-token:
         description: >-
@@ -94,7 +101,7 @@ jobs:
             --provides TestInfo --provides CheckInfo ${{ inputs.affected && '--affected' || '' }} //... -//:test ${{ env.SKIP_TESTS }}
             ${{ inputs.affected && '--affected' || '' }} ${{ env.RUN_CHECKS }}
           remote-cache-token: ${{ secrets.remote-cache-token }}
-          remote-instance-name: yggdrasil
+          remote-instance-name: ${{ inputs.remote-instance-name }}
       - uses: ./.github/actions/sindri-compile-cache
         if: steps.setup.outputs.compile == 'true'
         with:
