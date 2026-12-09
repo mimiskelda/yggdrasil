@@ -20,8 +20,8 @@ test "formats the root or the given paths in the workspace, ignoring hermetic" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const cases = [_]struct { attrs: []const struct { []const u8, sr.Value }, script: []const u8 }{
-        .{ .attrs = &.{}, .script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'fmt' '.' \"$@\"" },
-        .{ .attrs = &.{ .{ "paths", try t.strs(&.{ "apps", "libs" }) }, .{ "hermetic", .{ .bool = true } } }, .script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'fmt' 'apps' 'libs' \"$@\"" },
+        .{ .attrs = &.{}, .script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'fmt' '.' \"$@\"" },
+        .{ .attrs = &.{ .{ "paths", try t.strs(&.{ "apps", "libs" }) }, .{ "hermetic", .{ .bool = true } } }, .script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'fmt' 'apps' 'libs' \"$@\"" },
     };
     for (cases) |c| {
         const commands = try sr.bun.commandsOf(&t.ctx, try t.run(@This(), try t.withAttrs(.{}, c.attrs)));

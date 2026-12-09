@@ -29,9 +29,9 @@ fn expectEntrypoint(t: *testing.Fixture, attrs: []const struct { []const u8, std
 test "runs the generator in the workspace after an install" {
     var t = testing.Fixture.init();
     defer t.deinit();
-    try expectEntrypoint(&t, &layout, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' '--header=Made by //schema:generate. DO NOT EDIT.' '--gen-root=out/gen' \"$@\"");
-    try expectEntrypoint(&t, &.{.{ "generator", try t.strs(&.{"tools/gen.ts"}) }}, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' \"$@\"");
-    try expectEntrypoint(&t, &.{ .{ "generator", testing.str("tools/gen.ts") }, .{ "gen_root", testing.str("gen") } }, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' '--gen-root=gen' \"$@\"");
+    try expectEntrypoint(&t, &layout, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' '--header=Made by //schema:generate. DO NOT EDIT.' '--gen-root=out/gen' \"$@\"");
+    try expectEntrypoint(&t, &.{.{ "generator", try t.strs(&.{"tools/gen.ts"}) }}, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' \"$@\"");
+    try expectEntrypoint(&t, &.{ .{ "generator", testing.str("tools/gen.ts") }, .{ "gen_root", testing.str("gen") } }, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' '--gen-root=gen' \"$@\"");
 }
 
 test "fails on a missing or malformed layout and on the retired check attribute" {
@@ -52,5 +52,5 @@ test "is an uncached fix with buf and the generator's toolchains" {
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "buf", "rule_scripts" }), packaged.run_spec.?.toolchains);
     try std.testing.expectEqualStrings("FixInfo", packaged.providers[1].name);
     const own = try t.run(@This(), try t.withAttrs(.{}, &.{.{ "generator", testing.str("g.ts") }}));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "buf" }), own.run_spec.?.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "buf", "rule_scripts" }), own.run_spec.?.toolchains);
 }

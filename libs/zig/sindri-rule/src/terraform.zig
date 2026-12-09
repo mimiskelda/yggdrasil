@@ -261,6 +261,7 @@ pub fn changeTarget(ctx: *Context, input: Input, change: Change) Error!Output {
         .entrypoint = try action.render(ctx, try changeSteps(ctx, t, dir, change), .workspace),
         .pass_through_env = &.{"*"},
         .toolchains = try ctx.list([]const u8, &.{t.toolchain}),
+        .locks = try ctx.list([]const u8, &.{try ctx.print("terraform:{s}", .{dir})}),
     });
     return if (change == .plan) out else target.withMarker(ctx, out, "PublishInfo");
 }

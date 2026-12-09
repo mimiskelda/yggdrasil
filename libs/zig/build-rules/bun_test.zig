@@ -86,7 +86,7 @@ test "caches the test in the sandbox, or runs it in the workspace with the XDG v
     try std.testing.expectEqualDeep(try sr.action.render(ctx, try ctx.concat(Step, &.{ try bun.actionPrelude(ctx, true), &.{.{ .run = cmd }} }), .sandbox), cached.actions[0].argv);
     try std.testing.expectEqual(@as(usize, 0), workspace.actions.len);
     try std.testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "/bin/sh", "-c", "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'test' './a' \"$@\"", "--" }),
+        @as([]const []const u8, &.{ "/bin/sh", "-c", "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'test' './a' \"$@\"", "--" }),
         workspace.run_spec.?.entrypoint,
     );
     try std.testing.expect(!sr.contains(cached.run_spec.?.pass_through_env, "XDG_*"));

@@ -138,12 +138,13 @@ pub const RunTarget = struct {
     pass_through_env: []const []const u8 = &.{},
     externals: []const []const u8 = &.{},
     toolchains: []const []const u8 = &.{},
+    locks: []const []const u8 = &.{},
 };
 
 pub fn runTarget(ctx: *Context, input: Input, spec: RunTarget) Error!Output {
     return .{
         .depsets = try ctx.list(DepsetDecl, &.{try inputsDepset(ctx, input)}),
-        .run_spec = .{ .entrypoint = spec.entrypoint, .pass_through_env = spec.pass_through_env, .toolchains = spec.toolchains },
+        .run_spec = .{ .entrypoint = spec.entrypoint, .pass_through_env = spec.pass_through_env, .toolchains = spec.toolchains, .locks = spec.locks },
         .providers = try ctx.list(Provider, &.{try defaultInfo(ctx, 0)}),
         .externals = spec.externals,
     };

@@ -13,7 +13,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     const generator = try buf.generator(ctx, input);
     const extra = try ctx.concat([]const u8, &.{ &buf.toolchains, try buf.generatorToolchains(ctx, generator) });
     var out = try bun.cachedTarget(ctx, input, .{ .steps = try checkSteps(ctx, generator), .install = true });
-    if (out.run_spec) |*spec| spec.toolchains = try ctx.concat([]const u8, &.{ spec.toolchains, extra });
+    if (out.run_spec) |*spec| spec.toolchains = try bun.runToolchains(ctx, extra);
     const actions = try ctx.arena.dupe(sr.Action, out.actions);
     for (actions) |*a| a.toolchains = try ctx.concat([]const u8, &.{ a.toolchains, extra });
     out.actions = actions;

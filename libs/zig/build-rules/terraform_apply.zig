@@ -44,6 +44,7 @@ test "apply plans on a dry run and otherwise runs apply, a publish target" {
     try std.testing.expectEqual(@as(usize, 0), out.actions.len);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"*"}), out.run_spec.?.pass_through_env);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"opentofu"}), out.run_spec.?.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"terraform:infra/live"}), out.run_spec.?.locks);
     try std.testing.expectEqual(@as(usize, 2), out.providers.len);
     try std.testing.expectEqualStrings("PublishInfo", out.providers[1].name);
     try std.testing.expectEqualStrings(try expected(&t, "tofu"), scriptOf(out));

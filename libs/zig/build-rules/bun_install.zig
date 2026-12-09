@@ -15,6 +15,6 @@ test "installs the workspace, then reinstalls with the extra arguments only when
     var t = testing.Fixture.init();
     defer t.deinit();
     const out = try t.run(@This(), .{});
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "/bin/sh", "-c", "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\n[ \"$#\" -gt 0 ] || exit 0\nexec 'bun' 'install' '--frozen-lockfile' \"$@\"", "--" }), out.run_spec.?.entrypoint);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "/bin/sh", "-c", "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\n[ \"$#\" -gt 0 ] || exit 0\nexec 'bun' 'install' '--frozen-lockfile' \"$@\"", "--" }), out.run_spec.?.entrypoint);
     try std.testing.expectEqualStrings("AllPackagesInfo", out.providers[1].name);
 }
