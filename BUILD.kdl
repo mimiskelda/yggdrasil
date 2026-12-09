@@ -128,7 +128,7 @@ bun_test "test-rules-readme" {
 bun_test "test-rules-consumer" {
     hermetic #false
     deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-typescript:wasm"
-    srcs "sindri" "WORKSPACE.kdl" "libs/roc/build-rules/consumer.test.ts" "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/tsconfig.json" "libs/roc/build-rules/platform/host.zig" {
+    srcs "sindri" "WORKSPACE.kdl" "libs/roc/build-rules/BUILD.kdl" "libs/roc/build-rules/consumer.test.ts" "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/tsconfig.json" "libs/roc/build-rules/platform/host.zig" {
         glob "libs/roc/build-rules/*.roc" "libs/roc/build-rules/*.zig" "libs/roc/build-rules/platform/*.roc" "libs/roc/build-rules/scripts/*.ts" "libs/roc/build-rules/testdata/consumer/**" "libs/zig/sindri-rule/src/*.zig"
     }
     paths "libs/roc/build-rules/consumer.test.ts"
@@ -164,7 +164,7 @@ bun_test "test-worker-contract" {
 bun_test "test-decisions" {
     deps ":bun-workspace" "//scripts:scripts"
     srcs {
-        glob "docs/decisions/*"
+        glob "docs/decisions/**"
     }
     paths "scripts/decisions.test.ts"
 }
