@@ -29,3 +29,11 @@ export fn sindri_plugin(ptr: i32, len: i32) i64 {
 export fn sindri_store(ptr: i32, len: i32) i64 {
     return call(plugin_go.store.respond, ptr, len);
 }
+
+export fn sindri_resolve(ptr: i32, len: i32) i64 {
+    return call(plugin_go.resolve, ptr, len);
+}
+
+export fn sindri_affected(ptr: i32, len: i32) i64 {
+    return call(plugin_go.affected.respond, ptr, len);
+}

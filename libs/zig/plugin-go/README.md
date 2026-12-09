@@ -1,6 +1,120 @@
 # plugin-go
 
-The Go [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with one capability, `store` (store protocol 3): it turns the `go.sum` and `go.work.sum` files of a Go module or workspace into a read-only, fully extracted Go module cache (the `GOMODCACHE` layout), so `go build`, `go test` and the other commands that only read modules run offline inside a sandboxed action. It is pure: Sindri reads the lock files and passes them in, and the plugin has no disk, network, clock or environment.
+The Go [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with three capabilities:
+
+- `sync` (protocol 1) derives every Go target, its `srcs` and its `deps` from `go.mod`, `go.work` and the `.go` files' imports ([Sync](#sync)).
+- `store` (store protocol 3) turns the `go.sum` and `go.work.sum` files of a Go module or workspace into a read-only, fully extracted Go module cache (the `GOMODCACHE` layout), so `go build`, `go test` and the other commands that only read modules run offline inside a sandboxed action ([Declaring a store](#declaring-a-store)).
+- `affected` (protocol 1) narrows `--affected` for a change to `go.mod`, `go.sum`, `go.work` or `go.work.sum` to the Go targets whose packages' module closure changed ([Affected](#affected)).
+
+It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment.
+
+## A consuming workspace
+
+One root `go.mod` and `go.sum`:
+
+```kdl
+// WORKSPACE.kdl
+plugin "go" url="https://github.com/mimiskelda/yggdrasil/releases/download/plugin-go-v<version>/plugin-go.wasm" sha256="<64 lowercase hex>" {
+    sync {
+        include "**"
+    }
+    store "go_modules" lockfile="go.sum"
+    affected "**/go.work" "**/go.work.sum" "**/go.mod" "**/go.sum"
+}
+toolchain "go" version="1.27.5" strip_components=1 {
+    path "bin"
+    // one `platform os=... arch=... url=... sha256=...` per execution platform, from go.dev/dl
+}
+```
+
+A `go.work` with modules `app` and `lib` uses the same node with `store "go_modules" lockfile="go.work.sum" { lockfile "app/go.sum" "lib/go.sum" }` (or, without a `go.work.sum`, `lockfile="app/go.sum" { lockfile "lib/go.sum" }`). The workspace also pins the [build rules](../build-rules/README.md#go), which provide the `go_*` rules. Then run `./sindri sync` and `./sindri run //:go-deps`, and commit the `BUILD.kdl` files and `sindri-go-deps.json`. Sync writes the root `BUILD.kdl`'s Go targets, for one root `go.mod`:
+
+```kdl
+go_workspace "go-workspace" {
+    srcs "go.mod" "go.sum"
+    store "go_modules"
+}
+
+go_deps "go-deps" {
+    srcs {
+        glob "apps/a/*.go" "libs/go/x/*.go"
+    }
+    deps ":go-workspace"
+}
+
+go_deps_check "go-deps-check" {
+    srcs "sindri-go-deps.json" {
+        glob "apps/a/*.go" "libs/go/x/*.go"
+    }
+    deps ":go-workspace"
+}
+```
+
+and, in each package directory, for example `apps/a` (`package main`, with tests):
+
+```kdl
+go_binary "a" {
+    srcs "main.go"
+    deps "//:go-workspace" "//libs/go/x"
+}
+
+go_test "test" {
+    srcs "main.go" "main_test.go"
+    deps "//:go-workspace" "//libs/go/x"
+}
+
+go_vet "vet" {
+    srcs "main.go" "main_test.go"
+    deps "//:go-workspace" "//libs/go/x"
+}
+
+go_fmt "fmt" {
+    srcs "main.go" "main_test.go"
+}
+
+go_fmt_check "fmt-check" {
+    srcs "main.go" "main_test.go"
+}
+```
+
+## Sync
+
+Sync reads `**/*.go`, `**/go.mod`, `**/go.sum`, `**/go.work`, `**/go.work.sum` and `**/sindri-go-deps.json` within the plugin's `include`/`exclude`.
+
+- **Go workspace roots.** A root is the directory of a `go.work`, or of a `go.mod` that is not a `use` module of one. Each root gets `go_workspace "go-workspace"`, whose `srcs` are its lock inputs: the `go.work` and `go.work.sum`, each main module's `go.mod` and `go.sum`, and the `go.mod` of each local-directory `replace` target. A `use` directory or local `replace` target outside the root fails sync. The root also gets `go_deps "go-deps"` and `go_deps_check "go-deps-check"` ([Affected](#affected)).
+- **Store.** The `go_workspace` target gets `store "<name>"` (when created) from the store that lists one of its lock files. Sync fails when two stores list them, or when that store does not list every `go.sum` and `go.work.sum` of the workspace (`store "go_work" must list "app/go.sum": the Go workspace at the root pins modules in it`). A module without dependencies has no `go.sum` and needs no store.
+- **Packages.** A package is a directory with `.go` files under a module's `go.mod`. Directories named `testdata` or `vendor`, or starting with `.` or `_`, and files starting with `.` or `_` are skipped, as Go skips them. A file whose `//go:build` constraint cannot hold without the `ignore` tag is skipped; other constraints (`windows`, `linux && arm64`) keep the file, so `srcs` cover every platform. Each package gets `go_library "<name>"`, or `go_binary "<name>"` for `package main`, named after the import path's last element (`-lib` / `-bin` appended for a name the other targets use), with the non-test files and `provides` its import path; `go_test "test"` when it has `_test.go` files; `go_vet "vet"`, `go_fmt "fmt"` and `go_fmt_check "fmt-check"`. Test and vet targets list every file of the package.
+- **Deps.** Every target but the fmt ones depends on its root's `go-workspace`. An import of a workspace package (across modules in a `go.work` too) becomes a dep on that package's library target; standard library and third-party imports are left to the store, and `import "C"` is ignored (cgo is not supported).
+- **Embedded files.** `//go:embed` patterns become `globs` of the created target (`p` and `p/**`, since sync sees only `.go` files). Sync then leaves that target's `srcs` alone, so keep them in line by hand.
+
+## Affected
+
+Every Go target reads its root's lock files through `go-workspace`, so without help a module bump would make every Go target affected. The plugin narrows that to the targets whose packages' modules changed, using the root's committed dependency map, `sindri-go-deps.json` ([decision](../../../docs/decisions/2026-12-09-go-affected-from-a-dependency-map.md)):
+
+```json
+{
+  "sindri_go_deps": 1,
+  "digest": "<sha256 of the inputs>",
+  "inputs": ["go.mod", "go.sum"],
+  "platforms": ["darwin/amd64", "darwin/arm64", "linux/amd64", "linux/arm64", "windows/amd64"],
+  "packages": {
+    "apps/a": {"build": ["rsc.io/quote/v3@v3.1.0", "rsc.io/sampler@v1.3.0"], "test": ["..."]}
+  }
+}
+```
+
+`build` is every non-workspace module in the closure of `go list -deps` of the package, and `test` the same for its test binary, over all `platforms`. A replaced module is written `path@version=>path@version`, or `path@version=>dir:<dir>` for a local directory. `digest` is the sha256 of, for each input in byte order, `<path>\0<sha256 hex of its contents>\n`.
+
+- **Workflow.** After a change to `go.mod`, `go.sum`, `go.work`, `go.work.sum` or to a package's imports, run `./sindri run //<root>:go-deps` and commit the map. `go_deps` builds it in a sandbox from the tracked package files, offline against the store. `go_deps_check` regenerates it and fails when the committed one differs, so CI catches a stale map.
+- **Decision.** The plugin asks for every map, `go.mod`, `go.sum`, `go.work` and `go.work.sum` at the merge base and in the working tree. For each candidate (a target that reads a changed claimed file), it keeps:
+  - a `go_library` / `go_binary` whose package's `build` set differs between the two revisions, or a `go_test` / `go_vet` whose `test` set differs;
+  - such a target whose set holds a module whose `go.sum` hash changed;
+  - such a target whose module's `go.mod` changed a directive other than `require`, `exclude`, `replace` and `retract` (`go`, `toolchain`, `godebug`, ...), or whose `go.work` changed one other than `use` and `replace`;
+  - such a target whose package is missing from a map;
+  - every candidate of another rule (the map check, a genrule that reads a `go.sum`), and every reader of a lock file that no map covers.
+
+  It never names `go_workspace` targets. Dependents follow as usual. So a `go.sum`-only change that changes no set affects no Go target, and a bump of a module that only one app uses transitively affects only that app.
+- **Fallback.** When a map that covers a changed file is missing, unparsable, lists other inputs than the plugin computes, or carries a digest that does not match its inputs at either revision, the plugin answers `global` naming the map and the revision, and Sindri falls back to every target that reads the changed file.
 
 ## Declaring a store
 
@@ -65,16 +179,22 @@ With it, `go build`, `go test`, `go vet`, `go run`, `go list -m all`, `go mod gr
 ## Build and test
 
 ```sh
-./sindri run //libs/zig/plugin-go:test        # unit tests (native)
-./sindri build //libs/zig/plugin-go:wasm      # the module, sindri-out/libs/zig/plugin-go/plugin-go.wasm
+./sindri run //libs/zig/plugin-go:test           # unit tests (native)
+./sindri build //libs/zig/plugin-go:wasm         # the module, sindri-out/libs/zig/plugin-go/plugin-go.wasm
 ./sindri run //libs/zig/plugin-go:fmt-check
+./sindri run //libs/zig/plugin-go:sync-test      # sync through the engine on temporary workspaces
+./sindri run //libs/zig/plugin-go:affected-test  # --affected through the engine on a temporary git repository
 ./sindri test //libs/zig/plugin-go:fixture-single-check //libs/zig/plugin-go:fixture-work-check
 ```
 
-The fixture targets are the end-to-end proof: `testdata/single` (one go.mod) and `testdata/work` (a go.work whose `golang.org/x/text` pin is only in go.work.sum) import `rsc.io/quote/v3`, and their genrules run `go vet`, `go test`, `go run` and `go list -m all` with the pinned `go` toolchain against the `go_fixture_single` and `go_fixture_work` stores (`WORKSPACE.kdl`), with exactly the environment above.
+The fixture targets are the store's end-to-end proof: `testdata/single` (one go.mod) and `testdata/work` (a go.work whose `golang.org/x/text` pin is only in go.work.sum) import `rsc.io/quote/v3`, and their genrules run `go vet`, `go test`, `go run` and `go list -m all` with the pinned `go` toolchain against the `go_fixture_single` and `go_fixture_work` stores (`WORKSPACE.kdl`), with exactly the environment above. The repository's own Go code ([`libs/go`](../../go)) is the sync and affected proof in place: the root module and the `libs/go/work-fixture` go.work, with committed maps.
 
 - `src/go_sum.zig`: the `go.sum` / `go.work.sum` parser.
+- `src/go_mod.zig`, `src/go_work.zig`: the `go.mod` and `go.work` parsers and their directive fingerprints.
+- `src/go_source.zig`: the `.go` scanner (package clause, imports, `//go:build`, `//go:embed`).
 - `src/module_path.zig`: module path and version checks and Go's escaping.
 - `src/store.zig`: the plan over all lock files and the check round's `h1:` verification.
-- `src/root.zig`: the capability answer.
-- `src/wasm.zig`: the exports Sindri calls.
+- `src/sync.zig`: the sync answer.
+- `src/deps_map.zig`: the dependency map, its lock inputs and digest.
+- `src/affected.zig`: the affected decision.
+- `src/root.zig`: the capabilities; `src/wasm.zig`: the exports Sindri calls.
