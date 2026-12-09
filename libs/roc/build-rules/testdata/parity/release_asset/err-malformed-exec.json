@@ -1,0 +1,1 @@
+{"label":"//apps/regent:release-asset","package":"apps/regent","name":"release-asset","rule":"release_asset","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//apps/regent:bad","providers":[{"name":"ExecutableInfo","fields":[{"key":"path","value":{"type":"depset","value":1}}]}]}],"attrs":{"asset_name":"regent","os":"linux","arch":"x64"},"externals":{},"depset_files":{}}
