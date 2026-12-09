@@ -414,8 +414,8 @@ test "gc evicts a least recently used read-only rules tree whole and keeps a rec
     defer deleteTreeForce(io, tmp.dir, "rules");
     for ([_][]const u8{ "old", "new" }) |name| {
         var buf: [64]u8 = undefined;
-        try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&buf, "rules/{s}/platform", .{name}));
-        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "rules/{s}/platform/main.roc", .{name}), .data = "main" });
+        try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&buf, "rules/{s}/sindri-rule", .{name}));
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "rules/{s}/sindri-rule/root.zig", .{name}), .data = "main" });
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "rules/{s}/.extracted", .{name}), .data = name });
         const externals = @import("../engine/externals.zig");
         var tree_buf: [64]u8 = undefined;
@@ -440,5 +440,5 @@ test "gc evicts a least recently used read-only rules tree whole and keeps a rec
     const r = try gc(io, gpa, tmp.dir, "main".len + "new".len);
     try testing.expectEqual(@as(usize, 1), r.deleted);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "rules/old", .{}));
-    _ = try tmp.dir.statFile(io, "rules/new/platform/main.roc", .{});
+    _ = try tmp.dir.statFile(io, "rules/new/sindri-rule/root.zig", .{});
 }

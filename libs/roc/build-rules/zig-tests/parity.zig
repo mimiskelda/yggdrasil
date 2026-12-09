@@ -3,7 +3,7 @@ const sr = @import("sindri_rule");
 const rule = @import("rule");
 const options = @import("options");
 
-test "every parity fixture gives the Roc rule's recorded output byte for byte" {
+test "every parity fixture gives its recorded golden output byte for byte" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;
     var dir = try std.Io.Dir.cwd().openDir(io, options.fixtures, .{ .iterate = true });

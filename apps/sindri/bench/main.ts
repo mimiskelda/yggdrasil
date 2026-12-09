@@ -250,9 +250,9 @@ function toolEnv(tree: string): NodeJS.ProcessEnv {
     return r.status === 0 ? r.stdout.trim() : null;
   };
   const env: NodeJS.ProcessEnv = {};
-  const roc = which('roc');
+  const zig = which('zig');
   const bun = which('bun');
-  if (roc) env.SINDRI_ROC = roc;
+  if (zig) env.SINDRI_ZIG = zig;
   if (bun) env.PATH = `${dirname(bun)}:${process.env.PATH ?? ''}`;
   return env;
 }
@@ -358,12 +358,6 @@ function main(): void {
     head.pair = { id, side: 'head' };
   }
 
-  for (const side of sides) {
-    const rulesDir = join(side.repo, 'libs/roc/build-rules');
-    if (!existsSync(join(rulesDir, 'platform/targets/wasm32/host.wasm'))) {
-      fail(`${rulesDir}/platform/targets/wasm32/host.wasm is missing; run ./sindri --help once to build it`);
-    }
-  }
   const work = values['work-dir'] ? resolve(values['work-dir']) : mkdtempSync(join(tmpdir(), 'sindri-bench-'));
   const cleanUp = () => {
     if (!values.keep && !values['work-dir']) rmSync(work, { recursive: true, force: true });

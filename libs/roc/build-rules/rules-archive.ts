@@ -1,15 +1,10 @@
 #!/usr/bin/env bun
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { deflateRawSync, gunzipSync } from 'node:zlib';
 
-export const RECIPE_VERSION = 'sindri-rules-package-v1';
-export const HOST_SOURCE = 'platform/host.zig';
-export const HOST_OBJECT = 'platform/targets/wasm32/host.wasm';
-export const HOST_BUILD_FLAGS = ['-target', 'wasm32-freestanding', '-O', 'ReleaseSmall', '-fstrip', '-fPIC', '-ffunction-sections', '-fdata-sections'];
+export const RECIPE_VERSION = 'sindri-rules-package-v2';
 
 export type Entry = { path: string; mode: 0o644 | 0o755; data: Uint8Array };
 
@@ -19,8 +14,7 @@ export function isPackaged(rel: string): boolean {
   const parts = rel.split('/');
   if (parts.some((p) => p.startsWith('.'))) return false;
   if (/\.test\.[^/]+$/.test(rel)) return false;
-  if (parts.length === 1) return rel.endsWith('.roc') || rel.endsWith('.zig');
-  if (parts[0] === 'platform') return parts.length === 2 && rel.endsWith('.roc');
+  if (parts.length === 1) return rel.endsWith('.zig');
   if (parts[0] === ZIG_RULE_LIBRARY) return parts.length === 3 && parts[1] === 'src' && rel.endsWith('.zig');
   return parts[0] === 'scripts';
 }
@@ -68,7 +62,7 @@ function lenPrefixed(bytes: Uint8Array): Uint8Array[] {
 
 const text = (s: string) => Buffer.from(s, 'utf8');
 
-export function contentHash(sources: Entry[], hostSource: Uint8Array, zigPin: string): string {
+export function contentHash(sources: Entry[]): string {
   const hash = createHash('sha256');
   hash.update(text('recipe\0'));
   for (const part of lenPrefixed(text(RECIPE_VERSION))) hash.update(part);
@@ -78,8 +72,6 @@ export function contentHash(sources: Entry[], hostSource: Uint8Array, zigPin: st
       hash.update(part);
     }
   }
-  hash.update(text('host\0'));
-  for (const part of [...lenPrefixed(text(HOST_SOURCE)), ...lenPrefixed(hostSource), ...lenPrefixed(text(zigPin))]) hash.update(part);
   return hash.digest('hex');
 }
 
@@ -141,8 +133,10 @@ export function gzip(data: Uint8Array): Buffer {
   return Buffer.concat([header, deflateRawSync(data, { level: 9, memLevel: 9, windowBits: 15, strategy: 0 }), trailer]);
 }
 
-export function archive(sources: Entry[], hostObject: Uint8Array): Buffer {
-  return gzip(tar([...sources, { path: HOST_OBJECT, mode: 0o644, data: hostObject }]));
+export function archive(sources: Entry[]): Buffer {
+  const roc = sources.find((entry) => entry.path.endsWith('.roc'));
+  if (roc) throw new Error(`${roc.path}: a rules archive holds Zig rules only`);
+  return gzip(tar(sources));
 }
 
 export function untar(archiveBytes: Uint8Array): Map<string, { mode: number; data: Buffer }> {
@@ -162,28 +156,6 @@ export function untar(archiveBytes: Uint8Array): Map<string, { mode: number; dat
   return files;
 }
 
-export function buildHostObject(rulesDir: string, zig: string): Buffer {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-rules-host-'));
-  try {
-    const out = path.join(tmp, 'host.wasm');
-    const proc = spawnSync(zig, ['build-obj', 'host.zig', ...HOST_BUILD_FLAGS, `-femit-bin=${out}`], {
-      cwd: path.join(rulesDir, 'platform'),
-      env: { ...process.env, ZIG_GLOBAL_CACHE_DIR: path.join(tmp, 'global'), ZIG_LOCAL_CACHE_DIR: path.join(tmp, 'local') },
-      stdio: 'inherit',
-    });
-    if (proc.status !== 0) throw new Error(`zig build-obj host.zig failed (${proc.error?.message ?? `exit ${proc.status}`})`);
-    return fs.readFileSync(out);
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
-export function zigVersion(zig: string): string {
-  const proc = spawnSync(zig, ['version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-  if (proc.status !== 0) throw new Error(`${zig} version failed (${proc.error?.message ?? `exit ${proc.status}`})`);
-  return proc.stdout.trim();
-}
-
 function parseArgs(argv: string[]): { command: string; flags: Map<string, string> } {
   const [command = '', ...rest] = argv;
   const flags = new Map<string, string>();
@@ -198,28 +170,24 @@ function parseArgs(argv: string[]): { command: string; flags: Map<string, string
 }
 
 const USAGE = `usage:
-  rules-archive.ts hash --zig-version <version> [--rules <dir>] [--zig-library <dir>]
-  rules-archive.ts pack --out <file.tar.gz> [--rules <dir>] [--zig-library <dir>] [--zig <zig>] [--hash-out <file>]`;
+  rules-archive.ts hash [--rules <dir>] [--zig-library <dir>]
+  rules-archive.ts pack --out <file.tar.gz> [--rules <dir>] [--zig-library <dir>] [--hash-out <file>]`;
 
 export function main(argv: string[]): number {
   const { command, flags } = parseArgs(argv);
   const rulesDir = flags.get('rules') ?? import.meta.dirname;
   const sources = () => readSources(rulesDir, flags.get('zig-library'));
-  const hostSource = () => fs.readFileSync(path.join(rulesDir, HOST_SOURCE));
   if (command === 'hash') {
-    const version = flags.get('zig-version');
-    if (!version) throw new Error(USAGE);
-    process.stdout.write(`${contentHash(sources(), hostSource(), version)}\n`);
+    process.stdout.write(`${contentHash(sources())}\n`);
     return 0;
   }
   if (command === 'pack') {
     const out = flags.get('out');
     if (!out) throw new Error(USAGE);
-    const zig = flags.get('zig') ?? 'zig';
     const entries = sources();
-    fs.writeFileSync(out, archive(entries, buildHostObject(rulesDir, zig)));
+    fs.writeFileSync(out, archive(entries));
     const hashOut = flags.get('hash-out');
-    if (hashOut) fs.writeFileSync(hashOut, `${contentHash(entries, hostSource(), zigVersion(zig))}\n`);
+    if (hashOut) fs.writeFileSync(hashOut, `${contentHash(entries)}\n`);
     return 0;
   }
   throw new Error(USAGE);

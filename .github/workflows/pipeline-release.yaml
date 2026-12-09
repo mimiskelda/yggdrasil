@@ -374,8 +374,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          zig_pin=$(sed -n 's/^zig[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' mise.toml | head -n 1)
-          hash=$("$(mise which bun)" libs/roc/build-rules/rules-archive.ts hash --zig-version "$zig_pin")
+          hash=$("$(mise which bun)" libs/roc/build-rules/rules-archive.ts hash)
           "$(mise which bun)" .github/actions/sindri-rules/sindri-rules.mjs plan --hash "$hash"
 
   rules-build:
@@ -394,15 +393,13 @@ jobs:
         shell: bash
         working-directory: ${{ github.workspace }}
         run: ./sindri build --ci //libs/roc/build-rules:archive
-      - name: Check the shipped host object is the one the in-repo build links
+      - name: Extract the rules archive
         shell: bash
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          rules="$RUNNER_TEMP/rules"
-          mkdir -p "$rules"
-          tar -xzf sindri-out/libs/roc/build-rules/sindri-rules.tar.gz -C "$rules"
-          cmp "$rules/platform/targets/wasm32/host.wasm" libs/roc/build-rules/platform/targets/wasm32/host.wasm
+          mkdir -p "$RUNNER_TEMP/rules"
+          tar -xzf sindri-out/libs/roc/build-rules/sindri-rules.tar.gz -C "$RUNNER_TEMP/rules"
       - name: Compile every rule from the archive into the remote cache
         shell: bash
         working-directory: ${{ github.workspace }}

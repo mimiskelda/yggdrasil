@@ -173,9 +173,9 @@ test "2-level libs -> apps concat_files rule via Wasmtime, declared depsets, and
         ,
     });
     try tmp.dir.createDirPath(io, "rules");
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/concat_files.roc", .data = concat_template });
-    const rule_roc_path = try Io.Dir.path.join(gpa, &.{ root, "rules/concat_files.roc" });
-    defer gpa.free(rule_roc_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "rules/concat_files.zig", .data = concat_template });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ root, "rules/concat_files.zig" });
+    defer gpa.free(rule_path);
 
     var cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64");
     defer cfg.deinit();
@@ -192,7 +192,7 @@ test "2-level libs -> apps concat_files rule via Wasmtime, declared depsets, and
     var compiler_state: wat_fixture.TemplateCompiler = .{};
     engine.compiler = compiler_state.compiler();
 
-    const rule_wasm_digest = try engine.compileRule(rule_roc_path, null);
+    const rule_wasm_digest = try engine.compileRule(rule_path, null);
     try std.testing.expectEqual(@as(usize, 1), compiler_state.compiles);
     try std.testing.expect(cas.contains(io, rule_wasm_digest));
 

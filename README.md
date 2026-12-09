@@ -1,6 +1,6 @@
 # yggdrasil
 
-mimiskelda's public polyglot monorepo, managed with Sindri (`./sindri`). Projects move here from hoddmimir, a private monorepo, one at a time. The first is Sindri, a hermetic build system written in Zig with declarative KDL build files and pure build rules (Roc, moving to Zig), with its build rules and the libraries it is built from.
+mimiskelda's public polyglot monorepo, managed with Sindri (`./sindri`). Projects move here from hoddmimir, a private monorepo, one at a time. The first is Sindri, a hermetic build system written in Zig with declarative KDL build files and pure build rules written in Zig, with its build rules and the libraries it is built from.
 
 ## Applications
 
@@ -23,9 +23,9 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 - [Sindri Terraform / OpenTofu plugin](libs/zig/plugin-terraform/README.md)
 - [Sindri TypeScript plugin](libs/zig/plugin-typescript/README.md)
 
-### Roc (`libs/roc/`)
+### Build rules (`libs/roc/`)
 
-- [Build Rules](libs/roc/build-rules/README.md)
+- [Build Rules](libs/roc/build-rules/README.md) (Zig rules; the directory keeps its old name for now)
 
 ### Rust (`libs/rust/`)
 
@@ -38,9 +38,9 @@ One root Cargo workspace (`Cargo.toml`, `Cargo.lock`; the target `//:cargo-works
 
 ## Toolchains
 
-Bun canary, Zig, Roc, Rust and Buf are pinned in two places, for two consumers:
+Bun canary, Zig, Rust and Buf are pinned in two places, for two consumers:
 
-- `mise.toml`: `mise install` provisions them for interactive shells, and the `./sindri` launcher uses mise's `zig` to build Sindri and mise's `roc` (as `SINDRI_ROC`) to compile the build rules.
+- `mise.toml`: `mise install` provisions them for interactive shells, and the `./sindri` launcher uses mise's `zig` to build Sindri and puts it first on `PATH`, where Sindri finds it to compile the build rules.
 - `WORKSPACE.kdl` `toolchain` nodes: build rules request toolchains by name, and Sindri downloads, verifies and mounts them read-only into each action itself, so actions do not depend on what is installed on the host (see [Sindri toolchains](apps/sindri/README.md#toolchains)).
 
 Keep both in sync when bumping a toolchain (see [CONTRIBUTING.md](CONTRIBUTING.md#developer-setup)). The drift test `scripts/toolchain-pins.test.ts` (`./sindri run //:test-scripts`) fails when their versions, or the Bun archive URLs and checksums, differ.

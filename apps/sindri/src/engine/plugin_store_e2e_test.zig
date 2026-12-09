@@ -41,7 +41,7 @@ const Fixture = struct {
         try tmp.dir.writeFile(io, .{ .sub_path = "tools/BUILD.kdl", .data = tools_build });
         try tmp.dir.writeFile(io, .{ .sub_path = "tools/fixture.wasm", .data = store_fixture.wasm });
         try wat_fixture.writeRuleProtocol(io, tmp.dir, "rules");
-        for ([_][2][]const u8{ .{ "rules/genrule.roc", wat_fixture.genrule_template }, .{ "rules/store_user.roc", store_user_rule } }) |rule| {
+        for ([_][2][]const u8{ .{ "rules/genrule.zig", wat_fixture.genrule_template }, .{ "rules/store_user.zig", store_user_rule } }) |rule| {
             const src = try wat_fixture.withMatchingDeclaration(gpa, rule[1]);
             defer gpa.free(src);
             try tmp.dir.writeFile(io, .{ .sub_path = rule[0], .data = src });

@@ -1,11 +1,11 @@
 name: Setup Sindri toolchain
 description: >-
   Install the toolchain needed to run the `./sindri` launcher in CI: the
-  pinned Bun canary/zig/roc/buf toolchain from mise.toml (via jdx/mise-action,
+  pinned Bun canary/zig/buf toolchain from mise.toml (via jdx/mise-action,
   without mise.toml's rust: Sindri's Rust rules use WORKSPACE.kdl's `rust`
-  toolchain, and rustup took 10 to 45 s a job; roc
-  compiles the build rules in libs/roc/build-rules to Wasm and links them with
-  zig, and the Bun rules run every JavaScript and TypeScript step). Then
+  toolchain, and rustup took 10 to 45 s a job; zig compiles the build rules
+  in libs/roc/build-rules to Wasm, and the Bun rules run every JavaScript and
+  TypeScript step). Then
   `./sindri --launcher-fetch` tries the prebuilt Sindri binary for the
   checked-out sources (apps/sindri/prebuilt.json, else the hash release
   sindri-prebuilt-<hash> the main pipeline publishes); only when there is none
@@ -82,11 +82,11 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Install pinned toolchain (bun, zig, roc, buf)
+    - name: Install pinned toolchain (bun, zig, buf)
       uses: jdx/mise-action@v5
       with:
         install: true
-        install_args: zig github:roc-lang/roc buf http:bun
+        install_args: zig buf http:bun
         cache: true
         github_token: ${{ github.token }}
 
@@ -106,24 +106,12 @@ runs:
         fi
         zig version
 
-    - name: Ensure the pinned roc compiler is installed
-      shell: bash
-      run: |
-        set -euo pipefail
-        # Sindri compiles every build rule (libs/roc/build-rules/*.roc) to Wasm
-        # with the mise-pinned roc; the ./sindri launcher resolves it via
-        # `mise which roc` and exports it as SINDRI_ROC.
-        if ! mise which roc >/dev/null 2>&1; then
-          mise install github:roc-lang/roc
-        fi
-        "$(mise which roc)" version
-
     - name: Ensure the pinned Bun canary is installed
       shell: bash
       run: |
         set -euo pipefail
         # The ./sindri launcher puts `mise which bun` first on PATH for the Bun
-        # build rules (libs/roc/build-rules/bun_*.roc).
+        # build rules (libs/roc/build-rules/bun_*.zig).
         if ! mise which bun >/dev/null 2>&1; then
           mise install http:bun
         fi

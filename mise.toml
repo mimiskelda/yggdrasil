@@ -1,5 +1,4 @@
 [tools]
-"github:roc-lang/roc" = "0.1.0"
 zig = "0.17.1"
 # Protobuf tooling for interactive shells; the Buf rules' tests use the
 # WORKSPACE.kdl `buf` toolchain (same version).

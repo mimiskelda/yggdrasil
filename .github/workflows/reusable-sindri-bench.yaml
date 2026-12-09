@@ -221,7 +221,7 @@ jobs:
             # tree whose binary, rules and launcher it runs. The fixture lives in
             # a temporary directory outside any mise.toml, where the mise shims
             # resolve no version, so the tools are passed as the launcher does.
-            SINDRI_WORKSPACE_ROOT="$tree" SINDRI_ROC="$(cd "$tree" && mise which roc)" \
+            SINDRI_WORKSPACE_ROOT="$tree" SINDRI_ZIG="$(cd "$tree" && mise which zig)" \
               PATH="$(dirname "$(cd "$tree" && mise which bun)"):$PATH" \
               bun apps/sindri/bench/main.ts --runs "$BENCH_RUNS" --quick-runs "$BENCH_QUICK_RUNS" --out "$out/$1-$2.json"
             echo "::endgroup::"

@@ -246,12 +246,8 @@ pub const Protocol = union(enum) {
 };
 
 pub fn protocolOf(source: ?[]const u8) Protocol {
-    return protocolOfLang(.roc, source);
-}
-
-pub fn protocolOfLang(lang: rule_file.Lang, source: ?[]const u8) Protocol {
     const s = source orelse return .missing;
-    const v = rule_protocol.sourceOf(lang).parse(s) catch |err| return switch (err) {
+    const v = rule_protocol.parse(s) catch |err| return switch (err) {
         error.MissingDeclaration => .missing,
         error.InvalidDeclaration => .invalid,
     };
@@ -284,7 +280,7 @@ pub const Outcome = struct {
     sha256: []const u8,
     changed: bool,
     protocol: ?Protocol,
-    zig_protocol: ?Protocol = null,
+    roc_file: ?[]const u8 = null,
     capabilities: ?plugin_mod.Capabilities = null,
 };
 
@@ -348,7 +344,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     }
 
     var protocol: ?Protocol = null;
-    var zig_protocol: ?Protocol = null;
+    var roc_file: ?[]const u8 = null;
     var capabilities: ?plugin_mod.Capabilities = null;
     var lost_overrides: []const []const u8 = &.{};
     switch (opts.target) {
@@ -366,12 +362,9 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
                 return err;
             };
             const tree = try Io.Dir.path.join(a, &.{ opts.store_root, rel });
-            const entries = try rule_file.listAbs(io, a, tree);
-            const roc_src = try readProtocolSource(io, a, tree, .roc);
-            const zig_src = try readProtocolSource(io, a, tree, .zig);
-            const zig_rules = rule_file.uses(entries, .zig);
-            if (rule_file.uses(entries, .roc) or !zig_rules) protocol = protocolOfLang(.roc, roc_src);
-            if (zig_rules or zig_src != null) zig_protocol = protocolOfLang(.zig, zig_src);
+            roc_file = (try rule_file.scanAbs(io, a, tree)).first_roc;
+            protocol = protocolOf(try readProtocolSource(io, a, tree));
+            if (roc_file == null and protocol.? != .speaks) roc_file = try existing(io, a, tree, rule_protocol.roc_platform_path);
             if (overrides.len > 0) {
                 lost_overrides = try rules_source.missingOverrides(io, a, tree, overrides);
             }
@@ -392,51 +385,50 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
 
     try out.print("{f}: {s}\n  sha256 {s}\n", .{ opts.target, archive_url, checksum.sha256 });
     if (capabilities) |caps| try printCapabilities(out, caps);
-    if (protocol) |pr| try printProtocol(out, pr, .roc, opts.speaks);
-    if (zig_protocol) |pr| try printProtocol(out, pr, .zig, opts.speaks);
+    if (protocol) |pr| try printProtocol(out, pr, opts.speaks);
     if (changed) {
         try out.print("{s}: was {s}\n", .{ fs_mod.workspace_filename, edited.old_url });
     } else {
         try out.print("{s}: already pinned, unchanged\n", .{fs_mod.workspace_filename});
     }
-    if (protocol) |pr| try warnProtocol(warn, pr, .roc, opts.speaks);
-    if (zig_protocol) |pr| try warnProtocol(warn, pr, .zig, opts.speaks);
+    if (roc_file) |f| {
+        try warn.print("warning: the new rules are Roc rules ({s}); this Sindri runs Zig rules only and will refuse to load them: pin a build-rules release without Roc rules (build-rules 7.0.0 or later)\n", .{f});
+    } else if (protocol) |pr| try warnProtocol(warn, pr, opts.speaks);
     if (capabilities) |caps| try warnCapabilities(warn, opts.target, caps);
     for (lost_overrides) |name| try warn.print("warning: rules_overlay overrides '{s}', but the new rules have no rule '{s}'; loading fails until the override line is removed from {s}\n", .{ name, name, fs_mod.workspace_filename });
-    return .{ .url = archive_url, .sha256 = checksum.sha256, .changed = changed, .protocol = protocol, .zig_protocol = zig_protocol, .capabilities = capabilities };
+    return .{ .url = archive_url, .sha256 = checksum.sha256, .changed = changed, .protocol = protocol, .roc_file = roc_file, .capabilities = capabilities };
 }
 
-fn readProtocolSource(io: Io, a: Allocator, tree: []const u8, lang: rule_file.Lang) !?[]const u8 {
-    const path = try Io.Dir.path.join(a, &.{ tree, rule_protocol.sourceOf(lang).path });
+fn readProtocolSource(io: Io, a: Allocator, tree: []const u8) !?[]const u8 {
+    const path = try Io.Dir.path.join(a, &.{ tree, rule_protocol.source_path });
     return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => null,
         else => return err,
     };
 }
 
-fn protocolSuffix(lang: rule_file.Lang) []const u8 {
-    return switch (lang) {
-        .roc => "",
-        .zig => " (Zig rules, " ++ rule_protocol.zig_source_path ++ ")",
-    };
+fn existing(io: Io, a: Allocator, tree: []const u8, rel: []const u8) !?[]const u8 {
+    const path = try Io.Dir.path.join(a, &.{ tree, rel });
+    Io.Dir.cwd().access(io, path, .{}) catch return null;
+    return rel;
 }
 
-fn printProtocol(out: *Io.Writer, pr: Protocol, lang: rule_file.Lang, speaks: rule_protocol.Range) !void {
-    const file = rule_protocol.sourceOf(lang).path;
+fn printProtocol(out: *Io.Writer, pr: Protocol, speaks: rule_protocol.Range) !void {
+    const file = rule_protocol.source_path;
     switch (pr) {
-        .speaks => |v| try out.print("  rule protocol {d}{s}; this Sindri speaks {f}\n", .{ v, protocolSuffix(lang), speaks }),
+        .speaks => |v| try out.print("  rule protocol {d}; this Sindri speaks {f}\n", .{ v, speaks }),
         .missing => try out.print("  rule protocol: none declared in {s}\n", .{file}),
         .invalid => try out.print("  rule protocol: {s} declares it more than once or not as an integer\n", .{file}),
     }
 }
 
-fn warnProtocol(warn: *Io.Writer, pr: Protocol, lang: rule_file.Lang, speaks: rule_protocol.Range) !void {
+fn warnProtocol(warn: *Io.Writer, pr: Protocol, speaks: rule_protocol.Range) !void {
     switch (pr) {
         .speaks => |v| if (!speaks.contains(v)) {
             const side = if (v > speaks.max) "update Sindri before building with these rules" else "these rules are older than this Sindri supports; pin newer rules";
-            try warn.print("warning: the new rules speak rule protocol {d}{s}; this Sindri speaks {f}: {s}\n", .{ v, protocolSuffix(lang), speaks, side });
+            try warn.print("warning: the new rules speak rule protocol {d}; this Sindri speaks {f}: {s}\n", .{ v, speaks, side });
         },
-        .missing, .invalid => try warn.print("warning: the new rules declare no valid rule protocol in {s}; this Sindri will refuse to load them\n", .{rule_protocol.sourceOf(lang).path}),
+        .missing, .invalid => try warn.print("warning: the new rules declare no valid rule protocol in {s}; this Sindri will refuse to load them\n", .{rule_protocol.source_path}),
     }
 }
 

@@ -23,11 +23,11 @@ const Target = struct { rule: []const u8, name: []const u8, attrs: []const u8 = 
 fn writeWorkspace(io: Io, dir: Io.Dir, comptime targets: []const Target) !void {
     try dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"steps\"\nrules_dir \"rules\"\n" });
     try wat_fixture.writeStubRules(io, dir, "rules");
-    try dir.writeFile(io, .{ .sub_path = "rules/test_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", test_run) });
-    try dir.writeFile(io, .{ .sub_path = "rules/locked_test.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withLock(test_run, "shared")) });
-    try dir.writeFile(io, .{ .sub_path = "rules/test_genrule.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withProvider(wat_fixture.genrule_template, "TestInfo")) });
-    try dir.writeFile(io, .{ .sub_path = "rules/check_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"CheckInfo\"", withProvider(wat_fixture.stack_run_template, "CheckInfo")) });
-    try dir.writeFile(io, .{ .sub_path = "rules/fix_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"FixInfo\"", withProvider(wat_fixture.stack_run_template, "FixInfo")) });
+    try dir.writeFile(io, .{ .sub_path = "rules/test_run.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", test_run) });
+    try dir.writeFile(io, .{ .sub_path = "rules/locked_test.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withLock(test_run, "shared")) });
+    try dir.writeFile(io, .{ .sub_path = "rules/test_genrule.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withProvider(wat_fixture.genrule_template, "TestInfo")) });
+    try dir.writeFile(io, .{ .sub_path = "rules/check_run.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"CheckInfo\"", withProvider(wat_fixture.stack_run_template, "CheckInfo")) });
+    try dir.writeFile(io, .{ .sub_path = "rules/fix_run.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"FixInfo\"", withProvider(wat_fixture.stack_run_template, "FixInfo")) });
     try dir.createDirPath(io, "s");
     try dir.writeFile(io, .{ .sub_path = "s/src.txt", .data = "src" });
     comptime var build: []const u8 = "";

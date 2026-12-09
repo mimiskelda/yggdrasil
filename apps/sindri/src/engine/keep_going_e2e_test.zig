@@ -174,7 +174,7 @@ fn writeForwardingWorkspace(io: Io, dir: Io.Dir, producer_cmd: []const u8) !void
     const forward_template =
         "{\"depsets\":[{\"direct\":[],\"generated\":[],\"transitive\":[\x03]}],\"actions\":[],\"run_spec\":null," ++
         "\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":0}}]}]}";
-    try dir.writeFile(io, .{ .sub_path = "rules/forward.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\"", forward_template) });
+    try dir.writeFile(io, .{ .sub_path = "rules/forward.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\"", forward_template) });
     for ([_][]const u8{ "p", "f", "c" }) |pkg| try dir.createDirPath(io, pkg);
     try dir.writeFile(io, .{ .sub_path = "p/src.txt", .data = "p" });
     var buf: [512]u8 = undefined;

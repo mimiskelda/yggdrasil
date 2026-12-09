@@ -19,8 +19,8 @@ const Step = struct { name: []const u8, rule: []const u8, attrs: []const u8 = ""
 fn writeWorkspace(io: Io, dir: Io.Dir, comptime steps: []const Step) !void {
     try dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"checks\"\nrules_dir \"rules\"\n" });
     try wat_fixture.writeStubRules(io, dir, "rules");
-    try dir.writeFile(io, .{ .sub_path = "rules/check_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"CheckInfo\"", withProviders(check_providers)) });
-    try dir.writeFile(io, .{ .sub_path = "rules/workspace_check.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"CheckInfo\", \"WorkspaceInfo\"", withProviders(workspace_providers)) });
+    try dir.writeFile(io, .{ .sub_path = "rules/check_run.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"CheckInfo\"", withProviders(check_providers)) });
+    try dir.writeFile(io, .{ .sub_path = "rules/workspace_check.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"CheckInfo\", \"WorkspaceInfo\"", withProviders(workspace_providers)) });
     try dir.createDirPath(io, "c");
     comptime var build: []const u8 = "";
     inline for (steps) |s| {

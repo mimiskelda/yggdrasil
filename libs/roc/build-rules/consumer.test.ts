@@ -7,7 +7,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { type TestContext, test } from 'node:test';
-import { HOST_OBJECT, archive, buildHostObject, readSources } from './rules-archive.ts';
+import { archive, readSources } from './rules-archive.ts';
 
 const rulesDir = import.meta.dirname;
 const repo = path.resolve(rulesDir, '../../..');
@@ -64,7 +64,6 @@ function consumer(t: TestContext, rules = `rules_dir ${JSON.stringify(rulesDir)}
 }
 
 const inheritedSindriEnv = new Set([
-  'SINDRI_ROC',
   'SINDRI_ZIG',
   'SINDRI_BUN',
   'SINDRI_CACHE_DIR',
@@ -129,10 +128,6 @@ function tempDir(t: TestContext, prefix: string): string {
   return dir;
 }
 
-function zig(): string {
-  return process.env.SINDRI_ZIG || 'zig';
-}
-
 async function serve(t: TestContext, bytes: Uint8Array): Promise<{ url: string; sha256: string }> {
   const server = http.createServer((_req, res) => res.end(bytes));
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -167,13 +162,6 @@ function ruleCompiles(profilePath: string): { misses: number; hits: number } {
   return { misses: counters.rule_compile_misses, hits: counters.rule_compile_hits + counters.rule_compile_remote_hits };
 }
 
-test('the shipped host object is the one an in-repo build links', () => {
-  const launched = sindri(repo, ['query', '//libs/roc/build-rules:archive']);
-  assert.equal(launched.status, 0, launched.output);
-  const inRepo = fs.readFileSync(path.join(rulesDir, HOST_OBJECT));
-  assert.deepEqual(buildHostObject(rulesDir, zig()), inRepo);
-});
-
 test('a workspace pinned to the rules archive builds with no local rules and compiles none the local tree compiled', { timeout: 15 * 60_000 }, async (t) => {
   const store = tempDir(t, 'sindri-rules-store-');
   const profiles = tempDir(t, 'sindri-rules-profile-');
@@ -181,7 +169,7 @@ test('a workspace pinned to the rules archive builds with no local rules and com
   const first = await sindriAsync(local, ['build', '//greet:bundle', '//:npm-policy'], isolatedStore(store));
   assert.equal(first.status, 0, first.output);
 
-  const pin = await serve(t, archive(readSources(rulesDir), buildHostObject(rulesDir, zig())));
+  const pin = await serve(t, archive(readSources(rulesDir)));
   const root = consumer(t, pinned(pin));
   const profile = path.join(profiles, 'archive.json');
   const build = await sindriAsync(root, ['build', '//greet:bundle', '//:npm-policy'], { ...isolatedStore(store), SINDRI_PROFILE_JSON: profile });
@@ -202,12 +190,9 @@ test('rules archived for another rule protocol fail to load with both versions',
       .toString('utf8')
       .replace(/protocol_version = \d+/, 'protocol_version = 99'),
   );
-  const pin = await serve(t, archive(sources, Buffer.from('not a host')));
+  const pin = await serve(t, archive(sources));
   const root = consumer(t, pinned(pin));
   const build = await sindriAsync(root, ['build', '//greet:bundle'], isolatedStore(tempDir(t, 'sindri-rules-store-')));
   assert.notEqual(build.status, 0, build.output);
-  assert.match(
-    build.output,
-    /speak rule protocol 99 \(Zig rules, sindri-rule\/src\/protocol\.zig\); this Sindri speaks \d+( to \d+)?: update Sindri, or pin rules for protocol \d+/,
-  );
+  assert.match(build.output, /speak rule protocol 99; this Sindri speaks \d+( to \d+)?: update Sindri, or pin rules for protocol \d+/);
 });

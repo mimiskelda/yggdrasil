@@ -44,10 +44,6 @@ describe('comments', () => {
 
   test('reads each language by its own string and comment syntax', () => {
     assert.deepEqual(lines(['const a = "//";', "const b = '/';", '    \\\\ // text', '/// doc', 'fn f() void {}'].join('\n'), 'zig'), [[4, 4, '/// doc']]);
-    assert.deepEqual(lines(['a = "# no"', 'b = """', '# no', '"""', '## doc', 'c = 1 # yes'].join('\n'), 'roc'), [
-      [5, 5, '## doc'],
-      [6, 6, '# yes'],
-    ]);
     assert.deepEqual(
       lines(['let a = "// no"; // yes', 'let b = r#"/* " no */"#;', "fn f<'a>(x: &'a str) {} /* yes */", 'let c = \'"\'; let d = "// no";'].join('\n'), 'rust'),
       [
@@ -141,12 +137,11 @@ describe('comments', () => {
   });
 
   test('maps file extensions to languages and skips the rest', () => {
-    assert.deepEqual(['a.ts', 'a.tsx', 'a.mjs', 'a.zig', 'a.roc', 'a.rs', 'a.lua', 'a.md', 'BUILD.kdl'].map(languageOf), [
+    assert.deepEqual(['a.ts', 'a.tsx', 'a.mjs', 'a.zig', 'a.rs', 'a.lua', 'a.md', 'BUILD.kdl'].map(languageOf), [
       'js',
       'jsx',
       'js',
       'zig',
-      'roc',
       'rust',
       'lua',
       undefined,

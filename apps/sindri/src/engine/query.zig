@@ -327,12 +327,12 @@ const Fixture = struct {
                 \\}
                 \\
             },
-            .{ "rules/platform/Rule.roc", wat_fixture.rule_protocol_source },
-            .{ "rules/lib.roc", "declared_providers = [\"DefaultInfo\"]\n" },
-            .{ "rules/test.roc", "declared_providers = [\"DefaultInfo\", \"TestInfo\"]\n" },
-            .{ "rules/bin.roc", "declared_providers = [\"DefaultInfo\", \"ExecutableInfo\"]\n" },
-            .{ "rules/pub.roc", "declared_providers = [\"DefaultInfo\", \"PublishInfo\"]\n" },
-            .{ "rules/srv.roc", "declared_providers = [\"DefaultInfo\", \"ServeInfo\"]\n" },
+            .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
+            .{ "rules/lib.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
+            .{ "rules/test.zig", "pub const declared_providers = .{\"DefaultInfo\", \"TestInfo\"};\n" },
+            .{ "rules/bin.zig", "pub const declared_providers = .{\"DefaultInfo\", \"ExecutableInfo\"};\n" },
+            .{ "rules/pub.zig", "pub const declared_providers = .{\"DefaultInfo\", \"PublishInfo\"};\n" },
+            .{ "rules/srv.zig", "pub const declared_providers = .{\"DefaultInfo\", \"ServeInfo\"};\n" },
             .{ "libs/base/BUILD.kdl", "lib \"base\" {\n    srcs \"base.c\"\n}\npub \"release\" {\n    deps \":base\"\n}\n" },
             .{ "libs/base/base.c", "" },
             .{

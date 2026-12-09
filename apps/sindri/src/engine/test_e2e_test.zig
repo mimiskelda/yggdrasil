@@ -14,8 +14,8 @@ fn withTestInfo(comptime template: []const u8) []const u8 {
 fn writeWorkspace(io: Io, dir: Io.Dir) !void {
     try dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = "workspace \"tests\"\nrules_dir \"rules\"\n" });
     try wat_fixture.writeStubRules(io, dir, "rules");
-    try dir.writeFile(io, .{ .sub_path = "rules/test_genrule.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.genrule_template)) });
-    try dir.writeFile(io, .{ .sub_path = "rules/test_run.roc", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.stack_run_template)) });
+    try dir.writeFile(io, .{ .sub_path = "rules/test_genrule.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.genrule_template)) });
+    try dir.writeFile(io, .{ .sub_path = "rules/test_run.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(wat_fixture.stack_run_template)) });
     inline for (.{ "lib", "t", "r" }) |pkg| {
         try dir.createDirPath(io, pkg);
         try dir.writeFile(io, .{ .sub_path = pkg ++ "/src.txt", .data = pkg });

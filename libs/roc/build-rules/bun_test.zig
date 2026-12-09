@@ -102,10 +102,10 @@ test "hermetic must be a boolean" {
 test "passes host variables through only when not hermetic" {
     var t = testing.Fixture.init();
     defer t.deinit();
-    const env: struct { []const u8, sr.Value } = .{ "pass_through_env", try t.strs(&.{ "SINDRI_ROC", "SINDRI_BUN" }) };
+    const env: struct { []const u8, sr.Value } = .{ "pass_through_env", try t.strs(&.{ "SINDRI_ZIG", "SINDRI_BUN" }) };
     const out = try t.run(@This(), try t.withAttrs(blank, &.{ .{ "paths", testing.str("a") }, .{ "hermetic", .{ .bool = false } }, env }));
     const pass = out.run_spec.?.pass_through_env;
-    for ([_][]const u8{ "SINDRI_ROC", "SINDRI_BUN", "XDG_*" }) |name| try std.testing.expect(sr.contains(pass, name));
+    for ([_][]const u8{ "SINDRI_ZIG", "SINDRI_BUN", "XDG_*" }) |name| try std.testing.expect(sr.contains(pass, name));
     try t.expectFailure(@This(), try t.withAttrs(blank, &.{ .{ "paths", testing.str("a") }, env }), "`pass_through_env` needs `hermetic #false`: a cached test runs without host variables");
 }
 
