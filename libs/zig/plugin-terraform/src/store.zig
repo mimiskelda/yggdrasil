@@ -3,7 +3,7 @@ const Allocator = std.mem.Allocator;
 const lock = @import("lock.zig");
 const Provider = lock.Provider;
 
-pub const protocol_version = 2;
+pub const protocol_version = 3;
 const max_urls = 64;
 
 pub const Response = struct {
@@ -32,7 +32,7 @@ const Request = struct {
     protocol: i64,
     request: []const u8,
     store: []const u8 = "",
-    lockfile: Lockfile,
+    lockfiles: []const Lockfile,
     platform: Platform,
     round: i64 = 0,
     responses: []const Response = &.{},
@@ -134,10 +134,11 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         message.* = try std.fmt.allocPrint(a, "unsupported platform: Terraform providers are not built for arch \"{s}\"", .{request.platform.arch});
         return error.InvalidInput;
     };
-    const providers = try lock.parse(a, request.lockfile.path, request.lockfile.contents, message);
+    const lockfile = try onlyLockfile(a, request.store, request.lockfiles, message);
+    const providers = try lock.parse(a, lockfile.path, lockfile.contents, message);
     const cx: Context = .{
         .a = a,
-        .path = request.lockfile.path,
+        .path = lockfile.path,
         .providers = providers,
         .platform = try std.fmt.allocPrint(a, "{s}_{s}", .{ os, arch }),
         .message = message,
@@ -154,6 +155,17 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         2 => storeReply(a, try archives(cx, os, arch, request.responses), true),
         else => cx.fail("unexpected store round {d}: the providers store takes 3 rounds", .{request.round}),
     };
+}
+
+fn onlyLockfile(a: Allocator, name: []const u8, lockfiles: []const Lockfile, message: *[]const u8) Error!Lockfile {
+    if (lockfiles.len == 1) return lockfiles[0];
+    var paths: std.ArrayList(u8) = .empty;
+    for (lockfiles, 0..) |l, i| {
+        if (i > 0) try paths.appendSlice(a, ", ");
+        try paths.appendSlice(a, l.path);
+    }
+    message.* = try std.fmt.allocPrint(a, "store \"{s}\" takes exactly one lock file and was given {d}{s}{s}", .{ name, lockfiles.len, if (lockfiles.len == 0) "" else ": ", paths.items });
+    return error.InvalidInput;
 }
 
 fn hosts(cx: Context) Allocator.Error![]const []const u8 {

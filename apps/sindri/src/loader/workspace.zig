@@ -101,6 +101,7 @@ pub const PluginStoreSpec = struct {
     plugin: []const u8,
     module: PluginModule,
     lockfile: []const u8,
+    lockfiles: []const []const u8,
 };
 
 pub const AffectedPluginSpec = struct {
@@ -641,7 +642,7 @@ fn parsePlugin(
 }
 
 fn parsePluginStore(a: Allocator, plugin: []const u8, module: PluginModule, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!PluginStoreSpec {
-    if (node.args.len != 1 or node.children.len != 0) return error.InvalidWorkspace;
+    if (node.args.len != 1) return error.InvalidWorkspace;
     const name = node.args[0].asString() orelse return error.InvalidWorkspace;
     if (!isToolchainName(name)) {
         diagnostic.report(diag, "plugin \"{s}\": store name \"{f}\" must start with a lowercase letter and use only [a-z0-9_]", .{ plugin, std.zig.fmtString(name) });
@@ -657,14 +658,41 @@ fn parsePluginStore(a: Allocator, plugin: []const u8, module: PluginModule, node
         try requireSafePath(diag, "store", name, "lockfile", v);
         lockfile = v;
     }
+    const first = lockfile orelse {
+        diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" takes exactly one property, `lockfile=\"<path>\"`", .{ plugin, name });
+        return error.InvalidWorkspace;
+    };
+    var lockfiles: std.ArrayList([]const u8) = .empty;
+    try lockfiles.append(a, try a.dupe(u8, first));
+    for (node.children) |child| {
+        if (!std.mem.eql(u8, child.name, "lockfile") or child.properties.len != 0 or child.children.len != 0) {
+            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" takes only `lockfile \"<path>\" ...` children", .{ plugin, name });
+            return error.InvalidWorkspace;
+        }
+        if (child.args.len == 0) {
+            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\": a `lockfile` child needs at least one path", .{ plugin, name });
+            return error.InvalidWorkspace;
+        }
+        for (child.args) |arg| {
+            const v = arg.asString() orelse return error.InvalidWorkspace;
+            if (std.mem.eql(u8, v, ".")) {
+                diagnostic.report(diag, "plugin \"{s}\": store \"{s}\": lock file \".\" is not a file", .{ plugin, name });
+                return error.InvalidWorkspace;
+            }
+            try requireSafePath(diag, "store", name, "lockfile", v);
+            for (lockfiles.items) |seen| if (std.mem.eql(u8, seen, v)) {
+                diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" lists lock file {s} twice", .{ plugin, name, v });
+                return error.InvalidWorkspace;
+            };
+            try lockfiles.append(a, try a.dupe(u8, v));
+        }
+    }
     return .{
         .name = try a.dupe(u8, name),
         .plugin = plugin,
         .module = module,
-        .lockfile = try a.dupe(u8, lockfile orelse {
-            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" takes exactly one property, `lockfile=\"<path>\"`", .{ plugin, name });
-            return error.InvalidWorkspace;
-        }),
+        .lockfile = lockfiles.items[0],
+        .lockfiles = try lockfiles.toOwnedSlice(a),
     };
 }
 
@@ -1538,6 +1566,7 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
     const live = ws.findPluginStore("tf_live").?;
     try std.testing.expectEqualStrings("terraform", live.plugin);
     try std.testing.expectEqualStrings("infra/live/.terraform.lock.hcl", live.lockfile);
+    try std.testing.expectEqual(@as(usize, 1), live.lockfiles.len);
     try std.testing.expectEqualStrings("https://example.com/plugin-terraform.wasm", live.module.http.url);
     try std.testing.expect(ws.findPluginStore("terraform") == null);
 
@@ -1565,6 +1594,47 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
     };
     for (invalid) |src| {
         try std.testing.expectError(error.InvalidWorkspace, parse(std.testing.allocator, src));
+    }
+}
+
+test "a store's lockfile children append lock files after lockfile=, in order, and a duplicate, unsafe path, other child or empty node is refused naming it" {
+    const gpa = std.testing.allocator;
+    var ws = try parse(gpa,
+        \\plugin "go" wasm="go.wasm" {
+        \\    store "go_modules" lockfile="go.work.sum" {
+        \\        lockfile "app/go.sum" "lib/go.sum"
+        \\        lockfile "tools/go.sum"
+        \\    }
+        \\    store "single" lockfile="one/go.sum"
+        \\}
+    );
+    defer ws.deinit();
+    const multi = ws.findPluginStore("go_modules").?;
+    try std.testing.expectEqualStrings("go.work.sum", multi.lockfile);
+    try std.testing.expectEqual(@as(usize, 4), multi.lockfiles.len);
+    for ([_][]const u8{ "go.work.sum", "app/go.sum", "lib/go.sum", "tools/go.sum" }, multi.lockfiles) |want, got| try std.testing.expectEqualStrings(want, got);
+    const single = ws.findPluginStore("single").?;
+    try std.testing.expectEqual(@as(usize, 1), single.lockfiles.len);
+    try std.testing.expectEqualStrings("one/go.sum", single.lockfiles[0]);
+
+    const prefix = "plugin \"go\" wasm=\"go.wasm\" { store \"s\" lockfile=\"go.work.sum\" { ";
+    const cases = [_]struct { children: []const u8, msg: []const u8 }{
+        .{ .children = "lockfile \"a/go.sum\" \"a/go.sum\"", .msg = "plugin \"go\": store \"s\" lists lock file a/go.sum twice" },
+        .{ .children = "lockfile \"go.work.sum\"", .msg = "plugin \"go\": store \"s\" lists lock file go.work.sum twice" },
+        .{ .children = "lockfile \"a/go.sum\"; lockfile \"a/go.sum\"", .msg = "plugin \"go\": store \"s\" lists lock file a/go.sum twice" },
+        .{ .children = "lockfile \"../go.sum\"", .msg = "WORKSPACE.kdl: store 's' lockfile \"../go.sum\" must be \".\" or a relative path without empty, \".\" or \"..\" components, ':', '\\' or NUL" },
+        .{ .children = "lockfile \".\"", .msg = "plugin \"go\": store \"s\": lock file \".\" is not a file" },
+        .{ .children = "lockfile", .msg = "plugin \"go\": store \"s\": a `lockfile` child needs at least one path" },
+        .{ .children = "registry \"x\"", .msg = "plugin \"go\": store \"s\" takes only `lockfile \"<path>\" ...` children" },
+        .{ .children = "lockfile \"a/go.sum\" optional=#true", .msg = "plugin \"go\": store \"s\" takes only `lockfile \"<path>\" ...` children" },
+    };
+    for (cases) |c| {
+        const src = try std.fmt.allocPrint(gpa, "{s}{s} }} }}", .{ prefix, c.children });
+        defer gpa.free(src);
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expectError(error.InvalidWorkspace, parseReporting(gpa, src, &diag));
+        try std.testing.expectEqualStrings(c.msg, diag.get().?);
     }
 }
 

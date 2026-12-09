@@ -114,7 +114,7 @@ pub fn collect(io: Io, arena: Allocator, store: Io.Dir) ![]Entry {
     var out: std.ArrayList(Entry) = .empty;
     try collectFiles(io, arena, store, "cas/blobs", .blobs, &out);
     try collectFiles(io, arena, store, "cas/ac", .action_cache, &out);
-    for ([_][]const u8{ "cache/rules", "cache/modules", "cache/eval", "cache/pins/sha512" }) |sub|
+    for ([_][]const u8{ "cache/rules", "cache/modules", "cache/eval", "cache/pins/sha512", "cache/pins/checked" }) |sub|
         try collectFiles(io, arena, store, sub, .rule_cache, &out);
     try collectTrees(io, arena, store, "toolchains", .toolchains, &out);
     try collectTrees(io, arena, store, "rules", .rules, &out);
@@ -240,7 +240,7 @@ fn deleteTreeFiles(io: Io, gpa: Allocator, store: Io.Dir) !void {
 
 fn removeLeftovers(io: Io, gpa: Allocator, store: Io.Dir) !usize {
     var removed: usize = 0;
-    for ([_][]const u8{ "cas/tmp", "toolchains", "rules", "cache/eval", "cache/pins/sha512" }) |sub| {
+    for ([_][]const u8{ "cas/tmp", "toolchains", "rules", "cache/eval", "cache/pins/sha512", "cache/pins/checked" }) |sub| {
         var dir = store.openDir(io, sub, .{ .iterate = true }) catch continue;
         defer dir.close(io);
         const everything = std.mem.eql(u8, sub, "cas/tmp");
@@ -347,6 +347,9 @@ test "gc removes leftovers and evicts until the store fits; a later read is a mi
     try tmp.dir.createDirPath(io, "cache/pins/sha512");
     try tmp.dir.writeFile(io, .{ .sub_path = "cache/pins/sha512/ab12", .data = "index line" });
     try tmp.dir.writeFile(io, .{ .sub_path = "cache/pins/sha512/.tmp-1-1", .data = "partial" });
+    try tmp.dir.createDirPath(io, "cache/pins/checked");
+    try tmp.dir.writeFile(io, .{ .sub_path = "cache/pins/checked/cd34", .data = "index line" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "cache/pins/checked/.tmp-2-2", .data = "partial" });
     ac.deinit(io);
     cas.deinit(io);
 
@@ -354,23 +357,24 @@ test "gc removes leftovers and evicts until the store fits; a later read is a mi
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const entries = try collect(io, arena.allocator(), tmp.dir);
-        try testing.expectEqual(@as(usize, 5), entries.len);
+        try testing.expectEqual(@as(usize, 6), entries.len);
         var t: u64 = 0;
         for (entries) |e| t += e.bytes;
         break :blk t;
     };
 
     const unlimited = try gc(io, gpa, tmp.dir, std.math.maxInt(u64));
-    try testing.expectEqual(@as(usize, 4), unlimited.leftovers);
+    try testing.expectEqual(@as(usize, 5), unlimited.leftovers);
     try testing.expectEqual(@as(usize, 0), unlimited.deleted);
     try testing.expectEqual(before, unlimited.left_bytes);
 
     const emptied = try gc(io, gpa, tmp.dir, 0);
-    try testing.expectEqual(@as(usize, 5), emptied.deleted);
+    try testing.expectEqual(@as(usize, 6), emptied.deleted);
     try testing.expectEqual(@as(u64, 0), emptied.left_bytes);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "toolchains/abc", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "toolchains/abc.tree", .{}));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "cache/pins/sha512/ab12", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "cache/pins/checked/cd34", .{}));
 
     cas = try local_cas.LocalCas.open(io, gpa, store_path);
     defer cas.deinit(io);

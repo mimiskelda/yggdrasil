@@ -124,13 +124,21 @@ pub const Fetcher = struct {
     }
 
     pub fn fetchPinned(self: *Fetcher, url: []const u8, comptime Hash: type, expected: [Hash.digest_length]u8) !Pinned {
+        return self.fetchIntoCas(url, Hash, expected);
+    }
+
+    pub fn fetchOpen(self: *Fetcher, url: []const u8) !Pinned {
+        return self.fetchIntoCas(url, Sha256, null);
+    }
+
+    fn fetchIntoCas(self: *Fetcher, url: []const u8, comptime Hash: type, expected: ?[Hash.digest_length]u8) !Pinned {
         var tmp_name_buf: [64]u8 = undefined;
         const tmp_name = LocalCas.nextTempName("http", &tmp_name_buf);
         const tmp_file = try self.cas.tmp_dir.createFile(self.io, tmp_name, .{ .truncate = true });
         var cleanup_tmp = true;
         defer if (cleanup_tmp) self.cas.tmp_dir.deleteFile(self.io, tmp_name) catch {};
         const got = try self.download(url, tmp_file, Hash);
-        if (!std.mem.eql(u8, &got.pin, &expected)) return error.HashMismatch;
+        if (expected) |e| if (!std.mem.eql(u8, &got.pin, &e)) return error.HashMismatch;
         const file = try self.cas.tmp_dir.openFile(self.io, tmp_name, .{});
         errdefer file.close(self.io);
         const hex = got.digest.toHex();

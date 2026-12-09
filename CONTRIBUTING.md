@@ -8,7 +8,7 @@ Applications live under `apps/<name>` and libraries under `libs/<lang>/<name>`, 
 
 ## Developer setup
 
-Install [mise](https://mise.jdx.dev/) and run `mise install` to provision the pinned toolchain from `mise.toml` (Bun canary, Zig, Rust and Buf). Bun is the only JavaScript/TypeScript tool; run `bun install` at the root to install the Bun workspace (locked by `bun.lock`). Git is needed for repository tests.
+Install [mise](https://mise.jdx.dev/) and run `mise install` to provision the pinned toolchain from `mise.toml` (Bun canary, Zig, Rust, Buf, OpenTofu and Go). Bun is the only JavaScript/TypeScript tool; run `bun install` at the root to install the Bun workspace (locked by `bun.lock`). Git is needed for repository tests.
 
 Toolchains are pinned twice: `mise.toml` provisions them for interactive shells and for the `./sindri` launcher, and the `toolchain` nodes in `WORKSPACE.kdl` are what build rules run with (Sindri downloads and verifies them itself; see [Toolchains](apps/sindri/README.md#toolchains)). Bump a toolchain in both files in the same change. `./sindri run //:test-scripts` runs `scripts/toolchain-pins.test.ts`, which fails when the Bun, Zig, Buf or Rust versions differ between them, or when a Bun platform URL or sha256 does.
 

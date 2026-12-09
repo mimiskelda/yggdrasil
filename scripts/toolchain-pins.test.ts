@@ -8,11 +8,12 @@ const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
 const SHA_C = 'c'.repeat(64);
 
-function miseToml({ bun = '1.0.0', zig = '0.17.1', buf = '1.0.0', rust = '1.100.0', opentofu = '1.13.11', armSha = SHA_A } = {}): string {
+function miseToml({ bun = '1.0.0', zig = '0.17.1', buf = '1.0.0', rust = '1.100.0', opentofu = '1.13.11', go = '1.27.5', armSha = SHA_A } = {}): string {
   return `[tools]
 zig = "${zig}"
 buf = "${buf}"
 opentofu = "${opentofu}"
+go = "${go}"
 rust = { version = "${rust}", components = "rustfmt,clippy", targets = "x86_64-unknown-linux-gnu" }
 
 # comment
@@ -38,6 +39,7 @@ function workspaceKdl({
   buf = '1.0.0',
   rust = '1.100.0',
   opentofu = '1.13.11',
+  go = '1.27.5',
   linuxUrl = 'https://example.invalid/bun-linux-x64.tgz',
 } = {}): string {
   return `workspace "w"
@@ -68,6 +70,10 @@ toolchain "buf" version="${buf}" strip_components=1 {
 toolchain "opentofu" version="${opentofu}" {
     platform os="linux" arch="x86_64" url="https://example.invalid/tofu.tar.gz" sha256="${SHA_A}"
 }
+toolchain "go" version="${go}" strip_components=1 {
+    path "bin"
+    platform os="linux" arch="x86_64" url="https://example.invalid/go.tar.gz" sha256="${SHA_B}"
+}
 `;
 }
 
@@ -77,13 +83,14 @@ describe('comparePins', () => {
   });
 
   test('reports version drift for each toolchain', () => {
-    const problems = comparePins(miseToml({ bun: '1.0.1', zig: '0.18.0', rust: '1.101.0' }), workspaceKdl({ buf: '1.1.0', opentofu: '1.14.0' }));
-    assert.equal(problems.length, 5);
+    const problems = comparePins(miseToml({ bun: '1.0.1', zig: '0.18.0', rust: '1.101.0' }), workspaceKdl({ buf: '1.1.0', opentofu: '1.14.0', go: '1.28.0' }));
+    assert.equal(problems.length, 6);
     assert.match(problems[0]!, /^bun: version 1\.0\.1 in mise\.toml, 1\.0\.0 in WORKSPACE\.kdl$/);
     assert.match(problems[1]!, /^zig: /);
     assert.match(problems[2]!, /^buf: version 1\.0\.0 in mise\.toml, 1\.1\.0 in WORKSPACE\.kdl$/);
     assert.match(problems[3]!, /^rust: version 1\.101\.0 in mise\.toml, 1\.100\.0 in WORKSPACE\.kdl$/);
     assert.match(problems[4]!, /^opentofu: version 1\.13\.11 in mise\.toml, 1\.14\.0 in WORKSPACE\.kdl$/);
+    assert.match(problems[5]!, /^go: version 1\.27\.5 in mise\.toml, 1\.28\.0 in WORKSPACE\.kdl$/);
   });
 
   test('reads a mise inline-table version and a multi-archive WORKSPACE.kdl toolchain', () => {

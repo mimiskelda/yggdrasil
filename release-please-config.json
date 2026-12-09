@@ -33,6 +33,10 @@
       "component": "kdl",
       "release-type": "simple"
     },
+    "libs/zig/plugin-go": {
+      "component": "plugin-go",
+      "release-type": "simple"
+    },
     "libs/zig/plugin-rust": {
       "component": "plugin-rust",
       "release-type": "simple",

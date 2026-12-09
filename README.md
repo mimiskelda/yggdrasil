@@ -19,6 +19,7 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 - [curl](libs/zig/curl/README.md)
 - [KDL](libs/zig/kdl/README.md)
 - [Sindri rule library](libs/zig/sindri-rule/README.md)
+- [Sindri Go plugin](libs/zig/plugin-go/README.md)
 - [Sindri Rust plugin](libs/zig/plugin-rust/README.md)
 - [Sindri Terraform / OpenTofu plugin](libs/zig/plugin-terraform/README.md)
 - [Sindri TypeScript plugin](libs/zig/plugin-typescript/README.md)

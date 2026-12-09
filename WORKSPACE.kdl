@@ -55,6 +55,20 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
     store "sindri_cargo_fixture" lockfile="apps/sindri/testdata/cargo-crates/Cargo.lock"
 }
 
+// `store`s of every Go module the listed go.sum / go.work.sum files pin, as a
+// read-only, extracted Go module cache: Sindri fetches each module's zip and
+// go.mod from proxy.golang.org and the plugin checks them against the lock
+// files' h1: hashes, so Go actions that request a store build with
+// GOMODCACHE set to it and GOPROXY=off (libs/zig/plugin-go/README.md). The
+// two stores below serve the plugin's end-to-end fixtures: one go.mod, and a
+// go.work whose pins are split between a module's go.sum and go.work.sum.
+plugin "go" wasm="//libs/zig/plugin-go:wasm" {
+    store "go_fixture_single" lockfile="libs/zig/plugin-go/testdata/single/go.sum"
+    store "go_fixture_work" lockfile="libs/zig/plugin-go/testdata/work/go.work.sum" {
+        lockfile "libs/zig/plugin-go/testdata/work/greet/go.sum"
+    }
+}
+
 // Wall-clock limit for every action and run target: Sindri kills one that runs
 // longer, with its whole process group, and fails it with the target's label
 // (apps/sindri/README.md#timeouts). A target's own `timeout "<duration>"` child
@@ -239,6 +253,16 @@ toolchain "opentofu" version="1.13.11" {
     platform os="macos" arch="x86_64" url="https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_darwin_amd64.tar.gz" sha256="d0710fc9792e7a5ff5b4d5e04a60c509c0bcb36cb85dbcb7c762e63a8c64597b"
     platform os="linux" arch="aarch64" url="https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_linux_arm64.tar.gz" sha256="f161e2190a1b1c743748bc73acb2a0d9f139e01334d10fbf5213ced0cf7484aa"
     platform os="linux" arch="x86_64" url="https://github.com/opentofu/opentofu/releases/download/v1.13.11/tofu_1.13.11_linux_amd64.tar.gz" sha256="a1a6709a90d0e83a8ad8108df9a1aeec7e9d33127670e5a4ccbe244125a79e44"
+}
+
+// Go, for actions that build Go modules offline against a plugin "go" store
+// (libs/zig/plugin-go/README.md). URLs and sha256 come from go.dev/dl.
+toolchain "go" version="1.27.5" strip_components=1 {
+    path "bin"
+    platform os="macos" arch="aarch64" url="https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz" sha256="fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0"
+    platform os="macos" arch="x86_64" url="https://go.dev/dl/go1.27.5.darwin-amd64.tar.gz" sha256="830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597"
+    platform os="linux" arch="aarch64" url="https://go.dev/dl/go1.27.5.linux-arm64.tar.gz" sha256="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+    platform os="linux" arch="x86_64" url="https://go.dev/dl/go1.27.5.linux-amd64.tar.gz" sha256="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
 }
 
 // Protobuf tooling for the buf_generate, buf_lint and buf_breaking rules.

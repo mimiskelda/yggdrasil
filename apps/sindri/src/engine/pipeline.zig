@@ -1586,12 +1586,18 @@ const ToolchainSets = struct {
         else
             .local;
         const execution = try execution_platform.select(own.arena.allocator(), executor, target, diag);
-        const store_locks = try gpa.alloc(?[32]u8, own.plugin_stores.len);
-        defer gpa.free(store_locks);
+        const store_locks = try gpa.alloc([]const ?[32]u8, own.plugin_stores.len);
+        @memset(store_locks, &.{});
+        defer {
+            for (store_locks) |l| gpa.free(l);
+            gpa.free(store_locks);
+        }
         const store_modules = try gpa.alloc(?[32]u8, own.plugin_stores.len);
         defer gpa.free(store_modules);
         for (own.plugin_stores, store_locks, store_modules, 0..) |ps, *l, *m, i| {
-            l.* = lockfileSha256(io, gpa, ws_root, ps.lockfile);
+            const sums = try gpa.alloc(?[32]u8, ps.lockfiles.len);
+            for (ps.lockfiles, sums) |path, *sum| sum.* = lockfileSha256(io, gpa, ws_root, path);
+            l.* = sums;
             const module_path: ?[]const u8 = switch (ps.module) {
                 .path => |path| path,
                 .label => if (i < plugin_module_paths.len) plugin_module_paths[i] else null,
