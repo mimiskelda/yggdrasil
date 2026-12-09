@@ -164,6 +164,7 @@ pub const ResolvedGraph = struct {
 const PackageSlot = struct {
     package: ?build_file_mod.Package = null,
     err: ?anyerror = null,
+    message: ?[]u8 = null,
 };
 
 const SharedLoader = struct {
@@ -181,6 +182,7 @@ const SharedLoader = struct {
             if (entry.value_ptr.*.package) |*pkg| {
                 pkg.deinit();
             }
+            if (entry.value_ptr.*.message) |m| self.gpa.free(m);
             self.gpa.destroy(entry.value_ptr.*);
         }
         self.slots.deinit(self.gpa);
@@ -217,20 +219,26 @@ const SharedLoader = struct {
         }
     }
 
-    fn getPackage(self: *SharedLoader, pkg_path: []const u8) !*const build_file_mod.Package {
+    fn getPackage(self: *SharedLoader, pkg_path: []const u8, diag: ?*diagnostic.Diagnostic) !*const build_file_mod.Package {
         const slot = self.slots.get(pkg_path) orelse return error.PackageNotFound;
-        if (slot.err) |e| return e;
+        if (slot.err) |e| {
+            if (slot.message) |m| diagnostic.report(diag, "{s}", .{m});
+            return e;
+        }
         if (slot.package) |*p| return p;
         return error.PackageNotFound;
     }
 };
 
 fn parsePackageWorker(loader: *SharedLoader, pkg_path: []const u8, slot: *PackageSlot) void {
-    const result = parsePackageFromDisk(loader.io, loader.gpa, loader.workspace_root, pkg_path, loader.config, loader.vocab);
+    var diag = diagnostic.Diagnostic.init(loader.gpa);
+    const result = parsePackageFromDisk(loader.io, loader.gpa, loader.workspace_root, pkg_path, loader.config, loader.vocab, &diag);
     if (result) |pkg| {
+        diag.deinit();
         slot.package = pkg;
     } else |err| {
         slot.err = err;
+        slot.message = diag.message;
     }
 }
 
@@ -241,6 +249,7 @@ fn parsePackageFromDisk(
     pkg_path: []const u8,
     config: *const BuildConfig,
     vocab: *const tags_mod.Vocabulary,
+    diag: ?*diagnostic.Diagnostic,
 ) !build_file_mod.Package {
     const abs_pkg_dir = if (pkg_path.len == 0)
         try gpa.dupe(u8, workspace_root)
@@ -261,17 +270,20 @@ fn parsePackageFromDisk(
     defer gpa.free(build_source);
 
     const dir_ctx = build_file_mod.GlobExpander.fromDir(io, pkg_dir);
-    var pkg = try build_file_mod.parseBuildFile(gpa, pkg_path, build_source, config, dir_ctx.expander());
+    var pkg = try build_file_mod.parseBuildFileReporting(gpa, pkg_path, build_source, config, dir_ctx.expander(), diag);
     errdefer pkg.deinit();
-    try resolvePackageTags(&pkg, vocab);
+    try resolvePackageTags(&pkg, vocab, diag);
     return pkg;
 }
 
-fn resolvePackageTags(pkg: *build_file_mod.Package, vocab: *const tags_mod.Vocabulary) !void {
+fn resolvePackageTags(pkg: *build_file_mod.Package, vocab: *const tags_mod.Vocabulary, diag: ?*diagnostic.Diagnostic) !void {
     const a = pkg.arena.allocator();
     const resolved = try a.dupe(Target, pkg.targets);
     for (resolved) |*t| {
-        t.tags = try tags_mod.resolveTags(a, vocab, pkg.path, t.tags);
+        t.tags = tags_mod.resolveTags(a, vocab, pkg.path, t.tags) catch |err| {
+            if (err == error.UndeclaredTag) diagnostic.report(diag, "target {s} has tag '{s}' that WORKSPACE.kdl does not declare (add it to the `tags` block)", .{ t.label, tags_mod.firstUndeclaredTag(a, vocab, pkg.path, t.tags) });
+            return err;
+        };
     }
     pkg.targets = resolved;
 }
@@ -327,7 +339,7 @@ pub fn loadTargetGraphRootsWith(
     const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(fs_mod.max_kdl_bytes));
     defer gpa.free(ws_source);
 
-    var ws_config = try workspace_mod.parse(gpa, ws_source);
+    var ws_config = try workspace_mod.parseReporting(gpa, ws_source, options.diagnostic);
     defer ws_config.deinit();
 
     var loader = SharedLoader{
@@ -354,6 +366,13 @@ pub fn loadTargetGraphRootsWith(
 
     var reachable = std.StringHashMapUnmanaged(Target).empty;
     defer reachable.deinit(gpa);
+
+    var dependents = std.StringHashMapUnmanaged([]const u8).empty;
+    defer {
+        var it = dependents.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        dependents.deinit(gpa);
+    }
 
     for (root_canon.items) |r| try frontier.append(gpa, try gpa.dupe(u8, r));
 
@@ -393,8 +412,15 @@ pub fn loadTargetGraphRootsWith(
             }
 
             const lbl = try Label.parseCanonical(lbl_str);
-            const pkg = try loader.getPackage(lbl.package);
-            const target = pkg.findTarget(lbl.name) orelse return error.TargetNotFound;
+            const dependent = dependents.get(lbl_str);
+            const pkg = loader.getPackage(lbl.package, options.diagnostic) catch |err| {
+                if (err == error.PackageNotFound) reportMissing(options.diagnostic, dependent, lbl_str, lbl.package, null);
+                return err;
+            };
+            const target = pkg.findTarget(lbl.name) orelse {
+                reportMissing(options.diagnostic, dependent, lbl_str, lbl.package, lbl.name);
+                return error.TargetNotFound;
+            };
 
             try reachable.put(gpa, target.label, target);
 
@@ -407,6 +433,11 @@ pub fn loadTargetGraphRootsWith(
 
                 if (!expanded_targets.contains(dep_str)) {
                     try next_frontier.append(gpa, try gpa.dupe(u8, dep_str));
+                    if (!dependents.contains(dep_str)) {
+                        const key = try gpa.dupe(u8, dep_str);
+                        errdefer gpa.free(key);
+                        try dependents.put(gpa, key, target.label);
+                    }
                 }
             }
         }
@@ -416,7 +447,7 @@ pub fn loadTargetGraphRootsWith(
         frontier = next_frontier;
     }
 
-    try detectCycles(gpa, &reachable, root_canon.items);
+    try detectCycles(gpa, &reachable, root_canon.items, options.diagnostic);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -492,35 +523,73 @@ const VisitColor = enum(u2) {
     visited,
 };
 
+fn reportMissing(diag: ?*diagnostic.Diagnostic, dependent: ?[]const u8, label: []const u8, package: []const u8, name: ?[]const u8) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = build_file_mod.buildFilePath(&path_buf, package);
+    var prefix_buf: [512]u8 = undefined;
+    const prefix = if (dependent) |d|
+        std.fmt.bufPrint(&prefix_buf, "target {s} depends on {s}, but ", .{ d, label }) catch ""
+    else
+        std.fmt.bufPrint(&prefix_buf, "cannot load {s}: ", .{label}) catch "";
+    if (name) |n| {
+        diagnostic.report(diag, "{s}{s} declares no target \"{s}\"", .{ prefix, path, n });
+    } else {
+        diagnostic.report(diag, "{s}there is no {s}", .{ prefix, path });
+    }
+}
+
 fn detectCycles(
     gpa: Allocator,
     reachable: *const std.StringHashMapUnmanaged(Target),
     start_labels: []const []const u8,
+    diag: ?*diagnostic.Diagnostic,
 ) !void {
     var colors = std.StringHashMapUnmanaged(VisitColor).empty;
     defer colors.deinit(gpa);
+    var path: std.ArrayList([]const u8) = .empty;
+    defer path.deinit(gpa);
 
-    for (start_labels) |start| try dfsCycle(gpa, reachable, &colors, start);
+    for (start_labels) |start| dfsCycle(gpa, reachable, &colors, &path, start) catch |err| {
+        if (err == error.DependencyCycle) if (diag) |d| reportCycle(d, path.items);
+        return err;
+    };
+}
+
+fn reportCycle(d: *diagnostic.Diagnostic, path: []const []const u8) void {
+    const last = path[path.len - 1];
+    var start: usize = 0;
+    while (!std.mem.eql(u8, path[start], last)) start += 1;
+    var out: Io.Writer.Allocating = .init(d.allocator);
+    defer out.deinit();
+    out.writer.writeAll("dependency cycle: ") catch return;
+    for (path[start..], 0..) |label, i| out.writer.print("{s}{s}", .{ if (i == 0) "" else " -> ", label }) catch return;
+    d.set("{s}", .{out.written()});
 }
 
 fn dfsCycle(
     gpa: Allocator,
     reachable: *const std.StringHashMapUnmanaged(Target),
     colors: *std.StringHashMapUnmanaged(VisitColor),
+    path: *std.ArrayList([]const u8),
     label: []const u8,
 ) !void {
     if (colors.get(label)) |c| {
         switch (c) {
-            .visiting => return error.DependencyCycle,
+            .visiting => {
+                try path.append(gpa, label);
+                return error.DependencyCycle;
+            },
             .visited => return,
         }
     }
 
     try colors.put(gpa, label, .visiting);
+    try path.append(gpa, label);
     const target = reachable.get(label) orelse return error.TargetNotFound;
     for (target.deps) |dep| {
-        try dfsCycle(gpa, reachable, colors, dep);
+        try dfsCycle(gpa, reachable, colors, path, dep);
     }
+    _ = path.pop();
     try colors.put(gpa, label, .visited);
 }
 
@@ -916,6 +985,63 @@ test "cycle detection: self-dependency fails with error.DependencyCycle" {
         error.DependencyCycle,
         loadTargetGraph(io, gpa, fixture.root, "//libs/zig/self_cyc:loop", &cfg),
     );
+}
+
+fn expectLoadError(fixture: *FixtureRepo, files: []const [2][]const u8, root: []const u8, want_err: anyerror, want_msg: []const u8) !void {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    for (files) |f| {
+        if (Io.Dir.path.dirname(f[0])) |dir| try fixture.tmp.dir.createDirPath(io, dir);
+        try fixture.tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(want_err, loadTargetGraphRootsWith(io, gpa, fixture.root, &.{root}, &cfg, .{ .diagnostic = &diag }));
+    try std.testing.expectEqualStrings(want_msg, diag.get().?);
+}
+
+test "a dependency cycle is reported as the chain of labels that closes it" {
+    var fixture = try FixtureRepo.create(std.testing.allocator);
+    defer fixture.deinit();
+    try expectLoadError(&fixture, &.{
+        .{ "libs/zig/top/BUILD.kdl", "zig_library \"top\" {\n    deps \"//libs/zig/cyc_a:a\"\n}\n" },
+        .{ "libs/zig/cyc_a/BUILD.kdl", "zig_library \"a\" {\n    deps \"//libs/zig/cyc_b:b\"\n}\n" },
+        .{ "libs/zig/cyc_b/BUILD.kdl", "zig_library \"b\" {\n    deps \"//libs/zig/cyc_a:a\"\n}\n" },
+    }, "//libs/zig/top:top", error.DependencyCycle, "dependency cycle: //libs/zig/cyc_a:a -> //libs/zig/cyc_b:b -> //libs/zig/cyc_a:a");
+}
+
+test "a dependency on a missing package or target names the dependent and the BUILD.kdl it looked in" {
+    var fixture = try FixtureRepo.create(std.testing.allocator);
+    defer fixture.deinit();
+    try expectLoadError(&fixture, &.{
+        .{ "libs/zig/needs/BUILD.kdl", "zig_library \"needs\" {\n    deps \"//libs/zig/gone:x\"\n}\n" },
+    }, "//libs/zig/needs:needs", error.PackageNotFound, "target //libs/zig/needs:needs depends on //libs/zig/gone:x, but there is no libs/zig/gone/BUILD.kdl");
+    try expectLoadError(&fixture, &.{
+        .{ "libs/zig/needs2/BUILD.kdl", "zig_library \"needs2\" {\n    deps \"//libs/zig/kdl:nope\"\n}\n" },
+    }, "//libs/zig/needs2:needs2", error.TargetNotFound, "target //libs/zig/needs2:needs2 depends on //libs/zig/kdl:nope, but libs/zig/kdl/BUILD.kdl declares no target \"nope\"");
+    try expectLoadError(&fixture, &.{}, "//libs/zig/kdl:nope", error.TargetNotFound, "cannot load //libs/zig/kdl:nope: libs/zig/kdl/BUILD.kdl declares no target \"nope\"");
+}
+
+test "a malformed or invalid BUILD.kdl of a dependency is reported with its path, line and column" {
+    var fixture = try FixtureRepo.create(std.testing.allocator);
+    defer fixture.deinit();
+    try expectLoadError(&fixture, &.{
+        .{ "libs/zig/user/BUILD.kdl", "zig_library \"user\" {\n    deps \"//libs/zig/broken:b\"\n}\n" },
+        .{ "libs/zig/broken/BUILD.kdl", "zig_library \"b\" {\n    srcs \"a.zig\" }}\n" },
+    }, "//libs/zig/user:user", error.UnexpectedClosingBrace, "libs/zig/broken/BUILD.kdl:2:19: `}` closes no children block\n        srcs \"a.zig\" }}\n                      ^");
+    try expectLoadError(&fixture, &.{
+        .{ "libs/zig/slow/BUILD.kdl", "zig_library \"slow\" {\n    timeout \"forever\"\n}\n" },
+    }, "//libs/zig/slow:slow", error.InvalidAttribute, "libs/zig/slow/BUILD.kdl:2:5: zig_library \"slow\": `timeout`: invalid attribute value\n        timeout \"forever\"\n        ^");
+}
+
+test "an undeclared tag names the target and the tag" {
+    var fixture = try FixtureRepo.create(std.testing.allocator);
+    defer fixture.deinit();
+    try expectLoadError(&fixture, &.{
+        .{ "libs/zig/tagged/BUILD.kdl", "zig_library \"tagged\" {\n    tags \"nightly\"\n}\n" },
+    }, "//libs/zig/tagged:tagged", error.UndeclaredTag, "target //libs/zig/tagged:tagged has tag 'nightly' that WORKSPACE.kdl does not declare (add it to the `tags` block)");
 }
 
 test "writeJson shows runs_on only on a target that sets it" {

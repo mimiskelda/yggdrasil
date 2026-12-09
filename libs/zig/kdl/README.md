@@ -27,6 +27,12 @@ for (doc.nodes) |node| {
 
 Parse failures are reported as a specific `kdl.ParseError` (for example
 `error.UnterminatedString`, `error.InvalidNumber`, `error.ExpectedNodeName`).
+`kdl.parseReporting(allocator, source, &info)` also stores in `info.offset` the
+byte offset the error points at (the opening `{` of an unclosed children block,
+the start of an unterminated string or comment, the entry that failed);
+`kdl.locate(source, offset)` turns an offset into a 1-based line and column
+(counted in code points) with the text of that line, and `kdl.describe(err)`
+gives a short message for each error.
 
 ## Verification
 
@@ -40,4 +46,4 @@ Parse failures are reported as a specific `kdl.ParseError` (for example
 files; the tests parse them, round-trip them through a canonical printer and
 fuzz them with seeded truncations and byte mutations.
 
-The tests exercise the public API only: `parse` and the accessors on its result.
+The tests exercise the public API only: `parse`, `parseReporting`, `locate` and the accessors on its result.

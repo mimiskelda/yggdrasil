@@ -140,7 +140,57 @@ fn findByName(nodes: []const Node, name: []const u8) ?Node {
     return null;
 }
 
+pub const ErrorInfo = struct {
+    offset: usize = 0,
+};
+
+pub const Location = struct {
+    line: usize,
+    column: usize,
+    line_text: []const u8,
+    line_offset: usize,
+};
+
+pub fn describe(err: ParseError) []const u8 {
+    return switch (err) {
+        error.UnexpectedCharacter => "unexpected character",
+        error.UnexpectedEof => "unexpected end of file",
+        error.UnterminatedString => "string is never closed",
+        error.UnterminatedComment => "block comment is never closed",
+        error.InvalidEscape => "invalid escape in string",
+        error.InvalidNumber => "invalid number",
+        error.InvalidIdentifier => "invalid identifier",
+        error.ExpectedNodeName => "expected a node name",
+        error.ExpectedValue => "expected a value",
+        error.ExpectedPropertyValue => "expected a value after `=`",
+        error.UnexpectedClosingBrace => "`}` closes no children block",
+        error.UnclosedChildrenBlock => "children block `{` is never closed",
+        error.DuplicateChildrenBlock => "node has a second children block",
+        error.TrailingTokensAfterChildren => "node continues after its children block",
+        error.InvalidLineContinuation => "`\\` must be followed by a line break",
+        error.InvalidSlashdash => "`/-` comments out nothing",
+        error.OutOfMemory => "out of memory",
+    };
+}
+
+pub fn locate(source: []const u8, offset: usize) Location {
+    const at = @min(offset, source.len);
+    const line_start = if (std.mem.findScalarLast(u8, source[0..at], '\n')) |nl| nl + 1 else 0;
+    const line_end = std.mem.findAnyPos(u8, source, at, "\r\n") orelse source.len;
+    const column = (std.unicode.utf8CountCodepoints(source[line_start..at]) catch at - line_start) + 1;
+    return .{
+        .line = std.mem.countScalar(u8, source[0..line_start], '\n') + 1,
+        .column = column,
+        .line_text = std.mem.trimEnd(u8, source[line_start..line_end], "\r"),
+        .line_offset = at - line_start,
+    };
+}
+
 pub fn parse(allocator: Allocator, source: []const u8) ParseError!Document {
+    return parseReporting(allocator, source, null);
+}
+
+pub fn parseReporting(allocator: Allocator, source: []const u8, info: ?*ErrorInfo) ParseError!Document {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
 
@@ -151,7 +201,10 @@ pub fn parse(allocator: Allocator, source: []const u8) ParseError!Document {
         .source = if (has_bom) source[bom.len..] else source,
         .base = if (has_bom) bom.len else 0,
     };
-    const nodes = try parser.parseNodeList(.document);
+    const nodes = parser.parseNodeList(.document) catch |err| {
+        if (info) |i| i.offset = parser.base + (parser.fail_at orelse @min(parser.pos, parser.source.len));
+        return err;
+    };
     return .{ .arena = arena, .nodes = nodes };
 }
 
@@ -160,6 +213,12 @@ const Parser = struct {
     source: []const u8,
     base: usize = 0,
     pos: usize = 0,
+    fail_at: ?usize = null,
+
+    fn failAt(self: *Parser, at: usize, err: ParseError) ParseError {
+        if (self.fail_at == null) self.fail_at = at;
+        return err;
+    }
 
     fn spanFrom(self: *const Parser, start: usize) Span {
         return .{ .start = self.base + start, .end = self.base + self.pos };
@@ -249,6 +308,7 @@ const Parser = struct {
     }
 
     fn skipBlockComment(self: *Parser) ParseError!void {
+        const start = self.pos;
         self.pos += "/*".len;
         var depth: usize = 1;
         while (depth > 0) {
@@ -259,7 +319,7 @@ const Parser = struct {
                 depth -= 1;
                 self.pos += 2;
             } else if (self.advance() == null) {
-                return error.UnterminatedComment;
+                return self.failAt(start, error.UnterminatedComment);
             }
         }
     }
@@ -304,8 +364,8 @@ const Parser = struct {
         const type_annotation = try self.parseTypeAnnotation();
         const name_start = self.pos;
         var name = self.parseIdentifierOrString() catch |err| switch (err) {
-            error.InvalidIdentifier, error.UnexpectedCharacter => return error.ExpectedNodeName,
-            else => return err,
+            error.InvalidIdentifier, error.UnexpectedCharacter => return self.failAt(name_start, error.ExpectedNodeName),
+            else => return self.failAt(name_start, err),
         };
         const name_span: Span = .{ .start = self.base + name_start, .end = self.base + self.pos };
 
@@ -334,11 +394,12 @@ const Parser = struct {
                 self.pos += 2;
                 try self.skipNodeSpace();
                 const next = self.peek() orelse return error.InvalidSlashdash;
+                const at = self.pos;
                 if (next == '{') {
                     self.pos += 1;
-                    _ = try self.parseNodeList(.children);
+                    _ = self.parseNodeList(.children) catch |err| return self.failAt(at, err);
                 } else {
-                    _ = try self.parseEntry();
+                    _ = self.parseEntry() catch |err| return self.failAt(at, err);
                 }
                 continue;
             }
@@ -346,14 +407,14 @@ const Parser = struct {
                 if (children != null) return error.DuplicateChildrenBlock;
                 const open = self.pos;
                 self.pos += 1;
-                children = try self.parseNodeList(.children);
+                children = self.parseNodeList(.children) catch |err| return self.failAt(open, err);
                 children_span = self.spanFrom(open);
                 continue;
             }
             if (children != null) return error.TrailingTokensAfterChildren;
 
             const entry_start = self.pos;
-            switch (try self.parseEntry()) {
+            switch (self.parseEntry() catch |err| return self.failAt(entry_start, err)) {
                 .arg => |parsed| {
                     var arg = parsed;
                     arg.span = self.spanFrom(entry_start);
@@ -810,6 +871,41 @@ test "errors: malformed documents fail with a specific error and leak nothing" {
             return error.TestExpectedError;
         }
     }
+}
+
+test "parseReporting points at where a malformed document goes wrong" {
+    const cases = [_]struct { src: []const u8, line: usize, column: usize, err: ParseError }{
+        .{ .src = "a 1\nb {\n  c 1\n", .line = 2, .column = 3, .err = error.UnclosedChildrenBlock },
+        .{ .src = "a {\n  b {\n  }\n", .line = 1, .column = 3, .err = error.UnclosedChildrenBlock },
+        .{ .src = "a {}\n}\n", .line = 2, .column = 1, .err = error.UnexpectedClosingBrace },
+        .{ .src = "a \"x\" 12abc", .line = 1, .column = 7, .err = error.InvalidNumber },
+        .{ .src = "a\nb \"never closed\nc", .line = 2, .column = 3, .err = error.UnterminatedString },
+        .{ .src = "a\n  /* open\n", .line = 2, .column = 3, .err = error.UnterminatedComment },
+        .{ .src = "\xEF\xBB\xBFa\n123", .line = 2, .column = 1, .err = error.ExpectedNodeName },
+        .{ .src = "\u{e9}t\u{e9} k=\"\\q\"", .line = 1, .column = 5, .err = error.InvalidEscape },
+        .{ .src = "a\r\nb { c }\r\n}", .line = 3, .column = 1, .err = error.UnexpectedClosingBrace },
+    };
+    for (cases) |case| {
+        var info: ErrorInfo = .{};
+        try testing.expectError(case.err, parseReporting(testing.allocator, case.src, &info));
+        const loc = locate(case.src, info.offset);
+        if (loc.line != case.line or loc.column != case.column) {
+            std.debug.print("source: {s}\nwant: {d}:{d}, got: {d}:{d}\n", .{ case.src, case.line, case.column, loc.line, loc.column });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+test "locate returns the line holding an offset, without its line ending" {
+    const src = "first\r\nsecond line\nthird";
+    const loc = locate(src, 10);
+    try testing.expectEqual(@as(usize, 2), loc.line);
+    try testing.expectEqual(@as(usize, 4), loc.column);
+    try testing.expectEqualStrings("second line", loc.line_text);
+    const end = locate(src, src.len + 5);
+    try testing.expectEqual(@as(usize, 3), end.line);
+    try testing.expectEqual(@as(usize, 6), end.column);
+    try testing.expectEqualStrings("third", end.line_text);
 }
 
 test "accessors: lookups pick the right entry and typed getters reject other kinds" {

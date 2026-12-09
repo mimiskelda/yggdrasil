@@ -81,6 +81,7 @@ test {
     _ = gitignore;
     _ = pattern;
     _ = workspace;
+    _ = @import("loader/kdl_report.zig");
     _ = select;
     _ = fs;
     _ = build_file;
