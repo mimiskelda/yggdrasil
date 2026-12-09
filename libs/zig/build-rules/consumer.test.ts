@@ -196,3 +196,58 @@ test('rules archived for another rule protocol fail to load with both versions',
   assert.notEqual(build.status, 0, build.output);
   assert.match(build.output, /speak rule protocol 99; this Sindri speaks \d+( to \d+)?: update Sindri, or pin rules for protocol \d+/);
 });
+
+const raceTests = ['t1', 't2', 't3', 't4'];
+
+function raceWorkspace(t: TestContext): string {
+  const root = tempDir(t, 'sindri-rules-install-race-');
+  const pins = fs.readFileSync(path.join(repo, 'WORKSPACE.kdl'), 'utf8');
+  const files: Record<string, string> = {
+    'WORKSPACE.kdl': ['workspace "install-race"', `rules_dir ${JSON.stringify(rulesDir)}`, pinnedNode(pins, 'toolchain', 'bun'), ''].join('\n'),
+    'package.json': JSON.stringify({
+      name: 'install-race',
+      private: true,
+      workspaces: ['a'],
+      scripts: { postinstall: 'mkdir .installing && sleep 0.3 && rmdir .installing' },
+    }),
+    'a/package.json': JSON.stringify({ name: 'a', version: '1.0.0' }),
+    'bun.lock': JSON.stringify({
+      lockfileVersion: 2,
+      configVersion: 1,
+      workspaces: { '': { name: 'install-race' }, a: { name: 'a', version: '1.0.0' } },
+      packages: { a: ['a@workspace:a'] },
+    }),
+    'BUILD.kdl': raceTests.map((name) => `bun_test "${name}" {\n    hermetic #false\n    srcs "${name}.test.ts"\n    paths "${name}.test.ts"\n}\n`).join('\n'),
+  };
+  for (const name of raceTests) {
+    files[`${name}.test.ts`] = [
+      "import { appendFileSync } from 'node:fs';",
+      "import { test } from 'bun:test';",
+      `test('${name}', () => {`,
+      '  const start = Date.now();',
+      '  Bun.sleepSync(3000);',
+      `  appendFileSync('times', \`\${start} \${Date.now()}\\n\`);`,
+      '});',
+      '',
+    ].join('\n');
+  }
+  for (const [file, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  }
+  return root;
+}
+
+test('concurrent Bun run targets on a workspace without node_modules install one at a time and test in parallel', { timeout: 10 * 60_000 }, (t) => {
+  const root = raceWorkspace(t);
+  assert.equal(fs.existsSync(path.join(root, 'node_modules')), false);
+  const run = sindri(root, ['test', '-j', String(raceTests.length), ...raceTests.map((name) => `//:${name}`)]);
+  assert.equal(run.status, 0, run.output);
+  const spans = fs
+    .readFileSync(path.join(root, 'times'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => line.split(' ').map(Number) as [number, number]);
+  assert.equal(spans.length, raceTests.length, run.output);
+  assert.ok(Math.max(...spans.map(([start]) => start)) < Math.min(...spans.map(([, end]) => end)), `the tests did not overlap: ${JSON.stringify(spans)}`);
+});

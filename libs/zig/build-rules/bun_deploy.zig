@@ -21,7 +21,7 @@ test "deploys with the extra toolchains and the PublishInfo marker" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const out = try t.run(@This(), try t.withAttrs(stack, &.{ .{ "script", testing.str("deploy") }, .{ "toolchains", testing.str("pulumi") } }));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "pulumi" }), out.run_spec.?.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "pulumi", "rule_scripts" }), out.run_spec.?.toolchains);
     try std.testing.expectEqual(@as(usize, 2), out.providers.len);
     try std.testing.expectEqualStrings("PublishInfo", out.providers[1].name);
 }
@@ -33,7 +33,7 @@ test "refuses a dry run unless the target honours it" {
     const refusing_script = sr.action.scriptLines(
         \\set -eu
         \\cd "$SINDRI_WORKSPACE_ROOT"
-        \\'bun' 'install' '--frozen-lockfile' >&2
+        \\'bun' "$SINDRI_TOOLCHAIN_RULE_SCRIPTS"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2
         \\'/bin/sh' '-c' 'if [ "${SINDRI_DRY_RUN:-}" = 1 ]; then echo "$0 does not support --dry-run: its script does not honour SINDRI_DRY_RUN (set dry_run #true on the target once it does)" >&2; exit 2; fi' '//stacks/services/draupnir:deploy'
         \\'bun' 'run' '--filter' '@mimiskelda/stack-services-draupnir^...' '--if-present' 'build' >&2
         \\cd 'stacks/services/draupnir' && exec 'bun' 'run' 'deploy' "$@"
@@ -41,7 +41,7 @@ test "refuses a dry run unless the target honours it" {
     try std.testing.expectEqualStrings(try std.mem.join(t.ctx.arena, "\n", refusing_script), refusing.run_spec.?.entrypoint[2]);
     const honouring = try t.run(@This(), try t.withAttrs(stack, &.{ .{ "script", testing.str("deploy") }, .{ "dry_run", .{ .bool = true } } }));
     try std.testing.expectEqualStrings(
-        "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\ncd 'stacks/services/draupnir' && exec 'bun' 'run' 'deploy' \"$@\"",
+        "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\ncd 'stacks/services/draupnir' && exec 'bun' 'run' 'deploy' \"$@\"",
         honouring.run_spec.?.entrypoint[2],
     );
 }

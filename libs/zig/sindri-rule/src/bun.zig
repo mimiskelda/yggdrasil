@@ -18,10 +18,19 @@ pub const package_store = "bun_packages";
 
 pub const pass_through_env = [_][]const u8{ "PATH", "HOME", "TMPDIR", "TERM", "NO_COLOR", "FORCE_COLOR", "BUN_*" };
 
+pub const scripts_mount = "rule_scripts";
+
 pub const workspace_install: Step = .{ .run_to_stderr = .{
     .program = "bun",
-    .arguments = &.{ .{ .lit = "install" }, .{ .lit = "--frozen-lockfile" } },
+    .arguments = &.{
+        .{ .toolchain_path = .{ .name = scripts_mount, .path = "workspace-lock.ts" } },
+        .{ .lit = "bun" },
+        .{ .lit = "install" },
+        .{ .lit = "--frozen-lockfile" },
+    },
 } };
+
+pub const run_toolchains = toolchains ++ .{scripts_mount};
 
 pub const RunSpec = struct {
     steps: []const Step,
@@ -36,8 +45,13 @@ pub fn runTargetWithToolchains(ctx: *Context, input: Input, spec: RunSpec, extra
     return target.runTarget(ctx, input, .{
         .entrypoint = try action.render(ctx, try ctx.concat(Step, &.{ &.{workspace_install}, spec.steps }), .workspace),
         .pass_through_env = try ctx.concat([]const u8, &.{ &pass_through_env, spec.extra_env }),
-        .toolchains = try ctx.concat([]const u8, &.{ &toolchains, extra_toolchains }),
+        .toolchains = try runToolchains(ctx, extra_toolchains),
     });
+}
+
+pub fn runToolchains(ctx: *Context, extra: []const []const u8) Error![]const []const u8 {
+    for (extra) |n| if (std.mem.eql(u8, n, scripts_mount)) return ctx.concat([]const u8, &.{ &toolchains, extra });
+    return ctx.concat([]const u8, &.{ &toolchains, extra, &.{scripts_mount} });
 }
 
 pub fn scriptOrEntryTarget(ctx: *Context, input: Input) Error!Output {
@@ -103,7 +117,7 @@ pub fn cachedTarget(ctx: *Context, input: Input, spec: CachedSpec) Error!Output 
             .entrypoint = try action.render(ctx, replay, .workspace),
             .pass_through_env = &pass_through_env,
             .input_depset = 1,
-            .toolchains = &toolchains,
+            .toolchains = &run_toolchains,
         },
         .providers = try ctx.list(root.Provider, &.{try target.defaultInfo(ctx, 1)}),
     };
@@ -186,10 +200,10 @@ test "runTarget installs the workspace, then runs the steps with Bun's toolchain
     defer t.deinit();
     const ctx = &t.ctx;
     const out = try runTarget(ctx, .{ .src_artifact_ids = &.{7}, .srcs = &.{"s"} }, .{ .steps = &.{.{ .run = try Cmd.init("bun").rest(ctx) }}, .extra_env = &.{"CI"} });
-    const script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"$@\"";
+    const script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"$@\"";
     try std.testing.expectEqualDeep(Output{
         .depsets = &.{.{ .direct = &.{7} }},
-        .run_spec = .{ .entrypoint = &sh(script), .pass_through_env = &(pass_through_env ++ .{"CI"}), .toolchains = &.{"bun"} },
+        .run_spec = .{ .entrypoint = &sh(script), .pass_through_env = &(pass_through_env ++ .{"CI"}), .toolchains = &.{ "bun", "rule_scripts" } },
         .providers = &.{.{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 0 } }} }},
     }, out);
 }
@@ -229,7 +243,7 @@ test "cachedTarget builds in the sandbox with an offline install and replays the
         \\rm -f 'dist/a.map'
         \\cp "$SINDRI_OUTPUTS"/'dist/a.map' 'dist/a.map'
         \\[ "$#" -gt 0 ] || exit 0
-        \\'bun' 'install' '--frozen-lockfile' >&2
+        \\'bun' "$SINDRI_TOOLCHAIN_RULE_SCRIPTS"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2
         \\mkdir -p "$(dirname 'dist/a')"
         \\exec 'bun' 'build' '--outfile' 'dist/a' "$@"
     );
@@ -243,7 +257,7 @@ test "cachedTarget builds in the sandbox with an offline install and replays the
     const spec = out.run_spec.?;
     try expectArgv(&sh(try std.mem.join(ctx.arena, "\n", replay_script)), spec.entrypoint);
     try std.testing.expectEqual(@as(u64, 1), spec.input_depset);
-    try expectArgv(&.{"bun"}, spec.toolchains);
+    try expectArgv(&.{ "bun", "rule_scripts" }, spec.toolchains);
     try std.testing.expectEqualDeep(@as([]const root.Provider, &.{try target.defaultInfo(ctx, 1)}), out.providers);
 }
 
@@ -258,7 +272,7 @@ test "cachedTarget without an install needs only Bun and replays without copying
     try expectArgv(&.{"bun"}, act.toolchains);
     try expectArgv(&.{}, act.outputs);
     try expectArgv(try action.render(ctx, try ctx.concat(Step, &.{ try actionPrelude(ctx, false), &.{.{ .run = lint }} }), .sandbox), act.argv);
-    try expectArgv(&sh("set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n[ \"$#\" -gt 0 ] || exit 0\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'lint' '.' \"$@\""), out.run_spec.?.entrypoint);
+    try expectArgv(&sh("set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n[ \"$#\" -gt 0 ] || exit 0\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'lint' '.' \"$@\""), out.run_spec.?.entrypoint);
 }
 
 test "scriptTarget runs a workspace script with literal arguments" {

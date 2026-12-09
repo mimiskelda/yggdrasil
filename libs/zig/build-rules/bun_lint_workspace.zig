@@ -19,8 +19,8 @@ test "lints the root or the given paths in the workspace" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const cases = [_]struct { attrs: []const struct { []const u8, sr.Value }, script: []const u8 }{
-        .{ .attrs = &.{}, .script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'lint' '.' \"$@\"" },
-        .{ .attrs = &.{.{ "paths", try t.strs(&.{ "apps", "libs/ts" }) }}, .script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'lint' 'apps' 'libs/ts' \"$@\"" },
+        .{ .attrs = &.{}, .script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'lint' '.' \"$@\"" },
+        .{ .attrs = &.{.{ "paths", try t.strs(&.{ "apps", "libs/ts" }) }}, .script = "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'lint' 'apps' 'libs/ts' \"$@\"" },
     };
     for (cases) |c| {
         const commands = try sr.bun.commandsOf(&t.ctx, try t.run(@This(), try t.withAttrs(.{}, c.attrs)));

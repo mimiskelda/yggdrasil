@@ -82,12 +82,12 @@ test "replays the cached build into the workspace or runs it there when not herm
         \\rm -f 'out/b.js'
         \\cp "$SINDRI_OUTPUTS"/'out/b.js' 'out/b.js'
         \\[ "$#" -gt 0 ] || exit 0
-        \\'bun' 'install' '--frozen-lockfile' >&2
+        \\'bun' "$SINDRI_TOOLCHAIN_RULE_SCRIPTS"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2
     );
     const workspace = sr.action.scriptLines(
         \\set -eu
         \\cd "$SINDRI_WORKSPACE_ROOT"
-        \\'bun' 'install' '--frozen-lockfile' >&2
+        \\'bun' "$SINDRI_TOOLCHAIN_RULE_SCRIPTS"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2
     );
     const hermetic = try bun.commandsOf(ctx, try t.run(@This(), try t.withAttrs(build_input, &attrs)));
     try std.testing.expectEqualDeep(try sh(ctx, try ctx.concat([]const u8, &.{ cached, &.{build_line} })), hermetic.entrypoint);

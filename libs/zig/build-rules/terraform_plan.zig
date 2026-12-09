@@ -27,6 +27,7 @@ test "plan runs init and plan in the module from the workspace" {
     try std.testing.expectEqual(@as(usize, 0), out.actions.len);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"*"}), out.run_spec.?.pass_through_env);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"opentofu"}), out.run_spec.?.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"terraform:infra/live"}), out.run_spec.?.locks);
     try std.testing.expectEqual(@as(usize, 1), out.providers.len);
     try std.testing.expectEqualStrings("set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'tofu' '-chdir=infra/live' 'init' >&2\nexec 'tofu' '-chdir=infra/live' 'plan' \"$@\"", scriptOf(out));
     const tf = try t.run(@This(), try t.withAttrs(module_input, &.{ .{ "toolchain", testing.str("terraform") }, .{ "binary", testing.str("terraform") } }));
