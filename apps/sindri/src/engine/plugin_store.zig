@@ -1595,7 +1595,7 @@ test "a checked archive whose entries declare more bytes than the unverified bud
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, diag.get().?);
     try testing.expect(!w.published());
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", null);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", null);
 }
 
 test "an indexed checked blob that fails to unpack has its index entry dropped, so the next install downloads the archive" {
