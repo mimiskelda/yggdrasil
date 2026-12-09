@@ -164,6 +164,32 @@ describe('./sindri launcher', () => {
     assert.equal(requests.length, downloads);
   });
 
+  test('finds zig and bun in the first mise bin directory that has each, asking mise once, and puts them first on PATH', async () => {
+    const ws = workspace();
+    const dir = dirname(ws.root);
+    const miseLog = join(dir, 'mise.log');
+    const canary = join(dir, 'mise/bun-canary');
+    const tools = join(dir, 'tools');
+    write(join(canary, 'bun'), '#!/bin/sh\n', 0o755);
+    write(join(dir, 'mise/not-executable/zig'), '#!/bin/sh\n', 0o644);
+    write(
+      join(dir, 'mise-bin/mise'),
+      `#!/bin/sh\necho "$*" >> '${miseLog}'\nprintf '%s\\n' '${join(dir, 'mise/missing')}' '${join(dir, 'mise/not-executable')}' '${canary}' '${tools}'\n`,
+      0o755,
+    );
+    const env = { SINDRI_ZIG: '', SINDRI_BUN: '', PATH: `${join(dir, 'mise-bin')}:/usr/bin:/bin` };
+    await publish(ws, '#!/bin/sh\necho "$(command -v zig) $(command -v bun)"\n');
+    writeFileSync(miseLog, '');
+    const result = await launch(ws, ['query'], env);
+    assert.deepEqual([result.code, result.stdout], [0, `${join(tools, 'zig')} ${join(canary, 'bun')}\n`]);
+    assert.equal(readFileSync(miseLog, 'utf8'), 'bin-paths\n');
+
+    writeFileSync(miseLog, '');
+    const overridden = await launch(ws, ['query'], { ...env, SINDRI_ZIG: join(tools, 'zig'), SINDRI_BUN: join(tools, 'bun') });
+    assert.deepEqual([overridden.code, overridden.stdout], [0, `${join(tools, 'zig')} ${join(tools, 'bun')}\n`]);
+    assert.equal(readFileSync(miseLog, 'utf8'), '');
+  });
+
   test('compiles when the manifest lists a different hash, and caches the compiled binary', async () => {
     const ws = workspace();
     routes.set('/assets/sindri', { body: PREBUILT });
