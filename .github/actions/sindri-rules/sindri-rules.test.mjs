@@ -97,8 +97,8 @@ test('upload creates the hash prerelease with the archive and a checksum naming 
 
 function releaseRoot(t, tagCommit) {
   const root = tmp(t);
-  fs.writeFileSync(path.join(root, 'release-please-config.json'), JSON.stringify({ packages: { 'libs/roc/build-rules': { component: 'build-rules' } } }));
-  fs.writeFileSync(path.join(root, '.release-please-manifest.json'), JSON.stringify({ 'libs/roc/build-rules': '2.8.0' }));
+  fs.writeFileSync(path.join(root, 'release-please-config.json'), JSON.stringify({ packages: { 'libs/zig/build-rules': { component: 'build-rules' } } }));
+  fs.writeFileSync(path.join(root, '.release-please-manifest.json'), JSON.stringify({ 'libs/zig/build-rules': '2.8.0' }));
   const git = (args) => (args[0] === 'rev-parse' && args.includes('HEAD') ? `${head}\n` : `${tagCommit}\n`);
   return { root, git };
 }

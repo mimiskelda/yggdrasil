@@ -1,0 +1,6 @@
+// The test blocks of every Zig rule in libs/zig/build-rules, one test binary
+// per rule, against the rule library.
+zig_test "test" {
+    srcs "build.zig" "build.zig.zon" "parity.zig"
+    deps "//libs/zig/build-rules:zig-rules" "//libs/zig/sindri-rule:lib" "//libs/zig/curl:zig-cache"
+}

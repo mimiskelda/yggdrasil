@@ -1,6 +1,6 @@
 // Formatting and checks for the build rules themselves.
 
-// The Zig rules and their parity fixtures, for //libs/roc/build-rules/zig-tests:test.
+// The Zig rules and their parity fixtures, for //libs/zig/build-rules/zig-tests:test.
 zig_library "zig-rules" {
     srcs {
         glob "*.zig" "testdata/parity/**"
@@ -26,5 +26,5 @@ genrule "archive" {
     deps "//libs/zig/sindri-rule:lib"
     toolchains "bun"
     outs "sindri-rules.tar.gz" "sindri-rules.hash"
-    cmd "bun libs/roc/build-rules/rules-archive.ts pack --rules libs/roc/build-rules --zig-library libs/zig/sindri-rule --out libs/roc/build-rules/sindri-rules.tar.gz --hash-out libs/roc/build-rules/sindri-rules.hash"
+    cmd "bun libs/zig/build-rules/rules-archive.ts pack --rules libs/zig/build-rules --zig-library libs/zig/sindri-rule --out libs/zig/build-rules/sindri-rules.tar.gz --hash-out libs/zig/build-rules/sindri-rules.hash"
 }

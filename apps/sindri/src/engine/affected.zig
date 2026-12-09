@@ -1050,7 +1050,7 @@ test "defaultBaseRef precedence across CI providers" {
 }
 
 test "firstGlobalInput reports the first matching changed path" {
-    const patterns = [_][]const u8{ "WORKSPACE.kdl", "libs/roc/build-rules/**", "mise.toml" };
+    const patterns = [_][]const u8{ "WORKSPACE.kdl", "libs/zig/build-rules/**", "mise.toml" };
     const none = [_]ChangedFile{
         .{ .path = "apps/sindri/src/main.zig", .kind = .modified },
         .{ .path = "libs/roc/other/x.roc", .kind = .modified },
@@ -1059,10 +1059,10 @@ test "firstGlobalInput reports the first matching changed path" {
     try testing.expect(firstGlobalInput(&none, &patterns) == null);
     const some = [_]ChangedFile{
         .{ .path = "apps/sindri/src/main.zig", .kind = .modified },
-        .{ .path = "libs/roc/build-rules/rules/zig.roc", .kind = .deleted },
+        .{ .path = "libs/zig/build-rules/rules/zig.roc", .kind = .deleted },
         .{ .path = "mise.toml", .kind = .modified },
     };
-    try testing.expectEqualStrings("libs/roc/build-rules/rules/zig.roc", firstGlobalInput(&some, &patterns).?);
+    try testing.expectEqualStrings("libs/zig/build-rules/rules/zig.roc", firstGlobalInput(&some, &patterns).?);
 }
 
 test "diffBuildFile ignores tags, package block, formatting, comments, and target order" {

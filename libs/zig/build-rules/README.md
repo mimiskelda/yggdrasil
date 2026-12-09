@@ -1,6 +1,6 @@
 # Sindri Build Rules
 
-Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.zig` to Wasm with the mise-pinned `zig`, against the rule library [`libs/zig/sindri-rule`](../../zig/sindri-rule/README.md), and evaluates it in Wasmtime ([decision](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). Every rule is Zig: the Roc rules and their platform are gone, and Sindri refuses a rules tree that still holds a `.roc` rule ([decision](../../../docs/decisions/2026-12-08-remove-roc-from-sindri.md)). `WORKSPACE.kdl` sets `rules_dir "libs/roc/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here, or [pin a published archive](#pinning-the-published-archive) of this directory, as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.zig` file, the build fails with an error that names the rule and the directory searched.
+Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.zig` to Wasm with the mise-pinned `zig`, against the rule library [`libs/zig/sindri-rule`](../../zig/sindri-rule/README.md), and evaluates it in Wasmtime ([decision](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). Every rule is Zig: the Roc rules and their platform are gone, and Sindri refuses a rules tree that still holds a `.roc` rule ([decision](../../../docs/decisions/2026-12-08-remove-roc-from-sindri.md)). `WORKSPACE.kdl` sets `rules_dir "libs/zig/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here, or [pin a published archive](#pinning-the-published-archive) of this directory, as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.zig` file, the build fails with an error that names the rule and the directory searched.
 
 Rules are pure functions with no I/O. They receive the resolved target as data and return actions, an optional run spec, providers, and the depsets those refer to.
 
@@ -47,7 +47,7 @@ rules {
 
 - **A release** is the pin to use. Each `build-rules-v<version>` release carries `sindri-rules-<hash>.tar.gz` and `sindri-rules-<hash>.tar.gz.sha256`, whose first field is the `sha256` to pin. Release assets are never deleted.
 - **A commit on main**: every rules change on main is published as the prerelease `sindri-rules-<hash>` (`https://github.com/mimiskelda/yggdrasil/releases/download/sindri-rules-<hash>/sindri-rules-<hash>.tar.gz`), for trying a rule change before it is released. Only the five newest are kept; move the pin to a release before yours is pruned (a machine that already extracted it keeps building offline).
-- `<hash>` is the rules content hash: `bun libs/roc/build-rules/rules-archive.ts hash` prints it from a checkout without building. A change to a rule, the rule library (`sindri-rule/src/*.zig`) or a script gives a new one, because the hash covers exactly the files the archive carries; no other file does ([decision](../../../docs/decisions/2026-12-08-inputs-name-source-files.md)).
+- `<hash>` is the rules content hash: `bun libs/zig/build-rules/rules-archive.ts hash` prints it from a checkout without building. A change to a rule, the rule library (`sindri-rule/src/*.zig`) or a script gives a new one, because the hash covers exactly the files the archive carries; no other file does ([decision](../../../docs/decisions/2026-12-08-inputs-name-source-files.md)).
 - The releases are public, so the fetch needs no token. Sindri's archive fetch sends no credentials, so a fork published from a private repository cannot be pinned this way; use the local override instead.
 - Pair the pin with a Sindri release whose rule protocol range contains `protocol_version` in `sindri-rule/src/protocol.zig`; a mismatch fails at load naming both versions. Since build-rules 7.0.0 the archive holds no Roc rule, and an earlier Sindri that speaks protocol 4 still loads it; Sindri 5.0.0 and later refuse every older archive, which has Roc rules ([Migrating across a breaking release](#migrating-across-a-breaking-release)).
 - **Bumping it**: `sindri pin rules` downloads, verifies and extracts the new archive, prints its rule protocol (warning when the running Sindri does not speak it) and rewrites only `url=` and `sha256=` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)). Releases cut after decision 0226 also carry `sindri-rules.sha256`, a stable-named copy of the checksum line, so a version or a hash fits a URL template:
@@ -58,10 +58,10 @@ rules {
   ```
 
   An older release has no `sindri-rules.sha256`; pass its archive URL instead. Sindri cannot tell a release from a prerelease, so it does not warn about a per-hash pin: keep the hash form for trying a change.
-- **Local override**: to change a rule while working in the consuming workspace, run Sindri with `--rules-dir <path to a yggdrasil checkout>/libs/roc/build-rules` (or `SINDRI_RULES_DIR`). It replaces the pin for that command.
+- **Local override**: to change a rule while working in the consuming workspace, run Sindri with `--rules-dir <path to a yggdrasil checkout>/libs/zig/build-rules` (or `SINDRI_RULES_DIR`). It replaces the pin for that command.
 - **Compiling nothing**: the publishing job compiles every rule from the archive into yggdrasil's remote cache (instance `yggdrasil`). A consumer whose remote cache token can read that instance, and which runs the same Zig, fetches each compiled rule instead of compiling it. Without it, the first build on a machine compiles the rules it uses, once.
 
-The archive is built by `//libs/roc/build-rules:archive` (`rules-archive.ts pack`) and holds only sources: the top-level `*.zig` rules, the rule library as `sindri-rule/src/*.zig` (from `libs/zig/sindri-rule`, `--zig-library`) and `scripts/*` (the [helper scripts](#helper-scripts-rule_scripts)), at the archive root, sorted, mtime 0, owner 0:0, modes 0644 or 0755, gzip with no name or time. It has no prebuilt Wasm: the consuming workspace's Sindri compiles each rule with its own Zig. The same sources give the same bytes. `consumer.test.ts` checks that a workspace pinned to it builds without compiling a rule the local tree already compiled, and that an archive for another rule protocol fails with both versions.
+The archive is built by `//libs/zig/build-rules:archive` (`rules-archive.ts pack`) and holds only sources: the top-level `*.zig` rules, the rule library as `sindri-rule/src/*.zig` (from `libs/zig/sindri-rule`, `--zig-library`) and `scripts/*` (the [helper scripts](#helper-scripts-rule_scripts)), at the archive root, sorted, mtime 0, owner 0:0, modes 0644 or 0755, gzip with no name or time. It has no prebuilt Wasm: the consuming workspace's Sindri compiles each rule with its own Zig. The same sources give the same bytes. `consumer.test.ts` checks that a workspace pinned to it builds without compiling a rule the local tree already compiled, and that an archive for another rule protocol fails with both versions.
 
 ## Migrating across a breaking release
 
@@ -505,7 +505,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 - `declared_providers` is a tuple of string literals in one `pub const` declaration starting a line: Sindri reads it from the source text to select targets by provider without compiling the rule, and the library fails a result whose providers differ.
 - `ctx.fail("...", .{...})` fails the rule; the message fails the build as `rule '<rule>' failed for <label>: <message>`. Allocate from `ctx.arena` (`ctx.list`, `ctx.concat`, `ctx.print`); it lives for one evaluation.
 - A rule imports `std` and `sindri_rule` only, never another rule. A family's shared helpers go into the library as `src/<family>.zig`, exported from `root.zig`.
-- Tests are `test` blocks in the rule file (`sr.testing.Fixture`), run by `./sindri run //libs/roc/build-rules/zig-tests:test`.
+- Tests are `test` blocks in the rule file (`sr.testing.Fixture`), run by `./sindri run //libs/zig/build-rules/zig-tests:test`.
 
 Library modules (`sr.<module>`):
 
@@ -526,7 +526,7 @@ Library modules (`sr.<module>`):
 - `terraform`: Shared pieces of the `terraform_*` rules (see [Terraform / OpenTofu](#terraform--opentofu)): the `TerraformModuleInfo` provider (`moduleProvider`, and `moduleDir`, which finds the one dep providing it), the tool from the `toolchain` and `binary` attributes (`tool`), `inModule` (`<binary> -chdir=<dir> <subcommand>`), the fmt and validate steps (`fmtCheckSteps`, `validateSteps`, and `validateStepsFrom` with the `providers` attribute read by `providers` as `.builtin` or `.store`, whose toolchains `validateToolchains` lists, and `validateStepsWith`, which adds the `modules` attribute read by `modules` as `.not_vendored` or `.vendored`) with `cachedCheck` (or `cachedCheckWith`, given the toolchains) and `offline_env`, `changeSteps` / `changeTarget` (the init-then-plan/apply/destroy run targets with the dry-run plan), and `vendorSteps` / `vendorTarget` (`terraform_modules_vendor`, with `vendorDir` reading its `dir` attribute), for a workspace's own replacement of `terraform_plan` or `terraform_apply` to reuse.
 - `entry.zig`: The Wasm ABI, the root module Sindri compiles each rule under. It exports `sindri_alloc` and `sindri_eval`, imports only `sindri.rule_error`, runs the rule, and turns a panic or `ctx.fail` into the error Sindri reports.
 
-`apps/sindri/src/roc_host/wasm_host.zig` documents the wire protocol between Sindri and the rules: the input and output JSON, and the Wasm imports and exports.
+`apps/sindri/src/rule_host/wasm_host.zig` documents the wire protocol between Sindri and the rules: the input and output JSON, and the Wasm imports and exports.
 
 These rules declare the protocol version they speak as `pub const protocol_version = 4;` in `sindri-rule/src/protocol.zig`. Sindri reads that line as text before it reads or evaluates any rule, and refuses rules whose version it does not speak, naming both versions ([Sindri README, Rule protocol](../../../apps/sindri/README.md#rule-protocol)). Keep it a plain integer literal on its own line. Bump it, together with the range Sindri accepts (`apps/sindri/src/loader/rule_protocol.zig`), when the Wasm imports or exports, the input fields Sindri sends or the output fields it reads change shape or meaning. Adding a rule, editing the library's internals or changing a script does not bump it.
 
@@ -534,7 +534,7 @@ Compiled rules are cached under `.sindri/cache/rules`. The cache key covers the 
 
 ### Parity goldens
 
-The rules were Roc until build-rules 7.0.0 and were ported to Zig one family at a time, each byte-identical to its Roc original ([decision 2026-12-08-sindri-rules-in-zig](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). `testdata/parity/<rule>/` keeps the proof: each `<fixture>.json` is a rule input (the wire JSON Sindri sends) and `<fixture>.out` the recorded output of the former Roc rule, errors included. `//libs/roc/build-rules/zig-tests:test` runs every Zig rule over its fixtures and fails on any difference, so a change to a rule's output shows up there; when the change is intended, update the `.out` files with it and mark the commit breaking for the rules release.
+The rules were Roc until build-rules 7.0.0 and were ported to Zig one family at a time, each byte-identical to its Roc original ([decision 2026-12-08-sindri-rules-in-zig](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). `testdata/parity/<rule>/` keeps the proof: each `<fixture>.json` is a rule input (the wire JSON Sindri sends) and `<fixture>.out` the recorded output of the former Roc rule, errors included. `//libs/zig/build-rules/zig-tests:test` runs every Zig rule over its fixtures and fails on any difference, so a change to a rule's output shows up there; when the change is intended, update the `.out` files with it and mark the commit breaking for the rules release.
 
 ## Overlay rules
 
@@ -582,8 +582,8 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 This package's `BUILD.kdl` checks the rules themselves; the local suite (`bun scripts/validate.ts`) and CI run the check targets:
 
 ```sh
-./sindri run //libs/roc/build-rules/zig-tests:test   # the test blocks of every rule, and their parity goldens
-./sindri run //libs/roc/build-rules:zig-fmt-check    # zig fmt --check of the rules (:zig-fmt rewrites)
+./sindri run //libs/zig/build-rules/zig-tests:test   # the test blocks of every rule, and their parity goldens
+./sindri run //libs/zig/build-rules:zig-fmt-check    # zig fmt --check of the rules (:zig-fmt rewrites)
 ./sindri run //libs/zig/sindri-rule:test             # the rule library's own tests
 ./sindri run //:test-build-rules                     # tests that run rule scripts
 ```

@@ -21,8 +21,8 @@ const merkle = @import("../cas/merkle.zig");
 const action_cache = @import("../cas/action_cache.zig");
 const store_dir = @import("../cas/store_dir.zig");
 const depset_mod = @import("../depset/depset.zig");
-const rule_cache = @import("../roc_host/rule_cache.zig");
-const wasm_host = @import("../roc_host/wasm_host.zig");
+const rule_cache = @import("../rule_host/rule_cache.zig");
+const wasm_host = @import("../rule_host/wasm_host.zig");
 const grpc_mod = @import("../remote/grpc.zig");
 const remote_exec = @import("../remote/executor.zig");
 const cache_client = @import("../remote/cache_client.zig");
@@ -2818,7 +2818,7 @@ test "unionIndices merges sorted lists without duplicates, reusing a list that c
 }
 
 test "analysis gives every action and the run spec the target's runs_on, else the rule's exec" {
-    const wat_fixture = @import("../roc_host/wat_fixture.zig");
+    const wat_fixture = @import("../rule_host/wat_fixture.zig");
     const gpa = std.testing.allocator;
     const io = std.testing.io;
 

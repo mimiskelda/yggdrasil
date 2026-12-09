@@ -12,7 +12,7 @@ const pattern_mod = @import("../loader/pattern.zig");
 const fs_mod = @import("../loader/fs.zig");
 const diagnostic = @import("diagnostic.zig");
 const rule_decls = @import("rule_decls.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 const rules_source = @import("rules_source.zig");
 
 pub const isExpression = qe.isExpression;

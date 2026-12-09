@@ -3,7 +3,7 @@ const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
 const build_events = @import("build_events.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 const check_providers = "{\"name\":\"CheckInfo\",\"fields\":[]}";
 const workspace_providers = check_providers ++ ",{\"name\":\"WorkspaceInfo\",\"fields\":[]}";

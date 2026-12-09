@@ -287,7 +287,7 @@ describe('a scenario the base binary skips', () => {
 });
 
 describe('differingInputs', () => {
-  const inputs = { 'launcher source hash': 'h1', sindri: 'l1', 'libs/roc/build-rules': 'r1' };
+  const inputs = { 'launcher source hash': 'h1', sindri: 'l1', 'libs/zig/build-rules': 'r1' };
   const withInputs = (i: Record<string, string> | undefined, sha256 = 'ab'): BenchResult => ({ ...result({}), sindri: { path: '/s', sha256 }, inputs: i });
 
   test('is empty when every round of both sides ran the same binary and inputs', () => {
@@ -296,7 +296,7 @@ describe('differingInputs', () => {
 
   test('names a different binary or input', () => {
     assert.deepEqual(differingInputs([withInputs(inputs)], [withInputs(inputs, 'cd')]), ['Sindri binary']);
-    assert.deepEqual(differingInputs([withInputs(inputs)], [withInputs({ ...inputs, 'libs/roc/build-rules': 'r2' })]), ['libs/roc/build-rules']);
+    assert.deepEqual(differingInputs([withInputs(inputs)], [withInputs({ ...inputs, 'libs/zig/build-rules': 'r2' })]), ['libs/zig/build-rules']);
   });
 
   test('counts an input only one round records, or none recorded, as differing', () => {
@@ -307,7 +307,7 @@ describe('differingInputs', () => {
 });
 
 describe('launcher-startup wall time', () => {
-  const inputs = { 'launcher source hash': 'h1', sindri: 'l1', 'mise.toml': 'm1', 'WORKSPACE.kdl': 'w1', 'libs/roc/build-rules': 'r1' };
+  const inputs = { 'launcher source hash': 'h1', sindri: 'l1', 'mise.toml': 'm1', 'WORKSPACE.kdl': 'w1', 'libs/zig/build-rules': 'r1' };
   const launcher = (wall: number[]) => ({ ...scenario(wall, [1], {}), args: ['--help'] });
   const side = (sha256: string, i: Record<string, string>, launcherWall: number[], queryWall: number[]): BenchResult => ({
     ...result({ 'launcher-startup': launcher(launcherWall), 'cold-query': scenario(queryWall, [50], { targets: 10, packages_indexed: 5 }) }),
@@ -324,7 +324,7 @@ describe('launcher-startup wall time', () => {
   const status = (c: ReturnType<typeof compare>, name: string) => c.rows.find((r) => r.scenario === name && r.metric.kind === 'wall')!.status;
 
   test('is not gated when only the binary and the sources it hashes differ, while the other scenarios are', () => {
-    const changed = { ...inputs, 'launcher source hash': 'h2', 'libs/roc/build-rules': 'r2' };
+    const changed = { ...inputs, 'launcher source hash': 'h2', 'libs/zig/build-rules': 'r2' };
     const c = run(side('ab', inputs, [39, 45], [30, 31]), side('cd', changed, [53.6, 60], [40, 41]));
     assert.equal(status(c, 'launcher-startup'), 'changed');
     assert.deepEqual(

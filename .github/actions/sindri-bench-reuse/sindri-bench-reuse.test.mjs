@@ -29,8 +29,8 @@ function repo(t) {
   write('apps/sindri/bench/compare.test.ts', 'test\n');
   write('apps/sindri/testdata/cargo-crates/Cargo.lock', 'lock\n');
   write('libs/zig/kdl/src/root.zig', 'kdl\n');
-  write('libs/roc/build-rules/zig_compile.zig', 'rule\n');
-  write('libs/roc/build-rules/zig.test.mjs', 'test\n');
+  write('libs/zig/build-rules/zig_compile.zig', 'rule\n');
+  write('libs/zig/build-rules/zig.test.mjs', 'test\n');
   write('libs/ts/other/index.ts', 'other\n');
   write('.github/workflows/reusable-sindri-bench.yaml', 'name: bench\n');
   return { key: (settings = SETTINGS) => keyOf(dir, settings), write };
@@ -40,7 +40,7 @@ test('docs, tests, test data and other packages leave the key unchanged', (t) =>
   const r = repo(t);
   const before = r.key();
   r.write('apps/sindri/README.md', 'readme 2\n');
-  r.write('libs/roc/build-rules/zig.test.mjs', 'test 2\n');
+  r.write('libs/zig/build-rules/zig.test.mjs', 'test 2\n');
   r.write('apps/sindri/bench/compare.test.ts', 'test 2\n');
   r.write('apps/sindri/testdata/cargo-crates/Cargo.lock', 'lock 2\n');
   r.write('libs/ts/other/index.ts', 'other 2\n');
@@ -53,7 +53,7 @@ for (const [file, content] of [
   ['apps/sindri/src/new.zig', 'new\n'],
   ['apps/sindri/bench/main.ts', 'bench 2\n'],
   ['libs/zig/kdl/src/root.zig', 'kdl 2\n'],
-  ['libs/roc/build-rules/zig_compile.zig', 'rule 2\n'],
+  ['libs/zig/build-rules/zig_compile.zig', 'rule 2\n'],
   ['mise.toml', 'zig = "0.17.2"\n'],
   ['WORKSPACE.kdl', 'workspace 2\n'],
   ['.github/workflows/reusable-sindri-bench.yaml', 'name: bench 2\n'],

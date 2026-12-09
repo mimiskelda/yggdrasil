@@ -1,7 +1,7 @@
 sindri
 apps/sindri
 libs/zig
-libs/roc/build-rules
+libs/zig/build-rules
 :(exclude,glob)**/*.md
 :(exclude,glob)**/*.test.ts
 :(exclude,glob)**/*.test.mjs

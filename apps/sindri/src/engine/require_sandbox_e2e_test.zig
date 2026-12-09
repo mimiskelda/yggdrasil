@@ -3,7 +3,7 @@ const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
 const executor = @import("executor.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 test "Sandbox required (SINDRI_REQUIRE_SANDBOX): a build that would run actions outside the sandbox fails with the reason instead of falling back" {
     const gpa = std.testing.allocator;

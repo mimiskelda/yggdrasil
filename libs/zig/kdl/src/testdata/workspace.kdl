@@ -1,6 +1,6 @@
 workspace "hoddmimir"
 // Every build rule is a Roc file `<rules_dir>/<rule>.roc` (Sindri has no built-in rules).
-rules_dir "libs/roc/build-rules"
+rules_dir "libs/zig/build-rules"
 
 // `--affected`: changes here mark every target affected (Sindri itself is built from these).
 // mise.toml, rules_dir and WORKSPACE.kdl are always global.

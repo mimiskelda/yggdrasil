@@ -473,7 +473,7 @@ describe('./sindri launcher', () => {
       ['libs/zig/kdl/build.zig', '// kdl build, edited\n'],
       ['apps/sindri/wasmtime.version', '51.0.0\n'],
       ['apps/sindri/BUILD.kdl', 'zig_compile "native" { flags "-Dcpu=baseline" }\n'],
-      ['libs/roc/build-rules/zig_compile.zig', '// zig build\n'],
+      ['libs/zig/build-rules/zig_compile.zig', '// zig build\n'],
       ['libs/zig/sindri-rule/src/rust.zig', '// -D options for Rust archives\n'],
       ['mise.toml', '[tools]\nzig = "0.18.0"\n'],
     ];

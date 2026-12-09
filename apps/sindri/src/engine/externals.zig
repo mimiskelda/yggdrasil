@@ -6,7 +6,7 @@ const local_cas = @import("../cas/local_cas.zig");
 const fetch_mod = @import("../cas/fetch.zig");
 const digest_mod = @import("../cas/digest.zig");
 const diagnostic = @import("diagnostic.zig");
-const wasm_host = @import("../roc_host/wasm_host.zig");
+const wasm_host = @import("../rule_host/wasm_host.zig");
 const archive_mod = @import("archive.zig");
 
 const Diagnostic = diagnostic.Diagnostic;

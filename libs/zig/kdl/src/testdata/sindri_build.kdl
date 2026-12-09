@@ -1,6 +1,6 @@
 zig_binary "sindri" {
     srcs "src/cli/main.zig" "src/root.zig" {
-        glob "src/loader/*.zig" "src/engine/*.zig" "src/cas/*.zig" "src/depset/*.zig" "src/roc_host/*.zig" "src/remote/*.zig"
+        glob "src/loader/*.zig" "src/engine/*.zig" "src/cas/*.zig" "src/depset/*.zig" "src/rule_host/*.zig" "src/remote/*.zig"
     }
     deps "//libs/zig/kdl:lib"
 }

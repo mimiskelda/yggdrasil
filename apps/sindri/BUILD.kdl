@@ -1,16 +1,16 @@
 zig_binary "sindri" {
     srcs "src/cli/main.zig" "src/root.zig" {
-        glob "src/loader/*.zig" "src/engine/*.zig" "src/engine/testdata/*.zig" "src/engine/testdata/build_events/*.ndjson" "src/cas/*.zig" "src/depset/*.zig" "src/roc_host/*.zig" "src/remote/*.zig"
+        glob "src/loader/*.zig" "src/engine/*.zig" "src/engine/testdata/*.zig" "src/engine/testdata/build_events/*.ndjson" "src/cas/*.zig" "src/depset/*.zig" "src/rule_host/*.zig" "src/remote/*.zig"
     }
     deps "//libs/zig/kdl:lib" "//libs/zig/curl:lib"
 }
 
-// A cached action (libs/roc/build-rules/README.md, `zig_test`). The live
+// A cached action (libs/zig/build-rules/README.md, `zig_test`). The live
 // remote cache and remote execution tests skip in it (it sees no host
 // variables); run them with `-- <args>` and their variables set (README.md,
 // "Tests").
 zig_test "test" {
-    deps ":sindri" "//libs/zig/kdl:package" "//libs/zig/curl:zig-cache" "//libs/zig/curl:c-libs" (keep)"//libs/roc/build-rules:zig-rules" (keep)"//libs/zig/sindri-rule:lib"
+    deps ":sindri" "//libs/zig/kdl:package" "//libs/zig/curl:zig-cache" "//libs/zig/curl:c-libs" (keep)"//libs/zig/build-rules:zig-rules" (keep)"//libs/zig/sindri-rule:lib"
     srcs "build.zig" "build.zig.zon"
     toolchain_options "wasmtime-prefix=wasmtime"
 }

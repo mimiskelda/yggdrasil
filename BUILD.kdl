@@ -1,5 +1,5 @@
 // Repository workflow targets. Every JavaScript/TypeScript operation runs on
-// the pinned Bun toolchain (WORKSPACE.kdl; see libs/roc/build-rules/README.md).
+// the pinned Bun toolchain (WORKSPACE.kdl; see libs/zig/build-rules/README.md).
 //
 // Bun targets that declare their inputs are cached, sandboxed actions. The
 // whole-tree checks below (`bun_*_workspace`, `release_config_check`) read
@@ -14,7 +14,7 @@ ts_library "bun-workspace" {
 }
 
 // The root Cargo workspace (manifest, lockfile and rustfmt settings) every
-// Rust action reads: Rust targets depend on it (libs/roc/build-rules/README.md,
+// Rust action reads: Rust targets depend on it (libs/zig/build-rules/README.md,
 // Rust rules).
 ts_library "cargo-workspace" {
     srcs "Cargo.toml" "Cargo.lock" "rustfmt.toml"
@@ -35,20 +35,20 @@ zig_cc_runtime "zig-cc-runtime"
 rust_deps "cargo-deps-test" {
     deps ":cargo-workspace" ":zig-cc-runtime"
     mode "test"
-    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/roc/build-rules/testdata/rust-member-fixture/Cargo.toml"
+    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/zig/build-rules/testdata/rust-member-fixture/Cargo.toml"
 }
 
 rust_deps "cargo-deps-clippy" {
     deps ":cargo-workspace" ":zig-cc-runtime"
     mode "clippy"
-    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/roc/build-rules/testdata/rust-member-fixture/Cargo.toml"
+    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/zig/build-rules/testdata/rust-member-fixture/Cargo.toml"
 }
 
 rust_deps "cargo-deps-release" {
     deps ":cargo-workspace" ":zig-cc-runtime"
     mode "build"
     targets "host" "x86_64-unknown-linux-gnu" "aarch64-unknown-linux-gnu"
-    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/roc/build-rules/testdata/rust-member-fixture/Cargo.toml"
+    srcs "libs/rust/binary-fixture/Cargo.toml" "libs/rust/cross-fixture/Cargo.toml" "libs/rust/library-fixture/Cargo.toml" "libs/rust/staticlib-fixture/Cargo.toml" "libs/zig/build-rules/testdata/rust-member-fixture/Cargo.toml"
 }
 
 // Checks that Cargo.lock matches every workspace crate's manifest (`cargo
@@ -56,8 +56,8 @@ rust_deps "cargo-deps-release" {
 // they cannot use `--locked`; this is what catches a stale lockfile.
 cargo_lockfile "cargo-lock" {
     deps ":cargo-workspace"
-    srcs "libs/rust/cross-fixture/build.rs" "libs/roc/build-rules/testdata/rust-member-fixture/Cargo.toml" "libs/rust/staticlib-fixture/build.rs" {
-        glob "libs/rust/*/Cargo.toml" "libs/rust/*/src/**/*.rs" "libs/roc/build-rules/testdata/rust-member-fixture/src/**/*.rs"
+    srcs "libs/rust/cross-fixture/build.rs" "libs/zig/build-rules/testdata/rust-member-fixture/Cargo.toml" "libs/rust/staticlib-fixture/build.rs" {
+        glob "libs/rust/*/Cargo.toml" "libs/rust/*/src/**/*.rs" "libs/zig/build-rules/testdata/rust-member-fixture/src/**/*.rs"
     }
 }
 
@@ -69,7 +69,7 @@ bun_lint_workspace "lint" {
     deps (keep)":install"
     srcs "bunfig.toml"
     paths "apps/sindri/bench" "apps/sindri/docs" "scripts" ".github/actions/sindri-build-events" \
-        "libs/roc/build-rules/scripts" "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" "libs/roc/build-rules/buf_breaking.test.mjs"
+        "libs/zig/build-rules/scripts" "libs/zig/build-rules/buf-generate-routing.test.ts" "libs/zig/build-rules/buf-generate.test.ts" "libs/zig/build-rules/npm-package-checks.test.ts" "libs/zig/build-rules/npm-publish.test.ts" "libs/zig/build-rules/buf_breaking.test.mjs"
 }
 
 bun_fmt "fmt" {
@@ -99,31 +99,31 @@ bun_test "test-actions" {
 
 bun_test "test-build-rules" {
     deps ":bun-workspace"
-    srcs "libs/roc/build-rules/rule-script.mjs" \
-        "libs/roc/build-rules/release_asset.zig" "libs/roc/build-rules/release_asset.test.mjs" \
-        "libs/roc/build-rules/smoke_test.zig" "libs/roc/build-rules/smoke_test.test.mjs" \
-        "libs/roc/build-rules/npm_publish.zig" "libs/roc/build-rules/npm_publish.test.mjs" \
-        "libs/roc/build-rules/github_release_asset.zig" "libs/roc/build-rules/github_release_asset.test.mjs" \
-        "libs/roc/build-rules/buf_breaking.zig" "libs/roc/build-rules/buf_breaking.test.mjs" \
-        "libs/zig/sindri-rule/src/zig.zig" "libs/roc/build-rules/zig_compile.zig" "libs/roc/build-rules/zig.test.mjs" \
-        "libs/zig/sindri-rule/src/rust.zig" "libs/roc/build-rules/rust.test.mjs" \
-        "libs/roc/build-rules/buf-generate-routing.test.ts" "libs/roc/build-rules/buf-generate.test.ts" "libs/roc/build-rules/npm-package-checks.test.ts" "libs/roc/build-rules/npm-publish.test.ts" \
-        "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/rules-archive.test.ts" {
-        glob "libs/roc/build-rules/scripts/*.ts"
+    srcs "libs/zig/build-rules/rule-script.mjs" \
+        "libs/zig/build-rules/release_asset.zig" "libs/zig/build-rules/release_asset.test.mjs" \
+        "libs/zig/build-rules/smoke_test.zig" "libs/zig/build-rules/smoke_test.test.mjs" \
+        "libs/zig/build-rules/npm_publish.zig" "libs/zig/build-rules/npm_publish.test.mjs" \
+        "libs/zig/build-rules/github_release_asset.zig" "libs/zig/build-rules/github_release_asset.test.mjs" \
+        "libs/zig/build-rules/buf_breaking.zig" "libs/zig/build-rules/buf_breaking.test.mjs" \
+        "libs/zig/sindri-rule/src/zig.zig" "libs/zig/build-rules/zig_compile.zig" "libs/zig/build-rules/zig.test.mjs" \
+        "libs/zig/sindri-rule/src/rust.zig" "libs/zig/build-rules/rust.test.mjs" \
+        "libs/zig/build-rules/buf-generate-routing.test.ts" "libs/zig/build-rules/buf-generate.test.ts" "libs/zig/build-rules/npm-package-checks.test.ts" "libs/zig/build-rules/npm-publish.test.ts" \
+        "libs/zig/build-rules/rules-archive.ts" "libs/zig/build-rules/rules-archive.test.ts" {
+        glob "libs/zig/build-rules/scripts/*.ts"
     }
-    paths "libs/roc/build-rules"
+    paths "libs/zig/build-rules"
 }
 
-// Builds a workspace outside this one (libs/roc/build-rules/testdata/consumer,
+// Builds a workspace outside this one (libs/zig/build-rules/testdata/consumer,
 // copied to a temporary directory) with these rules through `./sindri`, so it
 // runs in the workspace; srcs are what `--affected` selects it by.
 bun_test "test-rules-consumer" {
     hermetic #false
     deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-typescript:wasm"
-    srcs "sindri" "WORKSPACE.kdl" "libs/roc/build-rules/BUILD.kdl" "libs/roc/build-rules/consumer.test.ts" "libs/roc/build-rules/rules-archive.ts" "libs/roc/build-rules/tsconfig.json" {
-        glob "libs/roc/build-rules/*.zig" "libs/roc/build-rules/scripts/*.ts" "libs/roc/build-rules/testdata/consumer/**" "libs/zig/sindri-rule/src/*.zig"
+    srcs "sindri" "WORKSPACE.kdl" "libs/zig/build-rules/BUILD.kdl" "libs/zig/build-rules/consumer.test.ts" "libs/zig/build-rules/rules-archive.ts" "libs/zig/build-rules/tsconfig.json" {
+        glob "libs/zig/build-rules/*.zig" "libs/zig/build-rules/scripts/*.ts" "libs/zig/build-rules/testdata/consumer/**" "libs/zig/sindri-rule/src/*.zig"
     }
-    paths "libs/roc/build-rules/consumer.test.ts"
+    paths "libs/zig/build-rules/consumer.test.ts"
     // The launcher's resolved tools, for the inner `./sindri`: where mise does
     // not trust this checkout (CI), its shims refuse to run.
     pass_through_env "SINDRI_ZIG" "SINDRI_BUN" "SINDRI_REMOTE_CACHE" "SINDRI_REMOTE_CACHE_TRANSPORT" "SINDRI_REMOTE_INSTANCE_NAME" "SINDRI_REMOTE_CACHE_TOKEN" "SINDRI_LAUNCHER_OPTIMIZE"
@@ -132,10 +132,10 @@ bun_test "test-rules-consumer" {
 bun_test "test-terraform-rules" {
     hermetic #false
     deps ":bun-workspace" (keep)":install" (keep)"//libs/zig/plugin-terraform:wasm"
-    srcs "sindri" "WORKSPACE.kdl" "libs/roc/build-rules/terraform.test.ts" {
-        glob "libs/roc/build-rules/terraform*.zig" "libs/roc/build-rules/testdata/terraform/**" "libs/zig/sindri-rule/src/*.zig"
+    srcs "sindri" "WORKSPACE.kdl" "libs/zig/build-rules/terraform.test.ts" {
+        glob "libs/zig/build-rules/terraform*.zig" "libs/zig/build-rules/testdata/terraform/**" "libs/zig/sindri-rule/src/*.zig"
     }
-    paths "libs/roc/build-rules/terraform.test.ts"
+    paths "libs/zig/build-rules/terraform.test.ts"
     pass_through_env "SINDRI_ZIG" "SINDRI_BUN" "SINDRI_REMOTE_CACHE" "SINDRI_REMOTE_CACHE_TRANSPORT" "SINDRI_REMOTE_INSTANCE_NAME" "SINDRI_REMOTE_CACHE_TOKEN" "SINDRI_LAUNCHER_OPTIMIZE"
 }
 
