@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const bun_lock = @import("bun_lock.zig");
 
-pub const protocol_version = 2;
+pub const protocol_version = 3;
 
 const Lockfile = struct {
     path: []const u8,
@@ -18,7 +18,7 @@ const Request = struct {
     protocol: i64,
     request: []const u8,
     store: []const u8 = "",
-    lockfile: Lockfile,
+    lockfiles: []const Lockfile,
     platform: Platform,
     round: i64 = 0,
 };
@@ -55,9 +55,10 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
     const cpu = bun_lock.npmCpu(request.platform.arch) orelse
         return fail(a, message, "unsupported platform: no npm name for arch \"{s}\" (os \"{s}\")", .{ request.platform.arch, request.platform.os });
 
-    const path = request.lockfile.path;
+    const lockfile = try onlyLockfile(a, request.store, request.lockfiles, message);
+    const path = lockfile.path;
     var parse_message: []const u8 = "";
-    const packages = bun_lock.parse(a, request.lockfile.contents, bun_lock.default_registry, &parse_message) catch |err| switch (err) {
+    const packages = bun_lock.parse(a, lockfile.contents, bun_lock.default_registry, &parse_message) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail(a, message, "{s}: {s}", .{ path, parse_message }),
     };
@@ -69,6 +70,16 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
     }
     const no_files: []const []const u8 = &.{};
     return json(a, .{ .protocol = protocol_version, .store = .{ .archives = archives.items, .files = no_files, .check = false, .read_only = false } });
+}
+
+fn onlyLockfile(a: Allocator, name: []const u8, lockfiles: []const Lockfile, message: *[]const u8) Error!Lockfile {
+    if (lockfiles.len == 1) return lockfiles[0];
+    var paths: std.ArrayList(u8) = .empty;
+    for (lockfiles, 0..) |l, i| {
+        if (i > 0) try paths.appendSlice(a, ", ");
+        try paths.appendSlice(a, l.path);
+    }
+    return fail(a, message, "store \"{s}\" takes exactly one lock file and was given {d}{s}{s}", .{ name, lockfiles.len, if (lockfiles.len == 0) "" else ": ", paths.items });
 }
 
 fn fail(a: Allocator, message: *[]const u8, comptime fmt: []const u8, args: anytype) Error {

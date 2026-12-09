@@ -415,18 +415,18 @@ test "pin plugin prints each capability's protocol, warns about each one this Si
     const gpa = testing.allocator;
     const cases = [_]struct { reply: []const u8, printed: []const u8, warned: []const u8 }{
         .{
-            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":2}}",
-            .printed = "  capabilities: sync protocol 1, store protocol 2\n",
+            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":3}}",
+            .printed = "  capabilities: sync protocol 1, store protocol 3\n",
             .warned = "",
         },
         .{
             .reply = "{\"protocol\":1,\"capabilities\":{\"store\":1}}",
             .printed = "  capabilities: store protocol 1\n",
-            .warned = "warning: the new plugin \"typescript\" offers `store` protocol 1; this Sindri speaks store protocol 2: pin a newer plugin\n",
+            .warned = "warning: the new plugin \"typescript\" offers `store` protocol 1; this Sindri speaks store protocol 3: pin a newer plugin\n",
         },
         .{
-            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":2}}",
-            .printed = "  capabilities: sync protocol 2, store protocol 2\n",
+            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3}}",
+            .printed = "  capabilities: sync protocol 2, store protocol 3\n",
             .warned = "warning: the new plugin \"typescript\" offers `sync` protocol 2; this Sindri speaks sync protocol 1: update Sindri before using it\n",
         },
         .{

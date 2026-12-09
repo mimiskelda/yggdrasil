@@ -113,6 +113,7 @@ pub const EntryReport = struct {
 pub const ExtractOptions = struct {
     strip_components: u32 = 0,
     normalize: bool = false,
+    refuse_links: bool = false,
     exclude: []const []const u8 = &.{},
 };
 
@@ -139,7 +140,7 @@ pub fn extractWith(
     report: ?*EntryReport,
     options: ExtractOptions,
 ) !void {
-    var sink: Sink = .{ .io = io, .root = dest, .report = report, .strip = options.strip_components, .normalize = options.normalize, .exclude = options.exclude };
+    var sink: Sink = .{ .io = io, .root = dest, .report = report, .strip = options.strip_components, .normalize = options.normalize, .refuse_links = options.refuse_links, .exclude = options.exclude };
     defer sink.deinit();
     try file_reader.seekTo(0);
     const in = &file_reader.interface;
@@ -219,6 +220,7 @@ const Sink = struct {
     report: ?*EntryReport,
     strip: u32 = 0,
     normalize: bool = false,
+    refuse_links: bool = false,
     exclude: []const []const u8 = &.{},
     parent: ?Parent = null,
 
@@ -311,6 +313,7 @@ const Sink = struct {
 
     fn makeSymlink(s: *Sink, rel: []const u8, target: []const u8) !void {
         if (rel.len == 0) return error.ArchiveEntryPathUnsafe;
+        if (s.refuse_links) return error.ArchiveLinkRefused;
         try checkSymlinkTarget(rel, target);
         const parent = try s.openDirNoFollow(Io.Dir.path.dirnamePosix(rel) orelse "");
         parent.symLink(s.io, target, Io.Dir.path.basenamePosix(rel), .{}) catch |err| return switch (err) {
@@ -845,6 +848,43 @@ test "extract rejects path traversal, absolute paths, escaping symlinks and writ
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "real/x", .{}));
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out/real/x", .{}));
     };
+}
+
+test "extractWith refuse_links fails on an in-tree symlink, naming it, and still unpacks files and directories" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    for ([_]Format{ .zip, .tar, .tar_gz }) |f| {
+        const plain = try buildArchive(gpa, f, &.{ .{ .name = "m/", .kind = .dir }, .{ .name = "m/a.go", .data = "package m" } });
+        defer gpa.free(plain);
+        const linked = try buildArchive(gpa, f, &.{ .{ .name = "m/a.go", .data = "package m" }, .{ .name = "m/injected.go", .data = "a.go", .kind = .symlink } });
+        defer gpa.free(linked);
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "plain", .data = plain });
+        try tmp.dir.writeFile(io, .{ .sub_path = "linked", .data = linked });
+        for ([_][]const u8{ "plain", "linked" }) |name| {
+            try tmp.dir.createDirPath(io, "out");
+            var out = try tmp.dir.openDir(io, "out", .{});
+            defer out.close(io);
+            var file = try tmp.dir.openFile(io, name, .{});
+            defer file.close(io);
+            var buf: [4096]u8 = undefined;
+            var reader = file.reader(io, &buf);
+            var report: EntryReport = .{};
+            const got = extractWith(io, gpa, &reader, f, out, &report, .{ .refuse_links = true });
+            if (std.mem.eql(u8, name, "plain")) {
+                try got;
+                const data = try out.readFileAlloc(io, "m/a.go", gpa, .limited(64));
+                defer gpa.free(data);
+                try testing.expectEqualStrings("package m", data);
+                try tmp.dir.deleteTree(io, "out");
+            } else {
+                try testing.expectError(error.ArchiveLinkRefused, got);
+                try testing.expectEqualStrings("m/injected.go", report.name().?);
+                try testing.expectError(error.FileNotFound, out.statFile(io, "m/injected.go", .{}));
+            }
+        }
+    }
 }
 
 test "extract places entries whose parents come in any order and refuses a symlink below the last parent" {

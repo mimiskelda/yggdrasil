@@ -13,7 +13,7 @@ export interface ToolchainPin {
 
 export type Pins = Map<string, ToolchainPin>;
 
-export const TOOLCHAINS = ['bun', 'zig', 'buf', 'rust', 'opentofu'] as const;
+export const TOOLCHAINS = ['bun', 'zig', 'buf', 'rust', 'opentofu', 'go'] as const;
 
 const MISE_TOOLS: Record<string, string> = {
   bun: 'http:bun',
@@ -21,6 +21,7 @@ const MISE_TOOLS: Record<string, string> = {
   buf: 'buf',
   rust: 'rust',
   opentofu: 'opentofu',
+  go: 'go',
 };
 
 const MISE_PLATFORMS: Record<string, string> = {

@@ -148,6 +148,62 @@ test "a store whose plugin is a workspace label builds the plugin first, then fi
     try testing.expectEqual(@as(usize, 0), second.executed);
 }
 
+test "a store with several lock files reads a pin from the second and is keyed again when that file changes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const base = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    defer gpa.free(base);
+    const alpha = try archive.buildArchive(gpa, .zip, &.{.{ .name = "alpha-1.0/README", .data = "alpha" }});
+    defer gpa.free(alpha);
+    const index = try std.fmt.allocPrint(gpa, "{{\"alpha\":\"{s}/alpha.zip\"}}", .{base});
+    defer gpa.free(index);
+    var alpha_sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(alpha, &alpha_sha, .{});
+    const first = try std.fmt.allocPrint(gpa, "base {s}\n", .{base});
+    defer gpa.free(first);
+    const second = try std.fmt.allocPrint(gpa, "pkg alpha {s}\n", .{&std.fmt.bytesToHex(alpha_sha, .lower)});
+    defer gpa.free(second);
+
+    var fx = try Fixture.init(io, gpa,
+        \\workspace "w"
+        \\rules_dir "rules"
+        \\plugin "fixture" wasm="tools/fixture.wasm" {
+        \\    store "pkgs" lockfile="registry.lock" {
+        \\        lockfile "deps/second.lock"
+        \\    }
+        \\}
+        \\
+    , "");
+    defer fx.deinit(gpa);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "registry.lock", .data = first });
+    try fx.tmp.dir.createDirPath(io, "deps");
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "deps/second.lock", .data = second });
+
+    var diag = pipeline.Diagnostic.init(gpa);
+    defer diag.deinit();
+    const routes = [_]TestRegistry.Route{
+        .{ .path = "/index.json", .body = index },
+        .{ .path = "/alpha.zip", .body = alpha },
+    };
+    var built: BuildCall = .{ .fx = &fx, .diag = &diag };
+    try testing.expectEqual(@as(usize, 2), try serveWhile(server, 2, &routes, &built));
+    const out = try fx.tmp.dir.readFileAlloc(io, "sindri-out/pkg/out.txt", gpa, .limited(256));
+    defer gpa.free(out);
+    try testing.expectEqualStrings("alpha\n", out);
+
+    var unchanged: BuildCall = .{ .fx = &fx, .diag = &diag };
+    try testing.expectEqual(@as(usize, 0), try serveWhile(server, 0, &routes, &unchanged));
+
+    const edited = try std.fmt.allocPrint(gpa, "{s}mode normalize\n", .{second});
+    defer gpa.free(edited);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "deps/second.lock", .data = edited });
+    var rekeyed: BuildCall = .{ .fx = &fx, .diag = &diag };
+    try testing.expectEqual(@as(usize, 1), try serveWhile(server, 1, &routes, &rekeyed));
+}
+
 test "a label plugin whose own build needs its store fails, naming the store, the plugin and the label" {
     const gpa = testing.allocator;
     const io = testing.io;

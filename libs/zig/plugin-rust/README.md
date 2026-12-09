@@ -1,6 +1,6 @@
 # plugin-rust
 
-The `rust` plugin: the resolver for [`sindri sync`](../../../apps/sindri/README.md#sync). It is a Wasm module (resolver protocol v1) that derives the `srcs` and `deps` of the Rust targets of every crate in the root Cargo workspace, and the `srcs` of the root `cargo_lockfile` check, from the crates' `Cargo.toml` files, and the `cargo_crates` store of crates.io crates from `Cargo.lock`. It exports `sindri_plugin` (capabilities `sync` 1 and `store` 2), `sindri_resolve` and `sindri_store` ([decision](../../../docs/decisions/2026-12-07-sindri-plugins-sync-and-store.md)). It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design: [decision 0083](../../../docs/decisions/0083-rust-in-sindri.md) (decision 2); the rules are in [`libs/zig/build-rules`](../../roc/build-rules/README.md#rust).
+The `rust` plugin: the resolver for [`sindri sync`](../../../apps/sindri/README.md#sync). It is a Wasm module (resolver protocol v1) that derives the `srcs` and `deps` of the Rust targets of every crate in the root Cargo workspace, and the `srcs` of the root `cargo_lockfile` check, from the crates' `Cargo.toml` files, and the `cargo_crates` store of crates.io crates from `Cargo.lock`. It exports `sindri_plugin` (capabilities `sync` 1 and `store` 3), `sindri_resolve` and `sindri_store` ([decision](../../../docs/decisions/2026-12-07-sindri-plugins-sync-and-store.md)). It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design: [decision 0083](../../../docs/decisions/0083-rust-in-sindri.md) (decision 2); the rules are in [`libs/zig/build-rules`](../../roc/build-rules/README.md#rust).
 
 ```kdl
 // WORKSPACE.kdl
@@ -29,7 +29,7 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
 Rules name the store in `toolchains` and find it at `$SINDRI_TOOLCHAIN_CARGO_CRATES`: a Cargo directory source of every crates.io crate `Cargo.lock` pins. The store answers in one round without fetching anything itself, and its contents do not depend on the platform (Sindri still keys it on the execution platform, as every plugin store):
 
 - Only crates whose `source` is crates.io (`registry+https://github.com/rust-lang/crates.io-index` or `sparse+https://index.crates.io/`) count. Workspace and path packages, which have no `source`, are skipped. A git source or another registry is an error, as is a crates.io crate without a `checksum` or one listed twice.
-- `Cargo.lock` must be version 3 or 4.
+- The store takes one lock file: one given more (`lockfile` child nodes) fails naming them. `Cargo.lock` must be version 3 or 4.
 - Each crate is an archive: `https://static.crates.io/crates/<name>/<name>-<version>.crate`, pinned by its `Cargo.lock` checksum, a `tar_gz` unpacked with one leading component stripped and normalized (regular files only) into `<name>-<version>`. A file `<name>-<version>/.cargo-checksum.json` holds `{"files":{},"package":"<checksum>"}`.
 - The store is read-only.
 
@@ -101,6 +101,6 @@ Every Rust target depends on `//:cargo-workspace` and `//:zig-cc-runtime` (the p
 - `src/toml.zig`: the TOML parser for `Cargo.toml`.
 - `src/resolve.zig`: crates, targets and deps.
 - `src/cargo_lock.zig`: the `Cargo.lock` parser.
-- `src/store.zig`: the `cargo_crates` store (store protocol 2).
+- `src/store.zig`: the `cargo_crates` store (store protocol 3).
 - `src/root.zig`: the JSON protocol of `sindri_plugin` and `sindri_resolve`.
 - `src/wasm.zig`: the exports Sindri calls.

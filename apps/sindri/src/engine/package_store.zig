@@ -194,9 +194,17 @@ fn openIndexedOrFetch(
 }
 
 pub fn fetchPinnedRetrying(fetcher: *fetch_mod.Fetcher, url: []const u8, comptime Hash: type, expected: [Hash.digest_length]u8, failure: *fetch_mod.Failure) !fetch_mod.Fetcher.Pinned {
+    return retrying(fetcher, failure, fetch_mod.Fetcher.fetchPinned, .{ fetcher, url, Hash, expected });
+}
+
+pub fn fetchOpenRetrying(fetcher: *fetch_mod.Fetcher, url: []const u8, failure: *fetch_mod.Failure) !fetch_mod.Fetcher.Pinned {
+    return retrying(fetcher, failure, fetch_mod.Fetcher.fetchOpen, .{ fetcher, url });
+}
+
+fn retrying(fetcher: *fetch_mod.Fetcher, failure: *fetch_mod.Failure, comptime fetch: anytype, args: anytype) !fetch_mod.Fetcher.Pinned {
     var attempt: usize = 1;
     while (true) : (attempt += 1) {
-        if (fetcher.fetchPinned(url, Hash, expected)) |p| return p else |err| switch (err) {
+        if (@call(.auto, fetch, args)) |p| return p else |err| switch (err) {
             error.HashMismatch, error.OutOfMemory => return err,
             else => {
                 if (attempt == fetch_attempts or fetcher.last_failure.isClientError()) {
@@ -208,6 +216,67 @@ pub fn fetchPinnedRetrying(fetcher: *fetch_mod.Fetcher, url: []const u8, comptim
             },
         }
     }
+}
+
+pub const checked_pins = "checked";
+const checked_pin_domain = "sindri-checked-pin-v1\x00";
+
+pub fn checkedPinKey(checked: []const u8, format_name: []const u8) [32]u8 {
+    var h = Sha256.init(.{});
+    h.update(checked_pin_domain);
+    for ([_][]const u8{ checked, format_name }) |part| {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, part.len, .little);
+        h.update(&len);
+        h.update(part);
+    }
+    return h.finalResult();
+}
+
+pub fn checkedPinPath(key: [32]u8) [pins_dir.len + checked_pins.len + 2 + 64]u8 {
+    return pinIndexPath(checked_pins, Sha256, key);
+}
+
+pub const Unverified = struct {
+    file: Io.File,
+    digest: Digest,
+    indexed: bool,
+};
+
+pub fn openCheckedOrFetch(fetcher: *fetch_mod.Fetcher, url: []const u8, key: [32]u8, step: *[]const u8, failure: *fetch_mod.Failure) !Unverified {
+    const io = fetcher.io;
+    var root = try Io.Dir.openDirAbsolute(io, fetcher.cas.store_path, .{});
+    defer root.close(io);
+    const rel_array = checkedPinPath(key);
+    const rel: []const u8 = &rel_array;
+    step.* = "fetch";
+    var line_buf: [Digest.line_max_len]u8 = undefined;
+    const cached: ?Digest = if (root.readFile(io, rel, &line_buf)) |line| Digest.parseLine(line) else |_| null;
+    if (cached) |blob| {
+        step.* = "verify";
+        if (try openVerified(io, fetcher.cas, blob, Sha256, blob.hash)) |file| return .{ .file = file, .digest = blob, .indexed = true };
+        step.* = "fetch";
+    }
+    root.deleteFile(io, rel) catch {};
+    const got = try fetchOpenRetrying(fetcher, url, failure);
+    return .{ .file = got.file, .digest = got.digest, .indexed = false };
+}
+
+pub fn indexCheckedPin(io: Io, store_path: []const u8, key: [32]u8, blob: Digest) !void {
+    var root = try Io.Dir.openDirAbsolute(io, store_path, .{});
+    defer root.close(io);
+    const dir = pins_dir ++ "/" ++ checked_pins;
+    const rel = checkedPinPath(key);
+    var line_buf: [Digest.line_max_len]u8 = undefined;
+    try root.createDirPath(io, dir);
+    try local_cas.LocalCas.writeFileAtomic(io, root, dir ++ "/.tmp", root, &rel, blob.formatLine(&line_buf), .{});
+}
+
+pub fn dropCheckedPin(io: Io, store_path: []const u8, key: [32]u8) void {
+    var root = Io.Dir.openDirAbsolute(io, store_path, .{}) catch return;
+    defer root.close(io);
+    const rel = checkedPinPath(key);
+    root.deleteFile(io, &rel) catch {};
 }
 
 pub const TestRegistry = struct {

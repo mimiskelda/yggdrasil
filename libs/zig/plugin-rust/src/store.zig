@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const cargo_lock = @import("cargo_lock.zig");
 
-pub const protocol_version = 2;
+pub const protocol_version = 3;
 pub const download_base = "https://static.crates.io/crates";
 
 const Lockfile = struct {
@@ -14,7 +14,7 @@ const Request = struct {
     protocol: i64,
     request: []const u8,
     store: []const u8 = "",
-    lockfile: Lockfile,
+    lockfiles: []const Lockfile,
     round: i64 = 0,
 };
 
@@ -62,10 +62,11 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         message.* = try std.fmt.allocPrint(a, "unexpected store round {d}: the cargo_crates store takes 1 round", .{request.round});
         return error.InvalidInput;
     }
+    const lockfile = try onlyLockfile(a, request.store, request.lockfiles, message);
     var parse_message: []const u8 = "";
-    const lock = cargo_lock.parse(a, request.lockfile.contents, &parse_message) catch |err| switch (err) {
+    const lock = cargo_lock.parse(a, lockfile.contents, &parse_message) catch |err| switch (err) {
         error.InvalidInput => {
-            message.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ request.lockfile.path, parse_message });
+            message.* = try std.fmt.allocPrint(a, "{s}: {s}", .{ lockfile.path, parse_message });
             return error.InvalidInput;
         },
         error.OutOfMemory => return error.OutOfMemory,
@@ -86,6 +87,17 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         };
     }
     return json(a, .{ .protocol = protocol_version, .store = .{ .archives = archives, .files = files, .check = false } });
+}
+
+fn onlyLockfile(a: Allocator, name: []const u8, lockfiles: []const Lockfile, message: *[]const u8) Error!Lockfile {
+    if (lockfiles.len == 1) return lockfiles[0];
+    var paths: std.ArrayList(u8) = .empty;
+    for (lockfiles, 0..) |l, i| {
+        if (i > 0) try paths.appendSlice(a, ", ");
+        try paths.appendSlice(a, l.path);
+    }
+    message.* = try std.fmt.allocPrint(a, "store \"{s}\" takes exactly one lock file and was given {d}{s}{s}", .{ name, lockfiles.len, if (lockfiles.len == 0) "" else ": ", paths.items });
+    return error.InvalidInput;
 }
 
 fn json(a: Allocator, value: anytype) Allocator.Error![]const u8 {

@@ -29,10 +29,13 @@ const v4_lock =
     \\source = "sparse+https://index.crates.io/"
 ++ "\nchecksum = \"" ++ syn_sum ++ "\"\n";
 
+const Lockfile = struct { path: []const u8, contents: []const u8 };
+
 const Call = struct {
-    protocol: i64 = 2,
+    protocol: i64 = 3,
     request: []const u8 = "store",
     lock: []const u8 = v4_lock,
+    lockfiles: ?[]const Lockfile = null,
     round: i64 = 0,
 };
 
@@ -43,7 +46,7 @@ fn send(a: std.mem.Allocator, c: Call) ![]const u8 {
         .protocol = c.protocol,
         .request = c.request,
         .store = "cargo_crates",
-        .lockfile = .{ .path = "Cargo.lock", .contents = c.lock },
+        .lockfiles = c.lockfiles orelse &[_]Lockfile{.{ .path = "Cargo.lock", .contents = c.lock }},
         .platform = .{ .os = "linux", .arch = "x86_64" },
         .round = c.round,
     });
@@ -62,16 +65,16 @@ const syn_archive = "{\"url\":\"https://static.crates.io/crates/syn/syn-3.0.10.c
 const syn_file = "{\"path\":\"syn-3.0.10/.cargo-checksum.json\",\"contents\":\"{\\\"files\\\":{},\\\"package\\\":\\\"" ++ syn_sum ++ "\\\"}\"}";
 
 test "a version 4 lock gives one archive and one checksum file per crates.io crate, skipping path packages" {
-    try expectReply(.{}, "{\"protocol\":2,\"store\":{\"archives\":[" ++ serde_archive ++ "," ++ syn_archive ++ "],\"files\":[" ++ serde_file ++ "," ++ syn_file ++ "],\"check\":false}}");
+    try expectReply(.{}, "{\"protocol\":3,\"store\":{\"archives\":[" ++ serde_archive ++ "," ++ syn_archive ++ "],\"files\":[" ++ serde_file ++ "," ++ syn_file ++ "],\"check\":false}}");
 }
 
 test "a version 3 lock with the registry source gives the same layout" {
     const lock = "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"1.0.229\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"" ++ serde_sum ++ "\"\n";
-    try expectReply(.{ .lock = lock }, "{\"protocol\":2,\"store\":{\"archives\":[" ++ serde_archive ++ "],\"files\":[" ++ serde_file ++ "],\"check\":false}}");
+    try expectReply(.{ .lock = lock }, "{\"protocol\":3,\"store\":{\"archives\":[" ++ serde_archive ++ "],\"files\":[" ++ serde_file ++ "],\"check\":false}}");
 }
 
 test "a lock with only path packages is an empty store" {
-    try expectReply(.{ .lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n" }, "{\"protocol\":2,\"store\":{\"archives\":[],\"files\":[],\"check\":false}}");
+    try expectReply(.{ .lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n" }, "{\"protocol\":3,\"store\":{\"archives\":[],\"files\":[],\"check\":false}}");
 }
 
 fn expectError(c: Call, expected: []const u8) !void {
@@ -79,7 +82,7 @@ fn expectError(c: Call, expected: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const parsed = try std.json.parseFromSliceLeaky(struct { protocol: i64, @"error": []const u8 }, a, try send(a, c), .{});
-    try testing.expectEqual(@as(i64, 2), parsed.protocol);
+    try testing.expectEqual(@as(i64, 3), parsed.protocol);
     try testing.expectEqualStrings(expected, parsed.@"error");
 }
 
@@ -96,18 +99,26 @@ test "a malformed lock is an error naming the line" {
     try expectError(.{ .lock = "version = 2\n" }, "Cargo.lock: lockfile version 2 is not supported (versions 3 and 4 are)");
 }
 
+test "a store given other than exactly one lock file is refused, naming those it was given" {
+    try expectError(
+        .{ .lockfiles = &.{ .{ .path = "Cargo.lock", .contents = v4_lock }, .{ .path = "tools/Cargo.lock", .contents = v4_lock } } },
+        "store \"cargo_crates\" takes exactly one lock file and was given 2: Cargo.lock, tools/Cargo.lock",
+    );
+    try expectError(.{ .lockfiles = &.{} }, "store \"cargo_crates\" takes exactly one lock file and was given 0");
+}
+
 test "a request in another protocol, of another kind or for a later round is refused" {
-    try expectError(.{ .protocol = 1 }, "unsupported store protocol 1");
+    try expectError(.{ .protocol = 2 }, "unsupported store protocol 2");
     try expectError(.{ .request = "check" }, "unknown store request \"check\"");
     try expectError(.{ .round = 1 }, "unexpected store round 1: the cargo_crates store takes 1 round");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"malformed store request: UnexpectedEndOfInput\"}", try store.respond(arena.allocator(), "{"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"malformed store request: UnexpectedEndOfInput\"}", try store.respond(arena.allocator(), "{"));
 }
 
-test "sindri_plugin announces sync protocol 1 and store protocol 2" {
+test "sindri_plugin announces sync protocol 1 and store protocol 3" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":2}}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"plugin\"}"));
+    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":3}}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"plugin\"}"));
     try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"unknown request\"}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"resolve\"}"));
 }
