@@ -20,6 +20,7 @@ pub const toolchains = @import("engine/toolchains.zig");
 const execution_platform = @import("engine/execution_platform.zig");
 pub const diagnostic = @import("engine/diagnostic.zig");
 const affected = @import("engine/affected.zig");
+const affected_plugin = @import("engine/affected_plugin.zig");
 const sync = @import("engine/sync.zig");
 pub const sync_runner = @import("engine/sync_runner.zig");
 pub const selection = @import("engine/selection.zig");
@@ -110,6 +111,7 @@ test {
     _ = @import("engine/plugin.zig");
     _ = @import("engine/plugin_store.zig");
     _ = affected;
+    _ = affected_plugin;
     _ = sync;
     _ = sync_runner;
     _ = @import("engine/sync_e2e_test.zig");

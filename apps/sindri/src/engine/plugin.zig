@@ -16,15 +16,18 @@ pub const entry = "sindri_plugin";
 pub const max_capability_version = 0xFFFF;
 pub const sync_protocol_version = 1;
 pub const store_protocol_version = 2;
+pub const affected_protocol_version = 1;
 
 pub const Capability = enum {
     sync,
     store,
+    affected,
 
     pub fn entryPoint(self: Capability) []const u8 {
         return switch (self) {
             .sync => "sindri_resolve",
             .store => "sindri_store",
+            .affected => "sindri_affected",
         };
     }
 };
@@ -32,13 +35,20 @@ pub const Capability = enum {
 pub const Capabilities = struct {
     sync: ?u32 = null,
     store: ?u32 = null,
+    affected: ?u32 = null,
 
     pub fn get(self: Capabilities, cap: Capability) ?u32 {
         return switch (cap) {
             .sync => self.sync,
             .store => self.store,
+            .affected => self.affected,
         };
     }
+};
+
+pub const ModuleBuilder = struct {
+    ctx: *anyopaque,
+    buildFn: *const fn (ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*Diagnostic) anyerror![]const []const u8,
 };
 
 pub const PluginError = error{ PluginProtocol, PluginCapabilityMissing };
@@ -172,7 +182,9 @@ pub fn parseResponse(a: Allocator, name: []const u8, json: []const u8, diag: ?*D
         if (v != .integer or v.integer < 1 or v.integer > max_capability_version)
             return invalid(diag, name, "capability \"{s}\" has no positive protocol number", .{kv.key_ptr.*});
         const n: u32 = @intCast(v.integer);
-        if (std.mem.eql(u8, kv.key_ptr.*, "sync")) caps.sync = n else if (std.mem.eql(u8, kv.key_ptr.*, "store")) caps.store = n;
+        inline for (comptime std.enums.values(Capability)) |cap| {
+            if (std.mem.eql(u8, kv.key_ptr.*, @tagName(cap))) @field(caps, @tagName(cap)) = n;
+        }
     }
     return caps;
 }
@@ -201,9 +213,10 @@ test "parseResponse reads each capability's protocol and ignores capabilities th
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const caps = try parseResponse(a, "p", "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":2,\"later\":7}}", null);
+    const caps = try parseResponse(a, "p", "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":2,\"affected\":1,\"later\":7}}", null);
     try std.testing.expectEqual(@as(?u32, 1), caps.sync);
     try std.testing.expectEqual(@as(?u32, 2), caps.store);
+    try std.testing.expectEqual(@as(?u32, 1), caps.affected);
     const store_only = try parseResponse(a, "p", "{\"protocol\":1,\"capabilities\":{\"store\":1}}", null);
     try std.testing.expectEqual(@as(?u32, null), store_only.sync);
 

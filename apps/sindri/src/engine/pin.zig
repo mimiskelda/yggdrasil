@@ -448,6 +448,7 @@ fn sindriSpeaks(cap: plugin_mod.Capability) u32 {
     return switch (cap) {
         .sync => plugin_mod.sync_protocol_version,
         .store => plugin_mod.store_protocol_version,
+        .affected => plugin_mod.affected_protocol_version,
     };
 }
 
@@ -463,7 +464,7 @@ fn warnCapabilities(warn: *Io.Writer, target: Target, caps: plugin_mod.Capabilit
             }
         }
     }
-    if (!any) try warn.print("warning: the new {f} offers no capability this Sindri knows (sync, store)\n", .{target});
+    if (!any) try warn.print("warning: the new {f} offers no capability this Sindri knows (sync, store, affected)\n", .{target});
 }
 
 test "sourceUrl substitutes a version into every placeholder and rejects what is not a version" {

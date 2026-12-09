@@ -17,10 +17,7 @@ const trace_mod = @import("trace.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
-pub const ModuleBuilder = struct {
-    ctx: *anyopaque,
-    buildFn: *const fn (ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*Diagnostic) anyerror![]const []const u8,
-};
+pub const ModuleBuilder = plugin.ModuleBuilder;
 
 pub const Options = struct {
     workspace_root: []const u8,

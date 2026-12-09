@@ -120,6 +120,20 @@ pub fn build(b: *std.Build) void {
     const store_fixture_mod = b.createModule(.{
         .root_source_file = fixture_files.add("store_fixture_plugin.zig", "pub const wasm = @embedFile(\"store_fixture_plugin.wasm\");\n"),
     });
+    const affected_fixture = b.addExecutable(.{
+        .name = "affected_fixture_plugin",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/engine/testdata/affected_fixture_plugin.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    affected_fixture.entry = .disabled;
+    affected_fixture.rdynamic = true;
+    _ = fixture_files.addCopyFile(affected_fixture.getEmittedBin(), "affected_fixture_plugin.wasm");
+    const affected_fixture_mod = b.createModule(.{
+        .root_source_file = fixture_files.add("affected_fixture_plugin.zig", "pub const wasm = @embedFile(\"affected_fixture_plugin.wasm\");\n"),
+    });
     const sindri_test_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -132,6 +146,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "curl", .module = curl_mod },
             .{ .name = "sync_fixture_resolver", .module = fixture_mod },
             .{ .name = "store_fixture_plugin", .module = store_fixture_mod },
+            .{ .name = "affected_fixture_plugin", .module = affected_fixture_mod },
         },
     });
     linkWasmtime(sindri_test_mod, wasmtime_lib, wasmtime_link);

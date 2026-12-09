@@ -16,11 +16,22 @@ const rule_decls = @import("rule_decls.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
 const rules_source = @import("rules_source.zig");
 const rule_file = @import("../loader/rule_file.zig");
+const plugin = @import("plugin.zig");
+const affected_plugin = @import("affected_plugin.zig");
+const wasm_host = @import("../rule_host/wasm_host.zig");
+const rule_cache = @import("../rule_host/rule_cache.zig");
+const LocalCas = @import("../cas/local_cas.zig").LocalCas;
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
 pub const AffectedRequest = struct {
     base_ref: ?[]const u8 = null,
+    plugins: AffectedPlugins = .{},
+};
+
+pub const AffectedPlugins = struct {
+    store_root: ?[]const u8 = null,
+    module_builder: ?plugin.ModuleBuilder = null,
 };
 
 pub const Request = struct {
@@ -43,7 +54,17 @@ pub const AffectedInfo = struct {
     changed_files: []const affected_mod.ChangedFile,
     global_input: ?[]const u8,
     bun_inputs: []const BunInput = &.{},
+    plugin_inputs: []const PluginInput = &.{},
     workspace_targets: []const []const u8 = &.{},
+};
+
+pub const PluginInput = struct {
+    plugin: []const u8,
+    files: []const []const u8,
+    packages: []const []const u8 = &.{},
+    named_targets: []const []const u8 = &.{},
+    targets: []const []const u8 = &.{},
+    fallback: ?[]const u8 = null,
 };
 
 pub const BunInput = struct {
@@ -273,7 +294,7 @@ pub fn select(
             result.deinit();
             return err;
         }
-        narrowToAffected(io, gpa, &result, workspace_root, config, &ws_config, rules, &changes, &decls, req.check_visibility, diag) catch |err| {
+        narrowToAffected(io, gpa, &result, workspace_root, config, &ws_config, rules, &changes, &decls, req.check_visibility, req.affected.?.plugins, diag) catch |err| {
             result.deinit();
             return err;
         };
@@ -323,6 +344,7 @@ fn narrowToAffected(
     git_changes: *const GitChanges,
     decls: *?rule_decls.Cache,
     check_visibility: bool,
+    plugins: AffectedPlugins,
     diag: ?*Diagnostic,
 ) !void {
     const a = sel.arena.allocator();
@@ -399,6 +421,20 @@ fn narrowToAffected(
         }
     }
 
+    var claimed: []const []const affected_mod.ChangedFile = &.{};
+    if (global_input == null and ws_config.affected_plugins.len > 0) {
+        const claim_lists = try s.alloc([]const []const u8, ws_config.affected_plugins.len);
+        for (claim_lists, ws_config.affected_plugins) |*c, spec| c.* = spec.claims;
+        var engine_handled: std.ArrayList([]const u8) = .empty;
+        for (ws_config.plugin_stores) |spec| {
+            if (!std.mem.eql(u8, Io.Dir.path.basenamePosix(spec.lockfile), "bun.lock")) continue;
+            try engine_handled.append(s, spec.lockfile);
+            try engine_handled.append(s, try joinPath(s, Io.Dir.path.dirnamePosix(spec.lockfile) orelse "", "package.json"));
+        }
+        claimed = try affected_plugin.assign(s, claim_lists, changed, engine_handled.items);
+    }
+
+    var plugin_inputs: std.ArrayList(PluginInput) = .empty;
     var workspace_targets: std.ArrayList([]const u8) = .empty;
     if (global_input == null and sel.labels.len > 0) {
         var g = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, sel.labels, config, .{ .diagnostic = diag, .check_visibility = check_visibility }) catch |err| {
@@ -411,24 +447,6 @@ fn narrowToAffected(
 
         var loaded_pkgs = std.StringHashMapUnmanaged(void).empty;
         for (g.parsed_packages) |p| try loaded_pkgs.put(s, p, {});
-
-        var owned: std.ArrayList(affected_mod.ChangedFile) = .empty;
-        var build_changes: std.ArrayList(affected_mod.BuildFileChange) = .empty;
-        for (changed) |cf| {
-            var c = cf;
-            if (fs_mod.isBuildFile(cf.path)) {
-                try owned.append(s, c);
-                const pkg = buildFilePackage(cf.path);
-                if (!loaded_pkgs.contains(pkg)) continue;
-                const old = try gitShowOptional(io, s, workspace_root, merge_base, cf.path);
-                const new = try readBuildFile(io, s, workspace_root, pkg);
-                try build_changes.append(s, .{ .package = pkg, .diff = try affected_mod.diffBuildFile(s, old, new) });
-                continue;
-            }
-            if (containsBunInput(bun_inputs.items, cf.path)) continue;
-            if (cf.kind == .deleted) c.owner_package = try ownerPackage(io, s, workspace_root, cf.path);
-            try owned.append(s, c);
-        }
 
         if (decls.* == null) if (try rules.root(io, ws_config, diag)) |root| {
             decls.* = try rule_decls.Cache.openRoot(io, gpa, workspace_root, root, diag);
@@ -452,8 +470,51 @@ fn narrowToAffected(
                 .src_globs = t.src_globs,
                 .deps = t.deps,
                 .all_packages = all_packages,
+                .rule = t.rule,
             };
         }
+
+        var narrowed: std.StringHashMapUnmanaged(void) = .empty;
+        var runtime: ?*PluginRuntime = null;
+        defer if (runtime) |r| r.deinit(io);
+        for (ws_config.affected_plugins, 0..) |spec, pi| {
+            const files = if (pi < claimed.len) claimed[pi] else &.{};
+            if (files.len == 0) continue;
+            const paths = try a.alloc([]const u8, files.len);
+            for (paths, files) |*p, cf| p.* = try a.dupe(u8, cf.path);
+            var input: PluginInput = .{ .plugin = try a.dupe(u8, spec.name), .files = paths };
+            const ctx: PluginCall = .{ .io = io, .gpa = gpa, .s = s, .workspace_root = workspace_root, .merge_base = merge_base, .plugins = plugins, .runtime = &runtime };
+            switch (try runAffectedPlugin(ctx, spec, files, changed, index_targets)) {
+                .fallback => |why| input.fallback = try a.dupe(u8, why),
+                .narrowed => |n| {
+                    input.packages = try dupeStrings(a, n.packages);
+                    input.named_targets = try dupeStrings(a, n.targets);
+                    input.targets = try dupeStrings(a, try affected_mod.pluginAffected(s, index_targets, paths, n.packages, n.targets));
+                    try direct.appendSlice(s, input.targets);
+                    for (paths) |p| try narrowed.put(s, p, {});
+                },
+            }
+            try plugin_inputs.append(a, input);
+        }
+
+        var owned: std.ArrayList(affected_mod.ChangedFile) = .empty;
+        var build_changes: std.ArrayList(affected_mod.BuildFileChange) = .empty;
+        for (changed) |cf| {
+            var c = cf;
+            if (fs_mod.isBuildFile(cf.path)) {
+                try owned.append(s, c);
+                const pkg = buildFilePackage(cf.path);
+                if (!loaded_pkgs.contains(pkg)) continue;
+                const old = try gitShowOptional(io, s, workspace_root, merge_base, cf.path);
+                const new = try readBuildFile(io, s, workspace_root, pkg);
+                try build_changes.append(s, .{ .package = pkg, .diff = try affected_mod.diffBuildFile(s, old, new) });
+                continue;
+            }
+            if (containsBunInput(bun_inputs.items, cf.path) or narrowed.contains(cf.path)) continue;
+            if (cf.kind == .deleted) c.owner_package = try ownerPackage(io, s, workspace_root, cf.path);
+            try owned.append(s, c);
+        }
+
         std.mem.sort([]const u8, workspace_targets.items, {}, fs_mod.lessThanStr);
         try direct.appendSlice(s, workspace_targets.items);
         try direct.appendSlice(s, try affected_mod.directlyAffected(s, index_targets, owned.items, build_changes.items));
@@ -471,8 +532,171 @@ fn narrowToAffected(
         .changed_files = changed,
         .global_input = global_input,
         .bun_inputs = bun_inputs.items,
+        .plugin_inputs = plugin_inputs.items,
         .workspace_targets = workspace_targets.items,
     };
+}
+
+fn dupeStrings(a: Allocator, items: []const []const u8) ![]const []const u8 {
+    const out = try a.alloc([]const u8, items.len);
+    for (out, items) |*o, i| o.* = try a.dupe(u8, i);
+    return out;
+}
+
+const PluginRuntime = struct {
+    cas: LocalCas,
+    host: wasm_host.WasmHost,
+    engine: rule_cache.RuleEngine,
+
+    fn create(io: Io, gpa: Allocator, s: Allocator, workspace_root: []const u8, store_root: ?[]const u8) !*PluginRuntime {
+        const r = try s.create(PluginRuntime);
+        r.cas = try LocalCas.openFor(io, gpa, workspace_root, store_root);
+        errdefer r.cas.deinit(io);
+        r.host = try wasm_host.WasmHost.init(gpa);
+        errdefer r.host.deinit();
+        r.engine = try rule_cache.RuleEngine.init(io, gpa, &r.cas, &r.host);
+        return r;
+    }
+
+    fn deinit(self: *PluginRuntime, io: Io) void {
+        self.engine.deinit();
+        self.host.deinit();
+        self.cas.deinit(io);
+    }
+};
+
+const PluginCall = struct {
+    io: Io,
+    gpa: Allocator,
+    s: Allocator,
+    workspace_root: []const u8,
+    merge_base: []const u8,
+    plugins: AffectedPlugins,
+    runtime: *?*PluginRuntime,
+};
+
+const PluginOutcome = union(enum) {
+    narrowed: affected_plugin.Narrowed,
+    fallback: []const u8,
+};
+
+const max_plugin_file_bytes = 16 * 1024 * 1024;
+
+fn runAffectedPlugin(
+    ctx: PluginCall,
+    spec: workspace_mod.AffectedPluginSpec,
+    claimed: []const affected_mod.ChangedFile,
+    changed: []const affected_mod.ChangedFile,
+    targets: []const affected_mod.IndexTarget,
+) Allocator.Error!PluginOutcome {
+    var local = Diagnostic.init(ctx.gpa);
+    defer local.deinit();
+    return runAffectedPluginInner(ctx, spec, claimed, changed, targets, &local) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => .{ .fallback = try ctx.s.dupe(u8, local.get() orelse @errorName(err)) },
+    };
+}
+
+fn runAffectedPluginInner(
+    ctx: PluginCall,
+    spec: workspace_mod.AffectedPluginSpec,
+    claimed: []const affected_mod.ChangedFile,
+    changed: []const affected_mod.ChangedFile,
+    targets: []const affected_mod.IndexTarget,
+    diag: *Diagnostic,
+) !PluginOutcome {
+    const s = ctx.s;
+    const rt = ctx.runtime.* orelse blk: {
+        const r = try PluginRuntime.create(ctx.io, ctx.gpa, s, ctx.workspace_root, ctx.plugins.store_root);
+        ctx.runtime.* = r;
+        break :blk r;
+    };
+    const source: plugin.ModuleSource = switch (spec.module) {
+        .path => |p| .{ .path = .{ .path = p } },
+        .http => |pin| .{ .http = pin },
+        .label => |label| blk: {
+            const b = ctx.plugins.module_builder orelse {
+                diag.set("cannot build {s} here", .{label});
+                return error.PluginModuleUnsupported;
+            };
+            const built = try b.buildFn(b.ctx, s, &.{label}, diag);
+            break :blk .{ .path = .{ .path = built[0] } };
+        },
+    };
+    var ws_dir = try Io.Dir.openDirAbsolute(ctx.io, ctx.workspace_root, .{});
+    defer ws_dir.close(ctx.io);
+    const module = try plugin.loadModule(ctx.io, s, ws_dir, &rt.cas, &rt.engine, .{ .plugin = spec.name }, source, diag);
+    const caps = try plugin.query(s, &rt.host, module, spec.name, diag);
+    try plugin.require(caps, spec.name, .affected, affected_plugin.protocol_version, diag);
+
+    const files_reply = try callAffected(s, &rt.host, module, try affected_plugin.filesRequestJson(s, claimed), diag);
+    const globs = switch (try affected_plugin.parseFilesReply(s, files_reply)) {
+        .files => |g| g,
+        .fallback => |why| return .{ .fallback = why },
+        .narrowed => unreachable,
+    };
+    const head_paths: []const []const u8 = if (globs.len == 0) &.{} else try listWorkspaceFiles(ctx.io, s, ctx.workspace_root, diag);
+    const refs = try affected_plugin.fileRefs(s, globs, head_paths, changed, claimed);
+    const files = try s.alloc(affected_plugin.File, refs.len);
+    for (files, refs) |*f, r| {
+        f.* = .{ .path = r.path, .kind = r.kind };
+        if (r.kind == .modified or r.kind == .deleted) {
+            const base = try gitShowOptional(ctx.io, s, ctx.workspace_root, ctx.merge_base, r.path) orelse {
+                diag.set("cannot read {s} at the merge base", .{r.path});
+                return error.MissingBaseContents;
+            };
+            f.base = try checkText(diag, r.path, "at the merge base", base);
+        }
+        if (r.kind != .deleted) {
+            const head = readWorkspaceFile(ctx.io, s, ctx.workspace_root, r.path, max_plugin_file_bytes) catch |err| {
+                diag.set("cannot read {s} ({s})", .{ r.path, @errorName(err) });
+                return err;
+            };
+            f.head = try checkText(diag, r.path, "in the working tree", head);
+        }
+    }
+
+    const inputs = try s.alloc([]const u8, claimed.len);
+    for (inputs, claimed) |*i, cf| i.* = cf.path;
+    const readers = try affected_mod.readersOf(s, targets, inputs);
+    const candidates = try s.alloc(affected_plugin.Candidate, readers.len);
+    for (candidates, readers) |*c, r| {
+        const t = targets[r.target];
+        c.* = .{ .label = t.label, .package = t.package, .rule = t.rule, .srcs = t.srcs, .reads = r.reads };
+    }
+    const reply = try callAffected(s, &rt.host, module, try affected_plugin.affectedRequestJson(s, claimed, files, candidates), diag);
+    return switch (try affected_plugin.parseAffectedReply(s, reply, candidates)) {
+        .narrowed => |n| .{ .narrowed = n },
+        .fallback => |why| .{ .fallback = why },
+        .files => unreachable,
+    };
+}
+
+fn checkText(diag: *Diagnostic, path: []const u8, where: []const u8, bytes: []const u8) ![]const u8 {
+    if (bytes.len > max_plugin_file_bytes) {
+        diag.set("{s} {s} is larger than 16 MiB", .{ path, where });
+        return error.FileTooBig;
+    }
+    if (!std.unicode.utf8ValidateSlice(bytes)) {
+        diag.set("{s} {s} is not UTF-8 text", .{ path, where });
+        return error.InvalidSourceFile;
+    }
+    return bytes;
+}
+
+fn callAffected(s: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Module, request: []const u8, diag: *Diagnostic) ![]const u8 {
+    return host.callEntry(s, module, affected_plugin.entry, request, diag) catch |err| {
+        diag.set("{s} failed: {s}", .{ affected_plugin.entry, diag.get() orelse @errorName(err) });
+        return err;
+    };
+}
+
+fn listWorkspaceFiles(io: Io, a: Allocator, ws_root: []const u8, diag: *Diagnostic) ![]const []const u8 {
+    const out = try git(io, a, ws_root, &.{ "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).sindri", ":(exclude)sindri-out" }, diag);
+    const listed = try affected_mod.parseNulPathsZ(a, out, .added);
+    const paths = try a.alloc([]const u8, listed.len);
+    for (paths, listed) |*p, l| p.* = l.path;
+    return paths;
 }
 
 const OverlayChange = union(enum) { none, rule: []const u8, global };
@@ -1516,4 +1740,155 @@ test "--affected: a change of the rules pin marks everything, and an override ma
     defer sel.deinit();
     try std.testing.expectEqualStrings("WORKSPACE.kdl", sel.affected.?.global_input.?);
     try std.testing.expectEqual(@as(usize, 4), sel.labels.len);
+}
+
+const affected_fixture = @import("affected_fixture_plugin");
+
+fn affectedPluginFixture(module: []const u8) !Fixture {
+    var fx = try Fixture.create();
+    errdefer fx.deinit();
+    const ws = try std.fmt.allocPrint(std.testing.allocator, "workspace \"t\"\nrules_dir \"rules\"\nplugin \"deps\" wasm=\"{s}\" {{\n    affected \"**/deps.lock\"\n}}\n", .{module});
+    defer std.testing.allocator.free(ws);
+    const files = [_][2][]const u8{
+        .{ "WORKSPACE.kdl", ws },
+        .{ "tools/affected.wasm", affected_fixture.wasm },
+        .{ "tools/garbage.wasm", "not a wasm module" },
+        .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
+        .{ "rules/lib.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
+        .{ "rules/fixture_all.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
+        .{ "BUILD.kdl", "lib \"lock\" {\n    srcs \"deps.lock\"\n}\nfixture_all \"all\" {\n    srcs \"deps.lock\"\n}\n" },
+        .{ "deps.lock", "m1 1\nm2 1\n" },
+        .{ "apps/a/BUILD.kdl", "lib \"test\" {\n    deps \"//:lock\"\n}\n" },
+        .{ "apps/a/uses.txt", "m1\n" },
+        .{ "apps/b/BUILD.kdl", "lib \"test\" {\n    deps \"//:lock\"\n}\n" },
+        .{ "apps/b/uses.txt", "m2\n" },
+        .{ "apps/c/BUILD.kdl", "deploy \"deploy\" {\n    deps \"//apps/b:test\"\n}\n" },
+        .{ "mods/x/BUILD.kdl", "lib \"test\" {\n    srcs \"deps.lock\" \"uses.txt\"\n}\n" },
+        .{ "mods/x/deps.lock", "m9 1\n" },
+        .{ "mods/x/uses.txt", "m9\n" },
+        .{ "mods/y/BUILD.kdl", "lib \"test\" {\n    srcs \"deps.lock\" \"uses.txt\"\n}\n" },
+        .{ "mods/y/deps.lock", "m9 1\nm8 1\n" },
+        .{ "mods/y/uses.txt", "m9\n" },
+        .{ "libs/zig/k/BUILD.kdl", "zig_test \"test\" {\n    srcs \"k.zig\"\n}\n" },
+        .{ "libs/zig/k/k.zig", "test {}\n" },
+    };
+    for (files) |f| {
+        if (Io.Dir.path.dirname(f[0])) |d| try fx.tmp.dir.createDirPath(std.testing.io, d);
+        try fx.write(f[0], f[1]);
+    }
+    return fx;
+}
+
+const plugin_req: Request = .{ .patterns = &.{ "//:all", "//apps/...", "//libs/...", "//mods/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
+
+test "--affected: a plugin narrows a lockfile change to the targets of the packages that use the changed module" {
+    var fx = try affectedPluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    try fx.write("deps.lock", "m1 1\nm2 2\n");
+    {
+        var sel = try fx.run("", plugin_req);
+        defer sel.deinit();
+        try expectStrings(&.{ "//:all", "//apps/b:test", "//apps/c:deploy" }, sel.labels);
+        const aff = sel.affected.?;
+        try std.testing.expect(aff.global_input == null);
+        try std.testing.expectEqual(@as(usize, 1), aff.plugin_inputs.len);
+        const pi = aff.plugin_inputs[0];
+        try std.testing.expectEqualStrings("deps", pi.plugin);
+        try expectStrings(&.{"deps.lock"}, pi.files);
+        try expectStrings(&.{"apps/b"}, pi.packages);
+        try expectStrings(&.{"//:all"}, pi.named_targets);
+        try expectStrings(&.{ "//:all", "//apps/b:test", "//apps/c:deploy" }, pi.targets);
+        try std.testing.expect(pi.fallback == null);
+    }
+
+    try fx.write("deps.lock", "m2 1\nm1 1\n");
+    try fx.expectLabels(plugin_req, &.{"//:all"});
+
+    try fx.write("deps.lock", "m1 1\nm2 1\n");
+    try fx.write("apps/a/uses.txt", "m1\nm2\n");
+    try fx.expectLabels(plugin_req, &.{});
+}
+
+test "--affected: a plugin error, an unparsable lockfile or a trap falls back to every target that reads the file" {
+    var fx = try affectedPluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    const readers = [_][]const u8{ "//:all", "//:lock", "//apps/a:test", "//apps/b:test", "//apps/c:deploy" };
+
+    const cases = [_]struct { lock: []const u8, why: []const u8 }{
+        .{ .lock = "m1 1\nm2\n", .why = "the plugin failed: cannot parse deps.lock" },
+        .{ .lock = "m1 2\nglobal the format changed\n", .why = "the format changed" },
+        .{ .lock = "trap\n", .why = "sindri_affected failed" },
+    };
+    for (cases) |c| {
+        try fx.write("deps.lock", c.lock);
+        var sel = try fx.run("", plugin_req);
+        defer sel.deinit();
+        try expectStrings(&readers, sel.labels);
+        const pi = sel.affected.?.plugin_inputs[0];
+        try std.testing.expect(std.mem.find(u8, pi.fallback.?, c.why) != null);
+        try std.testing.expectEqual(@as(usize, 0), pi.targets.len);
+    }
+}
+
+test "--affected loads no plugin unless a file it claims changed, and falls back when it cannot load one" {
+    var fx = try affectedPluginFixture("tools/garbage.wasm");
+    defer fx.deinit();
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    try fx.write("libs/zig/k/k.zig", "test { _ = 1; }\n");
+    {
+        var sel = try fx.run("", plugin_req);
+        defer sel.deinit();
+        try expectStrings(&.{"//libs/zig/k:test"}, sel.labels);
+        try std.testing.expectEqual(@as(usize, 0), sel.affected.?.plugin_inputs.len);
+    }
+
+    try fx.write("mods/y/deps.lock", "m9 2\nm8 1\n");
+    {
+        var sel = try fx.run("", plugin_req);
+        defer sel.deinit();
+        try expectStrings(&.{ "//libs/zig/k:test", "//mods/y:test" }, sel.labels);
+        try std.testing.expect(sel.affected.?.plugin_inputs[0].fallback != null);
+    }
+
+    try fx.write("WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"deps\" wasm=\"//tools:plugin\" {\n    affected \"**/deps.lock\"\n}\n");
+    if (!try fx.gitInit()) return error.SkipZigTest;
+    try fx.write("mods/y/deps.lock", "m9 3\nm8 1\n");
+    {
+        var sel = try fx.run("", plugin_req);
+        defer sel.deinit();
+        try expectStrings(&.{"//mods/y:test"}, sel.labels);
+        try std.testing.expectEqualStrings("cannot build //tools:plugin here", sel.affected.?.plugin_inputs[0].fallback.?);
+    }
+}
+
+test "--affected: with a lockfile per module, a plugin narrows each change to the packages of that module" {
+    var fx = try affectedPluginFixture("tools/affected.wasm");
+    defer fx.deinit();
+    if (!try fx.gitInit()) return error.SkipZigTest;
+
+    try fx.write("mods/y/deps.lock", "m9 1\nm8 2\n");
+    {
+        var sel = try fx.run("", plugin_req);
+        defer sel.deinit();
+        try expectStrings(&.{}, sel.labels);
+        try expectStrings(&.{"mods/y/deps.lock"}, sel.affected.?.plugin_inputs[0].files);
+    }
+
+    try fx.write("mods/x/deps.lock", "m9 2\n");
+    {
+        var sel = try fx.run("", plugin_req);
+        defer sel.deinit();
+        try expectStrings(&.{"//mods/x:test"}, sel.labels);
+        const pi = sel.affected.?.plugin_inputs[0];
+        try expectStrings(&.{ "mods/x/deps.lock", "mods/y/deps.lock" }, pi.files);
+        try expectStrings(&.{"mods/x"}, pi.packages);
+    }
+
+    try fx.write("mods/y/deps.lock", "m9 1\nm8 1\n");
+    try fx.write("deps.lock", "m1 2\nm2 1\n");
+    try fx.expectLabels(plugin_req, &.{ "//:all", "//apps/a:test", "//mods/x:test" });
 }
