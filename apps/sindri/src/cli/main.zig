@@ -815,10 +815,14 @@ fn remoteConfigOrDefault(args: CliArgs, env: *const std.process.Environ.Map) sin
     return remoteConfig(args, env, &local) catch .{};
 }
 
-fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{InvalidRemoteCacheTransport}!sindri.pipeline.RemoteConfig {
+fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{ InvalidRemoteCacheTransport, CleartextBearerToken }!sindri.pipeline.RemoteConfig {
     const from_env = args.remote_executor == null;
     const cache_endpoint: ?[]const u8 = args.remote_cache orelse if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE")) else null;
     const token = nonEmpty(env.get(sindri.pipeline.remote_cache_token_env));
+    if (cache_endpoint) |endpoint| if (token != null and sindri.remote.curl_pool.isCleartextRemote(endpoint)) {
+        diag.set("SINDRI_REMOTE_CACHE_TOKEN is not sent over plain http:// to {s}; use https://, or a loopback host", .{endpoint});
+        return error.CleartextBearerToken;
+    };
     const wire: sindri.remote.grpc.Wire = args.remote_cache_wire orelse wire: {
         const v = (if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE_TRANSPORT")) else null) orelse break :wire .grpc;
         break :wire parseWire(v) orelse {
@@ -2235,13 +2239,13 @@ test "remoteConfig: the flag wins over SINDRI_REMOTE_CACHE, and only a token ena
     defer plain.deinit(gpa);
     try std.testing.expect(!(try remoteConfig(plain, &env, &diag)).cache.enabled());
 
-    try env.put("SINDRI_REMOTE_CACHE", "http://from-env");
-    try std.testing.expectEqualStrings("http://from-env", (try remoteConfig(plain, &env, &diag)).cache.endpoint.?);
+    try env.put("SINDRI_REMOTE_CACHE", "https://from-env");
+    try std.testing.expectEqualStrings("https://from-env", (try remoteConfig(plain, &env, &diag)).cache.endpoint.?);
     try std.testing.expect(!(try remoteConfig(plain, &env, &diag)).cache.upload);
 
-    var flag = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache=http://from-flag" });
+    var flag = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache=https://from-flag" });
     defer flag.deinit(gpa);
-    try std.testing.expectEqualStrings("http://from-flag", (try remoteConfig(flag, &env, &diag)).cache.endpoint.?);
+    try std.testing.expectEqualStrings("https://from-flag", (try remoteConfig(flag, &env, &diag)).cache.endpoint.?);
 
     var exec = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-executor=http://exec" });
     defer exec.deinit(gpa);
@@ -2254,6 +2258,14 @@ test "remoteConfig: the flag wins over SINDRI_REMOTE_CACHE, and only a token ena
     var no_upload = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--no-remote-cache-upload" });
     defer no_upload.deinit(gpa);
     try std.testing.expect(!(try remoteConfig(no_upload, &env, &diag)).cache.upload);
+
+    var cleartext = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache=http://cache.example.com" });
+    defer cleartext.deinit(gpa);
+    try std.testing.expectError(error.CleartextBearerToken, remoteConfig(cleartext, &env, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.get().?, "secret") == null);
+    var loopback = try parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--remote-cache=http://localhost:8787" });
+    defer loopback.deinit(gpa);
+    try std.testing.expectEqualStrings("secret", (try remoteConfig(loopback, &env, &diag)).cache.token.?);
 }
 
 test "remoteConfig: transport and instance name come from the environment unless a flag or --remote-executor is given" {

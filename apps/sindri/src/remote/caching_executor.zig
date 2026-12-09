@@ -140,7 +140,7 @@ pub const CachingExecutor = struct {
         errdefer remote.deinit();
         self.noteSuccess();
 
-        if (remote.exit_code != 0 or !outputsMatch(req.action.outputs, remote.output_files)) {
+        if (remote.exit_code != 0 or !action_cache.outputsMatch(req.action.outputs, remote.output_files)) {
             remote.deinit();
             return null;
         }
@@ -190,7 +190,7 @@ pub const CachingExecutor = struct {
             return null;
         };
         defer remote.deinit();
-        if (remote.exit_code != 0 or !outputsMatch(&.{path}, remote.output_files)) {
+        if (remote.exit_code != 0 or !action_cache.outputsMatch(&.{path}, remote.output_files)) {
             self.noteSuccess();
             return null;
         }
@@ -362,18 +362,6 @@ pub const FailureReason = struct {
     }
 };
 
-fn outputsMatch(outputs: []const []const u8, files: []const action_cache.OutputFile) bool {
-    if (outputs.len != files.len) return false;
-    for (outputs) |o| {
-        var count: usize = 0;
-        for (files) |f| {
-            if (std.mem.eql(u8, f.path, o)) count += 1;
-        }
-        if (count != 1) return false;
-    }
-    return true;
-}
-
 test "cacheKey differs across host platforms and key inputs, and is stable for the same ones" {
     const local = CasDigest.fromBytes("action");
     const linux: Platform = .{ .os = "linux", .arch = "x86_64" };
@@ -404,16 +392,6 @@ test "CallWindow allows max_calls in any period and refuses the rest without rec
     try std.testing.expect(w.take(2 * p + 5, 3));
     try std.testing.expect(!w.take(3 * p + 5, 4));
     try std.testing.expect(w.take(3 * p + 5, 0));
-}
-
-test "outputsMatch requires each declared output exactly once" {
-    const d = CasDigest.fromBytes("x");
-    const files = [_]action_cache.OutputFile{ .{ .path = "b", .digest = d }, .{ .path = "a", .digest = d } };
-    try std.testing.expect(outputsMatch(&.{ "a", "b" }, &files));
-    try std.testing.expect(!outputsMatch(&.{"a"}, &files));
-    try std.testing.expect(!outputsMatch(&.{ "a", "c" }, &files));
-    const dup = [_]action_cache.OutputFile{ .{ .path = "a", .digest = d }, .{ .path = "a", .digest = d } };
-    try std.testing.expect(!outputsMatch(&.{ "a", "b" }, &dup));
 }
 
 test "a failure warning names the CURLcode and libcurl's text only for a transport failure" {

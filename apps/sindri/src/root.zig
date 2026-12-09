@@ -60,6 +60,7 @@ pub const cas = struct {
 pub const remote = struct {
     const proto = @import("remote/proto.zig");
     pub const grpc = @import("remote/grpc.zig");
+    pub const curl_pool = @import("remote/curl_pool.zig");
     const executor = @import("remote/executor.zig");
     const cache_client = @import("remote/cache_client.zig");
     const caching_executor = @import("remote/caching_executor.zig");

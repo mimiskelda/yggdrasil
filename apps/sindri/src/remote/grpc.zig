@@ -15,6 +15,7 @@ pub const GrpcError = error{
     InvalidHeader,
     Timeout,
     InvalidUrl,
+    CleartextBearerToken,
 } || Allocator.Error;
 
 pub const StatusCode = enum(i32) {
@@ -462,7 +463,7 @@ pub const GrpcClient = struct {
             filled += 1;
         }
 
-        const auth = try curl_pool.bearerLine(allocator, options.bearer_token);
+        const auth = try curl_pool.bearerLine(allocator, trimmed, options.bearer_token);
         errdefer if (auth) |a| curl_pool.freeSecret(allocator, a);
 
         return .{
@@ -1080,6 +1081,9 @@ test "GrpcClient rejects header injection and never formats the bearer token" {
 
     try std.testing.expectError(error.InvalidHeader, GrpcClient.initWithOptions(gpa, "http://127.0.0.1:1", .{
         .bearer_token = "abc\r\nx-evil: 1",
+    }));
+    try std.testing.expectError(error.CleartextBearerToken, GrpcClient.initWithOptions(gpa, "http://cache.example.com", .{
+        .bearer_token = token,
     }));
     try std.testing.expectError(error.InvalidHeader, GrpcClient.initWithOptions(gpa, "http://127.0.0.1:1", .{
         .extra_headers = &.{ .{ .name = "x-ok", .value = "v" }, .{ .name = "bad name", .value = "v" } },

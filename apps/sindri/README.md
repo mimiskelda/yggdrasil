@@ -1253,7 +1253,7 @@ sindri build //... --remote-cache=https://cache.example.com --remote-cache-trans
 | `--remote-cache-max-upload=<size>` | Skip uploading any action with an output larger than this (binary `K`, `M` or `G` suffixes). Default: none for `grpc`, `95M` for `grpc-web` (the Workers request-body cap). |
 | `--no-remote-cache-upload` | Read only, even with a token. |
 | `--remote-instance-name=<name>`, `SINDRI_REMOTE_INSTANCE_NAME` | Sent with every request; Draupnir scopes action results by it, so a new name gives a clean action cache without re-uploading blobs. |
-| `SINDRI_REMOTE_CACHE_TOKEN` | Bearer token (`authorization: Bearer`), never a flag and never logged. Uploads need it. A run step sees it only when its `pass_through_env` names it exactly; a pattern such as `SINDRI_*` or `*` never passes it. |
+| `SINDRI_REMOTE_CACHE_TOKEN` | Bearer token (`authorization: Bearer`), never a flag and never logged. Uploads need it. Sent only over `https://`, or `http://` to a loopback host (`localhost`, `127.0.0.0/8`, `[::1]`); a token with any other `http://` endpoint is an error. A run step sees it only when its `pass_through_env` names it exactly; a pattern such as `SINDRI_*` or `*` never passes it. |
 
 Each flag wins over its variable. Under `--remote-executor`, `SINDRI_REMOTE_CACHE`, `SINDRI_REMOTE_CACHE_TRANSPORT` and `SINDRI_REMOTE_INSTANCE_NAME` are ignored; otherwise an invalid `SINDRI_REMOTE_CACHE_TRANSPORT` fails the command. `--remote-cache` and `--remote-executor` are mutually exclusive. `sindri run` takes the same flags and uses the cache for the actions its target needs.
 

@@ -249,7 +249,11 @@ pub const RemoteExecutor = struct {
         if (try self.getActionResult(io, allocator, prepared.action_digest)) |cached| {
             var result = cached;
             errdefer result.deinit();
-            if (result.exit_code == 0) try self.localizeStreams(io, allocator, &result);
+            if (result.exit_code != 0 or !action_cache.outputsMatch(req.action.outputs, result.output_files)) {
+                result.deinit();
+                return null;
+            }
+            try self.localizeStreams(io, allocator, &result);
             _ = self.stats.remote_cache_hits.fetchAdd(1, .monotonic);
             return result;
         }
@@ -1582,6 +1586,32 @@ test "RemoteExecutor cache hit fetches its stdout into LocalCas, and an unfetcha
     defer exec_hit.deinit();
     try std.testing.expect(exec_hit.stdout_digest.eql(CasDigest.fromBytes(stdout)));
     try std.testing.expect(exec_hit.stderr_digest.eql(CasDigest.empty));
+}
+
+test "RemoteExecutor.checkCache treats a failed result or one without the declared outputs as a miss" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fx: StreamFixture = undefined;
+    try fx.init(io, gpa);
+    defer fx.deinit(io, gpa);
+
+    var out_hex: [64]u8 = undefined;
+    var other_hex: [64]u8 = undefined;
+    const out = proto.Digest.fromCas(CasDigest.fromBytes("remote-out"), &out_hex);
+    const other = proto.Digest.fromCas(CasDigest.fromBytes("other"), &other_hex);
+    const cases = [_]proto.ActionResult{
+        .{ .exit_code = 1, .output_files = &.{.{ .path = "out.txt", .digest = out }} },
+        .{ .output_files = &.{} },
+        .{ .output_files = &.{.{ .path = "other.txt", .digest = other }} },
+        .{ .output_files = &.{ .{ .path = "out.txt", .digest = out }, .{ .path = "other.txt", .digest = other } } },
+    };
+    for (cases) |cached| {
+        var server: StreamServer = .{ .cached = cached };
+        var remote = try RemoteExecutor.init(gpa, server.transport(), &fx.cas, .{});
+        defer remote.deinit();
+        try std.testing.expectEqual(null, try remote.checkCache(io, gpa, fx.request()));
+        try std.testing.expectEqual(1, server.action_lookups);
+    }
 }
 
 const StageRecorder = struct {

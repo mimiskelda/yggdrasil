@@ -23,6 +23,18 @@ pub const OutputFile = struct {
     is_executable: bool = false,
 };
 
+pub fn outputsMatch(outputs: []const []const u8, files: []const OutputFile) bool {
+    if (outputs.len != files.len) return false;
+    for (outputs) |o| {
+        var count: usize = 0;
+        for (files) |f| {
+            if (std.mem.eql(u8, f.path, o)) count += 1;
+        }
+        if (count != 1) return false;
+    }
+    return true;
+}
+
 pub const ActionResult = struct {
     arena: std.heap.ArenaAllocator,
     output_files: []const OutputFile,
@@ -474,4 +486,14 @@ test "deserializeActionResult rejects a file count the payload is too short to h
     @memcpy(bytes[0..result_magic.len], result_magic);
     @memset(bytes[bytes.len - 4 ..], 0xff);
     try std.testing.expectError(error.CorruptActionResult, deserializeActionResult(std.testing.allocator, &bytes));
+}
+
+test "outputsMatch requires each declared output exactly once" {
+    const d = Digest.fromBytes("x");
+    const files = [_]OutputFile{ .{ .path = "b", .digest = d }, .{ .path = "a", .digest = d } };
+    try std.testing.expect(outputsMatch(&.{ "a", "b" }, &files));
+    try std.testing.expect(!outputsMatch(&.{"a"}, &files));
+    try std.testing.expect(!outputsMatch(&.{ "a", "c" }, &files));
+    const dup = [_]OutputFile{ .{ .path = "a", .digest = d }, .{ .path = "a", .digest = d } };
+    try std.testing.expect(!outputsMatch(&.{ "a", "b" }, &dup));
 }

@@ -264,6 +264,7 @@ pub const Fetcher = struct {
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_USERAGENT, "sindri-fetch/0.1");
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_FOLLOWLOCATION, @as(c_long, 1));
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_MAXREDIRS, @as(c_long, 10));
+        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_REDIR_PROTOCOLS_STR, redirectProtocols(url).ptr);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_HTTP_VERSION, @as(c_long, @intCast(curl.CURL_HTTP_VERSION_2TLS)));
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_NOSIGNAL, @as(c_long, 1));
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CONNECTTIMEOUT_MS, @as(c_long, self.limits.connect_timeout_ms));
@@ -406,6 +407,16 @@ const LocalHttpFixture = struct {
         }) catch return;
     }
 };
+
+fn redirectProtocols(url: []const u8) [:0]const u8 {
+    return if (std.ascii.startsWithIgnoreCase(url, "https://")) "https" else "http,https";
+}
+
+test "a redirect from https stays on https, and one from http may only go to http or https" {
+    try std.testing.expectEqualStrings("https", redirectProtocols("https://example.com/a.tar.gz"));
+    try std.testing.expectEqualStrings("https", redirectProtocols("HTTPS://example.com/a.tar.gz"));
+    try std.testing.expectEqualStrings("http,https", redirectProtocols("http://127.0.0.1:8080/a.tar.gz"));
+}
 
 test "Fetcher http_archive downloads, verifies sha256, caches, and rejects tampered sha256" {
     const gpa = std.testing.allocator;

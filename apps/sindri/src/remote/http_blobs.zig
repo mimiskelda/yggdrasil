@@ -125,7 +125,7 @@ pub const HttpBlobClient = struct {
         const https = std.mem.startsWith(u8, trimmed, "https://");
         if (!https and !std.mem.startsWith(u8, trimmed, "http://")) return error.InvalidUrl;
 
-        const auth = try curl_pool.bearerLine(allocator, options.bearer_token);
+        const auth = try curl_pool.bearerLine(allocator, trimmed, options.bearer_token);
         errdefer if (auth) |a| curl_pool.freeSecret(allocator, a);
         return .{
             .allocator = allocator,
