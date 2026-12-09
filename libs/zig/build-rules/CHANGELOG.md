@@ -1,5 +1,16 @@
 # Changelog
 
+## [7.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v6.0.0...build-rules-v7.0.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **build-rules:** the build rules are Zig only and live in libs/zig/build-rules; the Roc rules and their platform are gone, and the archive holds only sources (the Zig rules, the sindri-rule library and the helper scripts), with no platform/ or host object. Pin it with Sindri 5.0.0 or later, which refuses every earlier rules archive; pin the two together and port any .roc overlay rule to Zig.
+
+### Features
+
+* **build-rules:** release the Zig-only rules from libs/zig/build-rules ([#114](https://github.com/mimiskelda/yggdrasil/issues/114)) ([30e2186](https://github.com/mimiskelda/yggdrasil/commit/30e2186cfded410ed6f0783e13c01c7ca3a562d3))
+
 ## [6.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v5.0.0...build-rules-v6.0.0) (2026-12-08)
 
 

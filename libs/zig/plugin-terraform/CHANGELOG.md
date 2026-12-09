@@ -1,5 +1,13 @@
 # Changelog
 
+## [3.1.0](https://github.com/mimiskelda/yggdrasil/compare/plugin-terraform-v3.0.0...plugin-terraform-v3.1.0) (2026-12-09)
+
+
+### Features
+
+* **ci:** Debug Sindri for branch checks; fixture tests share the outer store ([#106](https://github.com/mimiskelda/yggdrasil/issues/106)) ([1762098](https://github.com/mimiskelda/yggdrasil/commit/17620983a23e917ee59242bff854e70b796066f3))
+* **sindri:** run run steps in the scheduler, beside the actions ([#108](https://github.com/mimiskelda/yggdrasil/issues/108)) ([1b9bde8](https://github.com/mimiskelda/yggdrasil/commit/1b9bde8603cb0809da5ee48a585118f12b0b9e44))
+
 ## [3.0.0](https://github.com/mimiskelda/yggdrasil/compare/plugin-terraform-v2.1.0...plugin-terraform-v3.0.0) (2026-12-08)
 
 
