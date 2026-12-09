@@ -108,6 +108,18 @@ pub fn computeModuleCacheKey(wasm_digest: Digest, tag: []const u8) [32]u8 {
     return out;
 }
 
+fn appendLibraryAssets(io: Io, a: Allocator, src_dir: Io.Dir, name: []const u8, paths: *std.ArrayList([]u8)) !void {
+    var asset_dir = try src_dir.openDir(io, name, .{ .iterate = true });
+    defer asset_dir.close(io);
+    var it = asset_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        if (std.mem.indexOf(u8, entry.name, "_test.") != null or std.mem.indexOf(u8, entry.name, ".test.") != null) continue;
+        try paths.append(a, try std.fmt.allocPrint(a, rule_file.zig_library_dir ++ "/src/{s}/{s}", .{ name, entry.name }));
+    }
+}
+
 pub fn computeRulesContextDigest(
     io: Io,
     allocator: Allocator,
@@ -133,8 +145,14 @@ pub fn computeRulesContextDigest(
         defer sub.close(io);
         var lib_it = sub.iterate();
         while (try lib_it.next(io)) |entry| {
+            if (std.mem.startsWith(u8, entry.name, ".")) continue;
+            if (entry.kind == .directory) {
+                if (std.mem.eql(u8, entry.name, "testdata")) continue;
+                try appendLibraryAssets(io, a, sub, entry.name, &paths);
+                continue;
+            }
             if (entry.kind != .file and entry.kind != .sym_link) continue;
-            if (!std.mem.endsWith(u8, entry.name, ".zig") or std.mem.startsWith(u8, entry.name, ".")) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
             try paths.append(a, try std.fmt.allocPrint(a, library_src ++ "/{s}", .{entry.name}));
         }
     } else |err| switch (err) {
@@ -738,6 +756,8 @@ test "rules context digest is independent of where the rules tree lives" {
         try tmp.dir.writeFile(io, .{ .sub_path = library, .data = "library" });
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "local/genrule.test.mjs", .data = "test" });
+    try tmp.dir.createDirPath(io, "local/sindri-rule/src/testdata");
+    try tmp.dir.writeFile(io, .{ .sub_path = "local/sindri-rule/src/testdata/fixture.json", .data = "fixture" });
     const local_abs = try tmp.dir.realPathFileAlloc(io, "local", gpa);
     defer gpa.free(local_abs);
     const archive_abs = try tmp.dir.realPathFileAlloc(io, "archive/extracted", gpa);
@@ -1645,7 +1665,7 @@ test "RuleEngine.compileRules runs up to max_jobs compiles at once, and nothing 
     try std.testing.expectEqual(@as(usize, 0), engine.stats.module_compiles);
 }
 
-test "rules context digest covers the Zig rules, the rule library's top-level sources and the zig version, nothing else" {
+test "rules context digest covers the Zig rules, the rule library's top-level sources and embedded assets and the zig version, nothing else" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1655,7 +1675,9 @@ test "rules context digest covers the Zig rules, the rule library's top-level so
         .{ "rules/README.md", "readme" },
         .{ "rules/testdata/fixture.zig", "fixture" },
         .{ "library/src/root.zig", "root v1" },
-        .{ "library/src/sub/attr.zig", "attr v1" },
+        .{ "library/src/sub/main.go", "main v1" },
+        .{ "library/src/sub/main_test.go", "test v1" },
+        .{ "library/src/testdata/x.json", "fixture" },
         .{ "library/build.zig", "build v1" },
     }) |f| {
         if (Io.Dir.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
@@ -1670,14 +1692,14 @@ test "rules context digest covers the Zig rules, the rule library's top-level so
     const base = try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1");
     try std.testing.expect(!std.mem.eql(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.18.0")));
 
-    for ([_][]const u8{ "rules/genrule.zig", "library/src/root.zig" }) |path| {
+    for ([_][]const u8{ "rules/genrule.zig", "library/src/root.zig", "library/src/sub/main.go" }) |path| {
         const original = try tmp.dir.readFileAlloc(io, path, gpa, .limited(4096));
         defer gpa.free(original);
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "changed" });
         try std.testing.expect(!std.mem.eql(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1")));
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = original });
     }
-    for ([_][]const u8{ "rules/README.md", "rules/testdata/fixture.zig", "library/build.zig", "library/src/sub/attr.zig" }) |path| {
+    for ([_][]const u8{ "rules/README.md", "rules/testdata/fixture.zig", "library/build.zig", "library/src/sub/main_test.go", "library/src/testdata/x.json" }) |path| {
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "changed" });
         try std.testing.expectEqualSlices(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1"));
     }

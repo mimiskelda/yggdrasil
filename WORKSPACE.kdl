@@ -12,7 +12,7 @@ rules_dir "libs/zig/build-rules"
 // packages whose resolved dependencies changed
 // (docs/decisions/0031-sindri-affected-bun-lockfile.md).
 affected {
-    global_inputs "sindri" "apps/sindri/build.zig" "apps/sindri/build.zig.zon" "apps/sindri/BUILD.kdl" "apps/sindri/prebuilt.json" "apps/sindri/wasmtime.version" "apps/sindri/src/**/*.zig" "apps/sindri/src/**/*.ndjson" "libs/zig/kdl/build.zig" "libs/zig/kdl/build.zig.zon" "libs/zig/kdl/src/**/*.zig" "libs/zig/curl/build.zig" "libs/zig/curl/build.zig.zon" "libs/zig/curl/src/**/*.zig" "libs/zig/sindri-rule/src/**/*.zig"
+    global_inputs "sindri" "apps/sindri/build.zig" "apps/sindri/build.zig.zon" "apps/sindri/BUILD.kdl" "apps/sindri/prebuilt.json" "apps/sindri/wasmtime.version" "apps/sindri/src/**/*.zig" "apps/sindri/src/**/*.ndjson" "libs/zig/kdl/build.zig" "libs/zig/kdl/build.zig.zon" "libs/zig/kdl/src/**/*.zig" "libs/zig/curl/build.zig" "libs/zig/curl/build.zig.zon" "libs/zig/curl/src/**/*.zig" "libs/zig/sindri-rule/src/**/*.zig" "libs/zig/sindri-rule/src/**/*.go" "libs/zig/sindri-rule/src/**/go.mod"
 }
 
 // Selection tags (`--tags`): free-form metadata for selecting targets. What a
@@ -55,18 +55,33 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
     store "sindri_cargo_fixture" lockfile="apps/sindri/testdata/cargo-crates/Cargo.lock"
 }
 
-// `store`s of every Go module the listed go.sum / go.work.sum files pin, as a
-// read-only, extracted Go module cache: Sindri fetches each module's zip and
-// go.mod from proxy.golang.org and the plugin checks them against the lock
-// files' h1: hashes, so Go actions that request a store build with
-// GOMODCACHE set to it and GOPROXY=off (libs/zig/plugin-go/README.md). The
-// two stores below serve the plugin's end-to-end fixtures: one go.mod, and a
-// go.work whose pins are split between a module's go.sum and go.work.sum.
+// The Go plugin (libs/zig/plugin-go/README.md). `sync` derives the Go
+// targets of every Go workspace root (a go.work, or a go.mod outside one) from
+// go.mod, go.work and the `.go` files' imports; directories named testdata or
+// vendor hold no packages, and the rule library's embedded map generator
+// (libs/zig/sindri-rule/src/go_deps) is tested by its own targets. `store`s
+// hold every Go module the listed go.sum / go.work.sum files pin, as a read-only, extracted Go module cache that Go
+// actions use with GOPROXY=off: `go_modules` for the root go.mod,
+// `go_work_fixture` for the libs/go/work-fixture go.work (one store per Go
+// workspace, listing every module's go.sum), and the store fixtures of the
+// plugin itself. `affected` claims the Go lock files: a change to them affects
+// only the Go targets whose packages' module closure changed, read from each
+// Go workspace's committed sindri-go-deps.json
+// (docs/decisions/2026-12-09-go-affected-from-a-dependency-map.md).
 plugin "go" wasm="//libs/zig/plugin-go:wasm" {
+    sync {
+        include "**"
+        exclude "apps/sindri/testdata/**" "libs/zig/sindri-rule/**"
+    }
+    store "go_modules" lockfile="go.sum"
+    store "go_work_fixture" lockfile="libs/go/work-fixture/quote/go.sum" {
+        lockfile "libs/go/work-fixture/ids/go.sum"
+    }
     store "go_fixture_single" lockfile="libs/zig/plugin-go/testdata/single/go.sum"
     store "go_fixture_work" lockfile="libs/zig/plugin-go/testdata/work/go.work.sum" {
         lockfile "libs/zig/plugin-go/testdata/work/greet/go.sum"
     }
+    affected "**/go.work" "**/go.work.sum" "**/go.mod" "**/go.sum"
 }
 
 // Wall-clock limit for every action and run target: Sindri kills one that runs

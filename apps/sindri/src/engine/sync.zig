@@ -78,6 +78,7 @@ pub const Scope = struct {
 pub const StoreInfo = struct {
     name: []const u8,
     lockfile: []const u8,
+    lockfiles: []const []const u8,
 };
 
 pub fn filesRequestJson(a: Allocator, stores: []const StoreInfo) Allocator.Error![]u8 {
@@ -124,6 +125,8 @@ fn writeRequest(jws: *std.json.Stringify, request: []const u8, files: ?[]const I
             try jws.write(st.name);
             try jws.objectField("lockfile");
             try jws.write(st.lockfile);
+            try jws.objectField("lockfiles");
+            try jws.write(st.lockfiles);
             try jws.endObject();
         }
         try jws.endArray();
@@ -1581,16 +1584,16 @@ test "a request lists the plugin's stores only when it has some" {
     defer arena.deinit();
     const a = arena.allocator();
     const stores: []const StoreInfo = &.{
-        .{ .name = "tf_live", .lockfile = "infra/live/.terraform.lock.hcl" },
-        .{ .name = "tf_dns", .lockfile = "infra/dns/.terraform.lock.hcl" },
+        .{ .name = "tf_live", .lockfile = "infra/live/.terraform.lock.hcl", .lockfiles = &.{"infra/live/.terraform.lock.hcl"} },
+        .{ .name = "tf_dns", .lockfile = "infra/dns/.terraform.lock.hcl", .lockfiles = &.{ "infra/dns/.terraform.lock.hcl", "infra/dns/extra.lock.hcl" } },
     };
     try testing.expectEqualStrings("{\"protocol\":1,\"request\":\"files\"}", try filesRequestJson(a, &.{}));
     try testing.expectEqualStrings(
-        "{\"protocol\":1,\"request\":\"files\",\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\"},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\"}]}",
+        "{\"protocol\":1,\"request\":\"files\",\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\",\"lockfiles\":[\"infra/live/.terraform.lock.hcl\"]},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\",\"lockfiles\":[\"infra/dns/.terraform.lock.hcl\",\"infra/dns/extra.lock.hcl\"]}]}",
         try filesRequestJson(a, stores),
     );
     try testing.expectEqualStrings(
-        "{\"protocol\":1,\"request\":\"resolve\",\"files\":[],\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\"},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\"}]}",
+        "{\"protocol\":1,\"request\":\"resolve\",\"files\":[],\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\",\"lockfiles\":[\"infra/live/.terraform.lock.hcl\"]},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\",\"lockfiles\":[\"infra/dns/.terraform.lock.hcl\",\"infra/dns/extra.lock.hcl\"]}]}",
         try resolveRequestJson(a, &.{}, stores),
     );
 }

@@ -349,7 +349,9 @@ test "the resolve request lists the stores of the resolver's own plugin" {
         \\plugin "fixture" wasm="resolvers/fixture.wasm" {
         \\    sync { include "libs/**"; }
         \\    store "s_live" lockfile="libs/a/a.lock"
-        \\    store "s_dns" lockfile="libs/dns/a.lock"
+        \\    store "s_dns" lockfile="libs/dns/a.lock" {
+        \\        lockfile "libs/dns/b.lock" "libs/dns/c.lock"
+        \\    }
         \\}
         \\plugin "other" wasm="resolvers/fixture.wasm" {
         \\    sync { include "apps/**"; }
@@ -361,8 +363,8 @@ test "the resolve request lists the stores of the resolver's own plugin" {
         \\
     );
     _ = try ws.sync(.{}, &out.writer, &diag);
-    try ws.expectFile("libs/a/BUILD.kdl", "fixture_lib \"a\" {\n    srcs \"a.fixture\" \"store:s_live:libs/a/a.lock\" \"store:s_dns:libs/dns/a.lock\"\n}\n");
-    try ws.expectFile("apps/x/BUILD.kdl", "fixture_lib \"x\" {\n    srcs \"x.fixture\" \"store:s_other:apps/x/x.lock\"\n}\n");
+    try ws.expectFile("libs/a/BUILD.kdl", "fixture_lib \"a\" {\n    srcs \"a.fixture\" \"store:s_live:libs/a/a.lock:libs/a/a.lock\" \"store:s_dns:libs/dns/a.lock:libs/dns/a.lock+libs/dns/b.lock+libs/dns/c.lock\"\n}\n");
+    try ws.expectFile("apps/x/BUILD.kdl", "fixture_lib \"x\" {\n    srcs \"x.fixture\" \"store:s_other:apps/x/x.lock:apps/x/x.lock\"\n}\n");
     try ws.expectFile("tools/t/BUILD.kdl", "fixture_lib \"t\" {\n    srcs \"t.fixture\"\n}\n");
 }
 

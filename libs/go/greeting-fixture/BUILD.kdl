@@ -1,0 +1,18 @@
+go_library "greeting-fixture" {
+    srcs "greeting.go"
+    deps "//:go-workspace"
+}
+go_test "test" {
+    srcs "greeting.go" "greeting_test.go"
+    deps "//:go-workspace"
+}
+go_vet "vet" {
+    srcs "greeting.go" "greeting_test.go"
+    deps "//:go-workspace"
+}
+go_fmt "fmt" {
+    srcs "greeting.go" "greeting_test.go"
+}
+go_fmt_check "fmt-check" {
+    srcs "greeting.go" "greeting_test.go"
+}

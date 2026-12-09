@@ -1,0 +1,1 @@
+{"label":"//libs/go/greeting:fmt-check","package":"libs/go/greeting","name":"fmt-check","rule":"go_fmt_check","srcs":["greeting.go"],"src_artifact_ids":[1],"deps":[],"attrs":{"check":false},"externals":{},"depset_files":{}}

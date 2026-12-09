@@ -1,0 +1,18 @@
+go_library "shared" {
+    srcs "shared.go"
+    deps "//libs/go/work-fixture:go-workspace"
+}
+go_test "test" {
+    srcs "shared.go" "shared_test.go"
+    deps "//libs/go/work-fixture:go-workspace"
+}
+go_vet "vet" {
+    srcs "shared.go" "shared_test.go"
+    deps "//libs/go/work-fixture:go-workspace"
+}
+go_fmt "fmt" {
+    srcs "shared.go" "shared_test.go"
+}
+go_fmt_check "fmt-check" {
+    srcs "shared.go" "shared_test.go"
+}

@@ -1,0 +1,1 @@
+{"label":"//libs/go/cmd/hello:hello","package":"libs/go/cmd/hello","name":"hello","rule":"go_binary","srcs":["main.go"],"src_artifact_ids":[1],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

@@ -15,7 +15,11 @@ export function isPackaged(rel: string): boolean {
   if (parts.some((p) => p.startsWith('.'))) return false;
   if (/\.test\.[^/]+$/.test(rel)) return false;
   if (parts.length === 1) return rel.endsWith('.zig');
-  if (parts[0] === ZIG_RULE_LIBRARY) return parts.length === 3 && parts[1] === 'src' && rel.endsWith('.zig');
+  if (parts[0] === ZIG_RULE_LIBRARY) {
+    if (parts[1] !== 'src') return false;
+    if (parts.length === 3) return rel.endsWith('.zig');
+    return parts.length === 4 && parts[2] !== 'testdata' && !(parts[3] ?? '').includes('_test.');
+  }
   return parts[0] === 'scripts';
 }
 

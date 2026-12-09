@@ -1,0 +1,1 @@
+{"label":"//apps/hello:go-deps-check","package":"apps/hello","name":"go-deps-check","rule":"go_deps_check","srcs":["sindri-go-deps.json","main.go"],"src_artifact_ids":[1,2],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

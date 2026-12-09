@@ -5,6 +5,22 @@
       "component": "sindri",
       "release-type": "simple"
     },
+    "libs/go/greeting-fixture": {
+      "component": "go-greeting-fixture",
+      "release-type": "simple"
+    },
+    "libs/go/quote-fixture": {
+      "component": "go-quote-fixture",
+      "release-type": "simple"
+    },
+    "libs/go/uuid-fixture": {
+      "component": "go-uuid-fixture",
+      "release-type": "simple"
+    },
+    "libs/go/work-fixture": {
+      "component": "go-work-fixture",
+      "release-type": "simple"
+    },
     "libs/rust/binary-fixture": {
       "component": "rust-binary-fixture",
       "release-type": "simple"

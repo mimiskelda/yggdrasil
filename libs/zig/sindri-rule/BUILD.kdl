@@ -1,6 +1,6 @@
 zig_library "lib" {
-    srcs {
-        glob "src/*.zig"
+    srcs "src/go_deps/go.mod" {
+        glob "src/*.zig" "src/go_deps/*.go"
     }
 }
 
@@ -23,4 +23,21 @@ zig_fmt_check "fmt-check" {
     srcs "build.zig" "build.zig.zon" {
         glob "src/**/*.zig"
     }
+}
+
+// The Go dependency-map generator the Go rules embed (src/go_deps, its own
+// std-only module outside `sync`): vetted, format-checked and unit-tested with
+// the pinned `go` toolchain, offline.
+genrule "go-deps-test" {
+    srcs "src/go_deps/go.mod" {
+        glob "src/go_deps/*.go"
+    }
+    toolchains "go"
+    outs "go-deps-test.txt"
+    cmd "set -eu; export GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOENV=off GOWORK=off CGO_ENABLED=0 GOMODCACHE=\"$PWD/.go-mod\" GOCACHE=\"$PWD/.go-cache\" GOPATH=\"$PWD/.go-path\"; out=\"$PWD/libs/zig/sindri-rule/go-deps-test.txt\"; cd libs/zig/sindri-rule/src/go_deps; unformatted=$(gofmt -l .); if [ -n \"$unformatted\" ]; then echo \"gofmt: $unformatted\" >&2; exit 1; fi; go vet ./...; go test -count=1 ./... > \"$out\""
+}
+
+run_test "go-deps-check" {
+    deps ":go-deps-test"
+    entrypoint "/bin/sh" "-c" "cat \"$1\" && grep -q '^ok ' \"$1\"" "--" "libs/zig/sindri-rule/go-deps-test.txt"
 }

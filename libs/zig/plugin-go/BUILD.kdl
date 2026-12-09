@@ -55,3 +55,19 @@ run_test "fixture-work-check" {
     deps ":fixture-work"
     entrypoint "/bin/sh" "-c" "cat \"$1\" && grep -q '^Hello, world.$' \"$1\" && grep -q '^golang.org/x/text ' \"$1\"" "--" "libs/zig/plugin-go/fixture-work.txt"
 }
+
+bun_test "sync-test" {
+    hermetic #false
+    srcs "sync.test.ts"
+    deps ":wasm" (keep)"//:install"
+    paths "libs/zig/plugin-go/sync.test.ts"
+    pass_through_env "SINDRI_LAUNCHER_OPTIMIZE"
+}
+
+bun_test "affected-test" {
+    hermetic #false
+    srcs "affected.test.ts"
+    deps ":wasm" (keep)"//:install"
+    paths "libs/zig/plugin-go/affected.test.ts"
+    pass_through_env "SINDRI_LAUNCHER_OPTIMIZE"
+}

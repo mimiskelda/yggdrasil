@@ -4,6 +4,8 @@
 CHANGELOG.md
 .release-please-manifest.json
 release-please-config.json
+# The Go rules generate each Go workspace's dependency map (go_deps).
+sindri-go-deps.json
 # Prose is wrapped by hand.
 *.md
 bun.lock

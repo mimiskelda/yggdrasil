@@ -1,0 +1,41 @@
+{
+  "sindri_go_deps": 1,
+  "digest": "08ae31935ef3247112e62fe873692a2a41b83913674ff73f13bb45ff6f9a672d",
+  "inputs": [
+    "go.mod",
+    "go.sum"
+  ],
+  "platforms": [
+    "darwin/amd64",
+    "darwin/arm64",
+    "linux/amd64",
+    "linux/arm64",
+    "windows/amd64"
+  ],
+  "packages": {
+    "libs/go/greeting-fixture": {
+      "build": [],
+      "test": []
+    },
+    "libs/go/quote-fixture": {
+      "build": [
+        "golang.org/x/text@v0.0.0-20170915032832-14c0d48ead0c",
+        "rsc.io/quote/v3@v3.1.0",
+        "rsc.io/sampler@v1.3.0"
+      ],
+      "test": [
+        "golang.org/x/text@v0.0.0-20170915032832-14c0d48ead0c",
+        "rsc.io/quote/v3@v3.1.0",
+        "rsc.io/sampler@v1.3.0"
+      ]
+    },
+    "libs/go/uuid-fixture": {
+      "build": [
+        "github.com/google/uuid@v1.6.0"
+      ],
+      "test": [
+        "github.com/google/uuid@v1.6.0"
+      ]
+    }
+  }
+}

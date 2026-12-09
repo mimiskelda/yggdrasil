@@ -1,0 +1,1 @@
+{"label":"//libs/go/greeting:fmt","package":"libs/go/greeting","name":"fmt","rule":"go_fmt","srcs":["data/hello.txt"],"src_artifact_ids":[1],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

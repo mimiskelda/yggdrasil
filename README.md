@@ -28,6 +28,15 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 
 - [Build Rules](libs/zig/build-rules/README.md)
 
+### Go (`libs/go/`)
+
+One root Go module (`go.mod`, `go.sum`; the target `//:go-workspace`) and a `go.work` fixture, built offline through Sindri against the go plugin's module stores ([Go rules](libs/zig/build-rules/README.md#go)). `./sindri sync` derives each package's `go_library` or `go_binary`, `:test`, `:vet`, `:fmt` and `:fmt-check` targets from the imports. Each Go workspace root commits a `sindri-go-deps.json` dependency map, which `:go-deps` writes and `:go-deps-check` checks. With it, `--affected` reruns only the targets whose modules a `go.mod`/`go.sum` change touches ([plugin-go](libs/zig/plugin-go/README.md#affected)). [Adding a Go package](CONTRIBUTING.md#go).
+
+- [Greeting fixture](libs/go/greeting-fixture/README.md) (a shared Go library of the root module)
+- [Quote fixture](libs/go/quote-fixture/README.md) (a Go binary on `rsc.io/quote/v3` and its transitive modules)
+- [UUID fixture](libs/go/uuid-fixture/README.md) (a Go binary on `github.com/google/uuid`)
+- [Go workspace fixture](libs/go/work-fixture/README.md) (a `go.work` of three modules)
+
 ### Rust (`libs/rust/`)
 
 One root Cargo workspace (`Cargo.toml`, `Cargo.lock`; the target `//:cargo-workspace`), built offline through Sindri ([Rust rules](libs/zig/build-rules/README.md#rust)). Each crate has `:test`, `:fmt-check` and `:clippy` targets, and `//:cargo-lock` checks the lockfile. Crates are released with release-please and never published to crates.io (`publish = false`). [Adding a crate](CONTRIBUTING.md#rust-crates).

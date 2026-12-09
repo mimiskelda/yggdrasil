@@ -502,3 +502,73 @@ test "errors: syntax, undeclared tags, empty results" {
     try fx.expect(.{ .expression = "somepath(//libs/base:base, //apps/x:x)", .allow_empty = true }, &.{});
     try std.testing.expectError(error.TargetNotFound, fx.run("", .{ .expression = "deps(//apps/x:nope)" }, null));
 }
+
+test "a pattern query with --affected and an affected() expression both report the inputs a plugin narrowed or fell back on" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const files = [_][2][]const u8{
+        .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"deps\" wasm=\"tools/affected.wasm\" {\n    affected \"**/deps.lock\"\n}\n" },
+        .{ "tools/affected.wasm", @import("affected_fixture_plugin").wasm },
+        .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
+        .{ "rules/lib.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
+        .{ "BUILD.kdl", "lib \"lock\" {\n    srcs \"deps.lock\"\n}\n" },
+        .{ "deps.lock", "m1 1\nm2 1\n" },
+        .{ "apps/a/BUILD.kdl", "lib \"test\" {\n    deps \"//:lock\"\n}\n" },
+        .{ "apps/a/uses.txt", "m1\n" },
+        .{ "apps/b/BUILD.kdl", "lib \"test\" {\n    deps \"//:lock\"\n}\n" },
+        .{ "apps/b/uses.txt", "m2\n" },
+    };
+    for (files) |f| {
+        if (Io.Dir.path.dirname(f[0])) |d| try tmp.dir.createDirPath(io, d);
+        try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
+    }
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const git = [_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "main" },
+        &.{ "git", "add", "-A" },
+        &.{ "git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "init" },
+    };
+    for (git) |argv| {
+        const res = std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = root } }) catch return error.SkipZigTest;
+        gpa.free(res.stdout);
+        gpa.free(res.stderr);
+        if (!res.term.success()) return error.SkipZigTest;
+    }
+    var cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    const queries = [_]Request{
+        .{ .expression = "//...", .affected = .{ .base_ref = "HEAD" }, .allow_empty = true },
+        .{ .expression = "affected(HEAD)", .allow_empty = true },
+    };
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "deps.lock", .data = "m1 1\nm2 2\n" });
+    for (queries) |q| {
+        var r = try run_(io, gpa, root, root, &cfg, &env, q, null);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r.labels.len);
+        try std.testing.expectEqualStrings("//apps/b:test", r.labels[0]);
+        try std.testing.expectEqual(@as(usize, 1), r.plugin_inputs.len);
+        const pi = r.plugin_inputs[0];
+        try std.testing.expectEqualStrings("deps", pi.plugin);
+        try std.testing.expectEqual(@as(usize, 1), pi.files.len);
+        try std.testing.expectEqualStrings("deps.lock", pi.files[0]);
+        try std.testing.expectEqual(@as(usize, 1), pi.packages.len);
+        try std.testing.expectEqualStrings("apps/b", pi.packages[0]);
+        try std.testing.expect(pi.fallback == null);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "deps.lock", .data = "m1 1\nm2\n" });
+    for (queries) |q| {
+        var r = try run_(io, gpa, root, root, &cfg, &env, q, null);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 3), r.labels.len);
+        try std.testing.expectEqual(@as(usize, 1), r.plugin_inputs.len);
+        try std.testing.expect(std.mem.find(u8, r.plugin_inputs[0].fallback.?, "cannot parse deps.lock") != null);
+        try std.testing.expectEqual(@as(usize, 0), r.plugin_inputs[0].targets.len);
+    }
+}

@@ -204,7 +204,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
 fn ownStores(a: Allocator, specs: []const workspace_mod.PluginStoreSpec, plugin_name: []const u8) ![]const sync.StoreInfo {
     var out: std.ArrayList(sync.StoreInfo) = .empty;
     for (specs) |s| {
-        if (std.mem.eql(u8, s.plugin, plugin_name)) try out.append(a, .{ .name = s.name, .lockfile = s.lockfile });
+        if (std.mem.eql(u8, s.plugin, plugin_name)) try out.append(a, .{ .name = s.name, .lockfile = s.lockfile, .lockfiles = s.lockfiles });
     }
     return out.items;
 }
