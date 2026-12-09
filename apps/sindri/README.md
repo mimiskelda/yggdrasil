@@ -1067,7 +1067,7 @@ To reach the whole tree, Sindri starts each action and run target in its own pro
 
 ## Execution constraint
 
-Each action and run step carries where it may run: `any` execution platform, or only the `target` platform (`--os`/`--arch`, default the host), for actions that execute what they build or produce output for the machine they run on. A rule sets it per action and per run spec with the `exec` field of [rule protocol](#rule-protocol) 3; absent means `any`. A target overrides it for all its actions and its run step with a `runs_on` child in BUILD.kdl, which accepts `select` like any attribute:
+Each action and run step carries where it may run: `any` execution platform, or only the `target` platform (`--os`/`--arch`, default the host), for actions that execute what they build or produce output for the machine they run on. A rule sets it per action and per run spec with the `exec` field of the [rule protocol](#rule-protocol); absent means `any`. A target overrides it for all its actions and its run step with a `runs_on` child in BUILD.kdl, which accepts `select` like any attribute:
 
 ```kdl
 zig_test "test" {
