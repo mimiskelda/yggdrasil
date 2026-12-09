@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.0.1](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v7.0.0...build-rules-v7.0.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **build-rules:** serialize the workspace bun install of concurrent run steps ([#115](https://github.com/mimiskelda/yggdrasil/issues/115)) ([d1e2516](https://github.com/mimiskelda/yggdrasil/commit/d1e25165c650eecd0858557f9ae742c5c7c45c6d))
+
 ## [7.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v6.0.0...build-rules-v7.0.0) (2026-12-09)
 
 
