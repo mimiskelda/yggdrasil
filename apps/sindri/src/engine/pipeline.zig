@@ -372,9 +372,8 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
                 if (remote_ptr) |re| {
                     try re.downloadBlobToFile(io, gpa, digest, out_dir, out_path, entry.is_executable);
                 } else {
-                    try executor_mod.materializeFile(io, gpa, &cas, out_dir, out_path, digest, entry.is_executable, .{
+                    try executor_mod.materializeFile(io, &cas, out_dir, out_path, digest, entry.is_executable, .{
                         .read_only = false,
-                        .prefer_hardlink = false,
                     });
                 }
                 const owned = try a.dupe(u8, out_path);
@@ -1496,7 +1495,6 @@ fn prepareRun(
         defer run_dir.close(io);
         try executor_mod.materializeTree(io, gpa, cas, run_root_digest, run_dir, .{
             .read_only = false,
-            .prefer_hardlink = false,
             .fresh_dest = true,
         });
     }

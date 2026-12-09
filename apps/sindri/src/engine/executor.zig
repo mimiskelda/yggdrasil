@@ -192,7 +192,6 @@ pub const SandboxExecutor = struct {
 
         try materializeTree(io, allocator, self.cas, req.input_root_digest, sandbox_dir, .{
             .read_only = true,
-            .prefer_hardlink = true,
             .fresh_dest = true,
         });
 
@@ -348,7 +347,6 @@ fn putStream(io: Io, cas: *LocalCas, s: captured_stream.Stream) !Digest {
 
 pub const MaterializeOptions = struct {
     read_only: bool = true,
-    prefer_hardlink: bool = true,
     fresh_dest: bool = false,
 };
 
@@ -370,7 +368,7 @@ pub fn materializeTree(
     }
 
     for (node.files) |f| {
-        try materializeFile(io, allocator, cas, dest_dir, f.name, f.digest, f.is_executable, opts);
+        try materializeFile(io, cas, dest_dir, f.name, f.digest, f.is_executable, opts);
     }
 
     for (node.directories) |d| {
@@ -386,7 +384,6 @@ pub fn materializeTree(
 
 pub fn materializeFile(
     io: Io,
-    allocator: Allocator,
     cas: *const LocalCas,
     dest_dir: Io.Dir,
     rel_path: []const u8,
@@ -400,7 +397,7 @@ pub fn materializeFile(
             try dest_dir.createDirPath(io, p);
         }
     }
-    if (opts.fresh_dest) return writeMaterialized(io, allocator, cas, dest_dir, rel_path, digest, is_executable, opts);
+    if (opts.fresh_dest) return writeMaterialized(io, cas, dest_dir, rel_path, digest, is_executable, opts);
 
     var name_buf: [64]u8 = undefined;
     const tmp_name = LocalCas.nextTempName(".sindri-materialize", &name_buf);
@@ -410,13 +407,12 @@ pub fn materializeFile(
     else
         tmp_name;
     defer dest_dir.deleteFile(io, tmp_path) catch {};
-    try writeMaterialized(io, allocator, cas, dest_dir, tmp_path, digest, is_executable, opts);
+    try writeMaterialized(io, cas, dest_dir, tmp_path, digest, is_executable, opts);
     try Io.Dir.rename(dest_dir, tmp_path, dest_dir, rel_path, io);
 }
 
 fn writeMaterialized(
     io: Io,
-    allocator: Allocator,
     cas: *const LocalCas,
     dest_dir: Io.Dir,
     rel_path: []const u8,
@@ -425,38 +421,53 @@ fn writeMaterialized(
     opts: MaterializeOptions,
 ) !void {
     const hex = digest.toHex();
-
-    var linked = false;
-    if (opts.prefer_hardlink and opts.read_only and !is_executable) {
-        if (Io.Dir.hardLink(cas.blobs_dir, &hex, dest_dir, rel_path, io, .{})) |_| {
-            linked = true;
-            if (Io.File.Permissions.has_executable_bit) {
-                dest_dir.setFilePermissions(io, rel_path, Io.File.Permissions.fromMode(0o444), .{}) catch {};
-            }
-        } else |_| {
-            linked = false;
-        }
+    if (!cloneBlob(cas, &hex, dest_dir, rel_path)) try copyBlob(io, cas, digest, dest_dir, rel_path);
+    if (Io.File.Permissions.has_executable_bit) {
+        const mode: std.posix.mode_t = if (opts.read_only)
+            (if (is_executable) 0o555 else 0o444)
+        else
+            (if (is_executable) 0o755 else 0o644);
+        try dest_dir.setFilePermissions(io, rel_path, Io.File.Permissions.fromMode(mode), .{});
     }
+}
 
-    if (!linked) {
-        const bytes = try cas.getBytes(io, allocator, digest);
-        defer allocator.free(bytes);
+extern "c" fn clonefileat(src_dirfd: std.c.fd_t, src: [*:0]const u8, dst_dirfd: std.c.fd_t, dst: [*:0]const u8, flags: u32) c_int;
 
-        var file = try dest_dir.createFile(io, rel_path, .{ .truncate = true });
-        defer file.close(io);
-        var write_buf: [8192]u8 = undefined;
-        var writer = file.writer(io, &write_buf);
-        try writer.interface.writeAll(bytes);
-        try writer.interface.flush();
+const clone_nofollow: u32 = 0x1;
+const clone_noownercopy: u32 = 0x2;
 
-        if (Io.File.Permissions.has_executable_bit) {
-            const mode: std.posix.mode_t = if (opts.read_only)
-                (if (is_executable) 0o555 else 0o444)
-            else
-                (if (is_executable) 0o755 else 0o644);
-            try file.setPermissions(io, Io.File.Permissions.fromMode(mode));
-        }
-    }
+fn cloneBlob(cas: *const LocalCas, hex: []const u8, dest_dir: Io.Dir, rel_path: []const u8) bool {
+    if (comptime !builtin.os.tag.isDarwin()) return false;
+    var src_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    var dst_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const src = cString(&src_buf, hex) orelse return false;
+    const dst = cString(&dst_buf, rel_path) orelse return false;
+    return clonefileat(cas.blobs_dir.handle, src, dest_dir.handle, dst, clone_nofollow | clone_noownercopy) == 0;
+}
+
+fn cString(buf: []u8, s: []const u8) ?[*:0]const u8 {
+    if (s.len >= buf.len or std.mem.indexOfScalar(u8, s, 0) != null) return null;
+    @memcpy(buf[0..s.len], s);
+    buf[s.len] = 0;
+    return buf[0..s.len :0].ptr;
+}
+
+fn copyBlob(io: Io, cas: *const LocalCas, digest: Digest, dest_dir: Io.Dir, rel_path: []const u8) !void {
+    const src = try cas.openBlob(io, digest);
+    var reader: Io.File.Reader = .init(src, io, &.{});
+    defer reader.file.close(io);
+    reader.size = digest.size_bytes;
+
+    var file = try dest_dir.createFile(io, rel_path, .{ .truncate = true });
+    defer file.close(io);
+    var write_buf: [8192]u8 = undefined;
+    var writer = file.writer(io, &write_buf);
+    const copied = writer.interface.sendFileAll(&reader, .unlimited) catch |err| switch (err) {
+        error.ReadFailed => return reader.err.?,
+        error.WriteFailed => return writer.err.?,
+    };
+    try writer.interface.flush();
+    if (copied != digest.size_bytes) return error.CorruptBlob;
 }
 
 pub fn cleanupSandboxDir(io: Io, parent_dir: Io.Dir, sandbox_name: []const u8) void {
@@ -1590,11 +1601,11 @@ test "materializeFile replaces an existing file atomically: a concurrent reader 
     const thread = try std.Thread.spawn(.{}, MaterializeReader.run, .{&reader});
     while (reader.reads.load(.monotonic) == 0) std.Thread.yield() catch {};
     for (0..300) |i| {
-        const opts: MaterializeOptions = if (i % 3 == 0) .{} else .{ .read_only = false, .prefer_hardlink = false };
-        try materializeFile(io, gpa, &cas, out, "pkg/a.bin", if (i % 2 == 0) two else one, false, opts);
+        const opts: MaterializeOptions = if (i % 3 == 0) .{} else .{ .read_only = false };
+        try materializeFile(io, &cas, out, "pkg/a.bin", if (i % 2 == 0) two else one, false, opts);
     }
-    try materializeFile(io, gpa, &cas, out, "pkg/a.bin", one, false, .{});
-    try materializeFile(io, gpa, &cas, out, "pkg/a.bin", one, false, .{});
+    try materializeFile(io, &cas, out, "pkg/a.bin", one, false, .{});
+    try materializeFile(io, &cas, out, "pkg/a.bin", one, false, .{});
     reader.stop.store(true, .release);
     thread.join();
 
@@ -1608,7 +1619,7 @@ test "materializeFile replaces an existing file atomically: a concurrent reader 
     try std.testing.expectEqual(1, names);
 }
 
-test "materializeFile hardlinks a read-only input and leaves it and its blob 0444, and copies an executable one" {
+test "materializeFile gives a sandbox input its own inode, so writing it leaves the store's blob intact" {
     if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
     const io = std.testing.io;
     const gpa = std.testing.allocator;
@@ -1620,22 +1631,29 @@ test "materializeFile hardlinks a read-only input and leaves it and its blob 044
     defer cas.deinit(io);
     const data = try cas.putBytes(io, "input");
     const tool = try cas.putBytes(io, "#!/bin/sh\n");
+    const hex = data.toHex();
+    const blob_mode = (try cas.blobs_dir.statFile(io, &hex, .{})).permissions.toMode() & 0o777;
 
     try tmp.dir.createDirPath(io, "sandbox");
     var out = try tmp.dir.openDir(io, "sandbox", .{ .iterate = true });
     defer out.close(io);
-    const fresh: MaterializeOptions = .{ .read_only = true, .prefer_hardlink = true, .fresh_dest = true };
-    try materializeFile(io, gpa, &cas, out, "pkg/in.txt", data, false, fresh);
-    try materializeFile(io, gpa, &cas, out, "pkg/tool", tool, true, fresh);
+    const fresh: MaterializeOptions = .{ .read_only = true, .fresh_dest = true };
+    try materializeFile(io, &cas, out, "pkg/in.txt", data, false, fresh);
+    try materializeFile(io, &cas, out, "pkg/tool", tool, true, fresh);
 
     const in_st = try out.statFile(io, "pkg/in.txt", .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), in_st.permissions.toMode() & 0o777);
-    const hex = data.toHex();
-    const blob_st = try cas.blobs_dir.statFile(io, &hex, .{});
-    try std.testing.expectEqual(blob_st.inode, in_st.inode);
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o444), blob_st.permissions.toMode() & 0o777);
     const tool_st = try out.statFile(io, "pkg/tool", .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o555), tool_st.permissions.toMode() & 0o777);
-    const tool_hex = tool.toHex();
-    try std.testing.expect((try cas.blobs_dir.statFile(io, &tool_hex, .{})).inode != tool_st.inode);
+    const tool_body = try out.readFileAlloc(io, "pkg/tool", gpa, .unlimited);
+    defer gpa.free(tool_body);
+    try std.testing.expectEqualStrings("#!/bin/sh\n", tool_body);
+
+    try out.setFilePermissions(io, "pkg/in.txt", Io.File.Permissions.fromMode(0o644), .{});
+    try out.writeFile(io, .{ .sub_path = "pkg/in.txt", .data = "evil!" });
+
+    try std.testing.expectEqual(blob_mode, (try cas.blobs_dir.statFile(io, &hex, .{})).permissions.toMode() & 0o777);
+    const blob = try cas.getBytes(io, gpa, data);
+    defer gpa.free(blob);
+    try std.testing.expectEqualStrings("input", blob);
 }

@@ -65,7 +65,7 @@ Sindri keeps everything it can share in one store directory (`src/cas/store_dir.
 
 Without `HOME` and `XDG_CACHE_HOME` (inside an action or a run target, which inherit neither), the store is `<workspace>/.sindri`. The source stat cache, sandboxes, run directories, logs, externals (`.sindri/tools`) and `sindri-out/` always stay in the workspace.
 
-Every key is a content hash with no workspace path in it, and every write is a temp file or directory renamed into place, so builds from several worktrees and Sindri versions can use the store at once; an entry in a format another version does not know reads as a miss. Inputs are hard-linked from `cas/blobs` into the sandbox, so keep the store on the same filesystem as the worktrees (otherwise Sindri copies them, which is slower).
+Every key is a content hash with no workspace path in it, and every write is a temp file or directory renamed into place, so builds from several worktrees and Sindri versions can use the store at once; an entry in a format another version does not know reads as a miss. Each input is cloned from `cas/blobs` into the sandbox on macOS (copy-on-write, so keep the store on the same APFS volume as the worktrees; otherwise Sindri copies it) and copied with `copy_file_range` on Linux, so every sandbox file has its own inode ([decision](../../docs/decisions/2026-12-09-sandbox-inputs-are-cloned-not-hard-linked.md)).
 
 Nothing is evicted automatically:
 
