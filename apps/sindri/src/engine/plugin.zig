@@ -256,7 +256,7 @@ test "query refuses a module without sindri_plugin, and one missing its memory" 
 
     const bare = try wasm_host.wat2wasm(a, "(module (func (export \"sindri_plugin\") (param i32 i32) (result i64) (i64.const 0)))");
     try std.testing.expectError(error.WasmMissingExport, query(a, &host, try host.moduleFor(bare, null), "bare", &diag));
-    try std.testing.expectEqualStrings("plugin \"bare\": sindri_plugin failed: rule Wasm module does not export `memory`", diag.get().?);
+    try std.testing.expectEqualStrings("plugin \"bare\": sindri_plugin failed: Wasm module does not export `memory`", diag.get().?);
 }
 
 test "loadModule names an unreadable workspace file and removes a corrupt cached module with a rerun hint" {

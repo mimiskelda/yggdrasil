@@ -372,11 +372,11 @@ fn reportShape(diag: ?*Diagnostic, err: ShapeError, index: usize) ShapeError {
 
 const HostCallbackEnv = struct {
     allocator: Allocator,
-    rule_error: ?[]u8 = null,
+    guest_error: ?[]u8 = null,
 
     fn deinit(self: *HostCallbackEnv) void {
-        if (self.rule_error) |m| self.allocator.free(m);
-        self.rule_error = null;
+        if (self.guest_error) |m| self.allocator.free(m);
+        self.guest_error = null;
     }
 };
 
@@ -407,7 +407,7 @@ pub const WasmHost = struct {
     pub fn compileModule(self: *WasmHost, wasm_bytes: []const u8, diag: ?*Diagnostic) WasmHostError!*Module {
         var module: ?*Module = null;
         if (c.wasmtime_module_new(self.engine, wasm_bytes.ptr, wasm_bytes.len, &module)) |err| {
-            reportWasmtimeError(diag, "invalid rule Wasm module", err);
+            reportWasmtimeError(diag, "invalid Wasm module", err);
             return error.WasmCompileFailed;
         }
         return module.?;
@@ -474,7 +474,10 @@ pub const WasmHost = struct {
         input_json: []const u8,
         diag: ?*Diagnostic,
     ) ![]u8 {
-        return self.callEntry(allocator, module, "sindri_eval", input_json, diag);
+        return self.callEntry(allocator, module, "sindri_eval", input_json, diag) catch |err| switch (err) {
+            error.GuestFailed => error.RuleFailed,
+            else => err,
+        };
     }
 
     pub fn callEntry(
@@ -494,16 +497,16 @@ pub const WasmHost = struct {
 
         var cb_env: HostCallbackEnv = .{ .allocator = allocator };
         defer cb_env.deinit();
-        try defineRuleError(linker, &cb_env);
+        try defineGuestError(linker, &cb_env);
         if (c.wasmtime_linker_define_unknown_imports_as_traps(linker, module)) |err| {
-            reportWasmtimeError(diag, "failed to link rule imports", err);
+            reportWasmtimeError(diag, "failed to link Wasm module imports", err);
             return error.WasmLinkFailed;
         }
 
         var instance: c.wasmtime_instance_t = undefined;
         var trap: ?*c.wasm_trap_t = null;
         if (c.wasmtime_linker_instantiate(linker, context, module, &instance, &trap)) |err| {
-            reportWasmtimeError(diag, "failed to instantiate rule", err);
+            reportWasmtimeError(diag, "failed to instantiate Wasm module", err);
             return error.WasmInstantiateFailed;
         }
         if (trap) |t| {
@@ -516,7 +519,7 @@ pub const WasmHost = struct {
         const eval_fn = (try requireExport(context, &instance, entry, c.WASMTIME_EXTERN_FUNC, diag)).of.func;
 
         const input_len = guestLen(input_json.len) catch |err| {
-            diagnostic.report(diag, "rule input of {d} bytes does not fit a wasm32 guest", .{input_json.len});
+            diagnostic.report(diag, "input of {d} bytes does not fit a wasm32 guest", .{input_json.len});
             return err;
         };
         var alloc_args = [_]c.wasmtime_val_t{
@@ -547,14 +550,14 @@ pub const WasmHost = struct {
 
         const mem = memoryBytes(context, &memory);
         if (out_ptr + out_len > mem.len) {
-            diagnostic.report(diag, "rule returned an output buffer outside its linear memory", .{});
+            diagnostic.report(diag, "Wasm module returned an output buffer outside its linear memory", .{});
             return error.WasmMemoryOutOfBounds;
         }
         return allocator.dupe(u8, mem[out_ptr .. out_ptr + out_len]);
     }
 };
 
-fn defineRuleError(linker: *c.wasmtime_linker_t, cb_env: *HostCallbackEnv) WasmHostError!void {
+fn defineGuestError(linker: *c.wasmtime_linker_t, cb_env: *HostCallbackEnv) WasmHostError!void {
     var params = [_]?*c.wasm_valtype_t{
         c.wasm_valtype_new_i32(),
         c.wasm_valtype_new_i32(),
@@ -611,8 +614,8 @@ fn ruleErrorCallback(
     if (ptr + len > mem.len) return makeTrap("rule_error: memory out of bounds");
 
     const msg = env.allocator.dupe(u8, mem[ptr .. ptr + len]) catch return makeTrap("rule_error: oom");
-    if (env.rule_error) |old| env.allocator.free(old);
-    env.rule_error = msg;
+    if (env.guest_error) |old| env.allocator.free(old);
+    env.guest_error = msg;
     return null;
 }
 
@@ -651,7 +654,7 @@ fn expectResultKind(
     diag: ?*Diagnostic,
 ) WasmHostError!void {
     if (result.kind == kind) return;
-    diagnostic.report(diag, "rule export `{s}` must return one {s}, not {s}", .{ entry, valKindName(kind), valKindName(result.kind) });
+    diagnostic.report(diag, "Wasm export `{s}` must return one {s}, not {s}", .{ entry, valKindName(kind), valKindName(result.kind) });
     return error.WasmInvalidResult;
 }
 
@@ -676,7 +679,7 @@ fn reportTrap(diag: ?*Diagnostic, trap: *c.wasm_trap_t) void {
         c.wasm_trap_message(trap, &msg);
         defer c.wasm_byte_vec_delete(&msg);
         const text = std.mem.trimEnd(u8, byteVecBytes(&msg), "\x00");
-        d.set("rule trapped: {s}", .{text});
+        d.set("Wasm module trapped: {s}", .{text});
     }
 }
 
@@ -689,7 +692,7 @@ fn requireExport(
 ) WasmHostError!c.wasmtime_extern_t {
     var ext: c.wasmtime_extern_t = undefined;
     if (!c.wasmtime_instance_export_get(context, instance, name.ptr, name.len, &ext) or ext.kind != kind) {
-        diagnostic.report(diag, "rule Wasm module does not export `{s}`", .{name});
+        diagnostic.report(diag, "Wasm module does not export `{s}`", .{name});
         return error.WasmMissingExport;
     }
     return ext;
@@ -702,7 +705,7 @@ fn callFunc(
     results: []c.wasmtime_val_t,
     cb_env: *const HostCallbackEnv,
     diag: ?*Diagnostic,
-) (WasmHostError || error{RuleFailed})!void {
+) (WasmHostError || error{GuestFailed})!void {
     var trap: ?*c.wasm_trap_t = null;
     if (c.wasmtime_func_call(
         context,
@@ -713,19 +716,19 @@ fn callFunc(
         results.len,
         &trap,
     )) |err| {
-        if (cb_env.rule_error) |msg| {
+        if (cb_env.guest_error) |msg| {
             c.wasmtime_error_delete(err);
             diagnostic.report(diag, "{s}", .{msg});
-            return error.RuleFailed;
+            return error.GuestFailed;
         }
-        reportWasmtimeError(diag, "rule call failed", err);
+        reportWasmtimeError(diag, "Wasm call failed", err);
         return error.WasmCallFailed;
     }
     if (trap) |t| {
-        if (cb_env.rule_error) |msg| {
+        if (cb_env.guest_error) |msg| {
             c.wasm_trap_delete(t);
             diagnostic.report(diag, "{s}", .{msg});
-            return error.RuleFailed;
+            return error.GuestFailed;
         }
         reportTrap(diag, t);
         return error.WasmTrap;
@@ -925,6 +928,41 @@ test "WasmHost turns sindri.rule_error + trap into RuleFailed with the guest's m
     try std.testing.expectEqualStrings("missing required attr `out`", diag.get().?);
 }
 
+test "WasmHost.callEntry reports a guest's sindri.rule_error + trap as GuestFailed, not as a rule failure" {
+    const gpa = std.testing.allocator;
+    const wasm = try wat_fixture.ruleErrorGuestWasm(gpa, "unsupported request");
+    defer gpa.free(wasm);
+
+    var host = try WasmHost.init(gpa);
+    defer host.deinit();
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    const module = try host.moduleFor(wasm, &diag);
+    try std.testing.expectError(error.GuestFailed, host.callEntry(gpa, module, "sindri_eval", "{}", &diag));
+    try std.testing.expectEqualStrings("unsupported request", diag.get().?);
+}
+
+test "WasmHost names a missing export without calling the guest a rule" {
+    const gpa = std.testing.allocator;
+    const wasm = try wat2wasm(gpa,
+        \\(module
+        \\  (memory (export "memory") 1)
+        \\  (func (export "sindri_alloc") (param i32) (result i32) (i32.const 1024))
+        \\)
+    );
+    defer gpa.free(wasm);
+
+    var host = try WasmHost.init(gpa);
+    defer host.deinit();
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+
+    const module = try host.moduleFor(wasm, &diag);
+    try std.testing.expectError(error.WasmMissingExport, host.callEntry(gpa, module, "sindri_resolve", "{}", &diag));
+    try std.testing.expectEqualStrings("Wasm module does not export `sindri_resolve`", diag.get().?);
+}
+
 test "WasmHost links unknown imports as traps: calling one fails the rule" {
     const gpa = std.testing.allocator;
     const wasm = try wat2wasm(gpa,
@@ -963,7 +1001,7 @@ test "WasmHost rejects a guest whose sindri_eval returns an i32 instead of the p
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.WasmInvalidResult, evaluateBytes(&host, gpa, wasm, "{}", &diag));
-    try std.testing.expectEqualStrings("rule export `sindri_eval` must return one i64, not i32", diag.get().?);
+    try std.testing.expectEqualStrings("Wasm export `sindri_eval` must return one i64, not i32", diag.get().?);
 }
 
 test "WasmHost rejects a guest whose sindri_alloc returns an i64 instead of an i32 pointer" {
@@ -982,7 +1020,7 @@ test "WasmHost rejects a guest whose sindri_alloc returns an i64 instead of an i
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.WasmInvalidResult, evaluateBytes(&host, gpa, wasm, "{}", &diag));
-    try std.testing.expectEqualStrings("rule export `sindri_alloc` must return one i32, not i64", diag.get().?);
+    try std.testing.expectEqualStrings("Wasm export `sindri_alloc` must return one i32, not i64", diag.get().?);
 }
 
 test "cBytes views a null C pointer of zero length as an empty slice" {
