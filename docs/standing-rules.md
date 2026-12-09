@@ -8,7 +8,7 @@ Every agent working in this repository follows these rules, including a worker d
 - A change that can affect Sindri's performance (the launcher `sindri`, `apps/sindri`, `libs/zig`, `libs/zig/build-rules`) gets the benchmark and its `Sindri performance gate` automatically; `Required checks` fails when it fails. A failed performance gate is reported to the owner, and the worker waits.
 - The macOS toolchain and sandbox tests run on every push to `main`, never on a branch; a failure there opens or updates the issue "macOS toolchain tests fail on main" ([0231](decisions/0231-macos-toolchain-job-on-main-only.md)) and is fixed forward. Workers do not run them locally before pushing.
 - Fix forward. A break on `main` is fixed by a new pull request.
-- A pull request body names the tracker key of the issue it finishes in plain text (`Issue: <key>`), never `Closes <key>` or a link: GitHub closes only its own issues, and Regent moves the issue the branch was started for (`regent branch add --issue`) to Done when the pull request merges (`regent pr status`, `regent issue sync`). A pull request that fixes one of the CI-managed GitHub issues below says `Closes #<N>` for it.
+- A pull request body names the key of the issue it finishes, as Regent printed it ([Issues](#issues)). It needs no `Closes` line for that issue: Regent moves the issue the branch was started for (`regent branch add --issue`) forward as the pull request opens and merges (`regent issue sync`, `regent pr status`). A pull request that fixes one of the CI-managed GitHub issues below says `Closes #<N>` for it.
 
 ## Attribution
 
@@ -19,7 +19,7 @@ Every agent working in this repository follows these rules, including a worker d
 
 - No workflow runs on `pull_request` or `pull_request_target` events: the repository is public, and a fork's code must never run with its secrets. Pull request checks run on `push` to every branch except `main`, and every push to `main` runs every check beside the release pipeline ([0221](decisions/0221-ci-on-every-branch-push-gates-merges.md)). Never add a `pull_request` trigger.
 - Workflows run on GitHub's free hosted runners (`ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-15`). Pull request checks run on Linux x64 only: no native build matrix and no macOS job. The macOS and Linux arm64 jobs on `main` and the release pipeline's native builds catch platform breaks ([`CONTRIBUTING.md`](../CONTRIBUTING.md#validation)).
-- Check main's last checks run (`gh run list --workflow on-push-main.yaml --branch main --limit 1`) before starting work. A failure there opens or updates its own CI-managed GitHub issue (see [Issues](#issues)); do not file another one. File a failure on the Regent tracker only when no CI-managed issue covers it.
+- Check main's last checks run (`gh run list --workflow on-push-main.yaml --branch main --limit 1`) before starting work. A failure there opens or updates its own CI-managed GitHub issue (see [Issues](#issues)); do not file another one. File a failure through Regent only when no CI-managed issue covers it.
 - Never dispatch the release pipeline (`pipeline-release.yaml`) with `rebuild-sindri=true` without asking the owner.
 - Never apply the `perf-regression-accepted` label. Report the `Sindri performance gate` regression (the benchmark comment) to the owner and wait ([`AGENTS.md`](../AGENTS.md)).
 
@@ -32,11 +32,11 @@ Every agent working in this repository follows these rules, including a worker d
 ## Questions and completion notices
 
 - A worker asks only for decisions that are the owner's to make: requirements, product choices, risky or irreversible steps. It batches them into one message with lettered options and a recommendation, and keeps working on anything the question does not block.
-- A worker sends exactly one completion notice when it finishes, after the merge (or when it stops without merging), starting with `DONE <key>` or `STOPPED <key>` (`<key>` is the tracker key of its issue, or its branch name when it has none), followed by the tracker keys of the follow-up issues it filed and what is left for the owner. It does not wait for a reply.
+- A worker sends exactly one completion notice when it finishes, after the merge (or when it stops without merging), starting with `DONE <key>` or `STOPPED <key>` (`<key>` is its issue's key as Regent prints it, or its branch name when it has none), followed by the keys of the follow-up issues it filed and what is left for the owner. It does not wait for a reply.
 - A worker files a follow-up issue for anything it deliberately leaves out ([Issues](#issues)), and names its key in its pull request.
 
 ## Issues
 
-- Issues live on the Regent tracker (`regent tracker show`), not on GitHub. A worker files one from its worktree with `regent issue add --body "<text>" "<title>"` and never with `gh issue create`; it finds and reads them with `regent issue ls` and `regent issue show <key>`, and comments with `regent issue comment <key>`.
-- The completion notice and the pull request name the key `regent issue add` prints. This repository is public and the board is private: write the key in plain text, with no link, URL or other detail of the board.
-- The exception is the CI-managed GitHub issues that workflows open or update themselves: "Repository checks fail on main", "macOS toolchain tests fail on main" and "Sindri tests fail on Linux arm64 on main". They stay on GitHub; a worker comments on them or closes them with `Closes #<N>`, and never moves them to the tracker.
+- A worker files, reads and comments on issues through Regent, which routes them to the tracker configured for this repository (`regent tracker show`): `regent issue add --body "<text>" "<title>"` from its worktree, `regent issue ls`, `regent issue show <key>` and `regent issue comment <key>`. It never calls a tracker's own CLI or API directly, such as `gh issue create`, whichever tracker is configured.
+- The completion notice and the pull request name the key `regent issue add` prints. This repository is public: link the key only when the configured tracker is public too; when it is private, write the key in plain text, with no link, URL or other detail of the tracker.
+- The exception is the CI-managed GitHub issues that workflows open or update themselves: "Repository checks fail on main", "macOS toolchain tests fail on main" and "Sindri tests fail on Linux arm64 on main". They stay on GitHub whatever tracker is configured; a worker comments on them or closes them with `Closes #<N>`, and never refiles them through Regent.

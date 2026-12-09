@@ -16,12 +16,12 @@ Decision [0160](../../../docs/decisions/0160-no-code-comments.md) bans code comm
    - **Stale**: describes code, behaviour or a plan that is no longer there.
    - **Excuse**: explains why a shortcut is acceptable ("deliberately minimal", "good enough for", "stopgap", "for now", a hand-rolled parser or type declaration, an unhandled case).
    - **Decision record**: a non-obvious choice, constraint or rejected alternative that the code cannot show.
-3. For each **excuse**, search the Regent tracker for an open issue first (`regent issue ls`). File one only when there is none, the way [`docs/standing-rules.md`](../../../docs/standing-rules.md), Issues, says: title `fix(<scope>): ...`, body with the file, the quoted comment, what the proper implementation is, and "Done when".
+3. For each **excuse**, search for an open issue first through Regent (`regent issue ls`). File one only when there is none, the way [`docs/standing-rules.md`](../../../docs/standing-rules.md), Issues, says: title `fix(<scope>): ...`, body with the file, the quoted comment, what the proper implementation is, and "Done when".
 4. For each **decision record**, search `docs/decisions/`, `CONTRIBUTING.md` and the READMEs next to the code first. When the decision is already written there, the comment is a duplicate: delete it. Otherwise add a record from `docs/decisions/TEMPLATE.md` named `YYYY-MM-DD-short-title.md` (no number; see `docs/decisions/README.md`), one record per decision or closely related group. Write only what the comment recorded; where it gave no rationale for an alternative, write "rationale not recorded". Never edit an accepted record.
 5. Delete every comment under the path: `bun scripts/comment-ratchet.ts --strip <path>`. Then fix what a deletion leaves behind by hand: `{}` from a JSX comment, an empty `catch` or block the linter rejects, a doubled blank line in Zig, Rust or Lua. Do not change behaviour and do not rename things in the same pull request.
 6. Format and tighten: `./sindri run //:fmt`, the matching Zig or Rust `:fmt` target for the path, then `bun scripts/comment-ratchet.ts --update`. Commit `scripts/comment-baseline.json` with the change. `--update` never raises an entry; if it reports a file above its baseline, a comment was added and must go.
 7. Run the checks for the path from `AGENTS.md` (`bun scripts/validate.ts` runs the local suite), then push and merge once the required check passes.
-8. Report: how many comments fell in each category, the tracker keys of the issues filed, the records added, and the lines removed (`git diff --shortstat`).
+8. Report: how many comments fell in each category, the keys of the issues filed, the records added, and the lines removed (`git diff --shortstat`).
 
 ## Rules
 
