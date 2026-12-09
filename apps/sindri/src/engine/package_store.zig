@@ -219,12 +219,12 @@ fn retrying(fetcher: *fetch_mod.Fetcher, failure: *fetch_mod.Failure, comptime f
 }
 
 pub const checked_pins = "checked";
-const checked_pin_domain = "sindri-checked-pin-v1\x00";
+const checked_pin_domain = "sindri-checked-pin-v2\x00";
 
-pub fn checkedPinKey(checked: []const u8, format_name: []const u8) [32]u8 {
+pub fn checkedPinKey(checked: []const u8, format_name: []const u8, url: []const u8) [32]u8 {
     var h = Sha256.init(.{});
     h.update(checked_pin_domain);
-    for ([_][]const u8{ checked, format_name }) |part| {
+    for ([_][]const u8{ checked, format_name, url }) |part| {
         var len: [8]u8 = undefined;
         std.mem.writeInt(u64, &len, part.len, .little);
         h.update(&len);
