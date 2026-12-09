@@ -14,7 +14,6 @@ pub const ExternalDir = wasm_host.ExternalDir;
 
 pub const ExternalsError = error{
     UnknownExternal,
-    UnsupportedExternal,
     ToolExtractionFailed,
     InvalidExternalSha256,
     UnsupportedArchiveFormat,
@@ -34,13 +33,10 @@ pub fn toolDirRel(allocator: Allocator, name: []const u8, sha256: []const u8) (A
 
 pub fn buildExternalDirs(allocator: Allocator, ws_config: *const workspace_mod.WorkspaceConfig) ![]ExternalDir {
     var out: std.ArrayList(ExternalDir) = .empty;
-    for (ws_config.externals) |ext| switch (ext) {
-        .http_archive => |h| try out.append(allocator, .{
-            .name = h.name,
-            .dir = try toolDirRel(allocator, h.name, h.sha256),
-        }),
-        .git_repo => {},
-    };
+    for (ws_config.externals) |h| try out.append(allocator, .{
+        .name = h.name,
+        .dir = try toolDirRel(allocator, h.name, h.sha256),
+    });
     return out.toOwnedSlice(allocator);
 }
 
@@ -50,16 +46,9 @@ pub fn resolveRequested(
     requested_by: []const u8,
     diag: ?*Diagnostic,
 ) ExternalsError!workspace_mod.HttpArchiveSpec {
-    const ext = ws_config.findExternal(name) orelse {
+    return ws_config.findExternal(name) orelse {
         diagnostic.report(diag, "rule for {s} requested external '{s}', which is not declared in WORKSPACE.kdl", .{ requested_by, name });
         return error.UnknownExternal;
-    };
-    return switch (ext) {
-        .http_archive => |h| h,
-        .git_repo => {
-            diagnostic.report(diag, "rule for {s} requested external '{s}', but only http_archive externals can be requested (it is a git_repo)", .{ requested_by, name });
-            return error.UnsupportedExternal;
-        },
     };
 }
 
@@ -433,18 +422,13 @@ test "toolDirRel uses the lowercased 12-char sha256 prefix and rejects malformed
     try std.testing.expectError(error.InvalidExternalSha256, toolDirRel(gpa, "x", "zzzzzzzzzzzzzzzz"));
 }
 
-test "buildExternalDirs lists http_archive externals only, and unknown or git externals are rejected" {
+test "buildExternalDirs lists every http_archive external, and unknown externals are rejected" {
     const gpa = std.testing.allocator;
     var ws = try workspace_mod.parse(gpa,
         \\external {
         \\    http_archive "tool_a" {
         \\        url "https://example.invalid/a.tar.gz"
         \\        sha256 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        \\    }
-        \\    git_repo "repo_b" {
-        \\        url "https://example.invalid/b.git"
-        \\        rev "deadbeef"
-        \\        tree_sha256 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         \\    }
         \\}
     );
@@ -461,8 +445,6 @@ test "buildExternalDirs lists http_archive externals only, and unknown or git ex
     defer diag.deinit();
     try std.testing.expectError(error.UnknownExternal, resolveRequested(&ws, "nope", "//a:b", &diag));
     try std.testing.expect(std.mem.find(u8, diag.get().?, "'nope'") != null);
-    try std.testing.expectError(error.UnsupportedExternal, resolveRequested(&ws, "repo_b", "//a:b", &diag));
-    try std.testing.expect(std.mem.find(u8, diag.get().?, "git_repo") != null);
 }
 
 test "ensureRequested extracts a CAS-cached http_archive once into its tool dir" {

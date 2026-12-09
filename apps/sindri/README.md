@@ -162,7 +162,7 @@ The repo-root `./sindri` launcher hashes Sindri's sources: `build.zig`, `build.z
 
 ## External tools (`http_archive`)
 
-`WORKSPACE.kdl` pins downloadable tools by archive digest. The name becomes a directory name, so it is one path component of letters, digits, `_`, `.` and `-` that does not start with `.` or `-` (the same holds for `git_repo` names, whose `url` and `rev` must not start with `-`); `WORKSPACE.kdl` fails to load otherwise, naming the value:
+`WORKSPACE.kdl` pins downloadable tools by archive digest. The name becomes a directory name, so it is one path component of letters, digits, `_`, `.` and `-` that does not start with `.` or `-`; `WORKSPACE.kdl` fails to load otherwise, naming the value:
 
 ```kdl
 external {
@@ -172,6 +172,8 @@ external {
     }
 }
 ```
+
+`http_archive` is the only kind of `external`: a `git_repo` external no longer loads, and the error names it ([decision](../../docs/decisions/2026-12-09-sindri-retire-git-repo-externals.md)).
 
 Only archives a rule asks for are downloaded, with libcurl, following redirects and honouring `https_proxy` and `no_proxy`; `https://` is verified against the system CA bundle (see [TLS](#tls)). A download never waits forever: the connection, TLS handshake included, must be up within 10 s, and a transfer slower than 1 KiB/s for 30 s is abandoned as stalled, the remote cache's [blob limits](#remote-cache). There is no total deadline, so a large archive on a slow link still arrives ([decision 0127](../../docs/decisions/0127-sindri-fetch-stall-limits.md)). A failed download (a connection or DNS error, a stall, or a non-2xx status) is tried again, up to 3 attempts with a short pause between them, for toolchain archives too, and the partial file is deleted; after the last attempt the error names the URL and, for a stall, the bytes received (`failed to fetch toolchain 'zig' from <url>: FetchStalled (the server stalled: under 1024 bytes/s for 30 s after 1769222 bytes received; 3 attempts)`). A sha256 mismatch fails at once. The archive is stored in `LocalCas` after its sha256 is checked, hashed again from the CAS blob it is extracted from (a corrupted cache entry is removed and nothing is extracted), and unpacked by Sindri itself with Zig's standard library, so no `tar` or `unzip` is needed and Linux and macOS behave the same:
 
@@ -237,7 +239,7 @@ Toolchains are installed lazily, the first time an action that needs one execute
 - `<store>/cas/blobs/<sha256>`: each downloaded archive, stored after its sha256 is verified.
 - `<store>/toolchains/<digest>/`: the archive (or the platform's archives, merged in order) extracted natively (no `tar` needed) with `strip_components` applied, every file and directory read-only. It is extracted into a temporary directory, marked with `.extracted`, and renamed into place, so it is either complete or absent. The install holds `<store>/toolchains/.lock-<digest>`, so concurrent Sindri processes sharing the store extract it once.
 - `<store>/rules/<sha256>/`: an extracted rules archive (see the top of this file), installed the same way. `sindri cache gc` evicts it like a toolchain.
-- `<store>/rules/overlay-<hex>/`: a composed [rule overlay](#rule-overlay) tree, created once per content (marker `.composed`) and evicted the same way.
+- `<store>/rules/overlay-<hex>/`: a composed [rule overlay](#rule-overlay) tree, created once per content (marker `.extracted`, holding the content key) and evicted the same way.
 - `<store>/toolchains/<digest>.tree`: the cached root digest of its Merkle tree, ingested into `LocalCas` for REAPI.
 
 ### What actions see
