@@ -103,6 +103,12 @@ pub const PluginStoreSpec = struct {
     lockfile: []const u8,
 };
 
+pub const AffectedPluginSpec = struct {
+    name: []const u8,
+    module: PluginModule,
+    claims: []const []const u8,
+};
+
 pub const WorkspaceConfig = struct {
     arena: std.heap.ArenaAllocator,
     name: ?[]const u8,
@@ -119,6 +125,7 @@ pub const WorkspaceConfig = struct {
     flaky_attempts: attempts_mod.Attempts = .{},
     sync_resolvers: []const SyncResolverSpec = &.{},
     plugin_stores: []const PluginStoreSpec = &.{},
+    affected_plugins: []const AffectedPluginSpec = &.{},
     execution_platforms: []const ExecutionPlatform = &.{},
 
     pub fn deinit(self: *WorkspaceConfig) void {
@@ -203,6 +210,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
     var flaky_attempts: ?attempts_mod.Attempts = null;
     var sync_resolvers: std.ArrayList(SyncResolverSpec) = .empty;
     var plugin_stores: std.ArrayList(PluginStoreSpec) = .empty;
+    var affected_plugins: std.ArrayList(AffectedPluginSpec) = .empty;
     var plugin_names: std.ArrayList([]const u8) = .empty;
     var execution_platforms: ?[]const ExecutionPlatform = null;
 
@@ -232,7 +240,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             if (vocab != null) return error.InvalidWorkspace;
             vocab = try parseTagsBlock(a, node);
         } else if (std.mem.eql(u8, node.name, "plugin")) {
-            try parsePlugin(a, node, &plugin_names, &sync_resolvers, &plugin_stores, diag);
+            try parsePlugin(a, node, &plugin_names, &sync_resolvers, &plugin_stores, &affected_plugins, diag);
         } else if (std.mem.eql(u8, node.name, "affected")) {
             if (global_inputs != null) return error.InvalidWorkspace;
             global_inputs = try parseAffectedBlock(a, node);
@@ -334,6 +342,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         .flaky_attempts = flaky_attempts orelse .{},
         .sync_resolvers = try sync_resolvers.toOwnedSlice(a),
         .plugin_stores = try plugin_stores.toOwnedSlice(a),
+        .affected_plugins = try affected_plugins.toOwnedSlice(a),
         .execution_platforms = execution_platforms orelse &.{},
     };
 }
@@ -569,6 +578,7 @@ fn parsePlugin(
     names: *std.ArrayList([]const u8),
     resolvers: *std.ArrayList(SyncResolverSpec),
     stores: *std.ArrayList(PluginStoreSpec),
+    affected: *std.ArrayList(AffectedPluginSpec),
     diag: ?*diagnostic.Diagnostic,
 ) WorkspaceError!void {
     if (node.args.len != 1) return error.InvalidWorkspace;
@@ -584,6 +594,7 @@ fn parsePlugin(
     try names.append(a, name);
     const module = try parsePluginModule(a, name, node, diag);
     var has_sync = false;
+    var has_affected = false;
     for (node.children) |child| {
         if (std.mem.eql(u8, child.name, "sync")) {
             if (has_sync or child.args.len != 0 or child.properties.len != 0) return error.InvalidWorkspace;
@@ -609,8 +620,21 @@ fn parsePlugin(
             try resolvers.append(a, .{ .name = name, .module = module, .include = include.items, .exclude = exclude.items });
         } else if (std.mem.eql(u8, child.name, "store")) {
             try stores.append(a, try parsePluginStore(a, name, module, child, diag));
+        } else if (std.mem.eql(u8, child.name, "affected")) {
+            const usage = "`affected` takes one or more workspace-relative globs of the files the plugin narrows, e.g. `affected \"**/go.mod\" \"**/go.sum\"`, once";
+            if (has_affected or child.args.len == 0 or child.properties.len != 0 or child.children.len != 0) {
+                diagnostic.report(diag, "plugin \"{s}\": {s}", .{ name, usage });
+                return error.InvalidWorkspace;
+            }
+            has_affected = true;
+            const claims = try stringArgs(a, child);
+            for (claims) |pattern| if (pattern.len == 0 or pattern[0] == '/') {
+                diagnostic.report(diag, "plugin \"{s}\": {s}", .{ name, usage });
+                return error.InvalidWorkspace;
+            };
+            try affected.append(a, .{ .name = name, .module = module, .claims = claims });
         } else {
-            diagnostic.report(diag, "plugin \"{s}\": '{s}' is not `sync` or `store`", .{ name, child.name });
+            diagnostic.report(diag, "plugin \"{s}\": '{s}' is not `sync`, `store` or `affected`", .{ name, child.name });
             return error.InvalidWorkspace;
         }
     }
@@ -1487,9 +1511,17 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
         \\    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
         \\    store "tf_dev" lockfile="infra/dev/.terraform.lock.hcl"
         \\}
+        \\plugin "go" wasm="tools/go.wasm" {
+        \\    affected "go.work" "**/go.mod" "**/go.sum"
+        \\}
         \\plugin "unused" wasm="unused.wasm"
     );
     defer ws.deinit();
+    try std.testing.expectEqual(1, ws.affected_plugins.len);
+    try std.testing.expectEqualStrings("go", ws.affected_plugins[0].name);
+    try std.testing.expectEqualStrings("tools/go.wasm", ws.affected_plugins[0].module.path);
+    try std.testing.expectEqual(3, ws.affected_plugins[0].claims.len);
+    try std.testing.expectEqualStrings("**/go.sum", ws.affected_plugins[0].claims[2]);
     try std.testing.expectEqual(3, ws.sync_resolvers.len);
     const ts = ws.sync_resolvers[0];
     try std.testing.expectEqualStrings("typescript", ts.name);
@@ -1525,6 +1557,11 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
         "plugin \"a\" wasm=\"a.wasm\" { store \"s\" lockfile=\"x.lock\" registry=\"y\" }",
         "plugin \"a\" wasm=\"a.wasm\" { store \"s\" lockfile=\"x.lock\"; store \"s\" lockfile=\"y.lock\" }",
         "plugin \"a\" wasm=\"a.wasm\" { store \"rule_scripts\" lockfile=\"x.lock\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { affected }",
+        "plugin \"a\" wasm=\"a.wasm\" { affected \"/abs/go.mod\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { affected \"\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { affected \"go.mod\"; affected \"go.sum\" }",
+        "plugin \"a\" wasm=\"a.wasm\" { affected \"go.mod\" only=\"x\" }",
     };
     for (invalid) |src| {
         try std.testing.expectError(error.InvalidWorkspace, parse(std.testing.allocator, src));

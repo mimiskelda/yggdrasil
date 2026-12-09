@@ -341,6 +341,7 @@ pub const IndexTarget = struct {
     src_globs: []const glob_match.Glob = &.{},
     deps: []const []const u8,
     all_packages: bool = false,
+    rule: []const u8 = "",
 };
 
 pub const BuildFileChange = struct {
@@ -933,23 +934,51 @@ pub fn bunAffected(
     input: []const u8,
     packages: []const []const u8,
 ) Allocator.Error![]const []const u8 {
-    if (packages.len == 0) return &.{};
+    return pluginAffected(allocator, targets, &.{.{ .path = input, .kind = .modified }}, packages, &.{});
+}
+
+fn markReaders(targets: []const IndexTarget, cf: ChangedFile, marked: []bool) void {
+    var listed = false;
+    for (targets, marked) |t, *m| {
+        m.* = listsSrc(t, cf.path);
+        listed = listed or m.*;
+    }
+    if (cf.kind != .deleted) return;
+    markGlobMatches(targets, cf.path, marked);
+    if (listed or fs_mod.isBuildFile(cf.path)) return;
+    const pkg = cf.owner_package orelse return;
+    for (targets, marked) |t, *m| {
+        if (std.mem.eql(u8, t.package, pkg)) m.* = true;
+    }
+}
+
+pub fn pluginAffected(
+    allocator: Allocator,
+    targets: []const IndexTarget,
+    inputs: []const ChangedFile,
+    packages: []const []const u8,
+    labels: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    if (packages.len == 0 and labels.len == 0) return &.{};
     var graph = try ReverseGraph.init(allocator, targets);
     defer graph.deinit(allocator);
 
     const reads = try allocator.alloc(bool, targets.len);
     defer allocator.free(reads);
+    @memset(reads, false);
+    const marked = try allocator.alloc(bool, targets.len);
+    defer allocator.free(marked);
+    for (inputs) |input| {
+        markReaders(targets, input, marked);
+        for (reads, marked) |*r, m| r.* = r.* or m;
+    }
     const in_scope = try allocator.alloc(bool, targets.len);
     defer allocator.free(in_scope);
-    for (targets, reads, in_scope) |t, *r, *s| {
-        r.* = listsSrc(t, input);
-        s.* = t.all_packages;
+    for (targets, in_scope) |t, *s| {
+        s.* = t.all_packages or fs_mod.containsStr(labels, t.label);
         for (packages) |p| {
             if (s.*) break;
-            if (isAtOrBelow(t.package, p)) {
-                s.* = true;
-                break;
-            }
+            if (isAtOrBelow(t.package, p)) s.* = true;
         }
     }
     try graph.markDependents(allocator, reads);
@@ -962,6 +991,40 @@ pub fn bunAffected(
     }
     sortStrings(out.items);
     return dedupeSorted(allocator, &out);
+}
+
+pub const Reader = struct {
+    target: usize,
+    reads: []const []const u8,
+};
+
+pub fn readersOf(allocator: Allocator, targets: []const IndexTarget, inputs: []const ChangedFile) Allocator.Error![]const Reader {
+    var graph = try ReverseGraph.init(allocator, targets);
+    defer graph.deinit(allocator);
+    const reads = try allocator.alloc(std.ArrayList([]const u8), targets.len);
+    defer allocator.free(reads);
+    @memset(reads, .empty);
+    errdefer for (reads) |*r| r.deinit(allocator);
+    const marked = try allocator.alloc(bool, targets.len);
+    defer allocator.free(marked);
+    for (inputs) |input| {
+        markReaders(targets, input, marked);
+        try graph.markDependents(allocator, marked);
+        for (marked, reads) |m, *r| if (m) try r.append(allocator, input.path);
+    }
+    var order: std.ArrayList(usize) = .empty;
+    defer order.deinit(allocator);
+    for (reads, 0..) |r, ti| if (r.items.len > 0) try order.append(allocator, ti);
+    std.mem.sort(usize, order.items, targets, struct {
+        fn lessThan(ts: []const IndexTarget, x: usize, y: usize) bool {
+            return std.mem.order(u8, ts[x].label, ts[y].label) == .lt;
+        }
+    }.lessThan);
+    const out = try allocator.alloc(Reader, order.items.len);
+    errdefer allocator.free(out);
+    for (out, order.items) |*o, ti| o.* = .{ .target = ti, .reads = try reads[ti].toOwnedSlice(allocator) };
+    for (reads) |*r| r.deinit(allocator);
+    return out;
 }
 
 const testing = std.testing;
@@ -1561,4 +1624,76 @@ test "bun.lock trailing-comma stripping leaves commas inside strings alone" {
     defer arena.deinit();
     const out = try stripTrailingCommas(arena.allocator(), "{\"a\": \"x,}\", \"b\": [\"\\\",]\", 1, ], }");
     try std.testing.expectEqualStrings("{\"a\": \"x,}\", \"b\": [\"\\\",]\", 1 ] }", out);
+}
+
+fn mod(path: []const u8) ChangedFile {
+    return .{ .path = path, .kind = .modified };
+}
+
+const go_targets = [_]IndexTarget{
+    .{ .label = "//:go-mod", .package = "", .srcs = &.{ "go.mod", "go.sum" }, .deps = &.{} },
+    .{ .label = "//:go-download", .package = "", .srcs = &.{ "go.mod", "go.sum" }, .deps = &.{}, .all_packages = true },
+    .{ .label = "//apps/api:test", .package = "apps/api", .srcs = &.{"main_test.go"}, .deps = &.{ "//:go-mod", "//libs/go/db:lib" }, .rule = "go_test" },
+    .{ .label = "//apps/worker:test", .package = "apps/worker", .srcs = &.{"main_test.go"}, .deps = &.{"//:go-mod"}, .rule = "go_test" },
+    .{ .label = "//apps/worker:deploy", .package = "apps/worker", .srcs = &.{"deploy.sh"}, .deps = &.{"//apps/worker:test"} },
+    .{ .label = "//libs/go/db:lib", .package = "libs/go/db", .srcs = &.{"db.go"}, .deps = &.{} },
+    .{ .label = "//mods/a:test", .package = "mods/a", .srcs = &.{ "go.mod", "go.sum", "a_test.go" }, .deps = &.{} },
+    .{ .label = "//mods/b:test", .package = "mods/b", .srcs = &.{ "go.mod", "go.sum", "b_test.go" }, .deps = &.{} },
+    .{ .label = "//web:test", .package = "web", .srcs = &.{"x.test.ts"}, .deps = &.{} },
+};
+
+test "pluginAffected: a package's dependency change affects the readers at or below it and their dependents only" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectStrings(&.{ "//:go-download", "//apps/worker:deploy", "//apps/worker:test" }, try pluginAffected(a, &go_targets, &.{mod("go.sum")}, &.{"apps/worker"}, &.{}));
+    try expectStrings(&.{ "//:go-download", "//:go-mod", "//apps/api:test", "//apps/worker:deploy", "//apps/worker:test" }, try pluginAffected(a, &go_targets, &.{mod("go.sum")}, &.{""}, &.{}));
+    try expectStrings(&.{ "//:go-download", "//apps/api:test" }, try pluginAffected(a, &go_targets, &.{mod("go.sum")}, &.{"libs/go/db"}, &.{}));
+    try expectStrings(&.{ "//:go-download", "//:go-mod", "//apps/api:test", "//apps/worker:deploy", "//apps/worker:test" }, try pluginAffected(a, &go_targets, &.{mod("go.sum")}, &.{}, &.{"//:go-mod"}));
+    try expectStrings(&.{}, try pluginAffected(a, &go_targets, &.{mod("go.sum")}, &.{}, &.{}));
+    try expectStrings(&.{"//:go-download"}, try pluginAffected(a, &go_targets, &.{mod("go.sum")}, &.{"web"}, &.{"//web:test"}));
+}
+
+test "pluginAffected: with several lockfiles only the readers of a changed one count" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try expectStrings(&.{"//mods/a:test"}, try pluginAffected(a, &go_targets, &.{mod("mods/a/go.sum")}, &.{ "mods/a", "mods/b" }, &.{}));
+    try expectStrings(&.{ "//mods/a:test", "//mods/b:test" }, try pluginAffected(a, &go_targets, &.{ mod("mods/a/go.sum"), mod("mods/b/go.mod") }, &.{""}, &.{}));
+}
+
+test "readersOf lists, by label, every target that reads an input directly or through its deps, and which inputs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const readers = try readersOf(a, &go_targets, &.{ mod("go.sum"), mod("mods/b/go.mod") });
+    var labels: std.ArrayList([]const u8) = .empty;
+    for (readers) |r| try labels.append(a, go_targets[r.target].label);
+    try expectStrings(&.{ "//:go-download", "//:go-mod", "//apps/api:test", "//apps/worker:deploy", "//apps/worker:test", "//mods/b:test" }, labels.items);
+    try expectStrings(&.{"go.sum"}, readers[3].reads);
+    try expectStrings(&.{"mods/b/go.mod"}, readers[5].reads);
+    try testing.expectEqual(@as(usize, 0), (try readersOf(a, &go_targets, &.{mod("other.lock")})).len);
+}
+
+test "pluginAffected and readersOf count a deleted claimed file the way an ordinary deletion counts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lock_glob = [_]glob_match.Glob{.{ .patterns = &.{"*.lock"}, .excludes = &.{} }};
+    const targets = [_]IndexTarget{
+        .{ .label = "//mods/a:test", .package = "mods/a", .srcs = &.{"a_test.go"}, .src_globs = &lock_glob, .deps = &.{} },
+        .{ .label = "//mods/b:test", .package = "mods/b", .srcs = &.{"b_test.go"}, .deps = &.{} },
+        .{ .label = "//mods/c:test", .package = "mods/c", .srcs = &.{"c_test.go"}, .deps = &.{"//mods/b:test"} },
+    };
+    const deleted = [_]ChangedFile{
+        .{ .path = "mods/a/deps.lock", .kind = .deleted, .owner_package = "mods/a" },
+        .{ .path = "mods/b/deps.lock", .kind = .deleted, .owner_package = "mods/b" },
+    };
+    const readers = try readersOf(a, &targets, &deleted);
+    try testing.expectEqual(@as(usize, 3), readers.len);
+    try expectStrings(&.{"mods/a/deps.lock"}, readers[0].reads);
+    try expectStrings(&.{"mods/b/deps.lock"}, readers[2].reads);
+    try expectStrings(&.{ "//mods/a:test", "//mods/b:test", "//mods/c:test" }, try pluginAffected(a, &targets, &deleted, &.{""}, &.{}));
+    try expectStrings(&.{"//mods/a:test"}, try pluginAffected(a, &targets, &deleted, &.{"mods/a"}, &.{}));
+    try expectStrings(&.{}, try pluginAffected(a, &targets, &.{.{ .path = "mods/a/deps.lock", .kind = .modified }}, &.{"mods/a"}, &.{}));
 }

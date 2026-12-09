@@ -406,6 +406,7 @@ const Context = struct {
     const Options = struct {
         only: ?sindri.rule_decl.Behaviour = null,
         notice: ?*Io.Writer = null,
+        warn: ?*Io.Writer = null,
         select: bool = true,
         check_visibility: bool = true,
     };
@@ -443,6 +444,29 @@ const Context = struct {
             ctx.selection = .{ .arena = .init(gpa), .labels = &.{} };
             return ctx;
         }
+        var builder: ResolverBuilder = undefined;
+        var affected = args.affected;
+        if (affected) |*aff| {
+            aff.plugins.store_root = ctx.store_root;
+            if (opts.warn) |warn| {
+                builder = .{
+                    .io = io,
+                    .gpa = gpa,
+                    .workspace_root = workspace_root,
+                    .store_root = ctx.store_root,
+                    .rules = &ctx.rules,
+                    .cfg = &ctx.cfg,
+                    .jobs = args.jobs,
+                    .bins = RuleBins.resolve(env),
+                    .warn_writer = warn,
+                    .remote = remoteConfigOrDefault(args, env),
+                    .profile = .{},
+                    .trace = trace,
+                    .build_events = null,
+                };
+                aff.plugins.module_builder = builder.moduleBuilder();
+            }
+        }
         ctx.selection = try sindri.selection.select(io, gpa, workspace_root, cwd_abs, &ctx.cfg, env, .{
             .patterns = args.patterns,
             .excludes = args.excludes,
@@ -450,7 +474,7 @@ const Context = struct {
             .kinds = args.kinds,
             .providers = args.providers,
             .only = opts.only,
-            .affected = args.affected,
+            .affected = affected,
             .allow_empty = args.allow_empty or args.all_rules,
             .check_visibility = opts.check_visibility,
             .rules = &ctx.rules,
@@ -481,6 +505,7 @@ fn runQuery(
     diag: *sindri.Diagnostic,
     stdout_writer: *Io.Writer,
     stderr_writer: *Io.Writer,
+    shared_stderr: *Io.Writer,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
     progress: ?*sindri.progress.Tree,
@@ -493,14 +518,14 @@ fn runQuery(
     if (progress) |p| p.setPhase(.load, 0);
     if (sindri.query.isExpression(args.patterns)) {
         if (progress) |p| p.stop();
-        return runQueryExpression(io, gpa, args, env, diag, stdout_writer, stderr_writer, profile, trace);
+        return runQueryExpression(io, gpa, args, env, diag, stdout_writer, stderr_writer, shared_stderr, profile, trace);
     }
     const t_select = Io.Timestamp.now(io, .awake).nanoseconds;
-    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .check_visibility = false });
+    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .warn = shared_stderr, .check_visibility = false });
     defer ctx.deinit();
     const sel = &ctx.selection;
     if (progress) |p| if (args.output == .label or args.output == .json) p.stop();
-    try printAffectedNotes(selectionBunInputs(sel), stderr_writer);
+    try printAffectedNotes(selectionBunInputs(sel), selectionPluginInputs(sel), stderr_writer);
     const select_ns = Io.Timestamp.now(io, .awake).nanoseconds - t_select;
 
     switch (args.output) {
@@ -600,6 +625,7 @@ fn runQueryExpression(
     diag: *sindri.Diagnostic,
     stdout_writer: *Io.Writer,
     stderr_writer: *Io.Writer,
+    shared_stderr: *Io.Writer,
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
 ) !void {
@@ -621,7 +647,23 @@ fn runQueryExpression(
 
     const expression = try std.mem.join(gpa, " ", args.patterns);
     defer gpa.free(expression);
+    var builder: ResolverBuilder = .{
+        .io = io,
+        .gpa = gpa,
+        .workspace_root = workspace_root,
+        .store_root = store_root,
+        .rules = &rules,
+        .cfg = &cfg,
+        .jobs = args.jobs,
+        .bins = RuleBins.resolve(env),
+        .warn_writer = shared_stderr,
+        .remote = remoteConfigOrDefault(args, env),
+        .profile = .{},
+        .trace = trace,
+        .build_events = null,
+    };
     var result = sindri.query.run(io, gpa, workspace_root, cwd_abs, &cfg, env, .{
+        .affected_plugins = .{ .store_root = store_root, .module_builder = builder.moduleBuilder() },
         .rules = &rules,
         .expression = expression,
         .kinds = args.kinds,
@@ -637,7 +679,7 @@ fn runQueryExpression(
     };
     defer result.deinit();
     if (trace) |t| t.span("select", .phase, t_trace, sindri.trace.now(io), .{});
-    try printAffectedNotes(result.bun_inputs, stderr_writer);
+    try printAffectedNotes(result.bun_inputs, result.plugin_inputs, stderr_writer);
     const select_ns = Io.Timestamp.now(io, .awake).nanoseconds - t_select;
 
     switch (args.output) {
@@ -688,6 +730,8 @@ fn writeSelectionJson(sel: *const sindri.selection.Selection, writer: *Io.Writer
         try jws.write(aff.global_input);
         try jws.objectField("bun_inputs");
         try jws.write(aff.bun_inputs);
+        try jws.objectField("plugin_inputs");
+        try jws.write(aff.plugin_inputs);
         try jws.objectField("workspace_targets");
         try jws.write(aff.workspace_targets);
         try jws.objectField("changed_files");
@@ -710,7 +754,11 @@ fn selectionBunInputs(sel: *const sindri.selection.Selection) []const sindri.sel
     return if (sel.affected) |aff| aff.bun_inputs else &.{};
 }
 
-fn printAffectedNotes(bun_inputs: []const sindri.selection.BunInput, writer: *Io.Writer) !void {
+fn selectionPluginInputs(sel: *const sindri.selection.Selection) []const sindri.selection.PluginInput {
+    return if (sel.affected) |aff| aff.plugin_inputs else &.{};
+}
+
+fn printAffectedNotes(bun_inputs: []const sindri.selection.BunInput, plugin_inputs: []const sindri.selection.PluginInput, writer: *Io.Writer) !void {
     for (bun_inputs) |bi| {
         if (bi.fallback) |why| {
             try writer.print("note: --affected: {s}: {s}; treating it as a global input, so every target is affected\n", .{ bi.path, why });
@@ -720,6 +768,20 @@ fn printAffectedNotes(bun_inputs: []const sindri.selection.BunInput, writer: *Io
             try writer.print("note: --affected: {s}: dependencies changed for", .{bi.path});
             for (bi.changed_packages) |p| try writer.print(" {s}", .{if (p.len == 0) "<root>" else p});
             try writer.print(" ({d} target{s} directly affected)\n", .{ bi.targets.len, if (bi.targets.len == 1) "" else "s" });
+        }
+    }
+    for (plugin_inputs) |pi| {
+        try writer.print("note: --affected: plugin \"{s}\": ", .{pi.plugin});
+        for (pi.files, 0..) |f, i| try writer.print("{s}{s}", .{ if (i == 0) "" else ", ", f });
+        if (pi.fallback) |why| {
+            try writer.print(": {s}; every target that reads {s} is affected\n", .{ why, if (pi.files.len == 1) "it" else "them" });
+        } else if (pi.packages.len == 0 and pi.named_targets.len == 0) {
+            try writer.writeAll(": no target's dependencies changed\n");
+        } else {
+            try writer.writeAll(": dependencies changed for");
+            for (pi.packages) |p| try writer.print(" {s}", .{if (p.len == 0) "<root>" else p});
+            for (pi.named_targets) |t| try writer.print(" {s}", .{t});
+            try writer.print(" ({d} target{s} directly affected)\n", .{ pi.targets.len, if (pi.targets.len == 1) "" else "s" });
         }
     }
     try writer.flush();
@@ -745,6 +807,12 @@ fn printError(io: Io, writer: *Io.Writer, err: anyerror, diag: *const sindri.Dia
     try sindri.diagnostic.writeMessage(io, writer, diag.get() orelse @errorName(err));
     try writer.writeByte('\n');
     try writer.flush();
+}
+
+fn remoteConfigOrDefault(args: CliArgs, env: *const std.process.Environ.Map) sindri.pipeline.RemoteConfig {
+    var local = sindri.Diagnostic.init(std.heap.page_allocator);
+    defer local.deinit();
+    return remoteConfig(args, env, &local) catch .{};
 }
 
 fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{InvalidRemoteCacheTransport}!sindri.pipeline.RemoteConfig {
@@ -836,9 +904,9 @@ fn runBuild(
 ) !?sindri.BuildSummary {
     defer if (progress) |p| p.stop();
     if (progress) |p| p.setPhase(.load, 0);
-    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .select = !args.all_rules or selectsTargets(args) });
+    var ctx = try Context.initWith(io, gpa, args, env, diag, trace, .{ .notice = stderr_writer, .warn = shared_stderr, .select = !args.all_rules or selectsTargets(args) });
     defer ctx.deinit();
-    try printAffectedNotes(selectionBunInputs(&ctx.selection), stderr_writer);
+    try printAffectedNotes(selectionBunInputs(&ctx.selection), selectionPluginInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0 and !args.all_rules) {
         try stderr_writer.writeAll("no targets selected; nothing to build\n");
         try stderr_writer.flush();
@@ -923,9 +991,9 @@ fn runRun(
 ) !?sindri.RunSummary {
     defer if (progress) |p| p.stop();
     if (progress) |p| p.setPhase(.load, 0);
-    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = if (args.command == .check) .check else null, .notice = stderr_writer });
+    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = if (args.command == .check) .check else null, .notice = stderr_writer, .warn = shared_stderr });
     defer ctx.deinit();
-    try printAffectedNotes(selectionBunInputs(&ctx.selection), stderr_writer);
+    try printAffectedNotes(selectionBunInputs(&ctx.selection), selectionPluginInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0 and args.dry_run) {
         diag.set("--dry-run applies to publish targets (their rule declares PublishInfo), and the selection is empty", .{});
         return error.NothingToDryRun;
@@ -980,9 +1048,9 @@ fn runTest(
 ) !?sindri.TestSummary {
     defer if (progress) |p| p.stop();
     if (progress) |p| p.setPhase(.load, 0);
-    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = .@"test", .notice = stderr_writer });
+    var ctx = try Context.initWith(io, gpa, args, host_env, diag, trace, .{ .only = .@"test", .notice = stderr_writer, .warn = shared_stderr });
     defer ctx.deinit();
-    try printAffectedNotes(selectionBunInputs(&ctx.selection), stderr_writer);
+    try printAffectedNotes(selectionBunInputs(&ctx.selection), selectionPluginInputs(&ctx.selection), stderr_writer);
     if (ctx.selection.labels.len == 0) {
         try stderr_writer.writeAll("no test targets selected; nothing to test\n");
         try stderr_writer.flush();
@@ -1124,6 +1192,8 @@ const ResolverBuilder = struct {
 
     fn build(ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*sindri.Diagnostic) anyerror![]const []const u8 {
         const self: *ResolverBuilder = @ptrCast(@alignCast(ctx));
+        var remote = self.remote;
+        if (remote.download_outputs == .minimal) remote.download_outputs = .toplevel;
         return sindri.pipeline.buildWasmModules(self.io, self.gpa, a, .{
             .workspace_root = self.workspace_root,
             .store_root = self.store_root,
@@ -1134,7 +1204,7 @@ const ResolverBuilder = struct {
             .zig_bin = self.bins.zig,
             .diagnostic = diag,
             .warn_writer = self.warn_writer,
-            .remote = self.remote,
+            .remote = remote,
             .profile = self.profile,
             .trace = self.trace,
             .build_events = self.build_events,
@@ -1404,7 +1474,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
 
     const exit_code: u8 = switch (parsed.command) {
         .query => blk: {
-            runQuery(io, gpa, parsed, env, &diag, stdout_writer, stderr_writer, profile, trace_ptr, progress) catch |err| {
+            runQuery(io, gpa, parsed, env, &diag, stdout_writer, stderr_writer, shared_stderr, profile, trace_ptr, progress) catch |err| {
                 failure = err;
                 try printError(io, stderr_writer, err, &diag);
                 break :blk 1;
@@ -1696,7 +1766,7 @@ fn printUsage(writer: *Io.Writer) !void {
     );
 }
 
-test "the --affected lockfile attribution appears in the JSON output and the stderr notes" {
+test "the --affected lockfile and plugin attribution appears in the JSON output and the stderr notes" {
     const gpa = std.testing.allocator;
     var sel: sindri.selection.Selection = .{ .arena = .init(gpa), .labels = &.{"//apps/a:test"} };
     defer sel.deinit();
@@ -1710,16 +1780,24 @@ test "the --affected lockfile attribution appears in the JSON output and the std
             .{ .path = "tools/bun.lock" },
             .{ .path = "package.json", .fallback = "it is not valid JSON" },
         },
+        .plugin_inputs = &.{
+            .{ .plugin = "go", .files = &.{ "go.sum", "mods/a/go.mod" }, .packages = &.{ "", "apps/api" }, .named_targets = &.{"//:go-download"}, .targets = &.{ "//:go-download", "//apps/api:test" } },
+            .{ .plugin = "go", .files = &.{"go.sum"} },
+            .{ .plugin = "deps", .files = &.{"deps.lock"}, .fallback = "the plugin failed: cannot parse deps.lock" },
+        },
         .workspace_targets = &.{"//:lint"},
     };
 
     var notes: Io.Writer.Allocating = .init(gpa);
     defer notes.deinit();
-    try printAffectedNotes(selectionBunInputs(&sel), &notes.writer);
+    try printAffectedNotes(selectionBunInputs(&sel), selectionPluginInputs(&sel), &notes.writer);
     try std.testing.expectEqualStrings(
         \\note: --affected: bun.lock: dependencies changed for <root> apps/a (1 target directly affected)
         \\note: --affected: tools/bun.lock: no package's dependencies changed
         \\note: --affected: package.json: it is not valid JSON; treating it as a global input, so every target is affected
+        \\note: --affected: plugin "go": go.sum, mods/a/go.mod: dependencies changed for <root> apps/api //:go-download (2 targets directly affected)
+        \\note: --affected: plugin "go": go.sum: no target's dependencies changed
+        \\note: --affected: plugin "deps": deps.lock: the plugin failed: cannot parse deps.lock; every target that reads it is affected
         \\
     , notes.written());
 
@@ -1735,6 +1813,12 @@ test "the --affected lockfile attribution appears in the JSON output and the std
     try std.testing.expect(inputs[0].object.get("fallback").? == .null);
     try std.testing.expectEqualStrings("//:lint", parsed.value.object.get("affected").?.object.get("workspace_targets").?.array.items[0].string);
     try std.testing.expectEqualStrings("it is not valid JSON", inputs[2].object.get("fallback").?.string);
+    const plugins = parsed.value.object.get("affected").?.object.get("plugin_inputs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), plugins.len);
+    try std.testing.expectEqualStrings("mods/a/go.mod", plugins[0].object.get("files").?.array.items[1].string);
+    try std.testing.expectEqualStrings("//:go-download", plugins[0].object.get("named_targets").?.array.items[0].string);
+    try std.testing.expectEqualStrings("//apps/api:test", plugins[0].object.get("targets").?.array.items[1].string);
+    try std.testing.expectEqualStrings("the plugin failed: cannot parse deps.lock", plugins[2].object.get("fallback").?.string);
 }
 
 test "parsePinArgs takes rules or plugin <name>, one source, --from, --cwd and --ci" {
@@ -2254,7 +2338,7 @@ fn runQueryStreamsForTest(io: Io, gpa: Allocator, argv: []const []const u8) !Que
     defer diag.deinit();
     var notes: Io.Writer.Allocating = .init(gpa);
     defer notes.deinit();
-    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, &notes.writer, .{}, null, null);
     const stdout = try out.toOwnedSlice();
     errdefer gpa.free(stdout);
     return .{ .stdout = stdout, .stderr = try notes.toOwnedSlice() };
@@ -2511,7 +2595,7 @@ test "runQuery discovers workspace root from nested subdir and writes determinis
     defer trace.deinit();
     var notes: Io.Writer.Allocating = .init(gpa);
     defer notes.deinit();
-    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, &trace, null);
+    try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, &notes.writer, .{}, &trace, null);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, gpa, out.written(), .{});
     defer parsed.deinit();
@@ -2637,7 +2721,7 @@ test "runQuery reads an expression from the selectors and writes DOT for express
         defer env.deinit();
         var diag = sindri.Diagnostic.init(gpa);
         defer diag.deinit();
-        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, &notes.writer, .{}, null, null);
         try std.testing.expectEqualStrings(c.want, out.written());
     }
 }
@@ -2757,7 +2841,7 @@ test "query --rules prints each rule's source as text and as JSON" {
         defer env.deinit();
         var diag = sindri.Diagnostic.init(gpa);
         defer diag.deinit();
-        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, .{}, null, null);
+        try runQuery(io, gpa, args, &env, &diag, &out.writer, &notes.writer, &notes.writer, .{}, null, null);
         try std.testing.expectEqualStrings(c.want, out.written());
     }
 }

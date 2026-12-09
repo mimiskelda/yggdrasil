@@ -155,7 +155,7 @@ pub fn parseResolveResponse(
     for (packages) |pkg_val| {
         const pkg = try object(pkg_val, resolver, "a package", diag);
         const dir = try string(pkg.get("dir"), resolver, "package \"dir\"", diag);
-        if (!validDir(dir)) return invalid(diag, resolver, "package dir \"{s}\" is not a normalized workspace-relative path", .{dir});
+        if (!fs_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "package dir \"{s}\" is not a normalized workspace-relative path", .{dir});
         if (!scope.covers(dir)) return invalid(diag, resolver, "package dir \"{s}\" is outside the resolver's include/exclude", .{dir});
         const targets = try array(pkg.get("targets"), resolver, "targets", diag);
         for (targets) |t_val| {
@@ -169,7 +169,7 @@ pub fn parseResolveResponse(
             for (deps_vals, deps) |d_val, *d| d.* = try parseDep(a, resolver, d_val, diag);
             const files: ?[]const []const u8 = if (t.get("files")) |v| try stringArray(a, v, resolver, "files", diag) else null;
             for (files orelse &.{}) |f| {
-                if (f.len == 0 or !validDir(f)) return invalid(diag, resolver, "file \"{s}\" is not a normalized package-relative path", .{f});
+                if (f.len == 0 or !fs_mod.isNormalizedDir(f)) return invalid(diag, resolver, "file \"{s}\" is not a normalized package-relative path", .{f});
             }
             try out.append(a, .{
                 .resolver = resolver,
@@ -212,7 +212,7 @@ fn parseDep(a: Allocator, resolver: []const u8, val: std.json.Value, diag: ?*Dia
     const dir = try string(obj.get("dir"), resolver, "dep \"dir\"", diag);
     const name = try string(obj.get("name"), resolver, "dep \"name\"", diag);
     if (obj.count() != 2) return invalid(diag, resolver, "a target dep has fields besides \"dir\" and \"name\"", .{});
-    if (!validDir(dir)) return invalid(diag, resolver, "dep dir \"{s}\" is not a normalized workspace-relative path", .{dir});
+    if (!fs_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "dep dir \"{s}\" is not a normalized workspace-relative path", .{dir});
     _ = labelOf(a, dir, name) catch return invalid(diag, resolver, "dep name \"{s}\" is not a valid label name", .{name});
     return .{ .target = .{ .dir = dir, .name = name } };
 }
@@ -897,17 +897,6 @@ pub fn labelOf(a: Allocator, dir: []const u8, name: []const u8) SyncError![]cons
 fn buildPath(a: Allocator, dir: []const u8) []const u8 {
     if (dir.len == 0) return "BUILD.kdl";
     return std.fmt.allocPrint(a, "{s}/BUILD.kdl", .{dir}) catch dir;
-}
-
-fn validDir(dir: []const u8) bool {
-    if (dir.len == 0) return true;
-    if (dir[0] == '/' or dir[dir.len - 1] == '/') return false;
-    var it = std.mem.splitScalar(u8, dir, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
-        if (std.mem.findAny(u8, seg, ":\\") != null) return false;
-    }
-    return true;
 }
 
 fn validRule(rule: []const u8) bool {

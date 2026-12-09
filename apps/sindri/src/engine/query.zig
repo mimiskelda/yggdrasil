@@ -24,6 +24,7 @@ pub const Request = struct {
     tag_filters: []const []const u8 = &.{},
     excludes: []const []const u8 = &.{},
     affected: ?selection.AffectedRequest = null,
+    affected_plugins: selection.AffectedPlugins = .{},
     allow_empty: bool = false,
     want_edges: bool = false,
     rules: ?*rules_source.Resolver = null,
@@ -44,6 +45,7 @@ pub const Result = struct {
     labels: []const []const u8,
     stats: Stats = .{},
     bun_inputs: []const selection.BunInput = &.{},
+    plugin_inputs: []const selection.PluginInput = &.{},
 
     pub fn deinit(self: *Result) void {
         if (self.resolved) |*r| r.deinit();
@@ -116,11 +118,12 @@ pub fn run(
     }
     var affected_labels: std.StringHashMapUnmanaged([]const []const u8) = .empty;
     var bun_inputs: std.ArrayList(selection.BunInput) = .empty;
+    var plugin_inputs: std.ArrayList(selection.PluginInput) = .empty;
     for (needs.affected.items) |ref| {
         const key = ref orelse "";
         if (affected_labels.contains(key)) continue;
         var sel = try selection.select(io, gpa, workspace_root, cwd_abs, config, env, .{
-            .affected = .{ .base_ref = ref },
+            .affected = .{ .base_ref = ref, .plugins = req.affected_plugins },
             .allow_empty = true,
             .wildcard_providers = needs.provider_names.items,
             .check_visibility = false,
@@ -133,6 +136,14 @@ pub fn run(
             .changed_packages = try dupeStrings(a, bi.changed_packages),
             .targets = try dupeStrings(a, bi.targets),
             .fallback = if (bi.fallback) |f| try a.dupe(u8, f) else null,
+        });
+        if (sel.affected) |aff| for (aff.plugin_inputs) |pi| try plugin_inputs.append(a, .{
+            .plugin = try a.dupe(u8, pi.plugin),
+            .files = try dupeStrings(a, pi.files),
+            .packages = try dupeStrings(a, pi.packages),
+            .named_targets = try dupeStrings(a, pi.named_targets),
+            .targets = try dupeStrings(a, pi.targets),
+            .fallback = if (pi.fallback) |f| try a.dupe(u8, f) else null,
         });
         stats.selections += 1;
         try affected_labels.put(a, key, ls);
@@ -231,6 +242,7 @@ pub fn run(
         .labels = labels,
         .stats = stats,
         .bun_inputs = bun_inputs.items,
+        .plugin_inputs = plugin_inputs.items,
     };
 }
 

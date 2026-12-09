@@ -432,7 +432,7 @@ test "pin plugin prints each capability's protocol, warns about each one this Si
         .{
             .reply = "{\"protocol\":1,\"capabilities\":{\"later\":1}}",
             .printed = "  capabilities: none\n",
-            .warned = "warning: the new plugin \"typescript\" offers no capability this Sindri knows (sync, store)\n",
+            .warned = "warning: the new plugin \"typescript\" offers no capability this Sindri knows (sync, store, affected)\n",
         },
     };
     for (cases) |case| {
