@@ -128,7 +128,7 @@ pub const Archive = struct {
 
     fn checkedKey(ar: Archive) ?[32]u8 {
         const text = ar.checked orelse return null;
-        return package_store.checkedPinKey(text, @tagName(ar.format));
+        return package_store.checkedPinKey(text, @tagName(ar.format), ar.url);
     }
 };
 
@@ -1428,13 +1428,15 @@ test "parseReply reads each reply kind and names what breaks the protocol" {
 
 const delta_bytes = "delta: raw bytes, not an archive\n";
 
-fn checkedIndexLine(w: *Workspace, checked: []const u8, format: []const u8) ?[]u8 {
-    const rel = package_store.checkedPinPath(package_store.checkedPinKey(checked, format));
+fn checkedIndexLine(w: *Workspace, url: []const u8, checked: []const u8, format: []const u8) ?[]u8 {
+    const rel = package_store.checkedPinPath(package_store.checkedPinKey(checked, format, url));
     return w.ws.store.readFileAlloc(testing.io, &rel, testing.allocator, .limited(256)) catch null;
 }
 
-fn expectCheckedIndex(w: *Workspace, checked: []const u8, format: []const u8, bytes: ?[]const u8) !void {
-    const got = checkedIndexLine(w, checked, format);
+fn expectCheckedIndex(w: *Workspace, base: []const u8, file: []const u8, checked: []const u8, format: []const u8, bytes: ?[]const u8) !void {
+    var url_buf: [256]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "{s}/{s}", .{ base, file });
+    const got = checkedIndexLine(w, url, checked, format);
     defer if (got) |g| testing.allocator.free(g);
     const want = bytes orelse return testing.expect(got == null);
     var line_buf: [Digest.line_max_len]u8 = undefined;
@@ -1452,8 +1454,8 @@ test "install unpacks a checked archive, indexes it once the check verifies it, 
     const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha } };
     try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
     try expectContents(w.ws.store, "toolchains/store/pkgs/alpha/README", "alpha");
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", reg.alpha);
-    try expectCheckedIndex(&w, "h1:alpha-sum", "tar_gz", null);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", reg.alpha);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "tar_gz", null);
 
     w.spec.dest_rel = "toolchains/other";
     w.spec.marker = "other-key";
@@ -1504,7 +1506,7 @@ test "a check that leaves a checked archive out of verified fails, publishes not
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, diag.get().?);
     try testing.expect(!w.published());
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", null);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", null);
 }
 
 test "a failed check drops the checked-pin index entries the install read, so the next install downloads the archive again" {
@@ -1519,7 +1521,7 @@ test "a failed check drops the checked-pin index entries the install read, so th
     defer w.deinit();
     const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha } };
     try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", reg.alpha);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", reg.alpha);
 
     try w.setLock(0, "registry.lock", failing);
     w.spec.dest_rel = "toolchains/failing";
@@ -1529,13 +1531,13 @@ test "a failed check drops the checked-pin index entries the install read, so th
     try testing.expectEqual(@as(usize, 1), try reg.serve(1, &routes, .{ .w = &w, .diag = &diag, .expect = error.StoreCheckFailed }));
     try testing.expectEqualStrings("store \"pkgs\" (plugin \"fixture\"): check failed: unpacked tree does not match the lock", diag.get().?);
     try testing.expect(!w.published());
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", null);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", null);
 
     try w.setLock(0, "registry.lock", lock);
     w.spec.dest_rel = "toolchains/again";
     w.spec.marker = "again-key";
     try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", reg.alpha);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", reg.alpha);
 }
 
 test "a checked archive that holds a symlink fails before the check round, naming the URL and the entry, and publishes and indexes nothing" {
@@ -1559,7 +1561,7 @@ test "a checked archive that holds a symlink fails before the check round, namin
     defer gpa.free(expected);
     try testing.expectEqualStrings(expected, diag.get().?);
     try testing.expect(!w.published());
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", null);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", null);
 }
 
 test "an indexed checked blob that fails to unpack has its index entry dropped, so the next install downloads the archive" {
@@ -1573,8 +1575,10 @@ test "an indexed checked blob that fails to unpack has its index entry dropped, 
     defer w.deinit();
     const junk = "not a zip archive";
     const blob = try w.ws.cas.putBytes(io, junk);
-    try package_store.indexCheckedPin(io, w.ws.cas.store_path, package_store.checkedPinKey("h1:alpha-sum", "zip"), blob);
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", junk);
+    const url = try std.fmt.allocPrint(gpa, "{s}/alpha.zip", .{reg.base});
+    defer gpa.free(url);
+    try package_store.indexCheckedPin(io, w.ws.cas.store_path, package_store.checkedPinKey("h1:alpha-sum", "zip", url), blob);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", junk);
 
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
@@ -1586,11 +1590,31 @@ test "an indexed checked blob that fails to unpack has its index entry dropped, 
     try testing.expect(std.meta.isError(result));
     try testing.expect(std.mem.find(u8, diag.get().?, "failed to unpack") != null);
     try testing.expect(!w.published());
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", null);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", null);
 
     try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
     try expectContents(w.ws.store, "toolchains/store/pkgs/alpha/README", "alpha");
-    try expectCheckedIndex(&w, "h1:alpha-sum", "zip", reg.alpha);
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", reg.alpha);
+}
+
+test "a checked blob indexed for another URL with the same pin and format is not reused; the archive is downloaded from its own URL" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit();
+    const lock = try std.fmt.allocPrint(gpa, "base {s}\npkg alpha h1:alpha-sum checked\n", .{reg.base});
+    defer gpa.free(lock);
+    var w = try Workspace.init(gpa, lock, store_fixture.wasm);
+    defer w.deinit();
+    const other = "https://elsewhere.invalid/alpha.zip";
+    const blob = try w.ws.cas.putBytes(io, reg.beta);
+    try package_store.indexCheckedPin(io, w.ws.cas.store_path, package_store.checkedPinKey("h1:alpha-sum", "zip", other), blob);
+
+    const routes = [_]TestRegistry.Route{ .{ .path = "/index.json", .body = reg.index }, .{ .path = "/alpha.zip", .body = reg.alpha } };
+    try testing.expectEqual(@as(usize, 2), try reg.serve(2, &routes, .{ .w = &w }));
+    try expectContents(w.ws.store, "toolchains/store/pkgs/alpha/README", "alpha");
+    try expectCheckedIndex(&w, reg.base, "alpha.zip", "h1:alpha-sum", "zip", reg.alpha);
+    try expectCheckedIndex(&w, "https://elsewhere.invalid", "alpha.zip", "h1:alpha-sum", "zip", reg.beta);
 }
 
 test "a file-format archive is written verbatim to its dest, read-only, and listed in the check round" {
@@ -1617,8 +1641,8 @@ test "a file-format archive is written verbatim to its dest, read-only, and list
     defer gpa.free(gamma);
     try testing.expectEqualSlices(u8, reg.gamma, gamma);
     try expectContents(store, "pkgs/alpha/README", "alpha");
-    try expectCheckedIndex(&w, "h1:gamma-mod", "file", reg.gamma);
-    try expectCheckedIndex(&w, "h1:gamma-mod", "zip", null);
+    try expectCheckedIndex(&w, reg.base, "gamma.zip", "h1:gamma-mod", "file", reg.gamma);
+    try expectCheckedIndex(&w, reg.base, "gamma.zip", "h1:gamma-mod", "zip", null);
 }
 
 test "install refuses a file inside a file archive's dest, and strip_components or normalize on a file archive" {
