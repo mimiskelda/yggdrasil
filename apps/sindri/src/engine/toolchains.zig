@@ -114,7 +114,6 @@ pub fn pluginModuleSha256(module: workspace_mod.PluginModule, file_sha256: ?[32]
 }
 
 pub const rule_scripts = workspace_mod.rule_scripts_mount;
-const rule_scripts_index = std.math.maxInt(usize);
 const rule_scripts_key_domain = "sindri-rule-scripts-v1\x00";
 
 pub fn ruleScriptsDigest(tree: Digest) [32]u8 {
@@ -209,18 +208,108 @@ pub const PluginStoreResolved = struct {
     module: workspace_mod.PluginModule,
     lockfile_sha256s: []const [32]u8,
     module_sha256: [32]u8,
+    os: []const u8,
+    arch: []const u8,
+};
+
+pub const ToolchainResolved = struct {
+    spec: workspace_mod.ToolchainSpec,
+    platform: workspace_mod.ToolchainPlatform,
 };
 
 pub const Resolved = struct {
-    spec: workspace_mod.ToolchainSpec,
-    platform: workspace_mod.ToolchainPlatform,
     digest: [32]u8,
     dir_rel: []const u8,
-    plugin_store: ?PluginStoreResolved = null,
+    source: Source,
+
+    pub const Source = union(enum) {
+        toolchain: ToolchainResolved,
+        plugin_store: PluginStoreResolved,
+    };
+
+    pub fn name(self: *const Resolved) []const u8 {
+        return switch (self.source) {
+            .toolchain => |t| t.spec.name,
+            .plugin_store => |p| p.spec.name,
+        };
+    }
+
+    pub fn paths(self: *const Resolved) []const []const u8 {
+        return switch (self.source) {
+            .toolchain => |t| t.spec.paths,
+            .plugin_store => &.{},
+        };
+    }
 
     pub fn digestHex(self: *const Resolved) [64]u8 {
         return std.fmt.bytesToHex(self.digest, .lower);
     }
+};
+
+pub fn resolvePluginStore(
+    a: Allocator,
+    spec: workspace_mod.PluginStoreSpec,
+    module: workspace_mod.PluginModule,
+    module_sha256: [32]u8,
+    lockfile_sha256s: []const [32]u8,
+    os: []const u8,
+    arch: []const u8,
+) Allocator.Error!Resolved {
+    const digest = pluginStoreDigest(module_sha256, spec.name, lockfilesDigest(spec.lockfiles, lockfile_sha256s), os, arch);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return .{
+        .digest = digest,
+        .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
+        .source = .{ .plugin_store = .{ .spec = spec, .module = module, .lockfile_sha256s = lockfile_sha256s, .module_sha256 = module_sha256, .os = os, .arch = arch } },
+    };
+}
+
+pub fn install(io: Io, gpa: Allocator, root_allocator: Allocator, ws_root: []const u8, cas: *local_cas.LocalCas, r: *const Resolved, diag: ?*Diagnostic) ![]const u8 {
+    const hex = r.digestHex();
+    switch (r.source) {
+        .plugin_store => |p| {
+            const lockfiles = try gpa.alloc(plugin_store.Lockfile, p.spec.lockfiles.len);
+            defer gpa.free(lockfiles);
+            for (lockfiles, p.spec.lockfiles, p.lockfile_sha256s) |*lf, path, sum| lf.* = .{ .path = path, .sha256 = sum };
+            try plugin_store.install(io, gpa, ws_root, cas, .{
+                .name = p.spec.name,
+                .plugin = p.spec.plugin,
+                .module = p.module,
+                .module_sha256 = p.module_sha256,
+                .lockfiles = lockfiles,
+                .os = p.os,
+                .arch = p.arch,
+                .dest_rel = r.dir_rel,
+                .marker = &hex,
+            }, diag);
+        },
+        .toolchain => |t| {
+            const sources = try gpa.alloc(externals.ArchiveSource, t.platform.archives.len);
+            defer gpa.free(sources);
+            for (t.platform.archives, sources) |ar, *src| src.* = .{ .url = ar.url, .sha256 = ar.sha256, .exclude = ar.excludes };
+            const single = sources.len == 1 and sources[0].exclude.len == 0;
+            try externals.installArchive(io, gpa, cas.store_path, cas, .{
+                .what = "toolchain",
+                .name = t.spec.name,
+                .archives = sources,
+                .marker = if (single) null else &hex,
+                .dest_rel = r.dir_rel,
+                .strip_components = t.spec.strip_components,
+                .read_only = true,
+            }, diag);
+        },
+    }
+    if (Io.Dir.openDirAbsolute(io, cas.store_path, .{})) |store_val| {
+        var store = store_val;
+        defer store.close(io);
+        store.setTimestampsNow(io, r.dir_rel, .{}) catch {};
+    } else |_| {}
+    return Io.Dir.path.join(root_allocator, &.{ cas.store_path, r.dir_rel });
+}
+
+pub const MountSource = union(enum) {
+    resolved: usize,
+    rule_scripts,
 };
 
 pub const Mount = struct {
@@ -229,10 +318,13 @@ pub const Mount = struct {
     paths: []const []const u8,
     root_abs: []const u8,
     set: *Set,
-    index: usize,
+    source: MountSource,
 
     pub fn treeDigest(self: Mount, io: Io, diag: ?*Diagnostic) !Digest {
-        return self.set.treeDigest(io, self.index, diag);
+        return switch (self.source) {
+            .resolved => |i| self.set.treeDigest(io, i, diag),
+            .rule_scripts => self.set.ruleScriptsTree(),
+        };
     }
 };
 
@@ -377,10 +469,9 @@ pub const Set = struct {
             const digest = keyDigest(tc, plat);
             const hex = std.fmt.bytesToHex(digest, .lower);
             try list.append(a, .{
-                .spec = tc,
-                .platform = plat,
                 .digest = digest,
                 .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
+                .source = .{ .toolchain = .{ .spec = tc, .platform = plat } },
             });
         };
         const unreadable = try a.alloc(?[]const u8, ws_config.plugin_stores.len);
@@ -400,15 +491,7 @@ pub const Set = struct {
                 .label => .{ .path = try a.dupe(u8, builtModulePath(lockfiles.plugin_module_paths, i) orelse continue) },
                 else => ps.module,
             };
-            const digest = pluginStoreDigest(module, ps.name, lockfilesDigest(ps.lockfiles, lock), pl.os, pl.arch);
-            const hex = std.fmt.bytesToHex(digest, .lower);
-            try list.append(a, .{
-                .spec = .{ .name = ps.name, .version = "", .paths = &.{}, .platforms = &.{} },
-                .platform = .{ .os = pl.os, .arch = pl.arch, .archives = &.{} },
-                .digest = digest,
-                .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
-                .plugin_store = .{ .spec = ps, .module = source, .lockfile_sha256s = lock, .module_sha256 = module },
-            });
+            try list.append(a, try resolvePluginStore(a, ps, source, module, lock, pl.os, pl.arch));
         };
         const resolved = try list.toOwnedSlice(a);
         const roots = try a.alloc(?[]const u8, resolved.len);
@@ -467,7 +550,7 @@ pub const Set = struct {
 
     pub fn indexOf(self: *const Set, name: []const u8) ?usize {
         for (self.resolved, 0..) |r, i| {
-            if (std.mem.eql(u8, r.spec.name, name)) return i;
+            if (std.mem.eql(u8, r.name(), name)) return i;
         }
         return null;
     }
@@ -522,7 +605,7 @@ pub const Set = struct {
         }
     }
 
-    fn ruleScriptsTree(self: *const Set) !Digest {
+    pub fn ruleScriptsTree(self: *const Set) !Digest {
         const rs = self.rule_scripts orelse return error.RuleScriptsMissing;
         return rs.tree orelse error.RuleScriptsUnresolved;
     }
@@ -551,18 +634,18 @@ pub const Set = struct {
                     .paths = &.{},
                     .root_abs = self.rule_scripts.?.dir_abs.?,
                     .set = self,
-                    .index = rule_scripts_index,
+                    .source = .rule_scripts,
                 };
                 continue;
             }
             const i = self.indexOf(name) orelse return error.UnknownToolchain;
             m.* = .{
-                .name = self.resolved[i].spec.name,
+                .name = self.resolved[i].name(),
                 .digest = self.resolved[i].digest,
-                .paths = self.resolved[i].spec.paths,
+                .paths = self.resolved[i].paths(),
                 .root_abs = try self.ensureOne(io, i, diag),
                 .set = self,
-                .index = i,
+                .source = .{ .resolved = i },
             };
         }
         return out;
@@ -573,51 +656,12 @@ pub const Set = struct {
         defer self.locks[i].unlock(io);
         if (self.roots[i]) |root| return root;
         const cas = self.cas orelse return error.ToolchainStoreNotAttached;
-        const r = &self.resolved[i];
-        if (r.plugin_store) |p| {
-            const hex = r.digestHex();
-            const lockfiles = try self.gpa.alloc(plugin_store.Lockfile, p.spec.lockfiles.len);
-            defer self.gpa.free(lockfiles);
-            for (lockfiles, p.spec.lockfiles, p.lockfile_sha256s) |*lf, path, sum| lf.* = .{ .path = path, .sha256 = sum };
-            try plugin_store.install(io, self.gpa, self.ws_root, cas, .{
-                .name = p.spec.name,
-                .plugin = p.spec.plugin,
-                .module = p.module,
-                .module_sha256 = p.module_sha256,
-                .lockfiles = lockfiles,
-                .os = r.platform.os,
-                .arch = r.platform.arch,
-                .dest_rel = r.dir_rel,
-                .marker = &hex,
-            }, diag);
-        } else {
-            const sources = try self.gpa.alloc(externals.ArchiveSource, r.platform.archives.len);
-            defer self.gpa.free(sources);
-            for (r.platform.archives, sources) |ar, *src| src.* = .{ .url = ar.url, .sha256 = ar.sha256, .exclude = ar.excludes };
-            const hex = r.digestHex();
-            const single = sources.len == 1 and sources[0].exclude.len == 0;
-            try externals.installArchive(io, self.gpa, cas.store_path, cas, .{
-                .what = "toolchain",
-                .name = r.spec.name,
-                .archives = sources,
-                .marker = if (single) null else &hex,
-                .dest_rel = r.dir_rel,
-                .strip_components = r.spec.strip_components,
-                .read_only = true,
-            }, diag);
-        }
-        if (Io.Dir.openDirAbsolute(io, cas.store_path, .{})) |store_val| {
-            var store = store_val;
-            defer store.close(io);
-            store.setTimestampsNow(io, r.dir_rel, .{}) catch {};
-        } else |_| {}
-        const root = try Io.Dir.path.join(self.arena.allocator(), &.{ cas.store_path, r.dir_rel });
+        const root = try install(io, self.gpa, self.arena.allocator(), self.ws_root, cas, &self.resolved[i], diag);
         self.roots[i] = root;
         return root;
     }
 
     pub fn treeDigest(self: *Set, io: Io, i: usize, diag: ?*Diagnostic) !Digest {
-        if (i == rule_scripts_index) return self.ruleScriptsTree();
         _ = try self.ensureOne(io, i, diag);
         try self.locks[i].lock(io);
         defer self.locks[i].unlock(io);
@@ -641,7 +685,7 @@ pub const Set = struct {
 
         var dir = try store.openDir(io, r.dir_rel, .{ .iterate = true });
         defer dir.close(io);
-        const d = try ingestTree(io, self.gpa, cas, dir, r.spec.name, diag);
+        const d = try ingestTree(io, self.gpa, cas, dir, r.name(), diag);
         var line_buf: [Digest.line_max_len]u8 = undefined;
         const line = d.formatLine(&line_buf);
         local_cas.LocalCas.writeFileAtomic(io, cas.tmp_dir, "tree", store, cache_rel, line, .{}) catch {};
@@ -796,8 +840,8 @@ test "plugin stores key on the plugin module's sha256, the lockfile and the plat
             defer set.deinit();
             try testing.expect(set.indexOf("built_pkgs") == null);
             const pkgs = set.resolved[set.indexOf("pkgs").?];
-            try testing.expectEqual(@as(usize, 0), pkgs.spec.paths.len);
-            try testing.expectEqualStrings("reg.lock", pkgs.plugin_store.?.spec.lockfile);
+            try testing.expectEqual(@as(usize, 0), pkgs.paths().len);
+            try testing.expectEqualStrings("reg.lock", pkgs.source.plugin_store.spec.lockfile);
             return .{ .pkgs = pkgs.digest, .local = set.resolved[set.indexOf("local_pkgs").?].digest };
         }
     }.of;
@@ -840,7 +884,7 @@ test "plugin stores key on the plugin module's sha256, the lockfile and the plat
     try built.check(&.{"built_pkgs"}, "//a:b", &diag);
     const b = built.resolved[built.indexOf("built_pkgs").?];
     try testing.expectEqualSlices(u8, &pluginStoreDigest(module_b, "built_pkgs", lock_a, "macos", "aarch64"), &b.digest);
-    try testing.expectEqualStrings("sindri-out/tools/plugin.wasm", b.plugin_store.?.module.path);
+    try testing.expectEqualStrings("sindri-out/tools/plugin.wasm", b.source.plugin_store.module.path);
     var unlocked = try Set.initWithLockfiles(gpa, &ws, mac, .{ .plugin_stores = &.{ &.{lock_a}, &.{lock_a}, &.{null} }, .plugin_modules = &.{ null, module_a, module_b }, .plugin_module_paths = built_paths });
     defer unlocked.deinit();
     try testing.expectError(error.ToolchainUnavailableForPlatform, unlocked.check(&.{"built_pkgs"}, "//a:b", &diag));
@@ -868,8 +912,8 @@ test "a store with several lock files keys on every path and sha256 in order, a 
             });
             defer set.deinit();
             const multi = set.resolved[set.indexOf("multi").?];
-            try testing.expectEqual(@as(usize, 2), multi.plugin_store.?.lockfile_sha256s.len);
-            try testing.expectEqualSlices(u8, &second, &multi.plugin_store.?.lockfile_sha256s[1]);
+            try testing.expectEqual(@as(usize, 2), multi.source.plugin_store.lockfile_sha256s.len);
+            try testing.expectEqualSlices(u8, &second, &multi.source.plugin_store.lockfile_sha256s[1]);
             return .{ .single = set.resolved[set.indexOf("single").?].digest, .multi = multi.digest, .swapped = set.resolved[set.indexOf("swapped").?].digest };
         }
     }.of;
@@ -911,8 +955,8 @@ test "applyEnv prepends toolchain path dirs in request order and sets SINDRI_TOO
     try env.put("PATH", "/usr/bin:/bin");
     var dummy: Set = undefined;
     const mounts = [_]Mount{
-        .{ .name = "bun", .digest = undefined, .paths = &.{"bin"}, .root_abs = "/ws/.sindri/toolchains/aa", .set = &dummy, .index = 0 },
-        .{ .name = "zig", .digest = undefined, .paths = &.{ ".", "tools" }, .root_abs = "/ws/.sindri/toolchains/bb", .set = &dummy, .index = 1 },
+        .{ .name = "bun", .digest = undefined, .paths = &.{"bin"}, .root_abs = "/ws/.sindri/toolchains/aa", .set = &dummy, .source = .{ .resolved = 0 } },
+        .{ .name = "zig", .digest = undefined, .paths = &.{ ".", "tools" }, .root_abs = "/ws/.sindri/toolchains/bb", .set = &dummy, .source = .{ .resolved = 1 } },
     };
     const Ctx = struct {
         fn root(_: void, m: Mount, _: []u8) []const u8 {
@@ -928,7 +972,7 @@ test "applyEnv leaves PATH without an empty component when the mounts have no pa
     const gpa = testing.allocator;
     var dummy: Set = undefined;
     const stores = [_]Mount{
-        .{ .name = "pkgs", .digest = undefined, .paths = &.{}, .root_abs = "/ws/.sindri/toolchains/cc", .set = &dummy, .index = 0 },
+        .{ .name = "pkgs", .digest = undefined, .paths = &.{}, .root_abs = "/ws/.sindri/toolchains/cc", .set = &dummy, .source = .{ .resolved = 0 } },
     };
     const Ctx = struct {
         fn root(_: void, m: Mount, _: []u8) []const u8 {
