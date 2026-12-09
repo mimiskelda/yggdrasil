@@ -676,6 +676,11 @@ fn appendBwrapArgs(
         try out.append(allocator, "--unshare-net");
     }
     try out.appendSlice(allocator, &.{
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--die-with-parent",
+        "--new-session",
         "--ro-bind",
         "/usr",
         "/usr",
@@ -758,6 +763,11 @@ test "appendBwrapArgs unshares the network unless the action requires it" {
     try std.testing.expect(has(networked.items, &.{ "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf" }));
     try std.testing.expect(has(networked.items, &.{ "--setenv", "ZIG_PROGRESS", "9", "--chdir", "/sb", "--", "true" }));
     try std.testing.expect(!has(isolated.items, &.{ "--setenv", "ZIG_PROGRESS" }));
+    for ([_][]const []const u8{ isolated.items, networked.items }) |args| {
+        for ([_][]const u8{ "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session" }) |flag| {
+            try std.testing.expect(has(args, &.{flag}));
+        }
+    }
 }
 
 test "chooseBwrap falls back with the reason when bwrap is missing or cannot create a sandbox" {
@@ -854,7 +864,7 @@ test "SandboxExecutor warns once, with the reason, when it runs actions without 
     try std.testing.expectEqualStrings(sb.fallback_warning, warn_buf.written());
 }
 
-test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a sandbox: no network, no host files" {
+test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a sandbox: no network, no host files, no host processes" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -891,9 +901,17 @@ test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a 
     defer gpa.free(secret);
     var ns_buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const outer_net = ns_buf[0..try Io.Dir.readLinkAbsolute(io, "/proc/self/ns/net", &ns_buf)];
+    var pid_ns_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const outer_pid_ns = pid_ns_buf[0..try Io.Dir.readLinkAbsolute(io, "/proc/self/ns/pid", &pid_ns_buf)];
+    var ipc_ns_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const outer_ipc_ns = ipc_ns_buf[0..try Io.Dir.readLinkAbsolute(io, "/proc/self/ns/ipc", &ipc_ns_buf)];
+    var uts_ns_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const outer_uts_ns = uts_ns_buf[0..try Io.Dir.readLinkAbsolute(io, "/proc/self/ns/uts", &uts_ns_buf)];
+    var pid_buf: [16]u8 = undefined;
+    const outer_pid = try std.fmt.bufPrint(&pid_buf, "{d}", .{std.c.getpid()});
     const action: Action = .{
-        .argv = &.{ "/bin/sh", "-c", "sed -n '3,$s/:.*//p' /proc/net/dev | tr -d ' '; [ \"$(readlink /proc/self/ns/net)\" = \"$OUTER_NET\" ] && echo same-netns || echo new-netns; cat \"$SECRET\" 2>/dev/null || echo hidden; echo \"$SINDRI_SANDBOX\"" },
-        .env = &.{ .{ .key = "PATH", .value = "/usr/bin:/bin" }, .{ .key = "SECRET", .value = secret }, .{ .key = "OUTER_NET", .value = outer_net } },
+        .argv = &.{ "/bin/sh", "-c", "sed -n '3,$s/:.*//p' /proc/net/dev | tr -d ' '; [ \"$(readlink /proc/self/ns/net)\" = \"$OUTER_NET\" ] && echo same-netns || echo new-netns; cat \"$SECRET\" 2>/dev/null || echo hidden; echo \"$SINDRI_SANDBOX\"; for ns in pid ipc uts; do eval outer=\\$OUTER_$ns; [ \"$(readlink /proc/self/ns/$ns)\" = \"$outer\" ] && echo same-$ns || echo new-$ns; done; head -c 1 /proc/$OUTER_PID/cmdline 2>/dev/null | grep -q . && echo host-process || echo no-host-process" },
+        .env = &.{ .{ .key = "PATH", .value = "/usr/bin:/bin" }, .{ .key = "SECRET", .value = secret }, .{ .key = "OUTER_NET", .value = outer_net }, .{ .key = "OUTER_pid", .value = outer_pid_ns }, .{ .key = "OUTER_ipc", .value = outer_ipc_ns }, .{ .key = "OUTER_uts", .value = outer_uts_ns }, .{ .key = "OUTER_PID", .value = outer_pid } },
         .input_depset = 0,
         .outputs = &.{},
         .platform_properties = &.{},
@@ -912,7 +930,7 @@ test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a 
     defer res.deinit();
     const out = try cas.getBytes(io, gpa, res.stdout_digest);
     defer gpa.free(out);
-    try std.testing.expectEqualStrings("lo\nnew-netns\nhidden\nbwrap\n", out);
+    try std.testing.expectEqualStrings("lo\nnew-netns\nhidden\nbwrap\nnew-pid\nnew-ipc\nnew-uts\nno-host-process\n", out);
     try std.testing.expectEqualStrings("", warn_buf.written());
 }
 
