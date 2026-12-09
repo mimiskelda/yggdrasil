@@ -10,7 +10,7 @@ Decision 0207 read any argument of three or more characters that starts with `-`
 
 ## Decision
 
-- A single-dash argument is an exclusion only when what follows the `-` starts a pattern and contains a `/`, `:` or `*`, or is `...`: `-//a:b`, `-:t`, `-sub/...`, `-sub:t`, `-*/x`, `-...`. Any other single-dash word is an unknown flag.
+- A single-dash argument is an exclusion only when what follows the `-` starts a pattern and contains a `/`, `:` or `*`, or is `...`, with no `=` before that separator (so `-affected=origin/main` is a flag typo, not a pattern): `-//a:b`, `-:t`, `-sub/...`, `-sub:t`, `-*/x`, `-...`. Any other single-dash word is an unknown flag.
 - A single-segment relative package is excluded with `--exclude foo` or `-foo:foo`.
 - `-j<N>` (digits only, for example `-j4`) is read as `--jobs <N>`, as make and ninja read it. `-j <N>` and `--jobs <N>` are unchanged.
 

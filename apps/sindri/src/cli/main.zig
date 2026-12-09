@@ -346,7 +346,10 @@ fn isExclusionPattern(arg: []const u8) bool {
     const c = body[0];
     if (!(c == '/' or c == ':' or c == '*' or c == '.' or c == '_' or std.ascii.isAlphanumeric(c))) return false;
     if (std.mem.eql(u8, body, "...")) return true;
-    for (body) |ch| if (ch == '/' or ch == ':' or ch == '*') return true;
+    for (body) |ch| {
+        if (ch == '/' or ch == ':' or ch == '*') return true;
+        if (ch == '=') return false;
+    }
     return false;
 }
 
@@ -1882,7 +1885,7 @@ test "parseArgs accepts --trace <file> on every command and rejects an empty pat
 
 test "parseArgs rejects single-dash words that name no package or target instead of excluding nothing" {
     const gpa = std.testing.allocator;
-    for ([_][]const u8{ "-ci", "-help", "-dry-run", "-foo", "-jx", "-j4x" }) |word| {
+    for ([_][]const u8{ "-ci", "-help", "-dry-run", "-foo", "-jx", "-j4x", "-affected=origin/main", "-exclude=//a:c" }) |word| {
         try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "build", "//a:b", word }));
     }
     for ([_][]const u8{ "-//a:c", "-:c", "-sub/...", "-sub:c", "-...", "-*/x" }) |word| {
