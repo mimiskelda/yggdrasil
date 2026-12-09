@@ -9,10 +9,18 @@ export fn sindri_alloc(len: i32) i32 {
     return @intCast(@intFromPtr(buf.ptr));
 }
 
+fn pack(out: []const u8) i64 {
+    return (@as(i64, @intCast(@intFromPtr(out.ptr))) << 32) | @as(i64, @intCast(out.len));
+}
+
+export fn sindri_plugin(_: i32, _: i32) i64 {
+    return pack("{\"protocol\":1,\"capabilities\":{\"sync\":1}}");
+}
+
 export fn sindri_resolve(ptr: i32, len: i32) i64 {
     const input = @as([*]const u8, @ptrFromInt(@as(usize, @intCast(ptr))))[0..@intCast(len)];
     const out = respond(input) catch |err| std.fmt.allocPrint(gpa, "{{\"error\":\"fixture: {s}\"}}", .{@errorName(err)}) catch unreachable;
-    return (@as(i64, @intCast(@intFromPtr(out.ptr))) << 32) | @as(i64, @intCast(out.len));
+    return pack(out);
 }
 
 fn respond(input: []const u8) ![]const u8 {

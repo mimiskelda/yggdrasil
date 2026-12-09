@@ -200,11 +200,7 @@ pub fn select(
             const pkg_path = slot.pkg;
             if (slot.err) |err| {
                 if (slot.bad_tag) |bad| {
-                    if (tags_mod.retiredHint(bad)) |hint| {
-                        diagnostic.report(diag, "target {s} has tag '{s}', which Sindri no longer gives a meaning: {s} (remove the tag)", .{ slot.bad_label, bad, hint });
-                    } else {
-                        diagnostic.report(diag, "target {s} has tag '{s}' that WORKSPACE.kdl does not declare (add it to the `tags` block)", .{ slot.bad_label, bad });
-                    }
+                    diagnostic.report(diag, "target {s} has tag '{s}' that WORKSPACE.kdl does not declare (add it to the `tags` block)", .{ slot.bad_label, bad });
                 } else {
                     diagnostic.report(diag, "failed to read {s}/BUILD.kdl ({s})", .{ if (pkg_path.len == 0) "." else pkg_path, @errorName(err) });
                 }
@@ -1475,17 +1471,6 @@ test "--affected: a deleted file whose directory became a file finds its package
         "//stacks/projects/billing/aws/prod:plan",
         "//stacks/projects/ledger/aws/prod:plan",
     });
-}
-
-test "a retired behavioural tag fails with the provider that replaced it" {
-    var fx = try Fixture.create();
-    defer fx.deinit();
-    try fx.write("modules/net/BUILD.kdl", "module \"mod\" {\n    tags \"manual\"\n}\n");
-    const gpa = std.testing.allocator;
-    var diag = Diagnostic.init(gpa);
-    defer diag.deinit();
-    try std.testing.expectError(error.UndeclaredTag, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."} }, &diag));
-    try std.testing.expect(std.mem.find(u8, diag.get().?, "tag 'manual', which Sindri no longer gives a meaning: wildcards skip publish and serve targets") != null);
 }
 
 test "--affected: a change of the rules pin marks everything, and an override marks everything" {

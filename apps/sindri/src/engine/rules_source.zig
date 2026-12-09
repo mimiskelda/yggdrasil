@@ -111,28 +111,6 @@ pub fn ruleNamesIn(io: Io, a: Allocator, dir_abs: []const u8) ![]const []const u
     return rule_file.listAbs(io, a, dir_abs);
 }
 
-const roc_fix = "update the rules pin to a build-rules release without Roc rules (build-rules 7.0.0 or later; `sindri pin rules <url>`)";
-
-pub fn reportRocRule(diag: ?*Diagnostic, shown: []const u8, origin: []const u8, file: []const u8) void {
-    const name = file[0 .. file.len - rule_file.roc_extension.len];
-    diagnostic.report(diag, "rules at {s} ({s}) contain a Roc rule, {s}/{s}; this Sindri runs Zig rules only ({s}.zig): " ++ roc_fix ++ ", or port the rule to Zig", .{ shown, origin, shown, file, name });
-}
-
-pub fn reportRocPlatform(diag: ?*Diagnostic, shown: []const u8, origin: []const u8, protocol_file: []const u8, roc_platform_file: []const u8) void {
-    diagnostic.report(diag, "rules at {s} ({s}) are Roc rules: they declare their rule protocol in {s}/{s}, not {s}/{s}; this Sindri runs Zig rules only: " ++ roc_fix, .{ shown, origin, shown, roc_platform_file, shown, protocol_file });
-}
-
-pub fn checkNoRocRules(io: Io, a: Allocator, dir_abs: []const u8, shown: []const u8, origin: []const u8, diag: ?*Diagnostic) !void {
-    const listing = rule_file.scanAbs(io, a, dir_abs) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return,
-        else => return err,
-    };
-    if (listing.first_roc) |file| {
-        reportRocRule(diag, shown, origin, file);
-        return error.RocRules;
-    }
-}
-
 pub fn missingOverrides(io: Io, a: Allocator, base_abs: []const u8, overrides: []const []const u8) ![]const []const u8 {
     const base = try ruleNamesIn(io, a, base_abs);
     var out: std.ArrayList([]const u8) = .empty;
@@ -177,11 +155,6 @@ pub fn loadOverlay(
             diagnostic.report(diag, "rules_overlay \"{s}\" overlaps the base rules at {s} ({s}); keep the overlay in a directory of its own", .{ spec.dir, base.dir, base.origin });
             return error.InvalidRulesOverlay;
         }
-    }
-    const listing = try rule_file.scanAbs(io, a, dir_abs);
-    if (listing.first_roc) |file| {
-        diagnostic.report(diag, "rules_overlay \"{s}\" contains a Roc rule or module, {s}/{s}; Sindri runs Zig rules only: port it to {s}/{s}.zig", .{ spec.dir, spec.dir, file, spec.dir, file[0 .. file.len - rule_file.roc_extension.len] });
-        return error.InvalidRulesOverlay;
     }
     var rules: std.ArrayList([]const u8) = .empty;
     var modules: std.ArrayList([]const u8) = .empty;
@@ -367,10 +340,6 @@ pub const Resolver = struct {
             .{ .dir = try self.ensureArchive(io, ar, diag), .origin = "the rules archive pinned in WORKSPACE.kdl" }
         else
             null;
-        if (resolved) |*r| {
-            const base_abs = try Io.Dir.path.resolve(a, &.{ self.ws_root, r.dir });
-            try checkNoRocRules(io, a, base_abs, r.dir, r.origin, diag);
-        }
         if (ws_config.rules_overlay) |spec| {
             const r = if (resolved) |*r| r else {
                 diagnostic.report(diag, "WORKSPACE.kdl names a `rules_overlay` but no base rules: add `rules_dir \"<path>\"` or a `rules {{ http_archive ... }}` block, or pass {s}=<dir>; overlay rules compile against the base rules' Zig rule library", .{override_flag});

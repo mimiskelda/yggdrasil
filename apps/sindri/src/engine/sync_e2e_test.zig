@@ -384,7 +384,7 @@ test "a created target gets the resolver's attrs, and sync leaves them alone aft
     try ws.expectFile("libs/a/BUILD.kdl", edited);
 }
 
-test "a module without sindri_plugin is a sync plugin at protocol 1; one whose sindri_plugin offers no sync or another sync protocol fails sync" {
+test "a plugin whose sindri_plugin offers no sync or another sync protocol fails sync" {
     const files = standardFiles();
     var ws = try Workspace.init(&files);
     defer ws.deinit();

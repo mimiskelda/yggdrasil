@@ -140,7 +140,7 @@ test "2-level libs -> apps concat_files rule via Wasmtime, declared depsets, and
     try tmp.dir.writeFile(io, .{
         .sub_path = "WORKSPACE.kdl",
         .data =
-        \\workspace "roc-host-e2e"
+        \\workspace "rule-host-e2e"
         \\rules_dir "rules"
         \\visibility {
         \\    allow_deps from="apps/**" to="libs/**"

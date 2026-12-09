@@ -231,8 +231,6 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         } else if (std.mem.eql(u8, node.name, "tags")) {
             if (vocab != null) return error.InvalidWorkspace;
             vocab = try parseTagsBlock(a, node);
-        } else if (std.mem.eql(u8, node.name, "sync")) {
-            return legacySyncBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "plugin")) {
             try parsePlugin(a, node, &plugin_names, &sync_resolvers, &plugin_stores, diag);
         } else if (std.mem.eql(u8, node.name, "affected")) {
@@ -282,10 +280,6 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
                 if (std.mem.eql(u8, tc.name, spec.name)) return error.InvalidWorkspace;
             }
             try toolchains.append(a, spec);
-        } else if (std.mem.eql(u8, node.name, "bun_packages")) {
-            return legacyStore(a, node, diag, .{ .node = "bun_packages", .plugin = "typescript", .lockfile = "bun.lock", .note = "; `registry=` is no longer supported" });
-        } else if (std.mem.eql(u8, node.name, "cargo_crates")) {
-            return legacyStore(a, node, diag, .{ .node = "cargo_crates", .plugin = "rust", .lockfile = "Cargo.lock", .note = "" });
         } else if (std.mem.eql(u8, node.name, "external")) {
             for (node.children) |child| {
                 if (std.mem.eql(u8, child.name, "http_archive")) {
@@ -567,54 +561,6 @@ fn parseAffectedBlock(a: Allocator, node: kdl.Node) WorkspaceError![]const []con
         }
     }
     return inputs.toOwnedSlice(a);
-}
-
-fn legacySyncBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError {
-    var example: std.Io.Writer.Allocating = .init(a);
-    const w = &example.writer;
-    const first: ?kdl.Node = for (node.children) |child| {
-        if (std.mem.eql(u8, child.name, "resolver") and child.args.len == 1 and child.args[0].asString() != null) break child;
-    } else null;
-    if (first) |r| {
-        w.print("plugin \"{f}\"", .{std.zig.fmtString(r.args[0].asString().?)}) catch return error.OutOfMemory;
-        for (r.properties) |prop| {
-            const v = prop.value.asString() orelse continue;
-            w.print(" {s}=\"{f}\"", .{ prop.key, std.zig.fmtString(v) }) catch return error.OutOfMemory;
-        }
-        w.writeAll(" {\n    sync {\n") catch return error.OutOfMemory;
-        for (r.children) |list| {
-            w.print("        {s}", .{list.name}) catch return error.OutOfMemory;
-            for (list.args) |arg| {
-                const v = arg.asString() orelse continue;
-                w.print(" \"{f}\"", .{std.zig.fmtString(v)}) catch return error.OutOfMemory;
-            }
-            w.writeAll("\n") catch return error.OutOfMemory;
-        }
-        w.writeAll("    }\n}") catch return error.OutOfMemory;
-    } else {
-        w.writeAll("plugin \"<name>\" wasm=\"<path or //label>\" {\n    sync {\n        include \"**\"\n    }\n}") catch return error.OutOfMemory;
-    }
-    diagnostic.report(diag, "WORKSPACE.kdl: the `sync {{ resolver ... }}` block was replaced by `plugin` nodes; write each resolver as\n{s}", .{example.written()});
-    return error.InvalidWorkspace;
-}
-
-const LegacyStore = struct {
-    node: []const u8,
-    plugin: []const u8,
-    lockfile: []const u8,
-    note: []const u8,
-};
-
-fn legacyStore(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic, legacy: LegacyStore) WorkspaceError {
-    const name = if (node.args.len == 1) node.args[0].asString() orelse legacy.node else legacy.node;
-    const lockfile = node.getStringProperty("lockfile") orelse legacy.lockfile;
-    const store = std.fmt.allocPrint(a, "store \"{f}\" lockfile=\"{f}\"", .{ std.zig.fmtString(name), std.zig.fmtString(lockfile) }) catch return error.OutOfMemory;
-    diagnostic.report(diag, "WORKSPACE.kdl: `{s}` is now a store of the {s} plugin; replace it with\n" ++
-        "plugin \"{s}\" url=\"https://github.com/mimiskelda/yggdrasil/releases/download/plugin-{s}-v<version>/plugin-{s}.wasm\" sha256=\"<sha256>\" {{\n" ++
-        "    {s}\n" ++
-        "}}\n" ++
-        "(or add the `store` line to an existing plugin \"{s}\" node{s})", .{ legacy.node, legacy.plugin, legacy.plugin, legacy.plugin, legacy.plugin, store, legacy.plugin, legacy.note });
-    return error.InvalidWorkspace;
 }
 
 fn parsePlugin(
@@ -1131,7 +1077,6 @@ test "parse WORKSPACE.kdl toolchains and pick the host platform" {
     try std.testing.expectEqualStrings("https://example.invalid/mac.tgz", bun.platformFor("macos", "aarch64").?.archives[0].url);
     try std.testing.expect(bun.platformFor("macos", "x86_64") == null);
     try std.testing.expectEqualStrings(".", ws.findToolchain("zig").?.paths[0]);
-    try std.testing.expect(ws.findToolchain("roc") == null);
 }
 
 test "parse WORKSPACE.kdl multi-archive toolchain platforms" {
@@ -1160,36 +1105,6 @@ test "parse WORKSPACE.kdl multi-archive toolchain platforms" {
     const mac = rust.platformFor("macos", "aarch64").?;
     try std.testing.expectEqual(@as(usize, 1), mac.archives.len);
     try std.testing.expectEqualStrings("https://example.invalid/one.tar.xz", mac.archives[0].url);
-}
-
-test "parse WORKSPACE.kdl refuses a bun_packages node and shows the typescript plugin store that replaces it" {
-    var diag = diagnostic.Diagnostic.init(std.testing.allocator);
-    defer diag.deinit();
-    try std.testing.expectError(error.InvalidWorkspace, parseReporting(std.testing.allocator,
-        \\bun_packages "tools" lockfile="tools/bun.lock" registry="https://npm.example.invalid/"
-    , &diag));
-    try std.testing.expectEqualStrings(
-        \\WORKSPACE.kdl: `bun_packages` is now a store of the typescript plugin; replace it with
-        \\plugin "typescript" url="https://github.com/mimiskelda/yggdrasil/releases/download/plugin-typescript-v<version>/plugin-typescript.wasm" sha256="<sha256>" {
-        \\    store "tools" lockfile="tools/bun.lock"
-        \\}
-        \\(or add the `store` line to an existing plugin "typescript" node; `registry=` is no longer supported)
-    , diag.get().?);
-}
-
-test "parse WORKSPACE.kdl refuses a cargo_crates node and shows the rust plugin store that replaces it" {
-    var diag = diagnostic.Diagnostic.init(std.testing.allocator);
-    defer diag.deinit();
-    try std.testing.expectError(error.InvalidWorkspace, parseReporting(std.testing.allocator,
-        \\cargo_crates "fixture" lockfile="tests/fixture/Cargo.lock"
-    , &diag));
-    try std.testing.expectEqualStrings(
-        \\WORKSPACE.kdl: `cargo_crates` is now a store of the rust plugin; replace it with
-        \\plugin "rust" url="https://github.com/mimiskelda/yggdrasil/releases/download/plugin-rust-v<version>/plugin-rust.wasm" sha256="<sha256>" {
-        \\    store "fixture" lockfile="tests/fixture/Cargo.lock"
-        \\}
-        \\(or add the `store` line to an existing plugin "rust" node)
-    , diag.get().?);
 }
 
 test "parse WORKSPACE.kdl timeout block" {
@@ -1614,28 +1529,6 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
     for (invalid) |src| {
         try std.testing.expectError(error.InvalidWorkspace, parse(std.testing.allocator, src));
     }
-}
-
-test "parse WORKSPACE.kdl refuses the old sync block and shows the plugin node that replaces it" {
-    var diag = diagnostic.Diagnostic.init(std.testing.allocator);
-    defer diag.deinit();
-    try std.testing.expectError(error.InvalidWorkspace, parseReporting(std.testing.allocator,
-        \\sync {
-        \\    resolver "rust" url="https://x/plugin-rust.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
-        \\        include "**"
-        \\        exclude "apps/old/**"
-        \\    }
-        \\}
-    , &diag));
-    try std.testing.expectEqualStrings(
-        \\WORKSPACE.kdl: the `sync { resolver ... }` block was replaced by `plugin` nodes; write each resolver as
-        \\plugin "rust" url="https://x/plugin-rust.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
-        \\    sync {
-        \\        include "**"
-        \\        exclude "apps/old/**"
-        \\    }
-        \\}
-    , diag.get().?);
 }
 
 test "parse WORKSPACE.kdl refuses a plugin without exactly one well-formed module source" {

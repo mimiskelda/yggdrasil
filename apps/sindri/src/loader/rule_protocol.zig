@@ -7,23 +7,7 @@ pub const source_path = rule_file.zig_library_dir ++ "/src/protocol.zig";
 
 pub const declaration_line = "`pub const " ++ declaration ++ " = <integer>;`";
 
-pub const roc_platform_path = "platform/Rule.roc";
-
-pub const Range = struct {
-    min: u32,
-    max: u32,
-
-    pub fn contains(self: Range, version: u32) bool {
-        return version >= self.min and version <= self.max;
-    }
-
-    pub fn format(self: Range, w: *std.Io.Writer) std.Io.Writer.Error!void {
-        if (self.min == self.max) return w.print("{d}", .{self.min});
-        try w.print("{d} to {d}", .{ self.min, self.max });
-    }
-};
-
-pub const supported: Range = .{ .min = 4, .max = 4 };
+pub const supported: u32 = 4;
 
 pub const ParseError = error{
     MissingDeclaration,
@@ -52,15 +36,6 @@ pub fn parse(source: []const u8) ParseError!u32 {
 
 fn isIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_';
-}
-
-test "Range prints one version or a span and knows its members" {
-    var buf: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("2", try std.fmt.bufPrint(&buf, "{f}", .{Range{ .min = 2, .max = 2 }}));
-    try std.testing.expectEqualStrings("2 to 4", try std.fmt.bufPrint(&buf, "{f}", .{Range{ .min = 2, .max = 4 }}));
-    try std.testing.expect((Range{ .min = 2, .max = 4 }).contains(3));
-    try std.testing.expect(!(Range{ .min = 2, .max = 4 }).contains(1));
-    try std.testing.expect(!(Range{ .min = 2, .max = 4 }).contains(5));
 }
 
 test "parse reads the one public constant and skips other declarations" {

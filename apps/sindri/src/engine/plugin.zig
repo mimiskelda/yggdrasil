@@ -33,8 +33,6 @@ pub const Capabilities = struct {
     sync: ?u32 = null,
     store: ?u32 = null,
 
-    pub const legacy_resolver: Capabilities = .{ .sync = 1 };
-
     pub fn get(self: Capabilities, cap: Capability) ?u32 {
         return switch (cap) {
             .sync => self.sync,
@@ -144,8 +142,7 @@ pub fn query(a: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Module,
     defer local.deinit();
     const out = host.callEntry(a, module, entry, try requestJson(a), &local) catch |err| {
         if (err == error.WasmMissingExport and missesEntry(local.get())) {
-            if (host.exportsFunc(module, Capability.sync.entryPoint())) return Capabilities.legacy_resolver;
-            diagnostic.report(diag, "plugin \"{s}\" exports neither `{s}` nor `{s}`", .{ name, entry, Capability.sync.entryPoint() });
+            diagnostic.report(diag, "plugin \"{s}\" does not export `{s}`, so it is not a Sindri plugin", .{ name, entry });
             return error.PluginCapabilityMissing;
         }
         diagnostic.report(diag, "plugin \"{s}\": {s} failed: {s}", .{ name, entry, local.get() orelse @errorName(err) });
@@ -228,34 +225,25 @@ test "require names the plugin, the capability and both protocol numbers" {
     try std.testing.expectEqualStrings("plugin \"tf\" offers `store` protocol 2, but this Sindri speaks store protocol 1; update Sindri", diag.get().?);
 }
 
-test "query reads a module without sindri_plugin as a sync resolver, but not one missing its memory" {
+test "query refuses a module without sindri_plugin, and one missing its memory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var host = try wasm_host.WasmHost.init(std.testing.allocator);
     defer host.deinit();
+    var diag = Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
     const resolver = try wasm_host.wat2wasm(a,
         \\(module (memory (export "memory") 1)
         \\  (func (export "sindri_alloc") (param i32) (result i32) (i32.const 1024))
         \\  (func (export "sindri_resolve") (param i32 i32) (result i64) (i64.const 0)))
     );
-    const caps = try query(a, &host, try host.moduleFor(resolver, null), "legacy", null);
-    try std.testing.expectEqual(@as(?u32, 1), caps.sync);
-    try std.testing.expectEqual(@as(?u32, null), caps.store);
+    try std.testing.expectError(error.PluginCapabilityMissing, query(a, &host, try host.moduleFor(resolver, null), "resolver", &diag));
+    try std.testing.expectEqualStrings("plugin \"resolver\" does not export `sindri_plugin`, so it is not a Sindri plugin", diag.get().?);
 
-    const bare = try wasm_host.wat2wasm(a, "(module (func (export \"sindri_resolve\") (param i32 i32) (result i64) (i64.const 0)))");
-    var diag = Diagnostic.init(std.testing.allocator);
-    defer diag.deinit();
+    const bare = try wasm_host.wat2wasm(a, "(module (func (export \"sindri_plugin\") (param i32 i32) (result i64) (i64.const 0)))");
     try std.testing.expectError(error.WasmMissingExport, query(a, &host, try host.moduleFor(bare, null), "bare", &diag));
     try std.testing.expectEqualStrings("plugin \"bare\": sindri_plugin failed: rule Wasm module does not export `memory`", diag.get().?);
-
-    const rule = try wasm_host.wat2wasm(a,
-        \\(module (memory (export "memory") 1)
-        \\  (func (export "sindri_alloc") (param i32) (result i32) (i32.const 1024))
-        \\  (func (export "sindri_eval") (param i32 i32) (result i64) (i64.const 0)))
-    );
-    try std.testing.expectError(error.PluginCapabilityMissing, query(a, &host, try host.moduleFor(rule, null), "rule", &diag));
-    try std.testing.expectEqualStrings("plugin \"rule\" exports neither `sindri_plugin` nor `sindri_resolve`", diag.get().?);
 }
 
 test "loadModule names an unreadable workspace file and removes a corrupt cached module with a rerun hint" {

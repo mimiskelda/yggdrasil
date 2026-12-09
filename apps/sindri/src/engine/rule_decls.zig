@@ -20,7 +20,7 @@ pub const Cache = struct {
     pub fn open(io: Io, gpa: Allocator, workspace_root: []const u8, rules_dir: []const u8, diag: ?*Diagnostic) !Cache {
         var cache = try init(gpa, workspace_root, rules_dir);
         errdefer cache.deinit();
-        try cache.checkRules(io, rule_protocol.supported, diag);
+        try cache.checkProtocol(io, rule_protocol.supported, diag);
         return cache;
     }
 
@@ -40,7 +40,7 @@ pub const Cache = struct {
         errdefer cache.deinit();
         cache.origin = root.origin;
         cache.overlay = root.overlay;
-        try cache.checkRules(io, rule_protocol.supported, diag);
+        try cache.checkProtocol(io, rule_protocol.supported, diag);
         return cache;
     }
 
@@ -49,19 +49,7 @@ pub const Cache = struct {
         self.* = undefined;
     }
 
-    fn checkRules(self: *Cache, io: Io, speaks: rule_protocol.Range, diag: ?*Diagnostic) !void {
-        try rules_source.checkNoRocRules(io, self.arena.allocator(), self.rules_dir_abs, self.rules_dir_shown, self.origin, diag);
-        try self.checkProtocol(io, speaks, diag);
-    }
-
-    fn hasFile(self: *Cache, io: Io, rel: []const u8) bool {
-        var dir = Io.Dir.openDirAbsolute(io, self.rules_dir_abs, .{}) catch return false;
-        defer dir.close(io);
-        dir.access(io, rel, .{}) catch return false;
-        return true;
-    }
-
-    fn checkProtocol(self: *Cache, io: Io, speaks: rule_protocol.Range, diag: ?*Diagnostic) !void {
+    fn checkProtocol(self: *Cache, io: Io, speaks: u32, diag: ?*Diagnostic) !void {
         const shown = self.rules_dir_shown;
         const file = rule_protocol.source_path;
         const decl_line = rule_protocol.declaration_line;
@@ -69,11 +57,7 @@ pub const Cache = struct {
         const path = try Io.Dir.path.join(a, &.{ self.rules_dir_abs, file });
         const source = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
-                if (self.hasFile(io, rule_protocol.roc_platform_path)) {
-                    rules_source.reportRocPlatform(diag, shown, self.origin, file, rule_protocol.roc_platform_path);
-                    return error.RocRules;
-                }
-                diagnostic.report(diag, "rules at {s} declare no rule protocol: {s}/{s} not found; this Sindri speaks rule protocol {f}: update the rules pin (or rules_dir) to rules for protocol {d}", .{ shown, shown, file, speaks, speaks.max });
+                diagnostic.report(diag, "rules at {s} declare no rule protocol: {s}/{s} not found; this Sindri speaks rule protocol {d}: update the rules pin (or rules_dir) to rules for protocol {d}", .{ shown, shown, file, speaks, speaks });
                 return error.MissingRuleProtocol;
             },
             else => return err,
@@ -81,7 +65,7 @@ pub const Cache = struct {
         defer a.free(source);
         const version = rule_protocol.parse(source) catch |err| switch (err) {
             error.MissingDeclaration => {
-                diagnostic.report(diag, "rules at {s} declare no rule protocol: {s}/{s} has no line {s}; this Sindri speaks rule protocol {f}: update the rules pin (or rules_dir) to rules for protocol {d}", .{ shown, shown, file, decl_line, speaks, speaks.max });
+                diagnostic.report(diag, "rules at {s} declare no rule protocol: {s}/{s} has no line {s}; this Sindri speaks rule protocol {d}: update the rules pin (or rules_dir) to rules for protocol {d}", .{ shown, shown, file, decl_line, speaks, speaks });
                 return error.MissingRuleProtocol;
             },
             error.InvalidDeclaration => {
@@ -90,11 +74,11 @@ pub const Cache = struct {
             },
         };
         self.protocol = version;
-        if (speaks.contains(version)) return;
-        if (version > speaks.max) {
-            diagnostic.report(diag, "rules at {s} speak rule protocol {d}; this Sindri speaks {f}: update Sindri, or pin rules for protocol {d}", .{ shown, version, speaks, speaks.max });
+        if (version == speaks) return;
+        if (version > speaks) {
+            diagnostic.report(diag, "rules at {s} speak rule protocol {d}; this Sindri speaks {d}: update Sindri, or pin rules for protocol {d}", .{ shown, version, speaks, speaks });
         } else {
-            diagnostic.report(diag, "rules at {s} speak rule protocol {d}; this Sindri speaks {f}: update the rules pin (or rules_dir) to rules for protocol {d}", .{ shown, version, speaks, speaks.max });
+            diagnostic.report(diag, "rules at {s} speak rule protocol {d}; this Sindri speaks {d}: update the rules pin (or rules_dir) to rules for protocol {d}", .{ shown, version, speaks, speaks });
         }
         return error.UnsupportedRuleProtocol;
     }
@@ -286,28 +270,6 @@ test "open rejects rules that declare another protocol, naming both versions and
     try std.testing.expectEqualStrings("rules at rules speak rule protocol 3; this Sindri speaks 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
 }
 
-test "checkProtocol accepts every version of a range and names the range when it refuses" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "rules/sindri-rule/src");
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    var cache = try Cache.init(gpa, root, "rules");
-    defer cache.deinit();
-    var diag = Diagnostic.init(gpa);
-    defer diag.deinit();
-    const speaks: rule_protocol.Range = .{ .min = 2, .max = 3 };
-    for ([_][]const u8{ "pub const protocol_version = 2;\n", "pub const protocol_version = 3;\n" }) |data| {
-        try tmp.dir.writeFile(io, .{ .sub_path = "rules/sindri-rule/src/protocol.zig", .data = data });
-        try cache.checkProtocol(io, speaks, &diag);
-    }
-    try tmp.dir.writeFile(io, .{ .sub_path = "rules/sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 4;\n" });
-    try std.testing.expectError(error.UnsupportedRuleProtocol, cache.checkProtocol(io, speaks, &diag));
-    try std.testing.expectEqualStrings("rules at rules speak rule protocol 4; this Sindri speaks 2 to 3: update Sindri, or pin rules for protocol 3", diag.get().?);
-}
-
 test "open fails naming the file when the rules declare no protocol or a malformed one" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -331,36 +293,6 @@ test "open fails naming the file when the rules declare no protocol or a malform
         try std.testing.expectError(error.InvalidRuleProtocol, openWithProtocol(io, gpa, &tmp, "pub const protocol_version = 4\n", &diag));
         try std.testing.expectEqualStrings("rules/sindri-rule/src/protocol.zig must declare the rule protocol on exactly one line as `pub const protocol_version = <integer>;`", diag.get().?);
     }
-}
-
-test "open refuses rules with a Roc rule before reading their protocol, naming the first Roc file and the fix" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var diag = Diagnostic.init(gpa);
-    defer diag.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try std.testing.expectError(error.RocRules, openWith(io, gpa, &tmp, &.{
-        .{ "rules/genrule.zig", zigDecl("\"DefaultInfo\"") },
-        .{ "rules/zig_test.roc", "app [rule] {}\n" },
-        .{ "rules/bun_build.roc", "app [rule] {}\n" },
-        .{ "rules/platform/Rule.roc", "Rule :: [].{\n\tprotocol_version = 3\n}\n" },
-        .{ "rules/sindri-rule/src/protocol.zig", "pub const protocol_version = 9;\n" },
-    }, &diag));
-    try std.testing.expectEqualStrings("rules at rules (rules_dir from WORKSPACE.kdl) contain a Roc rule, rules/bun_build.roc; this Sindri runs Zig rules only (bun_build.zig): update the rules pin to a build-rules release without Roc rules (build-rules 7.0.0 or later; `sindri pin rules <url>`), or port the rule to Zig", diag.get().?);
-}
-
-test "open names the Roc platform of rules that have no Zig protocol but a platform/Rule.roc" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var diag = Diagnostic.init(gpa);
-    defer diag.deinit();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try std.testing.expectError(error.RocRules, openWith(io, gpa, &tmp, &.{
-        .{ "rules/platform/Rule.roc", "Rule :: [].{\n\tprotocol_version = 4\n}\n" },
-    }, &diag));
-    try std.testing.expectEqualStrings("rules at rules (rules_dir from WORKSPACE.kdl) are Roc rules: they declare their rule protocol in rules/platform/Rule.roc, not rules/sindri-rule/src/protocol.zig; this Sindri runs Zig rules only: update the rules pin to a build-rules release without Roc rules (build-rules 7.0.0 or later; `sindri pin rules <url>`)", diag.get().?);
 }
 
 test "Cache reads an overlay rule's declaration instead of the base rule's" {
