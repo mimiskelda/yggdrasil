@@ -39,7 +39,22 @@ The argument assumes that each revision's build of T loads only modules its lock
 
 ## Measured costs
 
-Selection time for `./sindri query --affected` on this repository, median of 5 runs on an M-series laptop: see the pull request for the table. With no claimed file changed, nothing changes: no Wasm is loaded and no store is touched. A `go.sum` change on a warm store adds the plugin's read rounds over the store files it names. A cold store adds the store's materialisation, the same download a build of any Go target would do. No per-module cache was added, because the warm numbers did not call for one.
+Selection time for `sindri query --affected=HEAD --output=json //...`, binary run directly, on an M-series laptop (hyperfine means; single runs where marked):
+
+| Workspace | Change | Before | After |
+|---|---|---|---|
+| this repository | none claimed (no change) | 98 ms | 98 ms |
+| this repository, with the change (more targets) | none claimed | | 105 ms |
+| this repository | `go.sum`: uuid v1.6.0 to v1.5.0, warm store (4 rounds, 54 files, 0.6 MB) | | 157 ms |
+| this repository | same, cold store (one run, includes the download) | | 1.97 s |
+| synthetic, 166 modules pinned, 26 packages | none claimed | | 54 to 63 ms |
+| synthetic | uuid bump, warm (9 rounds, 1123 files, 14 MB) | | 286 to 330 ms |
+| synthetic | uuid bump, cold (one run) | | 25.0 s |
+| synthetic | grpc bump, warm (9 rounds, 1811 files, 21 MB) | | 345 to 363 ms |
+| synthetic | grpc bump, cold (one run) | | 10.4 s |
+| synthetic | unused `go.sum` lines, warm (10 rounds, 10046 files, 126 MB) | | 1.49 s |
+
+With no claimed file changed nothing changes: no Wasm is loaded and no store is touched (the 7 ms between the two checkouts of this repository is the larger target graph, not the plugin). A warm store costs the read rounds over the files the plugin names; a cold store is dominated by the materialisation, the same download a build of any Go target does next. No per-module cache was added: the warm numbers are well under the cost of building what a fallback would select. The widest case, a `go.sum` change no package can see, reads every package any candidate reaches; a much larger workspace can hit the run's file or byte cap there, and then falls back.
 
 ## Alternatives rejected
 
