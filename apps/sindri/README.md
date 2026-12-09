@@ -276,7 +276,7 @@ plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
 }
 ```
 
-The Bun rules request it as `toolchains: ["bun", "bun_packages"]` and install with `bun install --frozen-lockfile --offline` from it ([Store capability](#store-capability)). The engine-native `bun_packages "<name>" lockfile="<path>"` node of earlier releases fails to load, printing the `plugin "typescript"` node to write instead; its `registry=` has no replacement.
+The Bun rules request it as `.toolchains = &.{ "bun", "bun_packages" }` and install with `bun install --frozen-lockfile --offline` from it ([Store capability](#store-capability)). The engine-native `bun_packages "<name>" lockfile="<path>"` node of earlier releases fails to load, printing the `plugin "typescript"` node to write instead; its `registry=` has no replacement.
 
 ## Cargo crates
 
@@ -807,7 +807,7 @@ plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="<64 l
 }
 ```
 
-An action requests the store by name, like a toolchain (`toolchains: ["tf_live"]`), and sees it read-only at `<exec root>/_toolchains/tf_live`, with `SINDRI_TOOLCHAIN_TF_LIVE` set to it. Mounting, the action key and REAPI grafting work as for [toolchains](#what-actions-see), and nothing is added to `PATH`.
+An action requests the store by name, like a toolchain (`.toolchains = &.{"tf_live"}`), and sees it read-only at `<exec root>/_toolchains/tf_live`, with `SINDRI_TOOLCHAIN_TF_LIVE` set to it. Mounting, the action key and REAPI grafting work as for [toolchains](#what-actions-see), and nothing is added to `PATH`.
 
 - **Key.** `sha256("sindri-plugin-store-v1\0" ++ length-prefixed(plugin module sha256, store name, lock file sha256, execution os, execution arch))`. Computing it runs no plugin; registry answers are not in it. A plugin pinned by `url`/`sha256` contributes the pinned sha256; a `wasm="<workspace path>"` plugin is hashed once per build, like the lock file, and an install fails with "changed during the build" if the file changed since. A `wasm="//label"` plugin is built before the build computes its keys: every label plugin that serves a store is built in one nested build (sync-only label plugins are not), and its one `.wasm` output is then hashed and loaded like a workspace file. That nested build cannot use a store whose plugin is a label; an action in it that requests one fails at analysis, asking for the plugin to be pinned by `url=`/`sha256=` or a workspace file path ([decision](../../docs/decisions/2026-12-07-plugin-stores-from-workspace-labels.md)). A workspace without stores computes no store keys.
 - **Platform.** A store is per execution platform: the plugin sees the os and arch and may pick per-platform archives. With remote execution and no execution platform chosen, a request for the store fails at analysis with the same hint as a toolchain. An unreadable lock file or plugin file fails at analysis naming it.
