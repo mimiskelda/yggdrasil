@@ -818,7 +818,7 @@ fn remoteConfigOrDefault(args: CliArgs, env: *const std.process.Environ.Map) sin
 fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{InvalidRemoteCacheTransport}!sindri.pipeline.RemoteConfig {
     const from_env = args.remote_executor == null;
     const cache_endpoint: ?[]const u8 = args.remote_cache orelse if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE")) else null;
-    const token = nonEmpty(env.get("SINDRI_REMOTE_CACHE_TOKEN"));
+    const token = nonEmpty(env.get(sindri.pipeline.remote_cache_token_env));
     const wire: sindri.remote.grpc.Wire = args.remote_cache_wire orelse wire: {
         const v = (if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE_TRANSPORT")) else null) orelse break :wire .grpc;
         break :wire parseWire(v) orelse {

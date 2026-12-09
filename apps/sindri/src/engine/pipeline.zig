@@ -291,11 +291,28 @@ pub fn filterPassThroughEnv(
     const vals = host_env.values();
     for (keys, vals) |k, v| {
         if (std.mem.eql(u8, k, rules_source.override_env)) continue;
-        if (matchesAnyEnvPattern(k, pass_through_env)) {
-            try filtered.put(k, v);
-        }
+        const passes = if (isNamedOnlyEnv(k)) namesEnv(k, pass_through_env) else matchesAnyEnvPattern(k, pass_through_env);
+        if (passes) try filtered.put(k, v);
     }
     return filtered;
+}
+
+pub const remote_cache_token_env = "SINDRI_REMOTE_CACHE_TOKEN";
+
+const named_only_env = [_][]const u8{remote_cache_token_env};
+
+fn isNamedOnlyEnv(key: []const u8) bool {
+    for (named_only_env) |name| {
+        if (std.mem.eql(u8, key, name)) return true;
+    }
+    return false;
+}
+
+fn namesEnv(key: []const u8, patterns: []const []const u8) bool {
+    for (patterns) |pat| {
+        if (std.mem.eql(u8, pat, key)) return true;
+    }
+    return false;
 }
 
 pub fn matchesAnyEnvPattern(key: []const u8, patterns: []const []const u8) bool {
@@ -2762,6 +2779,30 @@ test "filterPassThroughEnv allows exact names and AWS_* wildcards while blocking
     try std.testing.expectEqualStrings("us-east-1", filtered.get("AWS_REGION").?);
     try std.testing.expect(filtered.get("UNRELATED_SECRET") == null);
     try std.testing.expect(filtered.get("HOME") == null);
+}
+
+test "filterPassThroughEnv passes the remote cache token only to a step that names it" {
+    const gpa = std.testing.allocator;
+    var host = std.process.Environ.Map.init(gpa);
+    defer host.deinit();
+
+    try host.put("SINDRI_REMOTE_CACHE_TOKEN", "drp-secret");
+    try host.put("SINDRI_REMOTE_CACHE", "https://cache.example");
+    try host.put("ZIG_GLOBAL_CACHE_DIR", "/cache/zig");
+
+    var wildcard = try filterPassThroughEnv(gpa, &host, &.{ "SINDRI_*", "ZIG_*", "*" });
+    defer wildcard.deinit();
+    try std.testing.expect(wildcard.get("SINDRI_REMOTE_CACHE_TOKEN") == null);
+    try std.testing.expectEqualStrings("https://cache.example", wildcard.get("SINDRI_REMOTE_CACHE").?);
+    try std.testing.expectEqualStrings("/cache/zig", wildcard.get("ZIG_GLOBAL_CACHE_DIR").?);
+
+    var single_char = try filterPassThroughEnv(gpa, &host, &.{"SINDRI_REMOTE_CACHE_TOKE?"});
+    defer single_char.deinit();
+    try std.testing.expect(single_char.get("SINDRI_REMOTE_CACHE_TOKEN") == null);
+
+    var named = try filterPassThroughEnv(gpa, &host, &.{ "SINDRI_*", "SINDRI_REMOTE_CACHE_TOKEN" });
+    defer named.deinit();
+    try std.testing.expectEqualStrings("drp-secret", named.get("SINDRI_REMOTE_CACHE_TOKEN").?);
 }
 
 test "pass_through_env patterns match names containing * the way build globs do" {
