@@ -1,0 +1,1 @@
+{"label":"//it's/ünï \"q\":m","package":"it's/ünï \"q\"","name":"m","rule":"terraform_module","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//a:a","providers":[{"name":"OtherInfo","fields":[]}]}],"attrs":{},"externals":{},"depset_files":{}}

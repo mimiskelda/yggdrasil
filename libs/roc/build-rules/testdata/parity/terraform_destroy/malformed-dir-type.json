@@ -1,0 +1,1 @@
+{"label":"//p:destroy","package":"p","name":"destroy","rule":"terraform_destroy","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//a:bad","providers":[{"name":"TerraformModuleInfo","fields":[{"key":"dir","value":{"type":"integer","value":3}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

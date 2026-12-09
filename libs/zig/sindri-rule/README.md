@@ -35,6 +35,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 - `buf`: the Buf family's helpers (`generator`, `generatorToolchains`, `cachedTarget`, `require_workspace`), a port of `platform/Buf.roc`.
 - `zig`: the Zig family's helpers (the Roc platform's `Zig`): the shared `zig build` target of `zig_test`, `zig_cache` and `zig_install` (`target`), its commands and steps, the `ZigCacheInfo` and `ZigPrefixInfo` providers, and `nativeFlags`.
 - `npm`, `release`: the `NpmPackageInfo` and `ReleaseAssetInfo` providers (`provider`, `addProvider`, `fromDeps`), ports of `platform/Npm.roc` and `platform/Release.roc`.
+- `terraform`: the Terraform and OpenTofu rules' helpers (`moduleDir`, `tool`, `changeTarget`, `vendorTarget`, `validateStepsWith`, `cachedCheckWith`, ...), as in `platform/Terraform.roc`.
 - `entry.zig`: the Wasm root module. It exports `sindri_alloc` and `sindri_eval`, imports only `sindri.rule_error`, runs the rule under `run`, and turns a panic into `rule_error`.
 
 Each module mirrors the Roc platform module of the same name, so a rule ports line by line. A family that needs helpers of its own (Bun, Rust, Terraform, ...) adds them as a module here, `src/<family>.zig`, exported from `root.zig`.

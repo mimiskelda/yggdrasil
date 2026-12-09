@@ -1,0 +1,1 @@
+{"label":"//infra/live:live","package":"infra/live","name":"live","rule":"terraform_module","srcs":["main.tf","vars.tf"],"src_artifact_ids":[3,5],"deps":[{"label":"//infra/modules/network:network","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":7}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

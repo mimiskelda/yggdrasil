@@ -1,0 +1,1 @@
+{"label":"//vendored:vendored","package":"vendored","name":"vendored","rule":"terraform_module","srcs":["main.tf","terraform_modules/label/locals.tf","terraform_modules/label/main.tf","terraform_modules/modules.json"],"src_artifact_ids":[0,1,2,3],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

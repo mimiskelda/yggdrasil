@@ -1,0 +1,1 @@
+{"label":"//p:fmt-check","package":"p","name":"fmt-check","rule":"terraform_fmt_check","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//:other","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":1}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

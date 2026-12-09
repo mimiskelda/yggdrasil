@@ -1,0 +1,1 @@
+{"label":"//:destroy","package":"","name":"destroy","rule":"terraform_destroy","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

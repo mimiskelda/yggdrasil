@@ -195,9 +195,10 @@ test('a workspace pinned to the rules archive builds with no local rules and com
 
 test('rules archived for another rule protocol fail to load with both versions', { timeout: 5 * 60_000 }, async (t) => {
   const sources = readSources(rulesDir);
-  const rule = sources.find((entry) => entry.path === 'platform/Rule.roc')!;
-  rule.data = Buffer.from(
-    Buffer.from(rule.data)
+  const protocol = sources.find((entry) => entry.path === 'sindri-rule/src/protocol.zig');
+  assert.ok(protocol, 'sindri-rule/src/protocol.zig is not in the archive');
+  protocol.data = Buffer.from(
+    Buffer.from(protocol.data)
       .toString('utf8')
       .replace(/protocol_version = \d+/, 'protocol_version = 99'),
   );
@@ -205,5 +206,8 @@ test('rules archived for another rule protocol fail to load with both versions',
   const root = consumer(t, pinned(pin));
   const build = await sindriAsync(root, ['build', '//greet:bundle'], isolatedStore(tempDir(t, 'sindri-rules-store-')));
   assert.notEqual(build.status, 0, build.output);
-  assert.match(build.output, /speak rule protocol 99; this Sindri speaks \d+( to \d+)?: update Sindri, or pin rules for protocol \d+/);
+  assert.match(
+    build.output,
+    /speak rule protocol 99 \(Zig rules, sindri-rule\/src\/protocol\.zig\); this Sindri speaks \d+( to \d+)?: update Sindri, or pin rules for protocol \d+/,
+  );
 });

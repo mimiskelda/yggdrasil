@@ -1,0 +1,1 @@
+{"depsets":[{"direct":[0],"generated":[],"transitive":[]}],"actions":[],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]},{"name":"TerraformModuleInfo","fields":[{"key":"dir","value":{"type":"string","value":"modules/greet"}}]}],"externals":[]}

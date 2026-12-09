@@ -1,0 +1,1 @@
+{"error":"`terraform_fmt_check` always checks; remove `check`"}

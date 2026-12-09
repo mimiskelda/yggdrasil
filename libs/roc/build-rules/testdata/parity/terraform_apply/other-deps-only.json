@@ -1,0 +1,1 @@
+{"label":"//p:apply","package":"p","name":"apply","rule":"terraform_apply","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//:other","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":1}}]}]}],"attrs":{},"externals":{},"depset_files":{}}
