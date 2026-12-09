@@ -193,6 +193,13 @@ case "${SINDRI_LAUNCHER_OPTIMIZE:-ReleaseFast}" in
         exit 1
         ;;
 esac
+KEEP=${SINDRI_LAUNCHER_KEEP:-8}
+case "$KEEP" in
+    "" | *[!0-9]*)
+        echo "sindri: SINDRI_LAUNCHER_KEEP must be a number of cache entries, not '$KEEP'" >&2
+        exit 1
+        ;;
+esac
 ENTRY="$CACHE_ROOT/$HASH-$PLATFORM"
 PREBUILT="$ENTRY/sindri-prebuilt"
 COMPILED="$ENTRY/$COMPILED_NAME"
@@ -293,8 +300,9 @@ download() {
             rest=${path#*/releases/download/}
             tag=${rest%/*}
             name=${rest##*/}
-            asset=$(fetch_url "$@" -H "Accept: application/vnd.github+json" -H "Authorization: Bearer $token" \
-                "$API/repos/$repo/releases/tags/$tag" | release_asset_url "$repo" "$name") || asset=""
+            asset=$(printf 'Authorization: Bearer %s\n' "$token" |
+                fetch_url "$@" -H @- -H "Accept: application/vnd.github+json" \
+                    "$API/repos/$repo/releases/tags/$tag" | release_asset_url "$repo" "$name") || asset=""
             ;;
     esac
     case "$asset" in
@@ -304,7 +312,8 @@ download() {
             return 1
             ;;
     esac
-    fetch_url "$@" -o "$out" -H "Accept: application/octet-stream" -H "Authorization: Bearer $token" "$asset"
+    printf 'Authorization: Bearer %s\n' "$token" |
+        fetch_url "$@" -H @- -o "$out" -H "Accept: application/octet-stream" "$asset"
 }
 
 # Prints "<sha256> <asset url>" of this platform's binary in the release
@@ -319,9 +328,9 @@ hash_release_entry() {
         note "no GitHub token; not looking up a prebuilt binary by source hash"
         return 1
     fi
-    set -- -fsSL --connect-timeout 3 --max-time 20 -H "Authorization: Bearer $token"
+    set -- -fsSL --connect-timeout 3 --max-time 20 -H @-
     name="sindri-$PLATFORM"
-    release=$(curl "$@" -H "Accept: application/vnd.github+json" \
+    release=$(printf 'Authorization: Bearer %s\n' "$token" | curl "$@" -H "Accept: application/vnd.github+json" \
         "$API/repos/$PREBUILT_REPO/releases/tags/sindri-prebuilt-$HASH" 2>/dev/null) || {
         note "no release sindri-prebuilt-$HASH in $PREBUILT_REPO (or the GitHub API is unreachable)"
         return 1
@@ -335,7 +344,7 @@ hash_release_entry() {
             return 1
             ;;
     esac
-    sum=$(curl "$@" -H "Accept: application/octet-stream" "$sum_url" 2>/dev/null | head -c 256 | awk '{ print tolower($1); exit }') || sum=""
+    sum=$(printf 'Authorization: Bearer %s\n' "$token" | curl "$@" -H "Accept: application/octet-stream" "$sum_url" 2>/dev/null | head -c 256 | awk '{ print tolower($1); exit }') || sum=""
     case "$sum" in
         *[!0-9a-f]* | "") sum="" ;;
     esac
@@ -455,11 +464,10 @@ compile() {
 
 # Keeps the most recently created cache entries (SINDRI_LAUNCHER_KEEP, default 8).
 prune() {
-    keep=${SINDRI_LAUNCHER_KEEP:-8}
     # shellcheck disable=SC2012 # entry names are hex hashes and platform words
     ls -1t "$CACHE_ROOT" 2>/dev/null |
         grep -E '^[0-9a-f]{64}-[a-z0-9_]+-[a-z0-9_]+$' |
-        sed "1,${keep}d" |
+        awk -v keep="$KEEP" 'NR > keep' |
         while IFS= read -r old; do
             [ -d "$CACHE_ROOT/$old.lock" ] && continue
             rm -rf "${CACHE_ROOT:?}/$old"

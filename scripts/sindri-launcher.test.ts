@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -50,7 +50,7 @@ function write(path: string, content: string, mode?: number): void {
 
 const sha256 = (data: string | Buffer): string => createHash('sha256').update(data).digest('hex');
 
-type Workspace = { root: string; env: Record<string, string>; compiles: () => number };
+type Workspace = { root: string; env: Record<string, string>; compiles: () => number; curlArgs: () => string };
 
 function workspace(): Workspace {
   const dir = mkdtempSync(join(tmpdir(), 'sindri-launcher-test-'));
@@ -80,18 +80,22 @@ function workspace(): Workspace {
     ].join('\n') + '\n',
     0o755,
   );
+  const curlLog = join(dir, 'curl.log');
+  write(join(dir, 'tools/bun'), '#!/bin/sh\n', 0o755);
+  write(join(dir, 'tools/curl'), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${curlLog}'\nexec /usr/bin/curl "$@"\n`, 0o755);
   const env: Record<string, string> = {
     PATH: '/usr/bin:/bin',
     HOME: join(dir, 'home'),
     XDG_CACHE_HOME: join(dir, 'cache'),
     SINDRI_ZIG: zig,
-    SINDRI_BUN: '/usr/bin/true',
+    SINDRI_BUN: join(dir, 'tools/bun'),
     SINDRI_GITHUB_API: base,
     SINDRI_PREBUILT_REPO: 'acme/repo',
     GH_CONFIG_DIR: join(dir, 'gh'),
   };
   const compiles = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').length : 0);
-  return { root, env, compiles };
+  const curlArgs = () => (existsSync(curlLog) ? readFileSync(curlLog, 'utf8') : '');
+  return { root, env, compiles, curlArgs };
 }
 
 type Result = { code: number | null; stdout: string; stderr: string };
@@ -338,6 +342,48 @@ describe('./sindri launcher', () => {
         ['/repos/acme/repo/releases/assets/8', 'Bearer secret-token', 'application/octet-stream'],
       ],
     );
+  });
+
+  test('never puts the GitHub token on the curl command line', async () => {
+    const ws = workspace();
+    const name = `sindri-${PLATFORM}`;
+    const release = { assets: [{ url: `${base}/repos/acme/repo/releases/assets/8`, id: 8, name }] };
+    routes.set('/repos/acme/repo/releases/tags/sindri-v1.2.0', { type: 'application/json', body: JSON.stringify(release) });
+    writeManifest(ws, await sourceHash(ws), {
+      sha256: sha256(PREBUILT),
+      url: `https://github.com/acme/repo/releases/download/sindri-v1.2.0/${name}`,
+    });
+    await publishByHash(ws);
+    assert.equal((await launch(ws, ['query'], TOKEN)).stdout, 'prebuilt query\n');
+    assert.deepEqual(
+      requests.map((r) => [r.url, r.headers.authorization]),
+      [
+        ['/repos/acme/repo/releases/tags/sindri-v1.2.0', 'Bearer secret-token'],
+        ['/repos/acme/repo/releases/assets/8', 'Bearer secret-token'],
+        [`/repos/acme/repo/releases/tags/sindri-prebuilt-${await sourceHash(ws)}`, 'Bearer secret-token'],
+        ['/repos/acme/repo/releases/assets/12', 'Bearer secret-token'],
+        ['/repos/acme/repo/releases/assets/11', 'Bearer secret-token'],
+      ],
+    );
+    assert.match(ws.curlArgs(), /releases\/assets\/11/);
+    assert.doesNotMatch(ws.curlArgs(), /secret-token/);
+  });
+
+  test('SINDRI_LAUNCHER_KEEP keeps that many cache entries, and a value that is not a number fails before anything runs', async () => {
+    const ws = workspace();
+    const cache = join(ws.env.XDG_CACHE_HOME!, 'sindri/launcher');
+    const entries = () => readdirSync(cache).filter((e) => /^[0-9a-f]{64}-/.test(e) && !e.endsWith('.lock'));
+    assert.equal((await launch(ws, ['a'], { SINDRI_LAUNCHER_KEEP: '1' })).stdout, 'compiled a\n');
+    write(join(ws.root, 'apps/sindri/src/main.zig'), 'pub fn main() void { _ = 1; }\n');
+    assert.equal((await launch(ws, ['b'], { SINDRI_LAUNCHER_KEEP: '1' })).stdout, 'compiled b\n');
+    assert.deepEqual(entries(), [`${await sourceHash(ws)}-${PLATFORM}`]);
+    for (const keep of ['1d;e touch pwned', '-1', 'eight']) {
+      const bad = await launch(ws, ['c'], { SINDRI_LAUNCHER_KEEP: keep });
+      assert.equal(bad.code, 1);
+      assert.equal(bad.stdout, '');
+      assert.match(bad.stderr, /SINDRI_LAUNCHER_KEEP must be a number/);
+    }
+    assert.equal(ws.compiles(), 2);
   });
 
   test('sends no token to download hosts other than the GitHub API', async () => {
