@@ -32,8 +32,6 @@ test('the archive carries the Zig rules, the Zig rule library sources and the sc
     'sindri-rule/src/testdata/x.zig',
     'consumer.test.ts',
     'zig.test.mjs',
-    'genrule.roc',
-    'platform/Rule.roc',
     'testdata/consumer/BUILD.fixture.kdl',
     'scripts/.cache/x',
   ];
@@ -69,13 +67,6 @@ test('entries are sorted, owned by 0:0 at mtime 0, with modes 0644 or 0755, unde
   }
 });
 
-test('an archive with a Roc file in it is refused', () => {
-  assert.throws(
-    () => archive([...sources, { path: 'scripts/old.roc', mode: 0o644, data: text('app [rule] {}\n') }]),
-    /scripts\/old\.roc: a rules archive holds Zig rules only/,
-  );
-});
-
 test('the content hash names every packaged source and its mode', () => {
   const base = contentHash(sources);
   assert.match(base, /^[0-9a-f]{64}$/);
@@ -94,8 +85,6 @@ test('readSources hashes a checkout without building and ignores what the archiv
       fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
       fs.writeFileSync(path.join(dir, rel), data, { mode });
     };
-    write('genrule.roc', 'app\n');
-    write('platform/Rule.roc', 'protocol_version = 3\n');
     write('scripts/run.ts', 'x\n', 0o755);
     write('README.md', '# r\n');
     write('lib/src/root.zig', 'pub const protocol_version = 3;\n');
@@ -115,7 +104,6 @@ test('readSources hashes a checkout without building and ignores what the archiv
     write('CHANGELOG.md', '## 1.0.0\n');
     write('README.md', '# edited\n');
     write('genrule.test.mjs', 'test\n');
-    write('genrule.roc', 'app, edited\n');
     write('BUILD.kdl', 'x\n');
     assert.equal(hash(), before);
     write('lib/build.zig', 'y\n');

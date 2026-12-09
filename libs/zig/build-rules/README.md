@@ -1,8 +1,6 @@
 # Sindri Build Rules
 
-Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.zig` to Wasm with the mise-pinned `zig`, against the rule library [`libs/zig/sindri-rule`](../../zig/sindri-rule/README.md), and evaluates it in Wasmtime ([decision](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). Every rule is Zig: the Roc rules and their platform are gone, and Sindri refuses a rules tree that still holds a `.roc` rule ([decision](../../../docs/decisions/2026-12-08-remove-roc-from-sindri.md)). `WORKSPACE.kdl` sets `rules_dir "libs/zig/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here, or [pin a published archive](#pinning-the-published-archive) of this directory, as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.zig` file, the build fails with an error that names the rule and the directory searched.
-
-build-rules 7.0.0 is the first release built from `libs/zig/build-rules`: its rules are Zig only and its archive holds only sources. Pin it with Sindri 5.0.0 or later, which refuses every earlier archive ([Migrating across a breaking release](#migrating-across-a-breaking-release)).
+Every build rule used in this repository. Sindri (`apps/sindri/`) has no rules of its own. For a target with rule `<rule>`, it compiles `<rules_dir>/<rule>.zig` to Wasm with the mise-pinned `zig`, against the rule library [`libs/zig/sindri-rule`](../../zig/sindri-rule/README.md), and evaluates it in Wasmtime ([decision](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). `WORKSPACE.kdl` sets `rules_dir "libs/zig/build-rules"`. No rule assumes where it lives: another workspace can point `rules_dir` here, or [pin a published archive](#pinning-the-published-archive) of this directory, as long as it provides the [conventions below](#what-a-consuming-workspace-provides). If a BUILD.kdl rule has no matching `.zig` file, the build fails with an error that names the rule and the directory searched.
 
 Rules are pure functions with no I/O. They receive the resolved target as data and return actions, an optional run spec, providers, and the depsets those refer to.
 
@@ -33,7 +31,7 @@ The rules assume nothing about the workspace they build beyond these conventions
   - `//:zig-cc-runtime`: a `zig_cc_runtime` target, for every Cargo target.
   - `//:buf-workspace`: `buf.yaml` and `buf.gen.yaml`, for the cached Buf actions.
 - `WORKSPACE.kdl` toolchains and stores under the names the rules request: `bun` (with `bun_packages`, the typescript plugin's store of `bun.lock`: `plugin "typescript" ... { store "bun_packages" lockfile="bun.lock" }`), `buf`, `zig`, `rust`, `opentofu` (for the `terraform_*` rules unless a target names another), `roc` (only for the `roc_*` rules, which check a workspace's own Roc code), and the ones a target names itself. `rule_scripts` is reserved (below).
-- `zig` for Sindri itself: it compiles every rule with the workspace's Zig (`SINDRI_ZIG`, else `zig` on `PATH`; the `./sindri` launcher passes the mise pin). Nothing else compiles rules: the workspace needs no `roc`.
+- `zig` for Sindri itself: it compiles every rule with the workspace's Zig (`SINDRI_ZIG`, else `zig` on `PATH`; the `./sindri` launcher passes the mise pin). Nothing else compiles rules.
 - Policy the rules take as attributes with no default: `npm_package`'s `policy` (a module exporting `scope` and `registry`, and for `npm_publish` `packageNames`), `release_config`'s and `release_config_check`'s `script`, and `buf_generate`'s and `buf_generate_check`'s `scope`, `header` and `gen_root`.
 - Layout the Buf rules fix: protos at `<org>/<name>/v<N>/` inside the `buf.yaml` module (wherever the module lives), generated packages under `<gen_root>/<lang>/<name>` with `<gen_root>/BUILD.kdl` as `//<gen_root>:tree`.
 
@@ -51,7 +49,7 @@ rules {
 - **A commit on main**: every rules change on main is published as the prerelease `sindri-rules-<hash>` (`https://github.com/mimiskelda/yggdrasil/releases/download/sindri-rules-<hash>/sindri-rules-<hash>.tar.gz`), for trying a rule change before it is released. Only the five newest are kept; move the pin to a release before yours is pruned (a machine that already extracted it keeps building offline).
 - `<hash>` is the rules content hash: `bun libs/zig/build-rules/rules-archive.ts hash` prints it from a checkout without building. A change to a rule, the rule library (`sindri-rule/src/*.zig`) or a script gives a new one, because the hash covers exactly the files the archive carries; no other file does ([decision](../../../docs/decisions/2026-12-08-inputs-name-source-files.md)).
 - The releases are public, so the fetch needs no token. Sindri's archive fetch sends no credentials, so a fork published from a private repository cannot be pinned this way; use the local override instead.
-- Pair the pin with a Sindri release whose rule protocol range contains `protocol_version` in `sindri-rule/src/protocol.zig`; a mismatch fails at load naming both versions. Since build-rules 7.0.0 the archive holds no Roc rule, and an earlier Sindri that speaks protocol 4 still loads it; Sindri 5.0.0 and later refuse every older archive, which has Roc rules ([Migrating across a breaking release](#migrating-across-a-breaking-release)).
+- Pair the pin with a Sindri release that speaks the rule protocol `protocol_version` in `sindri-rule/src/protocol.zig` declares; a mismatch fails at load naming both versions.
 - **Bumping it**: `sindri pin rules` downloads, verifies and extracts the new archive, prints its rule protocol (warning when the running Sindri does not speak it) and rewrites only `url=` and `sha256=` ([Sindri README, Pin](../../../apps/sindri/README.md#pin)). Releases cut after decision 0226 also carry `sindri-rules.sha256`, a stable-named copy of the checksum line, so a version or a hash fits a URL template:
 
   ```sh
@@ -59,7 +57,7 @@ rules {
   sindri pin rules <hash> --from='https://github.com/mimiskelda/yggdrasil/releases/download/sindri-rules-{}/sindri-rules-{}.tar.gz'
   ```
 
-  An older release has no `sindri-rules.sha256`; pass its archive URL instead. Sindri cannot tell a release from a prerelease, so it does not warn about a per-hash pin: keep the hash form for trying a change.
+  Sindri cannot tell a release from a prerelease, so it does not warn about a per-hash pin: keep the hash form for trying a change.
 - **Local override**: to change a rule while working in the consuming workspace, run Sindri with `--rules-dir <path to a yggdrasil checkout>/libs/zig/build-rules` (or `SINDRI_RULES_DIR`). It replaces the pin for that command.
 - **Compiling nothing**: the publishing job compiles every rule from the archive into yggdrasil's remote cache (instance `yggdrasil`). A consumer whose remote cache token can read that instance, and which runs the same Zig, fetches each compiled rule instead of compiling it. Without it, the first build on a machine compiles the rules it uses, once.
 
@@ -67,12 +65,6 @@ The archive is built by `//libs/zig/build-rules:archive` (`rules-archive.ts pack
 
 ## Migrating across a breaking release
 
-- **Zig rules only: Sindri 5.0.0 and build-rules 7.0.0** ([decision 2026-12-08-remove-roc-from-sindri](../../../docs/decisions/2026-12-08-remove-roc-from-sindri.md)). Sindri no longer compiles Roc: a rules tree, a pinned archive or a `rules_overlay` that holds a `.roc` file fails to load with a message naming the file, and every archive published before build-rules 7.0.0 has Roc rules. The rule protocol stays 4. On the next bump:
-  - Pin Sindri 5.0.0 or later and build-rules 7.0.0 or later together, with `sindri pin rules <url>` (it warns when an archive still has `.roc` rules).
-  - Make sure `zig` is available to Sindri (`SINDRI_ZIG`, or the mise pin on `PATH`); a workspace already needed it for the Zig rules of protocol 4.
-  - Port every `.roc` file in the `rules_overlay` to `.zig` ([Writing a rule](#writing-a-rule)); a helper module becomes an uppercase `.zig` file. Drop any reference to the rules' `platform/` directory.
-  - Keep a `toolchain "roc"` in `WORKSPACE.kdl` (and a `roc` pin) only if the workspace's own Roc code uses `roc_check`, `roc_format` or `roc_format_check`.
-  - Drop `SINDRI_ROC` from the environment, `pass_through_env` and CI: Sindri no longer reads it.
 - **The Buf layout and the npm policy file are the consumer's** ([decision 2026-12-07-consumer-supplied-buf-layout-and-npm-policy](../../../docs/decisions/2026-12-07-consumer-supplied-buf-layout-and-npm-policy.md)). Every `buf_generate` and `buf_generate_check` that uses the packaged generator needs `header` and `gen_root`; to keep the generated files as they were, set `header "Generated by ./sindri run //proto:generate from proto/. DO NOT EDIT."` and `gen_root "gen"`, then regenerate: only the comment of `gen/BUILD.kdl` changes. `npm_publish` imports the policy from its run's inputs instead of the workspace, so a policy that reads other workspace files finds them through `SINDRI_WORKSPACE_ROOT`, which every run step gets, not from its own location.
 - **`npm_publish` takes the names to privacy-check from the policy** ([decision 0224](../../../docs/decisions/0224-npm-publish-names-from-the-policy.md)). It no longer reads `release-please-config.json` or passes `--release-config`. Export `packageNames` from the npm policy module, for example to keep the old set:
 
@@ -458,7 +450,7 @@ The repository currently declares no `http_archive` externals; the mechanism rem
 
 ## Execution constraints
 
-Every action and run step says where it may run (rule protocol 3, [decision 0159](../../../docs/decisions/0159-sindri-execution-platforms.md)): `Any` execution platform, or only the `Target` platform (`--os`/`--arch`, by default the host). `sr.Action` and `sr.RunSpec` carry it as `exec` (`.any` or `.target`). Only `Target` reaches the wire, as `"exec": "target"`; `Any` is left out, so a rule that stays `Any` emits the same JSON as under protocol 2. The constraint is in no action key. Rules still never see os or arch: they decide from their own attributes.
+Every action and run step says where it may run ([decision 0159](../../../docs/decisions/0159-sindri-execution-platforms.md)): `Any` execution platform, or only the `Target` platform (`--os`/`--arch`, by default the host). `sr.Action` and `sr.RunSpec` carry it as `exec` (`.any` or `.target`). Only `Target` reaches the wire, as `"exec": "target"`; `Any` is left out. The constraint is in no action key. Rules still never see os or arch: they decide from their own attributes.
 
 An action or run step is `Target` when it executes a binary built for the target, or produces output for the machine it runs on: a native compile without an explicit target, or anything producing macOS output (cross-compiling to macOS is unsupported, [decision 0083](../../../docs/decisions/0083-rust-in-sindri.md)). Everything else is `Any`. `sr.action.Action.init` starts `Any` and its `onTarget` marks one action; `sr.target.onTarget` marks a whole result, `sr.target.onTargetIf` does so on a condition, and `sr.target.runOnTarget` marks only the run step. A target overrides its rule with `runs_on "target"` or `runs_on "any"` in `BUILD.kdl` (also through `select`), which is how a `bun_run`, `run_binary`, `run_test` or `genrule` that runs a built binary says so: the rule cannot see what its command does. Flags passed after `--` are not seen by any rule.
 
@@ -488,7 +480,7 @@ A command that builds a helper for the machine it runs on and runs it there, wit
 | `terraform_fmt`, `terraform_fmt_check`, `terraform_validate`, `terraform_plan`, `terraform_apply`, `terraform_destroy`, `terraform_modules_vendor` | `Any` | `Any` | Formatting, validation and calls to providers' APIs; nothing built for the target runs. |
 | `ts_library`, `zig_binary`, `zig_library`, `rust_library`, `terraform_module` | (none) | (none) | Source groups. |
 
-`(unsure)` marks a rule left `Any` by the rule "when unsure, leave `Any`": a rule wrongly marked `Target` fails a cross-platform build, one wrongly left `Any` behaves as before protocol 3.
+`(unsure)` marks a rule left `Any` by the rule "when unsure, leave `Any`": a rule wrongly marked `Target` fails a cross-platform build, one wrongly left `Any` may run on a platform it does not support.
 
 ## Writing a rule
 
@@ -538,14 +530,14 @@ Compiled rules are cached under `.sindri/cache/rules`. The cache key covers the 
 
 ### Parity goldens
 
-The rules were Roc until build-rules 7.0.0 and were ported to Zig one family at a time, each byte-identical to its Roc original ([decision 2026-12-08-sindri-rules-in-zig](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). `testdata/parity/<rule>/` keeps the proof: each `<fixture>.json` is a rule input (the wire JSON Sindri sends) and `<fixture>.out` the recorded output of the former Roc rule, errors included. `//libs/zig/build-rules/zig-tests:test` runs every Zig rule over its fixtures and fails on any difference, so a change to a rule's output shows up there; when the change is intended, update the `.out` files with it and mark the commit breaking for the rules release.
+`testdata/parity/<rule>/` holds each rule's recorded outputs: each `<fixture>.json` is a rule input (the wire JSON Sindri sends) and `<fixture>.out` the rule's recorded output, errors included ([decision 2026-12-08-sindri-rules-in-zig](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). `//libs/zig/build-rules/zig-tests:test` runs every Zig rule over its fixtures and fails on any difference, so a change to a rule's output shows up there; when the change is intended, update the `.out` files with it and mark the commit breaking for the rules release.
 
 ## Overlay rules
 
 A consuming workspace can add rules of its own beside these, or replace one of them, from a `rules_overlay` directory ([decision 0235](../../../docs/decisions/0235-sindri-workspace-local-rule-overlay.md); [Sindri README, Rule overlay](../../../apps/sindri/README.md#rule-overlay)). Every rule it does not list still comes from these rules.
 
 - An overlay rule is written exactly like a rule here, in Zig against `sindri_rule` ([Writing a rule](#writing-a-rule)). The overlay has no `sindri-rule/` of its own; Sindri compiles its rules against these rules' library, so they speak their protocol.
-- File names: a rule is a top-level `<name>.zig` starting with a lowercase letter. A top-level `.zig` starting with an uppercase letter is a helper module the overlay's rules can import (`@import("Plan.zig")`); rules never import other rules. A `.roc` file in the overlay fails the load: port it to `.zig`.
+- File names: a rule is a top-level `<name>.zig` starting with a lowercase letter. A top-level `.zig` starting with an uppercase letter is a helper module the overlay's rules can import (`@import("Plan.zig")`); rules never import other rules.
 - A rule with a new name is added. A rule with the name of one here replaces it only when `WORKSPACE.kdl` lists `override "<name>"`; otherwise loading fails. Keeping the name keeps every `BUILD.kdl` and every `sindri sync` resolver working unchanged.
 - Scripts: the overlay's rules can request the `rule_scripts` mount like any rule. A script of the workspace's own reaches an action through a label attribute the target sets, as a declared input.
 

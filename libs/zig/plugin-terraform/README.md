@@ -91,17 +91,6 @@ terraform_apply "apply" {
 - **No `toolchain` or `binary`.** The targets use the rules' defaults (`opentofu`, `tofu`). A workspace on HashiCorp Terraform adds `toolchain "terraform"` and `binary "terraform"` to them by hand; `sync` keeps only `srcs` and `deps` in line and leaves other attributes alone. A workspace that replaces `terraform_plan` or `terraform_apply` with a rule of its own under the same name gets the same targets.
 - **Wildcards.** `sindri check //...` runs every `fmt-check` and `validate`. `sindri run //...` runs every `fmt` and `plan` (which needs the backend's credentials); `apply` declares `PublishInfo`, so a wildcard skips it.
 
-### Migrating from 1.0
-
-The first `sync` after upgrading adds these targets to every module, and `sync --check` fails until it has run. For each new target it prints two lines:
-
-```text
-//infra/live:fmt-check: + terraform_fmt_check target
-//infra/live:fmt-check: + dep //infra/live:live
-```
-
-The new targets run `tofu` from the toolchain `opentofu`, which the workspace must declare in `WORKSPACE.kdl` (copy the `toolchain "opentofu"` node of [this repository's](../../../WORKSPACE.kdl)), or `toolchain` and `binary` on each target must name another one. Run `sindri sync`, then `sindri check //...` to see the new checks pass, and delete the `plan` / `apply` targets you do not want (they stay deleted). A module that already has a hand-written target of one of these kinds keeps its name, and gets no `plan` / `apply` unless it already has them.
-
 ## Remote modules
 
 `validate` cannot download a remote module, so the module's remote modules are vendored into the workspace and committed; git history is their pin ([decision `2026-12-07-terraform-remote-modules-vendored`](../../../docs/decisions/2026-12-07-terraform-remote-modules-vendored.md)).
