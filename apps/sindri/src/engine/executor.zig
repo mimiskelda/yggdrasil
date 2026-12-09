@@ -463,10 +463,14 @@ fn copyBlob(io: Io, cas: *const LocalCas, digest: Digest, dest_dir: Io.Dir, rel_
     var write_buf: [8192]u8 = undefined;
     var writer = file.writer(io, &write_buf);
     const copied = writer.interface.sendFileAll(&reader, .unlimited) catch |err| switch (err) {
-        error.ReadFailed => return reader.err.?,
-        error.WriteFailed => return writer.err.?,
+        error.ReadFailed => return reader.err orelse err,
+        error.WriteFailed => {
+            if (writer.err) |e| return e;
+            if (writer.write_file_err) |e| return e;
+            return err;
+        },
     };
-    try writer.interface.flush();
+    try writer.flush();
     if (copied != digest.size_bytes) return error.CorruptBlob;
 }
 
@@ -1617,6 +1621,34 @@ test "materializeFile replaces an existing file atomically: a concurrent reader 
     var names: usize = 0;
     while (try it.next(io)) |e| : (names += 1) try std.testing.expectEqualStrings("a.bin", e.name);
     try std.testing.expectEqual(1, names);
+}
+
+test "copyBlob streams a blob larger than its buffer and refuses one whose length differs from the digest" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const payload = try gpa.alloc(u8, 100_000);
+    defer gpa.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 31);
+    const big = try cas.putBytes(io, payload);
+
+    try copyBlob(io, &cas, big, tmp.dir, "copy.bin");
+    const copy = try tmp.dir.readFileAlloc(io, "copy.bin", gpa, .unlimited);
+    defer gpa.free(copy);
+    try std.testing.expectEqualSlices(u8, payload, copy);
+    const hex = big.toHex();
+    try std.testing.expect((try cas.blobs_dir.statFile(io, &hex, .{})).inode != (try tmp.dir.statFile(io, "copy.bin", .{})).inode);
+
+    var short = big;
+    short.size_bytes -= 1;
+    try std.testing.expectError(error.BlobNotFound, copyBlob(io, &cas, short, tmp.dir, "short.bin"));
+    const missing = Digest.fromBytes("absent");
+    try std.testing.expectError(error.BlobNotFound, copyBlob(io, &cas, missing, tmp.dir, "missing.bin"));
 }
 
 test "materializeFile gives a sandbox input its own inode, so writing it leaves the store's blob intact" {
