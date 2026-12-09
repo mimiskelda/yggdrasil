@@ -162,7 +162,7 @@ test "the resolve request parses stores with and without lockfiles" {
     const complete = try std.fmt.allocPrint(a, "{{\"protocol\":1,\"request\":\"resolve\",\"files\":{s},\"stores\":[{{\"name\":\"go_modules\",\"lockfile\":\"go.work.sum\",\"lockfiles\":[\"go.work.sum\",\"app/go.sum\"]}}]}}", .{files});
     const out = try root.resolve(a, complete);
     try testing.expect(std.mem.startsWith(u8, out, "{\"protocol\":1,\"packages\":[{\"dir\":\"\",\"targets\":[{\"rule\":\"go_workspace\",\"name\":\"go-workspace\",\"srcs\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"globs\":[],\"files\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"provides\":[],\"deps\":[],\"attrs\":{\"store\":\"go_modules\"}}"));
-    try testing.expectEqualStrings("{\"protocol\":1,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\",\"**/sindri-go-deps.json\"]}", try root.resolve(a, "{\"protocol\":1,\"request\":\"files\"}"));
+    try testing.expectEqualStrings("{\"protocol\":1,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\"]}", try root.resolve(a, "{\"protocol\":1,\"request\":\"files\"}"));
 }
 
 test "go.work errors: a use without go.mod, a replace outside the workspace, a malformed go.mod" {
@@ -177,7 +177,7 @@ test "go.work errors: a use without go.mod, a replace outside the workspace, a m
     }, &.{}, "svc/go.mod:2: require block is not closed");
 }
 
-test "embeds become globs and drop files; reserved names get a suffix; import C is skipped" {
+test "embeds become globs and drop files except on fmt targets; reserved names get a suffix; import C is skipped" {
     try expectSummary(&.{
         .{ .path = "go.mod", .contents = "module example.com/m\n" },
         .{ .path = "web/web.go", .contents = "package web\n\nimport (\n\t\"C\"\n\t\"embed\"\n)\n\n//go:embed static all:tmpl\nvar fs embed.FS\n" },
@@ -192,7 +192,44 @@ test "embeds become globs and drop files; reserved names get a suffix; import C 
         "test:fmt-check go_fmt_check srcs=test.go",
         "web:web go_library srcs=web.go globs=static,static/**,tmpl,tmpl/** nofiles provides=example.com/m/web deps=//:go-workspace,embed",
         "web:vet go_vet srcs=web.go globs=static,static/**,tmpl,tmpl/** nofiles deps=//:go-workspace,embed",
-        "web:fmt go_fmt srcs=web.go globs=static,static/**,tmpl,tmpl/** nofiles",
-        "web:fmt-check go_fmt_check srcs=web.go globs=static,static/**,tmpl,tmpl/** nofiles",
+        "web:fmt go_fmt srcs=web.go",
+        "web:fmt-check go_fmt_check srcs=web.go",
     });
+}
+
+test "a local replace target without go.mod fails naming the file and line" {
+    try expectFailure(&.{
+        .{ .path = "svc/go.mod", .contents = "module example.com/svc\n\nreplace example.com/lib => ./local\n" },
+    }, &.{}, "svc/go.mod:3: replacement directory ./local: svc/local/go.mod does not exist");
+}
+
+test "go-deps and go-deps-check also read the packages of a local replace target, which stays its own root" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var message: []const u8 = "";
+    const targets = try run(a, &.{
+        .{ .path = "svc/go.mod", .contents = "module example.com/svc\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ./lib\n" },
+        .{ .path = "svc/main.go", .contents = "package main\n\nimport \"example.com/lib/sub\"\n" },
+        .{ .path = "svc/lib/go.mod", .contents = "module example.com/lib\n" },
+        .{ .path = "svc/lib/lib.go", .contents = "package lib\n" },
+        .{ .path = "svc/lib/sub/sub.go", .contents = "package sub\n" },
+    }, &.{}, &message);
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (try summary(a, targets)) |line| {
+        if (std.mem.find(u8, line, " go_workspace ") != null or std.mem.find(u8, line, " go_deps") != null) try lines.append(a, line);
+    }
+    try testing.expectEqualDeep(@as([]const []const u8, &.{
+        "svc:go-workspace go_workspace srcs=go.mod,lib/go.mod",
+        "svc:go-deps go_deps globs=*.go,lib/*.go,lib/sub/*.go files=lib/lib.go,lib/sub/sub.go,main.go deps=//svc:go-workspace",
+        "svc:go-deps-check go_deps_check srcs=sindri-go-deps.json globs=*.go,lib/*.go,lib/sub/*.go files=lib/lib.go,lib/sub/sub.go,main.go,sindri-go-deps.json deps=//svc:go-workspace",
+        "svc/lib:go-workspace go_workspace srcs=go.mod",
+        "svc/lib:go-deps go_deps globs=*.go,sub/*.go files=lib.go,sub/sub.go deps=//svc/lib:go-workspace",
+        "svc/lib:go-deps-check go_deps_check srcs=sindri-go-deps.json globs=*.go,sub/*.go files=lib.go,sindri-go-deps.json,sub/sub.go deps=//svc/lib:go-workspace",
+    }), lines.items);
+    for (targets) |t| {
+        if (std.mem.eql(u8, t.dir, "svc/lib/sub") and std.mem.eql(u8, t.name, "sub")) {
+            try testing.expectEqualStrings("svc/lib", t.deps[0].target.dir);
+        }
+    }
 }

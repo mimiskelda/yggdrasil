@@ -16,3 +16,8 @@ go_fmt "fmt" {
 go_fmt_check "fmt-check" {
     srcs "main.go" "main_test.go"
 }
+
+smoke_test "smoke" {
+    deps ":quote-fixture"
+    expected_output "quote: Hello, world."
+}

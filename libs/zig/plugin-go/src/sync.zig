@@ -5,7 +5,7 @@ const go_source = @import("go_source.zig");
 const deps_map = @import("deps_map.zig");
 const path = @import("path.zig");
 
-pub const file_globs = [_][]const u8{ "**/*.go", "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/" ++ deps_map.name };
+pub const file_globs = [_][]const u8{ "**/*.go", "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum" };
 
 pub const workspace_target = "go-workspace";
 
@@ -53,8 +53,12 @@ const Scanned = struct {
 
 const RootPackages = struct {
     root: deps_map.Root,
-    globs: std.ArrayList([]const u8) = .empty,
-    files: std.ArrayList([]const u8) = .empty,
+};
+
+const PackageFiles = struct {
+    dir: []const u8,
+    module_dir: []const u8,
+    names: []const []const u8,
 };
 
 pub fn isGoFile(p: []const u8) bool {
@@ -108,6 +112,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
     }
 
     var out: std.ArrayList(Target) = .empty;
+    var package_files: std.ArrayList(PackageFiles) = .empty;
     for (by_dir.keys(), by_dir.values()) |dir, dir_files| {
         var all: std.ArrayList(Scanned) = .empty;
         var non_test: std.ArrayList(Scanned) = .empty;
@@ -135,10 +140,9 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
         const module_dir = nearestModule(&modules, dir).?;
         const module = modules.get(module_dir).?;
         const root_dir = root_of.get(module_dir).?;
-        const rp = roots.get(root_dir).?;
-        const rel = path.under(root_dir, dir).?;
-        for (all.items) |s| try rp.files.append(a, try path.join(a, rel, s.name));
-        try rp.globs.append(a, try path.join(a, rel, "*.go"));
+        var names: std.ArrayList([]const u8) = .empty;
+        for (all.items) |s| try names.append(a, s.name);
+        try package_files.append(a, .{ .dir = dir, .module_dir = module_dir, .names = names.items });
 
         const ws: Dep = .{ .target = .{ .dir = root_dir, .name = workspace_target } };
         if (package_name) |pkg| {
@@ -152,7 +156,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
                     break;
                 }
             }
-            var t = try fileTarget(a, dir, if (binary) "go_binary" else "go_library", name, non_test.items, ws);
+            var t = try fileTarget(a, dir, if (binary) "go_binary" else "go_library", name, non_test.items, ws, true);
             t.provides = try a.dupe([]const u8, &.{import_path});
             try out.append(a, t);
         }
@@ -160,10 +164,10 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
         for (all.items) |s| {
             if (std.mem.endsWith(u8, s.name, "_test.go")) has_tests = true;
         }
-        if (has_tests) try out.append(a, try fileTarget(a, dir, "go_test", "test", all.items, ws));
-        try out.append(a, try fileTarget(a, dir, "go_vet", "vet", all.items, ws));
-        try out.append(a, try fileTarget(a, dir, "go_fmt", "fmt", all.items, null));
-        try out.append(a, try fileTarget(a, dir, "go_fmt_check", "fmt-check", all.items, null));
+        if (has_tests) try out.append(a, try fileTarget(a, dir, "go_test", "test", all.items, ws, true));
+        try out.append(a, try fileTarget(a, dir, "go_vet", "vet", all.items, ws, true));
+        try out.append(a, try fileTarget(a, dir, "go_fmt", "fmt", all.items, null, false));
+        try out.append(a, try fileTarget(a, dir, "go_fmt_check", "fmt-check", all.items, null, false));
     }
 
     for (roots.values()) |rp| {
@@ -177,8 +181,17 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
             .files = r.inputs,
             .attrs = try storeAttrs(a, r, stores, message),
         });
-        const go_globs = try path.sortedUnique(a, rp.globs.items);
-        const go_files = try path.sortedUnique(a, rp.files.items);
+        var globs: std.ArrayList([]const u8) = .empty;
+        var rel_files: std.ArrayList([]const u8) = .empty;
+        for (package_files.items) |pf| {
+            const own = std.mem.eql(u8, root_of.get(pf.module_dir).?, r.dir);
+            if (!own and !contains(r.replace_dirs, pf.module_dir)) continue;
+            const rel = path.under(r.dir, pf.dir) orelse continue;
+            try globs.append(a, try path.join(a, rel, "*.go"));
+            for (pf.names) |n| try rel_files.append(a, try path.join(a, rel, n));
+        }
+        const go_globs = try path.sortedUnique(a, globs.items);
+        const go_files = try path.sortedUnique(a, rel_files.items);
         try out.append(a, .{ .dir = r.dir, .rule = "go_deps", .name = "go-deps", .globs = go_globs, .files = go_files, .deps = ws_dep });
         var check_files: std.ArrayList([]const u8) = .empty;
         try check_files.append(a, deps_map.name);
@@ -217,17 +230,17 @@ fn nearestModule(modules: *const std.StringHashMapUnmanaged([]const u8), dir: []
     }
 }
 
-fn fileTarget(a: Allocator, dir: []const u8, rule: []const u8, name: []const u8, scanned: []const Scanned, ws: ?Dep) Allocator.Error!Target {
+fn fileTarget(a: Allocator, dir: []const u8, rule: []const u8, name: []const u8, scanned: []const Scanned, ws: ?Dep, embeds: bool) Allocator.Error!Target {
     var srcs: std.ArrayList([]const u8) = .empty;
     var globs: std.ArrayList([]const u8) = .empty;
     var imports: std.ArrayList([]const u8) = .empty;
     for (scanned) |s| {
         try srcs.append(a, s.name);
-        for (s.source.embeds) |pattern| {
+        if (embeds) for (s.source.embeds) |pattern| {
             const p = std.mem.cutPrefix(u8, pattern, "all:") orelse pattern;
             try globs.append(a, p);
             try globs.append(a, try std.mem.concat(a, u8, &.{ p, "/**" }));
-        }
+        };
         for (s.source.imports) |imp| {
             if (!std.mem.eql(u8, imp, "C")) try imports.append(a, imp);
         }

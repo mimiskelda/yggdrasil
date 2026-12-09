@@ -16,3 +16,8 @@ go_fmt "fmt" {
 go_fmt_check "fmt-check" {
     srcs "main.go" "main_test.go"
 }
+
+smoke_test "smoke" {
+    deps ":uuid-fixture"
+    expected_output "uuid: fcddd8bb-4af8-5184-928f-f24dfc379dc2"
+}

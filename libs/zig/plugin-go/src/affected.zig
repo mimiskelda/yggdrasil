@@ -69,8 +69,6 @@ fn json(a: Allocator, value: anytype) Allocator.Error![]const u8 {
     return out.written();
 }
 
-const SideName = enum { base, head };
-
 const SumTable = std.StringHashMapUnmanaged(std.ArrayList([]const u8));
 
 const Side = struct {
@@ -169,9 +167,17 @@ fn affectsTarget(a: Allocator, mr: *const MapRoot, t: Candidate) Error!bool {
         for (try entryModules(a, entry)) |m| {
             if (!sameLines(base.sums.get(m), head.sums.get(m))) return true;
         }
+        if (localReplaceDir(entry)) |d| {
+            const local_rel = if (std.mem.eql(u8, d, ".")) "" else d;
+            const local_mod = try path.join(a, try path.join(a, mr.dir, local_rel), "go.mod");
+            const base_local = try modFingerprint(a, base.files, local_mod) orelse return true;
+            const head_local = try modFingerprint(a, head.files, local_mod) orelse return true;
+            if (!std.mem.eql(u8, base_local, head_local)) return true;
+        }
     }
     const module_dir = nearest(head.root.?.modules, t.package) orelse return true;
-    if (nearest(base.root.?.modules, t.package) == null) return true;
+    const base_module_dir = nearest(base.root.?.modules, t.package) orelse return true;
+    if (!std.mem.eql(u8, module_dir, base_module_dir)) return true;
     const mod_path = try path.join(a, module_dir, "go.mod");
     const base_fp = try modFingerprint(a, base.files, mod_path) orelse return true;
     const head_fp = try modFingerprint(a, head.files, mod_path) orelse return true;
@@ -226,6 +232,11 @@ fn entryModules(a: Allocator, entry: []const u8) Allocator.Error![]const []const
     try out.append(a, try moduleKey(a, old));
     if (new.len > 0 and !std.mem.startsWith(u8, new, "dir:")) try out.append(a, try moduleKey(a, new));
     return out.items;
+}
+
+fn localReplaceDir(entry: []const u8) ?[]const u8 {
+    _, const new = std.mem.cut(u8, entry, "=>") orelse return null;
+    return std.mem.cutPrefix(u8, new, "dir:");
 }
 
 fn moduleKey(a: Allocator, s: []const u8) Allocator.Error![]const u8 {
@@ -295,5 +306,14 @@ fn load(a: Allocator, mr: *MapRoot, s: *Side) Error!void {
         }
     }
     var it = s.sums.valueIterator();
-    while (it.next()) |list| std.mem.sort([]const u8, list.items, {}, path.lessThan);
+    while (it.next()) |list| {
+        std.mem.sort([]const u8, list.items, {}, path.lessThan);
+        var n: usize = 0;
+        for (list.items) |item| {
+            if (n > 0 and std.mem.eql(u8, list.items[n - 1], item)) continue;
+            list.items[n] = item;
+            n += 1;
+        }
+        list.shrinkRetainingCapacity(n);
+    }
 }

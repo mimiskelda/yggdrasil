@@ -1,5 +1,5 @@
 zig_library "lib" {
-    srcs {
+    srcs "src/go_deps/go.mod" {
         glob "src/*.zig" "src/go_deps/*.go"
     }
 }

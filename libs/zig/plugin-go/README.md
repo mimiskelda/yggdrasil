@@ -79,13 +79,13 @@ go_fmt_check "fmt-check" {
 
 ## Sync
 
-Sync reads `**/*.go`, `**/go.mod`, `**/go.sum`, `**/go.work`, `**/go.work.sum` and `**/sindri-go-deps.json` within the plugin's `include`/`exclude`.
+Sync reads `**/*.go`, `**/go.mod`, `**/go.sum`, `**/go.work` and `**/go.work.sum` within the plugin's `include`/`exclude`.
 
 - **Go workspace roots.** A root is the directory of a `go.work`, or of a `go.mod` that is not a `use` module of one. Each root gets `go_workspace "go-workspace"`, whose `srcs` are its lock inputs: the `go.work` and `go.work.sum`, each main module's `go.mod` and `go.sum`, and the `go.mod` of each local-directory `replace` target. A `use` directory or local `replace` target outside the root fails sync. The root also gets `go_deps "go-deps"` and `go_deps_check "go-deps-check"` ([Affected](#affected)).
 - **Store.** The `go_workspace` target gets `store "<name>"` (when created) from the store that lists one of its lock files. Sync fails when two stores list them, or when that store does not list every `go.sum` and `go.work.sum` of the workspace (`store "go_work" must list "app/go.sum": the Go workspace at the root pins modules in it`). A module without dependencies has no `go.sum` and needs no store.
 - **Packages.** A package is a directory with `.go` files under a module's `go.mod`. Directories named `testdata` or `vendor`, or starting with `.` or `_`, and files starting with `.` or `_` are skipped, as Go skips them. A file whose `//go:build` constraint cannot hold without the `ignore` tag is skipped; other constraints (`windows`, `linux && arm64`) keep the file, so `srcs` cover every platform. Each package gets `go_library "<name>"`, or `go_binary "<name>"` for `package main`, named after the import path's last element (`-lib` / `-bin` appended for a name the other targets use), with the non-test files and `provides` its import path; `go_test "test"` when it has `_test.go` files; `go_vet "vet"`, `go_fmt "fmt"` and `go_fmt_check "fmt-check"`. Test and vet targets list every file of the package.
 - **Deps.** Every target but the fmt ones depends on its root's `go-workspace`. An import of a workspace package (across modules in a `go.work` too) becomes a dep on that package's library target; standard library and third-party imports are left to the store, and `import "C"` is ignored (cgo is not supported).
-- **Embedded files.** `//go:embed` patterns become `globs` of the created target (`p` and `p/**`, since sync sees only `.go` files). Sync then leaves that target's `srcs` alone, so keep them in line by hand.
+- **Embedded files.** `//go:embed` patterns become `globs` of the created library, binary, test and vet targets (`p` and `p/**`, since sync sees only `.go` files). Sync then leaves those targets' `srcs` alone, so keep them in line by hand. The fmt targets list only `.go` files and stay in line.
 
 ## Affected
 

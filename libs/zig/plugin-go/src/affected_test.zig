@@ -300,3 +300,180 @@ test "the affected files request names the map and the Go lock files" {
     );
     try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"malformed affected request\"}", try affected.respond(a, "{"));
 }
+
+fn replaced(a: Allocator, files: []const Pair, p: []const u8, contents: ?[]const u8) ![]const Pair {
+    var out: std.ArrayList(Pair) = .empty;
+    for (files) |f| {
+        if (!std.mem.eql(u8, f.path, p)) {
+            try out.append(a, f);
+        } else if (contents) |c| try out.append(a, .{ .path = p, .contents = c });
+    }
+    return out.items;
+}
+
+fn singleGoSum(a: Allocator) ![]const u8 {
+    return std.mem.concat(a, u8, &.{
+        try sum(a, "golang.org/x/text", "v0.3.0", 1),
+        try sum(a, "rsc.io/quote/v3", "v3.1.0", 2),
+        try sum(a, "rsc.io/sampler", "v1.3.0", 3),
+    });
+}
+
+test "an unreadable, unsupported or mismatched map at either side falls back to global" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try singleBase(a);
+    const head = try replaced(a, base, "go.sum", try std.mem.concat(a, u8, &.{ try singleGoSum(a), try sum(a, "x.org/y", "v1.0.0", 8) }));
+    try expectGlobal(try decide(a, base, try replaced(a, head, deps_map.name, "{not json"), singleTargets()), "sindri-go-deps.json at head: the map cannot be read: it is not valid JSON");
+    const v2 = try std.mem.replaceOwned(u8, a, find(base, deps_map.name).?, "\"sindri_go_deps\":1", "\"sindri_go_deps\":2");
+    try expectGlobal(try decide(a, base, try replaced(a, head, deps_map.name, v2), singleTargets()), "at head: the map cannot be read: it has \"sindri_go_deps\" 2, not 1");
+    const fewer = try std.mem.replaceOwned(u8, a, find(base, deps_map.name).?, "\"inputs\":[\"go.mod\",\"go.sum\"]", "\"inputs\":[\"go.mod\"]");
+    try expectGlobal(try decide(a, base, try replaced(a, head, deps_map.name, fewer), singleTargets()), "at head: its inputs are not the lock inputs go.mod, go.sum");
+    try expectGlobal(try decide(a, try replaced(a, base, deps_map.name, null), base, singleTargets()), "sindri-go-deps.json at base: the map does not exist");
+    const stale_base = try replaced(a, base, "go.sum", try std.mem.concat(a, u8, &.{ try singleGoSum(a), try sum(a, "x.org/z", "v1.0.0", 9) }));
+    try expectGlobal(try decide(a, stale_base, base, singleTargets()), "sindri-go-deps.json at base: it is stale");
+}
+
+const packages_json = "{{\"apps/a\":{{\"build\":[{s}],\"test\":[{s}]}},\"apps/b\":{{\"build\":[{s}],\"test\":[{s}]}},\"libs/greet\":{{\"build\":[],\"test\":[]}}}}";
+
+test "a change to the test closure only names go_test and go_vet, not the library or binary" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = [_]Pair{ .{ .path = "go.mod", .contents = base_mod }, .{ .path = "go.sum", .contents = try singleGoSum(a) } };
+    const head_files = [_]Pair{ .{ .path = "go.mod", .contents = base_mod }, .{ .path = "go.sum", .contents = try std.mem.concat(a, u8, &.{ try singleGoSum(a), try sum(a, "github.com/google/go-cmp", "v0.6.0", 4) }) } };
+    const q = "\"rsc.io/quote/v3@v3.1.0\"";
+    const base = try withMap(a, &files, "", try std.fmt.allocPrint(a, packages_json, .{ q, q, "", "" }));
+    const head = try withMap(a, &head_files, "", try std.fmt.allocPrint(a, packages_json, .{ q, q ++ ",\"github.com/google/go-cmp@v0.6.0\"", "", "" }));
+    try expectTargets(try decide(a, base, head, singleTargets()), &.{ "//:go-deps-check", "//apps/a:test" });
+}
+
+test "a replacement module's go.sum hash change names the packages using it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mod = "module example.com/mono\n\nrequire example.com/old v1.0.0\n\nreplace example.com/old v1.0.0 => example.com/new v1.2.0\n";
+    const entry = "\"example.com/old@v1.0.0=>example.com/new@v1.2.0\"";
+    const pkgs = try std.fmt.allocPrint(a, packages_json, .{ "", "", entry, entry });
+    const base = try withMap(a, &.{ .{ .path = "go.mod", .contents = mod }, .{ .path = "go.sum", .contents = try sum(a, "example.com/new", "v1.2.0", 1) } }, "", pkgs);
+    const head = try withMap(a, &.{ .{ .path = "go.mod", .contents = mod }, .{ .path = "go.sum", .contents = try sum(a, "example.com/new", "v1.2.0", 2) } }, "", pkgs);
+    try expectTargets(try decide(a, base, head, singleTargets()), &.{ "//:go-deps-check", "//apps/b:b", "//apps/b:vet" });
+}
+
+test "a local directory replacement whose go.mod directives change names the packages using it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mod = "module example.com/mono\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ./libs/local\n";
+    const entry = "\"example.com/lib@v0.0.0=>dir:libs/local\"";
+    const pkgs = try std.fmt.allocPrint(a, packages_json, .{ "", "", entry, entry });
+    const reads = &[_][]const u8{"libs/local/go.mod"};
+    const targets = [_]affected.Candidate{
+        .{ .label = "//apps/a:a", .package = "apps/a", .rule = "go_binary", .reads = reads },
+        .{ .label = "//apps/b:b", .package = "apps/b", .rule = "go_binary", .reads = reads },
+    };
+    const base = try withMap(a, &.{ .{ .path = "go.mod", .contents = mod }, .{ .path = "libs/local/go.mod", .contents = "module example.com/lib\n\ngo 1.22\n" } }, "", pkgs);
+    const head = try withMap(a, &.{ .{ .path = "go.mod", .contents = mod }, .{ .path = "libs/local/go.mod", .contents = "module example.com/lib\n\ngo 1.23\n" } }, "", pkgs);
+    try expectTargets(try decide(a, base, head, &targets), &.{"//apps/b:b"});
+    const required = try withMap(a, &.{ .{ .path = "go.mod", .contents = mod }, .{ .path = "libs/local/go.mod", .contents = "module example.com/lib\n\ngo 1.22\n\nrequire x.org/y v1.0.0\n" } }, "", pkgs);
+    try expectTargets(try decide(a, base, required, &targets), &.{});
+}
+
+test "an exclude that changes no set names nothing" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try singleBase(a);
+    const start = std.mem.find(u8, find(base, deps_map.name).?, "\"packages\":").? + "\"packages\":".len;
+    const pkgs = find(base, deps_map.name).?[start .. find(base, deps_map.name).?.len - 2];
+    const head = try withMap(a, &.{
+        .{ .path = "go.mod", .contents = try std.mem.concat(a, u8, &.{ base_mod, "\nexclude rsc.io/sampler v1.99.99\n" }) },
+        .{ .path = "go.sum", .contents = try singleGoSum(a) },
+    }, "", pkgs);
+    try expectTargets(try decide(a, base, head, singleTargets()), &.{"//:go-deps-check"});
+}
+
+test "go.work: a new use module names only its packages" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const app_sum = try sum(a, "rsc.io/quote/v3", "v3.1.0", 1);
+    const base = try workSide(a, work_file, work_mod, app_sum, greet_mod, work_packages);
+    var head_files: std.ArrayList(Pair) = .empty;
+    try head_files.appendSlice(a, &.{
+        .{ .path = "go.work", .contents = "go 1.23\n\nuse (\n\t./app\n\t./extra\n\t./greet\n)\n" },
+        .{ .path = "app/go.mod", .contents = work_mod },
+        .{ .path = "app/go.sum", .contents = app_sum },
+        .{ .path = "extra/go.mod", .contents = "module example.com/extra\n\ngo 1.23\n" },
+        .{ .path = "greet/go.mod", .contents = greet_mod },
+    });
+    const head = try withMap(a, head_files.items, "", "{\"app\":{\"build\":[\"rsc.io/quote/v3@v3.1.0\"],\"test\":[\"rsc.io/quote/v3@v3.1.0\"]},\"app/cmd/tool\":{\"build\":[],\"test\":[]},\"extra\":{\"build\":[],\"test\":[]},\"greet\":{\"build\":[],\"test\":[]}}");
+    const reads = &[_][]const u8{ "go.work", "extra/go.mod" };
+    try expectTargets(try decide(a, base, head, &.{
+        .{ .label = "//app:app", .package = "app", .rule = "go_binary", .reads = reads },
+        .{ .label = "//extra:extra", .package = "extra", .rule = "go_library", .reads = reads },
+        .{ .label = "//greet:greet", .package = "greet", .rule = "go_library", .reads = reads },
+    }), &.{"//extra:extra"});
+}
+
+test "the root package is keyed \".\", and a package missing from the map is named" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = [_]Pair{ .{ .path = "go.mod", .contents = base_mod }, .{ .path = "go.sum", .contents = try singleGoSum(a) } };
+    const head_files = [_]Pair{ .{ .path = "go.mod", .contents = base_mod }, .{ .path = "go.sum", .contents = try std.mem.concat(a, u8, &.{ try singleGoSum(a), try sum(a, "x.org/y", "v1.0.0", 4) }) } };
+    const base = try withMap(a, &files, "", "{\".\":{\"build\":[],\"test\":[]},\"lib\":{\"build\":[],\"test\":[]}}");
+    const head = try withMap(a, &head_files, "", "{\".\":{\"build\":[\"x.org/y@v1.0.0\"],\"test\":[\"x.org/y@v1.0.0\"]},\"lib\":{\"build\":[],\"test\":[]}}");
+    try expectTargets(try decide(a, base, head, &.{
+        .{ .label = "//:mono", .package = "", .rule = "go_binary", .reads = single_reads },
+        .{ .label = "//lib:lib", .package = "lib", .rule = "go_library", .reads = single_reads },
+        .{ .label = "//new:new", .package = "new", .rule = "go_library", .reads = single_reads },
+    }), &.{ "//:mono", "//new:new" });
+}
+
+test "go.work: a package that moves to another module is named" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const app_sum = try sum(a, "rsc.io/quote/v3", "v3.1.0", 1);
+    const base = try workSide(a, work_file, work_mod, app_sum, greet_mod, work_packages);
+    const head = try withMap(a, &.{
+        .{ .path = "go.work", .contents = "go 1.23\n\nuse (\n\t./app\n\t./app/cmd/tool\n\t./greet\n)\n" },
+        .{ .path = "app/go.mod", .contents = work_mod },
+        .{ .path = "app/go.sum", .contents = app_sum },
+        .{ .path = "app/cmd/tool/go.mod", .contents = "module example.com/tool\n\ngo 1.23\n" },
+        .{ .path = "greet/go.mod", .contents = greet_mod },
+    }, "", work_packages);
+    const reads = &[_][]const u8{ "go.work", "app/cmd/tool/go.mod" };
+    try expectTargets(try decide(a, base, head, &.{
+        .{ .label = "//app/cmd/tool:tool", .package = "app/cmd/tool", .rule = "go_binary", .reads = reads },
+        .{ .label = "//app:app", .package = "app", .rule = "go_binary", .reads = reads },
+    }), &.{"//app/cmd/tool:tool"});
+}
+
+test "identical pins repeated across go.sum files are not a change" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try sum(a, "rsc.io/quote/v3", "v3.1.0", 1);
+    const pkgs = "{\"app\":{\"build\":[\"rsc.io/quote/v3@v3.1.0\"],\"test\":[\"rsc.io/quote/v3@v3.1.0\"]},\"greet\":{\"build\":[\"rsc.io/quote/v3@v3.1.0\"],\"test\":[\"rsc.io/quote/v3@v3.1.0\"]}}";
+    const base = try withMap(a, &.{
+        .{ .path = "go.work", .contents = work_file },
+        .{ .path = "app/go.mod", .contents = work_mod },
+        .{ .path = "app/go.sum", .contents = line },
+        .{ .path = "greet/go.mod", .contents = greet_mod },
+    }, "", pkgs);
+    const head = try withMap(a, &.{
+        .{ .path = "go.work", .contents = work_file },
+        .{ .path = "app/go.mod", .contents = work_mod },
+        .{ .path = "app/go.sum", .contents = line },
+        .{ .path = "greet/go.mod", .contents = greet_mod },
+        .{ .path = "greet/go.sum", .contents = line },
+    }, "", pkgs);
+    const reads = &[_][]const u8{"greet/go.sum"};
+    try expectTargets(try decide(a, base, head, &.{
+        .{ .label = "//app:app", .package = "app", .rule = "go_binary", .reads = reads },
+        .{ .label = "//greet:greet", .package = "greet", .rule = "go_library", .reads = reads },
+    }), &.{});
+}
