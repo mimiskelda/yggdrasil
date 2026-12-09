@@ -109,6 +109,7 @@ fn decodeDirectoryNode(allocator: Allocator, bytes: []const u8) (MerkleError || 
 
     for (files) |*f| {
         const name = try r.slice(try r.int(u32));
+        if (!isEntryName(name)) return error.InvalidDirectoryBlob;
         const digest = try r.digest();
         const exec_byte = (try r.slice(1))[0];
         if (exec_byte > 1) return error.InvalidDirectoryBlob;
@@ -126,6 +127,7 @@ fn decodeDirectoryNode(allocator: Allocator, bytes: []const u8) (MerkleError || 
 
     for (dirs) |*d| {
         const name = try r.slice(try r.int(u32));
+        if (!isEntryName(name)) return error.InvalidDirectoryBlob;
         d.* = .{
             .name = name,
             .digest = try r.digest(),
@@ -138,6 +140,10 @@ fn decodeDirectoryNode(allocator: Allocator, bytes: []const u8) (MerkleError || 
         .files = files,
         .directories = dirs,
     };
+}
+
+fn isEntryName(name: []const u8) bool {
+    return std.mem.indexOfScalar(u8, name, '/') == null and fs_mod.isCleanRelativePath(name);
 }
 
 pub fn buildTree(allocator: Allocator, entries: []const TreeEntry) MerkleError!BuiltTree {
@@ -372,5 +378,18 @@ test "deserializeDirectoryNode rejects entry counts the blob is too short to hol
         try le_codec.appendInt(u32, &blob, gpa, c[0]);
         try le_codec.appendInt(u32, &blob, gpa, c[1]);
         try std.testing.expectError(error.InvalidDirectoryBlob, deserializeDirectoryNode(gpa, blob.items));
+    }
+}
+
+test "deserializeDirectoryNode rejects an entry name that is empty, a dot segment or a path" {
+    const gpa = std.testing.allocator;
+    const d = Digest.fromBytes("x");
+    for ([_][]const u8{ "", ".", "..", "a/b", "/abs" }) |name| {
+        const as_file = try serializeDirectoryNode(gpa, .{ .files = &.{.{ .name = name, .digest = d, .is_executable = false }}, .directories = &.{} });
+        defer gpa.free(as_file);
+        try std.testing.expectError(error.InvalidDirectoryBlob, deserializeDirectoryNode(gpa, as_file));
+        const as_dir = try serializeDirectoryNode(gpa, .{ .files = &.{}, .directories = &.{.{ .name = name, .digest = d }} });
+        defer gpa.free(as_dir);
+        try std.testing.expectError(error.InvalidDirectoryBlob, deserializeDirectoryNode(gpa, as_dir));
     }
 }

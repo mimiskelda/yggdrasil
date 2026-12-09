@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const depset_mod = @import("../depset/depset.zig");
 const digest_mod = @import("../cas/digest.zig");
 const exec_constraint = @import("../loader/exec_constraint.zig");
+const fs_mod = @import("../loader/fs.zig");
 
 pub const DepsetId = depset_mod.DepsetId;
 pub const Digest = digest_mod.Digest;
@@ -13,6 +14,7 @@ pub const IrError = error{
     InvalidRuleOutput,
     InvalidExecConstraint,
     InvalidProviderValue,
+    InvalidOutputPath,
 } || Allocator.Error || std.json.ParseError(std.json.Scanner);
 
 pub const EnvVar = struct {
@@ -358,6 +360,7 @@ fn parseActionJson(a: Allocator, val: std.json.Value) IrError!Action {
     };
     const argv = try parseStringArray(a, obj.get("argv") orelse return error.InvalidRuleOutput);
     const outputs = try parseStringArray(a, obj.get("outputs") orelse return error.InvalidRuleOutput);
+    for (outputs) |out_path| if (!fs_mod.isCleanRelativePath(out_path)) return error.InvalidOutputPath;
     const input_depset = try parseU64(obj.get("input_depset") orelse return error.InvalidRuleOutput);
 
     const env = if (obj.get("env")) |ev| try parseKeyValueArray(EnvVar, a, ev) else &[_]EnvVar{};
@@ -675,4 +678,20 @@ test "overrideExec sets every action and the run spec, whatever the rule chose" 
     out.overrideExec(.target);
     for (out.actions) |act| try std.testing.expectEqual(Exec.target, act.exec);
     try std.testing.expectEqual(Exec.target, out.run_spec.?.exec);
+}
+
+test "an action output that is absolute, empty or leaves its directory fails the parse" {
+    const bad = [_][]const u8{ "../x", "a/../../x", "/tmp/x", "", "a//b", "./a", "a/." };
+    for (bad) |out| {
+        const json = try std.fmt.allocPrint(std.testing.allocator,
+            \\{{"actions":[{{"argv":["a"],"input_depset":0,"outputs":["{s}"]}}]}}
+        , .{out});
+        defer std.testing.allocator.free(json);
+        try std.testing.expectError(error.InvalidOutputPath, parseRuleOutputJson(std.testing.allocator, json));
+    }
+    var ok = try parseRuleOutputJson(std.testing.allocator,
+        \\{"actions":[{"argv":["a"],"input_depset":0,"outputs":["pkg/out.txt"]}]}
+    );
+    defer ok.deinit();
+    try std.testing.expectEqualStrings("pkg/out.txt", ok.actions[0].outputs[0]);
 }

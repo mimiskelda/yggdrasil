@@ -290,6 +290,10 @@ pub fn materializeGuestOutput(
             diagnostic.report(diag, "rule output sets \"exec\" to something other than \"any\" or \"target\"", .{});
             return error.InvalidRuleOutput;
         },
+        error.InvalidOutputPath => {
+            diagnostic.report(diag, "rule output declares an action output that is not a clean relative path", .{});
+            return error.InvalidRuleOutput;
+        },
         else => {
             diagnostic.report(diag, "rule output has an invalid actions/run_spec/providers/externals shape", .{});
             return error.InvalidRuleOutput;

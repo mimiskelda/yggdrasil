@@ -653,6 +653,7 @@ pub const RemoteExecutor = struct {
         rel_path: []const u8,
         is_executable: bool,
     ) !void {
+        if (!fs_mod.isCleanRelativePath(rel_path)) return error.InvalidOutputPath;
         const slash = std.mem.findScalarLast(u8, rel_path, '/');
         if (slash) |i| try dest_dir.createDirPath(io, rel_path[0..i]);
 
@@ -2221,4 +2222,34 @@ test "concurrent actions sharing the directory memo prepare the same blobs as wi
         try std.testing.expectEqual(null, e);
         try std.testing.expectEqualStrings(&w, &g);
     }
+}
+
+test "downloadBlobToFile refuses an output path that is absolute or leaves the output directory" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const d = try cas.putBytes(io, "payload");
+
+    try tmp.dir.createDirPath(io, "out/inner");
+    var out = try tmp.dir.openDir(io, "out/inner", .{});
+    defer out.close(io);
+    var executor: RemoteExecutor = .{ .allocator = gpa, .client = undefined, .cas = &cas, .skip_cache_lookup = false, .uploads = undefined };
+
+    const escape = try std.fmt.allocPrint(gpa, "{s}/abs.txt", .{root});
+    defer gpa.free(escape);
+    for ([_][]const u8{ "../escape.txt", "a/../../escape.txt", escape }) |p| {
+        try std.testing.expectError(error.InvalidOutputPath, executor.downloadBlobToFile(io, gpa, d, out, p, false));
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out/escape.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "abs.txt", .{}));
+
+    try executor.downloadBlobToFile(io, gpa, d, out, "pkg/ok.txt", false);
+    const body = try out.readFileAlloc(io, "pkg/ok.txt", gpa, .unlimited);
+    defer gpa.free(body);
+    try std.testing.expectEqualStrings("payload", body);
 }
