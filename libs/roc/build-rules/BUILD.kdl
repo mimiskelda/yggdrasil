@@ -38,7 +38,7 @@ zig_fmt_check "zig-fmt-check" {
 }
 
 genrule "archive" {
-    srcs "rules-archive.ts" "README.md" "platform/host.zig" {
+    srcs "rules-archive.ts" "platform/host.zig" {
         glob "*.roc" "*.zig" "platform/*.roc" "scripts/**"
     }
     deps "//libs/zig/sindri-rule:lib"

@@ -12,14 +12,13 @@ const sources: Entry[] = [
   { path: 'scripts/run.ts', mode: 0o755, data: text('console.log(1)\n') },
   { path: 'genrule.roc', mode: 0o644, data: text('app [rule] {}\n') },
   { path: 'platform/Rule.roc', mode: 0o644, data: text('protocol_version = 3\n') },
-  { path: 'README.md', mode: 0o644, data: text('# rules\n') },
+  { path: 'zig_rule.zig', mode: 0o644, data: text('const x = 1;\n') },
 ];
 
-test('the archive carries the Roc and Zig rules, the platform, the Zig rule library sources, the scripts, the README and the host object only', () => {
+test('the archive carries the Roc and Zig rules, the platform, the Zig rule library sources, the scripts and the host object only', () => {
   const packaged = [
     'genrule.roc',
     'concat_files.zig',
-    'README.md',
     'platform/Rule.roc',
     'sindri-rule/src/root.zig',
     'sindri-rule/src/protocol.zig',
@@ -27,7 +26,9 @@ test('the archive carries the Roc and Zig rules, the platform, the Zig rule libr
     'scripts/nested/helper.ts',
   ];
   const left = [
+    'README.md',
     'CHANGELOG.md',
+    'docs.md',
     'BUILD.kdl',
     'release-please.json',
     'tsconfig.json',
@@ -61,7 +62,7 @@ test('entries are sorted, owned by 0:0 at mtime 0, with modes 0644 or 0755, unde
   const bytes = archive(sources, host);
   assert.deepEqual([...bytes.subarray(3, 8)], [0, 0, 0, 0, 0]);
   const files = untar(bytes);
-  assert.deepEqual([...files.keys()], ['README.md', 'genrule.roc', 'platform/Rule.roc', HOST_OBJECT, 'scripts/run.ts']);
+  assert.deepEqual([...files.keys()], ['genrule.roc', 'platform/Rule.roc', HOST_OBJECT, 'scripts/run.ts', 'zig_rule.zig']);
   assert.equal(files.get('scripts/run.ts')!.mode, 0o755);
   assert.equal(files.get('genrule.roc')!.mode, 0o644);
   assert.deepEqual(files.get(HOST_OBJECT)!.data, host);
@@ -87,7 +88,7 @@ test('the content hash names every packaged source, its mode, the host source an
   const changed = (i: number, entry: Partial<Entry>) => sources.map((s, j) => (j === i ? { ...s, ...entry } : s));
   assert.notEqual(contentHash(changed(0, { data: text('console.log(2)\n') }), host, '0.17.1'), base);
   assert.notEqual(contentHash(changed(0, { mode: 0o644 }), host, '0.17.1'), base);
-  assert.notEqual(contentHash(changed(3, { path: 'README.txt' }), host, '0.17.1'), base);
+  assert.notEqual(contentHash(changed(3, { path: 'other_rule.zig' }), host, '0.17.1'), base);
   assert.notEqual(contentHash(sources.slice(1), host, '0.17.1'), base);
   assert.notEqual(contentHash(sources, text('const x = 2;\n'), '0.17.1'), base);
   assert.notEqual(contentHash(sources, host, '0.17.2'), base);
@@ -114,7 +115,6 @@ test('readSources hashes a checkout without building and ignores what the archiv
     assert.deepEqual(
       readSources(dir).map((e) => [e.path, e.mode]),
       [
-        ['README.md', 0o644],
         ['concat_files.zig', 0o644],
         ['genrule.roc', 0o644],
         ['platform/Rule.roc', 0o644],
@@ -123,6 +123,7 @@ test('readSources hashes a checkout without building and ignores what the archiv
       ],
     );
     write('CHANGELOG.md', '## 1.0.0\n');
+    write('README.md', '# edited\n');
     write('genrule.test.mjs', 'test\n');
     write('platform/targets/wasm32/host.wasm', 'wasm');
     write('BUILD.kdl', 'x\n');

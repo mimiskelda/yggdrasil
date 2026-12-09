@@ -12,7 +12,7 @@ rules_dir "libs/roc/build-rules"
 // packages whose resolved dependencies changed
 // (docs/decisions/0031-sindri-affected-bun-lockfile.md).
 affected {
-    global_inputs "sindri" "apps/sindri/**" "libs/zig/kdl/**" "libs/zig/curl/**" "libs/zig/sindri-rule/src/**"
+    global_inputs "sindri" "apps/sindri/build.zig" "apps/sindri/build.zig.zon" "apps/sindri/BUILD.kdl" "apps/sindri/prebuilt.json" "apps/sindri/wasmtime.version" "apps/sindri/src/**/*.zig" "apps/sindri/src/**/*.ndjson" "libs/zig/kdl/build.zig" "libs/zig/kdl/build.zig.zon" "libs/zig/kdl/src/**/*.zig" "libs/zig/curl/build.zig" "libs/zig/curl/build.zig.zon" "libs/zig/curl/src/**/*.zig" "libs/zig/sindri-rule/src/**/*.zig"
 }
 
 // Selection tags (`--tags`): free-form metadata for selecting targets. What a

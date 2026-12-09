@@ -19,7 +19,7 @@ export function isPackaged(rel: string): boolean {
   const parts = rel.split('/');
   if (parts.some((p) => p.startsWith('.'))) return false;
   if (/\.test\.[^/]+$/.test(rel)) return false;
-  if (parts.length === 1) return rel === 'README.md' || rel.endsWith('.roc') || rel.endsWith('.zig');
+  if (parts.length === 1) return rel.endsWith('.roc') || rel.endsWith('.zig');
   if (parts[0] === 'platform') return parts.length === 2 && rel.endsWith('.roc');
   if (parts[0] === ZIG_RULE_LIBRARY) return parts.length === 3 && parts[1] === 'src' && rel.endsWith('.zig');
   return parts[0] === 'scripts';
