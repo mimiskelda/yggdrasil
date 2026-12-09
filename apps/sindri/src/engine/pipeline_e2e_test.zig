@@ -429,6 +429,50 @@ test "unknown rule is a hard error naming the rule and the directory searched" {
     );
 }
 
+test "a source that resolves outside the workspace fails the build, naming it and its target, and never reaches the CAS" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var host = std.testing.tmpDir(.{});
+    defer host.cleanup();
+    try host.dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "host secret" });
+    const host_root = try host.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(host_root);
+    const host_file = try std.fmt.allocPrint(gpa, "{s}/secret.txt", .{host_root});
+    defer gpa.free(host_file);
+
+    var fx = try Fixture.init(io, gpa, "workspace \"w\"\nrules_dir \"rules\"\n",
+        \\genrule "link" {
+        \\    srcs "leak.txt"
+        \\}
+        \\genrule "dir" {
+        \\    srcs "host/secret.txt"
+        \\}
+        \\genrule "dots" {
+        \\    srcs "../../secret.txt"
+        \\}
+        \\
+    );
+    defer fx.deinit(gpa);
+    try fx.writeRule(io, "genrule", wat_fixture.genrule_template);
+    try fx.tmp.dir.symLink(io, host_file, "pkg/leak.txt", .{});
+    try fx.tmp.dir.symLink(io, host_root, "pkg/host", .{ .is_directory = true });
+
+    var diag = pipeline.Diagnostic.init(gpa);
+    defer diag.deinit();
+    for ([_][2][]const u8{
+        .{ "//pkg:link", "source file pkg/leak.txt of //pkg:link is outside the workspace" },
+        .{ "//pkg:dir", "source file pkg/host/secret.txt of //pkg:dir is outside the workspace" },
+        .{ "//pkg:dots", "source file pkg/../../secret.txt of //pkg:dots is outside the workspace" },
+    }) |case| {
+        try fx.expectBuildError(io, gpa, case[0], error.SourceOutsideWorkspace, &diag);
+        try std.testing.expectEqualStrings(case[1], diag.get().?);
+    }
+
+    var cas = try @import("../cas/local_cas.zig").LocalCas.init(io, gpa, fx.root);
+    defer cas.deinit(io);
+    try std.testing.expect(!cas.contains(io, @import("../cas/digest.zig").Digest.fromBytes("host secret")));
+}
+
 test "rules declaring another protocol fail the build before any rule is read, naming both versions" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;

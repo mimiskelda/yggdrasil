@@ -2450,17 +2450,18 @@ test "readWorkspaceFile reads a file or an in-workspace link and refuses one tha
     var ws = try tmp.dir.openDir(io, "ws", .{});
     defer ws.close(io);
     try ws.symLink(io, "../../secret.txt", "pkg/leak.txt", .{});
-    try ws.symLink(io, "..", "pkg/up", .{ .is_directory = true });
+    try ws.symLink(io, "../..", "pkg/host", .{ .is_directory = true });
+    try ws.symLink(io, "..", "pkg/root", .{ .is_directory = true });
     try ws.symLink(io, "real.txt", "pkg/alias.txt", .{});
     const root = try ws.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
 
-    for ([_][]const u8{ "pkg/real.txt", "pkg/alias.txt" }) |rel| {
+    for ([_][]const u8{ "pkg/real.txt", "pkg/alias.txt", "pkg/root/pkg/real.txt" }) |rel| {
         const got = try readWorkspaceFile(io, gpa, root, rel, 1024);
         defer gpa.free(got);
         try std.testing.expectEqualStrings("inside", got);
     }
-    for ([_][]const u8{ "pkg/leak.txt", "pkg/up/../secret.txt", "../secret.txt", "/etc/hosts" }) |rel| {
+    for ([_][]const u8{ "pkg/leak.txt", "pkg/host/secret.txt", "../secret.txt", "/etc/hosts" }) |rel| {
         try std.testing.expectError(error.FileOutsideWorkspace, readWorkspaceFile(io, gpa, root, rel, 1024));
     }
 }

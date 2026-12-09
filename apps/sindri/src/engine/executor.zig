@@ -169,7 +169,7 @@ pub const SandboxExecutor = struct {
         if (req.action.argv.len == 0) return error.EmptyArgv;
 
         for (req.action.outputs) |out_path| {
-            if (!isSafeRelativePath(out_path)) return error.InvalidOutputPath;
+            if (!fs_mod.isCleanRelativePath(out_path)) return error.InvalidOutputPath;
             if (isBelowMountDir(out_path)) return error.InvalidOutputPath;
         }
         std.debug.assert(req.toolchains.len == req.action.toolchains.len);
@@ -540,17 +540,6 @@ fn notRegular(out_path: []const u8, diag: ?*diagnostic.Diagnostic) error{Missing
 fn inSandbox(sandbox_real: []const u8, real: []const u8) ?[]const u8 {
     if (real.len <= sandbox_real.len + 1 or !std.mem.startsWith(u8, real, sandbox_real) or real[sandbox_real.len] != '/') return null;
     return real[sandbox_real.len + 1 ..];
-}
-
-pub fn isSafeRelativePath(path: []const u8) bool {
-    if (path.len == 0 or path[0] == '/') return false;
-    var it = std.mem.splitScalar(u8, path, '/');
-    while (it.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) {
-            return false;
-        }
-    }
-    return true;
 }
 
 const posix = std.posix;

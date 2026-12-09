@@ -280,15 +280,15 @@ pub const SourceCache = struct {
         const own = try ws_dir.statFile(io, rel_path, .{ .follow_symlinks = false });
         const parent = Io.Dir.path.dirnamePosix(rel_path) orelse "";
         if (parent.len > 0 and !self.contained_dirs.contains(parent)) {
-            try self.requireInside(io, ws_dir, parent);
+            try self.requireInside(io, ws_dir, parent, true);
             try self.contained_dirs.put(self.gpa, try self.arena.allocator().dupe(u8, parent), {});
         }
         if (own.kind != .sym_link) return own;
-        try self.requireInside(io, ws_dir, rel_path);
+        try self.requireInside(io, ws_dir, rel_path, false);
         return ws_dir.statFile(io, rel_path, .{});
     }
 
-    fn requireInside(self: *SourceCache, io: Io, ws_dir: Io.Dir, rel_path: []const u8) !void {
+    fn requireInside(self: *SourceCache, io: Io, ws_dir: Io.Dir, rel_path: []const u8, root_allowed: bool) !void {
         const root = self.ws_real orelse root: {
             const r = try ws_dir.realPathFileAlloc(io, ".", self.arena.allocator());
             self.ws_real = r;
@@ -296,7 +296,9 @@ pub const SourceCache = struct {
         };
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = try ws_dir.realPathFile(io, rel_path, &buf);
-        if (!fs_mod.isWithinRoot(root, buf[0..n])) return error.SourceOutsideWorkspace;
+        const real = buf[0..n];
+        if (root_allowed and std.mem.eql(u8, real, root)) return;
+        if (!fs_mod.isWithinRoot(root, real)) return error.SourceOutsideWorkspace;
     }
 
     pub fn save(self: *SourceCache, io: Io, ws_dir: Io.Dir) !void {
@@ -706,6 +708,7 @@ test "ingestWithin refuses a source that resolves outside the workspace and keep
     try ws.symLink(io, "../..", "pkg/host", .{ .is_directory = true });
     try ws.symLink(io, "real.txt", "pkg/alias.txt", .{});
     try ws.symLink(io, "sub", "pkg/linked", .{ .is_directory = true });
+    try ws.symLink(io, "..", "pkg/root", .{ .is_directory = true });
 
     var cache = SourceCache.initEmpty(testing.allocator, 0);
     defer cache.deinit();
@@ -728,6 +731,8 @@ test "ingestWithin refuses a source that resolves outside the workspace and keep
     try testing.expect(alias.digest.eql(Digest.fromBytes("inside")));
     const nested = try cache.ingestWithin(io, &fx.cas, ws, "pkg/linked/nested.txt");
     try testing.expect(nested.digest.eql(Digest.fromBytes("nested")));
+    const via_root = try cache.ingestWithin(io, &fx.cas, ws, "pkg/root/pkg/real.txt");
+    try testing.expect(via_root.digest.eql(Digest.fromBytes("inside")));
 
     const unchecked = try cache.ingest(io, &fx.cas, ws, "pkg/relative-leak.txt");
     try testing.expect(unchecked.digest.eql(Digest.fromBytes("host secret")));
