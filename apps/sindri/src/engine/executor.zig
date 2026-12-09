@@ -391,6 +391,7 @@ pub fn materializeFile(
     is_executable: bool,
     opts: MaterializeOptions,
 ) !void {
+    if (!fs_mod.isCleanRelativePath(rel_path)) return error.InvalidOutputPath;
     const parent = Io.Dir.path.dirname(rel_path);
     if (parent) |p| {
         if (p.len > 0) {
@@ -1695,4 +1696,27 @@ test "materializeFile gives a sandbox input its own inode, so writing it leaves 
     const blob = try cas.getBytes(io, gpa, data);
     defer gpa.free(blob);
     try std.testing.expectEqualStrings("input", blob);
+}
+
+test "materializeFile refuses a path that is absolute or leaves the destination directory" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const data = try cas.putBytes(io, "payload");
+
+    try tmp.dir.createDirPath(io, "out/inner");
+    var out = try tmp.dir.openDir(io, "out/inner", .{ .iterate = true });
+    defer out.close(io);
+    const escape = try std.fmt.allocPrint(gpa, "{s}/abs.txt", .{root});
+    defer gpa.free(escape);
+    for ([_][]const u8{ "../escape.txt", "a/../../escape.txt", escape }) |p| {
+        try std.testing.expectError(error.InvalidOutputPath, materializeFile(io, &cas, out, p, data, false, .{ .read_only = false }));
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out/escape.txt", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "abs.txt", .{}));
 }
