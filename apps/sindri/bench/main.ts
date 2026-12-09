@@ -91,12 +91,20 @@ function treeDigest(repo: string, dir: string): string | null {
   return h.digest('hex');
 }
 
+const RULES_DIRS = ['libs/zig/build-rules', 'libs/roc/build-rules'];
+
+function rulesDirOf(repo: string): string {
+  const dir = RULES_DIRS.map((d) => join(repo, d)).find((d) => existsSync(d));
+  if (!dir) fail(`no build rules directory in ${repo} (looked for ${RULES_DIRS.join(', ')})`);
+  return dir;
+}
+
 function measuredInputs(repo: string): Record<string, string> {
   const inputs: Record<string, string> = { 'launcher source hash': launcherHash(repo) };
   for (const file of ['sindri', 'mise.toml', 'WORKSPACE.kdl']) {
     if (existsSync(join(repo, file))) inputs[file] = sha256(readFileSync(join(repo, file)));
   }
-  for (const dir of ['libs/zig/build-rules', 'libs/zig/sindri-rule']) {
+  for (const dir of [...RULES_DIRS, 'libs/zig/sindri-rule']) {
     const digest = treeDigest(repo, dir);
     if (digest !== null) inputs[dir] = digest;
   }
@@ -265,7 +273,7 @@ interface Side {
 }
 
 function setUp(side: Side, dir: string, opts: { seed: number; targets: number; jobs: string[]; launcher: boolean; toolEnv: boolean }): Context {
-  const rulesDir = join(side.repo, 'libs/zig/build-rules');
+  const rulesDir = rulesDirOf(side.repo);
   const workspace = join(dir, 'workspace');
   rmSync(workspace, { recursive: true, force: true });
   mkdirSync(workspace, { recursive: true });
