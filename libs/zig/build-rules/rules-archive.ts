@@ -134,8 +134,6 @@ export function gzip(data: Uint8Array): Buffer {
 }
 
 export function archive(sources: Entry[]): Buffer {
-  const roc = sources.find((entry) => entry.path.endsWith('.roc'));
-  if (roc) throw new Error(`${roc.path}: a rules archive holds Zig rules only`);
   return gzip(tar(sources));
 }
 

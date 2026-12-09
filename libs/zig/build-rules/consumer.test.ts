@@ -194,7 +194,7 @@ test('rules archived for another rule protocol fail to load with both versions',
   const root = consumer(t, pinned(pin));
   const build = await sindriAsync(root, ['build', '//greet:bundle'], isolatedStore(tempDir(t, 'sindri-rules-store-')));
   assert.notEqual(build.status, 0, build.output);
-  assert.match(build.output, /speak rule protocol 99; this Sindri speaks \d+( to \d+)?: update Sindri, or pin rules for protocol \d+/);
+  assert.match(build.output, /speak rule protocol 99; this Sindri speaks \d+: update Sindri, or pin rules for protocol \d+/);
 });
 
 const raceTests = ['t1', 't2', 't3', 't4'];
