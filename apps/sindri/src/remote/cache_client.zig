@@ -244,11 +244,18 @@ pub const CacheClient = struct {
         const proto_digests = try allocator.alloc(proto.Digest, hexes.len);
         defer allocator.free(proto_digests);
 
+        var asked = std.AutoHashMapUnmanaged(CasDigest, void).empty;
+        defer asked.deinit(allocator);
+
         var start: usize = 0;
         while (start < digests.len) {
             const end = @min(digests.len, start + max_find_missing_digests);
             const chunk = digests[start..end];
-            for (chunk, 0..) |d, i| proto_digests[i] = proto.Digest.fromCas(d, &hexes[i]);
+            asked.clearRetainingCapacity();
+            for (chunk, 0..) |d, i| {
+                proto_digests[i] = proto.Digest.fromCas(d, &hexes[i]);
+                try asked.put(allocator, d, {});
+            }
 
             const req = proto.FindMissingBlobsRequest{
                 .instance_name = self.instance_name,
@@ -264,7 +271,8 @@ pub const CacheClient = struct {
                 const fmb = try proto.FindMissingBlobsResponse.decode(allocator, resp.messages[0]);
                 defer fmb.freeDecoded(allocator);
                 for (fmb.missing_blob_digests) |pd| {
-                    try missing.append(allocator, pd.toCas() catch return error.InvalidRemoteDigest);
+                    const d = pd.toCas() catch return error.InvalidRemoteDigest;
+                    if (asked.remove(d)) try missing.append(allocator, d);
                 }
             }
             start = end;
@@ -859,6 +867,7 @@ const CountingCas = struct {
     bytestream_writes: usize = 0,
     entry_status: i32 = 0,
     fail_batch_update: bool = false,
+    claim_missing: []const CasDigest = &.{},
 
     fn deinit(self: *CountingCas, gpa: Allocator) void {
         var it = self.blobs.valueIterator();
@@ -906,6 +915,9 @@ const CountingCas = struct {
             for (req.blob_digests) |pd| {
                 if (!self.blobs.contains((try pd.toCas()).hash)) try missing.append(alloc, pd);
             }
+            const claim_hexes = try alloc.alloc([64]u8, self.claim_missing.len);
+            defer alloc.free(claim_hexes);
+            for (self.claim_missing, claim_hexes) |d, *hex| try missing.append(alloc, proto.Digest.fromCas(d, hex));
             return ok(alloc, try (proto.FindMissingBlobsResponse{ .missing_blob_digests = missing.items }).encode(alloc));
         }
         if (std.mem.eql(u8, method, Methods.batch_update_blobs)) {
@@ -1226,5 +1238,30 @@ test "uploadBlobs frees a blob read for the next batch when flushing the previou
     const first = try cas.putBytes(io, "first blob, thirty bytes long.");
     const second = try cas.putBytes(io, "second blob, thirty bytes long");
     try std.testing.expectError(error.ConnectionResetByPeer, client.uploadBlobs(io, gpa, &cas, &.{}, &.{ first, second }));
+    try std.testing.expectEqualSlices(usize, &.{1}, server.batch_update_calls.items);
+}
+
+test "uploadMissingBlobs uploads only the blobs it asked about, whatever else the server calls missing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+
+    const asked = try cas.putBytes(io, "blob of this build");
+    const unrelated = try cas.putBytes(io, "blob of another workspace");
+    const asked_twice = CasDigest.fromBytes("blob of this build");
+
+    var server: CountingCas = .{ .claim_missing = &.{ unrelated, asked_twice } };
+    defer server.deinit(gpa);
+    var client = try CacheClient.init(gpa, server.transport(), .{});
+    defer client.deinit();
+
+    try client.uploadMissingBlobs(io, gpa, &cas, &.{}, &.{asked});
+    try std.testing.expect(server.blobs.contains(asked.hash));
+    try std.testing.expect(!server.blobs.contains(unrelated.hash));
     try std.testing.expectEqualSlices(usize, &.{1}, server.batch_update_calls.items);
 }

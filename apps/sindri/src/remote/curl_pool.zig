@@ -93,9 +93,36 @@ pub fn isHeaderValue(value: []const u8) bool {
     return true;
 }
 
-pub fn bearerLine(allocator: std.mem.Allocator, token: ?[]const u8) error{ InvalidHeader, OutOfMemory }!?[:0]u8 {
+pub fn isCleartextRemote(endpoint: []const u8) bool {
+    const scheme = "http://";
+    if (endpoint.len < scheme.len or !std.ascii.eqlIgnoreCase(endpoint[0..scheme.len], scheme)) return false;
+    const rest = endpoint[scheme.len..];
+    const authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+    const host_port = if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| authority[at + 1 ..] else authority;
+    const host = if (std.mem.startsWith(u8, host_port, "["))
+        host_port[1 .. std.mem.indexOfScalar(u8, host_port, ']') orelse host_port.len]
+    else
+        host_port[0 .. std.mem.indexOfScalar(u8, host_port, ':') orelse host_port.len];
+    return !isLoopbackHost(host);
+}
+
+fn isLoopbackHost(host: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or std.mem.eql(u8, host, "::1")) return true;
+    var octets = std.mem.splitScalar(u8, host, '.');
+    var count: usize = 0;
+    var first: u8 = 0;
+    while (octets.next()) |octet| : (count += 1) {
+        if (octet.len == 0 or octet.len > 3) return false;
+        const v = std.fmt.parseInt(u8, octet, 10) catch return false;
+        if (count == 0) first = v;
+    }
+    return count == 4 and first == 127;
+}
+
+pub fn bearerLine(allocator: std.mem.Allocator, endpoint: []const u8, token: ?[]const u8) error{ InvalidHeader, CleartextBearerToken, OutOfMemory }!?[:0]u8 {
     const t = token orelse return null;
     if (t.len == 0 or !isHeaderValue(t)) return error.InvalidHeader;
+    if (isCleartextRemote(endpoint)) return error.CleartextBearerToken;
     return try std.fmt.allocPrintSentinel(allocator, "authorization: Bearer {s}", .{t}, 0);
 }
 
@@ -292,4 +319,29 @@ test "recordCurlOutcome trims the text, falls back to the code's text, and clear
     recordCurlOutcome(0, "", "No error");
     try std.testing.expectEqual(@as(c_int, 0), last_curl_failure.code);
     try std.testing.expectEqualStrings("", last_curl_failure.text());
+}
+
+test "isCleartextRemote is true only for http:// to a host other than loopback" {
+    try std.testing.expect(isCleartextRemote("http://cache.example.com"));
+    try std.testing.expect(isCleartextRemote("HTTP://cache.example.com:8080/x"));
+    try std.testing.expect(isCleartextRemote("http://10.0.0.5:50051"));
+    try std.testing.expect(isCleartextRemote("http://127.0.0.1.example.com"));
+    try std.testing.expect(isCleartextRemote("http://localhost@cache.example.com"));
+    try std.testing.expect(isCleartextRemote("http://[::2]:50051"));
+    try std.testing.expect(!isCleartextRemote("https://cache.example.com"));
+    try std.testing.expect(!isCleartextRemote("http://localhost:8787"));
+    try std.testing.expect(!isCleartextRemote("http://LOCALHOST"));
+    try std.testing.expect(!isCleartextRemote("http://127.0.0.1:50051/"));
+    try std.testing.expect(!isCleartextRemote("http://127.8.9.10"));
+    try std.testing.expect(!isCleartextRemote("http://[::1]:50051"));
+    try std.testing.expect(!isCleartextRemote("http://user@localhost:8787"));
+}
+
+test "bearerLine refuses a token for a cleartext remote and takes one without a token" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.CleartextBearerToken, bearerLine(gpa, "http://cache.example.com", "secret"));
+    try std.testing.expectEqual(null, try bearerLine(gpa, "http://cache.example.com", null));
+    const line = (try bearerLine(gpa, "https://cache.example.com", "secret")).?;
+    defer freeSecret(gpa, line);
+    try std.testing.expectEqualStrings("authorization: Bearer secret", line);
 }

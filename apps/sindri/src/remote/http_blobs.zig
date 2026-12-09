@@ -125,7 +125,7 @@ pub const HttpBlobClient = struct {
         const https = std.mem.startsWith(u8, trimmed, "https://");
         if (!https and !std.mem.startsWith(u8, trimmed, "http://")) return error.InvalidUrl;
 
-        const auth = try curl_pool.bearerLine(allocator, options.bearer_token);
+        const auth = try curl_pool.bearerLine(allocator, trimmed, options.bearer_token);
         errdefer if (auth) |a| curl_pool.freeSecret(allocator, a);
         return .{
             .allocator = allocator,
@@ -323,4 +323,15 @@ test "Download verifies the bytes it wrote and refuses more than the digest's si
     var wrong = Download.init(io, file, expected);
     try wrong.write("hello_world");
     try std.testing.expect(!wrong.verified());
+}
+
+test "HttpBlobClient takes a bearer token only over https or to a loopback host" {
+    const gpa = std.testing.allocator;
+    try std.testing.expectError(error.CleartextBearerToken, HttpBlobClient.init(gpa, "http://cache.example.com", .{ .bearer_token = "secret" }));
+    for ([_][]const u8{ "https://cache.example.com", "http://127.0.0.1:1", "http://[::1]:1", "http://localhost:8787" }) |endpoint| {
+        var client = try HttpBlobClient.init(gpa, endpoint, .{ .bearer_token = "secret" });
+        client.deinit();
+    }
+    var anonymous = try HttpBlobClient.init(gpa, "http://cache.example.com", .{});
+    anonymous.deinit();
 }

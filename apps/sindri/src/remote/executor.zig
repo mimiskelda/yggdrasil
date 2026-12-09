@@ -249,7 +249,11 @@ pub const RemoteExecutor = struct {
         if (try self.getActionResult(io, allocator, prepared.action_digest)) |cached| {
             var result = cached;
             errdefer result.deinit();
-            if (result.exit_code == 0) try self.localizeStreams(io, allocator, &result);
+            if (!usableCachedResult(req, &result)) {
+                result.deinit();
+                return null;
+            }
+            try self.localizeStreams(io, allocator, &result);
             _ = self.stats.remote_cache_hits.fetchAdd(1, .monotonic);
             return result;
         }
@@ -272,26 +276,12 @@ pub const RemoteExecutor = struct {
         if (req.stages) |s| s.report(.uploading, "");
         _ = try self.uploadMissingBlobs(io, allocator, &prepared, false);
 
-        var reuploads: usize = 0;
-        var exec_outcome = while (true) {
-            const since = self.uploads.lastUpload(io);
-            break self.submitExecute(io, allocator, prepared.action_digest, skip_cache_lookup, req.stages, req.diag) catch |err| {
-                if (err != error.RemoteInputsMissing or reuploads == max_missing_input_reuploads) return err;
-                reuploads += 1;
-                if (req.stages) |s| s.report(.uploading, "");
-                const missing = self.uploadMissingBlobs(io, allocator, &prepared, true) catch |upload_err| {
-                    if (req.diag) |d| d.clear();
-                    return upload_err;
-                };
-                if (missing == 0) {
-                    const all = try prepared.blobDigests(allocator);
-                    defer allocator.free(all);
-                    if (!self.uploads.uploadedSince(io, all, since)) return err;
-                }
-                if (req.diag) |d| d.clear();
-                continue;
-            };
-        };
+        var exec_outcome = try self.submitWithReuploads(io, allocator, &prepared, req, skip_cache_lookup);
+        if (exec_outcome.cached_result and !usableCachedResult(req, &exec_outcome.result)) {
+            exec_outcome.freeOutput(allocator);
+            exec_outcome.result.deinit();
+            exec_outcome = try self.submitWithReuploads(io, allocator, &prepared, req, true);
+        }
         defer exec_outcome.freeOutput(allocator);
         errdefer exec_outcome.result.deinit();
 
@@ -308,6 +298,40 @@ pub const RemoteExecutor = struct {
 
         try self.localizeStreams(io, allocator, &exec_outcome.result);
         return exec_outcome.result;
+    }
+
+    fn submitWithReuploads(
+        self: *RemoteExecutor,
+        io: Io,
+        allocator: Allocator,
+        prepared: *const PreparedReapiAction,
+        req: ExecuteRequest,
+        skip_cache_lookup: bool,
+    ) !ExecuteOutcome {
+        var reuploads: usize = 0;
+        while (true) {
+            const since = self.uploads.lastUpload(io);
+            return self.submitExecute(io, allocator, prepared.action_digest, skip_cache_lookup, req.stages, req.diag) catch |err| {
+                if (err != error.RemoteInputsMissing or reuploads == max_missing_input_reuploads) return err;
+                reuploads += 1;
+                if (req.stages) |s| s.report(.uploading, "");
+                const missing = self.uploadMissingBlobs(io, allocator, prepared, true) catch |upload_err| {
+                    if (req.diag) |d| d.clear();
+                    return upload_err;
+                };
+                if (missing == 0) {
+                    const all = try prepared.blobDigests(allocator);
+                    defer allocator.free(all);
+                    if (!self.uploads.uploadedSince(io, all, since)) return err;
+                }
+                if (req.diag) |d| d.clear();
+                continue;
+            };
+        }
+    }
+
+    fn usableCachedResult(req: ExecuteRequest, result: *const ActionResult) bool {
+        return result.exit_code == 0 and action_cache.outputsMatch(req.action.outputs, result.output_files);
     }
 
     fn localizeStreams(self: *RemoteExecutor, io: Io, allocator: Allocator, result: *ActionResult) error{OutOfMemory}!void {
@@ -1582,6 +1606,43 @@ test "RemoteExecutor cache hit fetches its stdout into LocalCas, and an unfetcha
     defer exec_hit.deinit();
     try std.testing.expect(exec_hit.stdout_digest.eql(CasDigest.fromBytes(stdout)));
     try std.testing.expect(exec_hit.stderr_digest.eql(CasDigest.empty));
+}
+
+test "RemoteExecutor treats a cached failed result or one without the declared outputs as a miss, and executes the action" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fx: StreamFixture = undefined;
+    try fx.init(io, gpa);
+    defer fx.deinit(io, gpa);
+
+    var out_hex: [64]u8 = undefined;
+    var fresh_hex: [64]u8 = undefined;
+    var other_hex: [64]u8 = undefined;
+    const out = proto.Digest.fromCas(CasDigest.fromBytes("remote-out"), &out_hex);
+    const fresh = CasDigest.fromBytes("fresh-out");
+    const other = proto.Digest.fromCas(CasDigest.fromBytes("other"), &other_hex);
+    const cases = [_]proto.ActionResult{
+        .{ .exit_code = 1, .output_files = &.{.{ .path = "out.txt", .digest = out }} },
+        .{ .output_files = &.{} },
+        .{ .output_files = &.{.{ .path = "other.txt", .digest = other }} },
+        .{ .output_files = &.{ .{ .path = "out.txt", .digest = out }, .{ .path = "other.txt", .digest = other } } },
+    };
+    for (cases) |cached| {
+        var server: StreamServer = .{
+            .cached = cached,
+            .executed = .{ .output_files = &.{.{ .path = "out.txt", .digest = proto.Digest.fromCas(fresh, &fresh_hex) }} },
+        };
+        var remote = try RemoteExecutor.init(gpa, server.transport(), &fx.cas, .{});
+        defer remote.deinit();
+        try std.testing.expectEqual(null, try remote.checkCache(io, gpa, fx.request()));
+        try std.testing.expectEqual(1, server.action_lookups);
+
+        var res = try remote.execute(io, gpa, fx.request());
+        defer res.deinit();
+        try std.testing.expectEqual(1, res.output_files.len);
+        try std.testing.expect(res.output_files[0].digest.eql(fresh));
+        try std.testing.expectEqual(0, remote.stats.remote_cache_hits.load(.monotonic));
+    }
 }
 
 const StageRecorder = struct {
