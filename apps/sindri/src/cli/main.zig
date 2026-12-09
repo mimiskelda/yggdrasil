@@ -1748,7 +1748,6 @@ test "parsePinArgs takes rules or plugin <name>, one source, --from, --cwd and -
     try std.testing.expectEqualStrings("/ws", plugin.cwd.?);
     try std.testing.expectError(error.MissingArgument, parsePinArgs(&.{"rules"}));
     try std.testing.expectError(error.MissingArgument, parsePinArgs(&.{ "plugin", "--from=x" }));
-    try std.testing.expectError(error.UnknownCommand, parsePinArgs(&.{ "resolver", "typescript", "https://h.example/m.wasm" }));
     try std.testing.expectError(error.UnexpectedArgument, parsePinArgs(&.{ "rules", "a", "b" }));
     try std.testing.expectError(error.UnknownFlag, parsePinArgs(&.{ "rules", "a", "--check" }));
     try std.testing.expectError(error.UnknownCommand, parsePinArgs(&.{"toolchain"}));

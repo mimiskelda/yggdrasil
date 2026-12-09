@@ -456,21 +456,6 @@ pub const WasmHost = struct {
         return gop.value_ptr.*;
     }
 
-    pub fn exportsFunc(_: *const WasmHost, module: *const Module, name: []const u8) bool {
-        var exports: c.wasm_exporttype_vec_t = undefined;
-        c.wasmtime_module_exports(module, &exports);
-        defer c.wasm_exporttype_vec_delete(&exports);
-        const items = if (exports.size == 0) &[_]?*c.wasm_exporttype_t{} else exports.data[0..exports.size];
-        for (items) |maybe| {
-            const ex = maybe orelse continue;
-            const n = c.wasm_exporttype_name(ex);
-            const bytes = if (n.*.size == 0) "" else n.*.data[0..n.*.size];
-            if (!std.mem.eql(u8, bytes, name)) continue;
-            return c.wasm_externtype_kind(c.wasm_exporttype_type(ex)) == c.WASM_EXTERN_FUNC;
-        }
-        return false;
-    }
-
     pub fn moduleFor(self: *WasmHost, wasm_bytes: []const u8, diag: ?*Diagnostic) !*Module {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(wasm_bytes, &hash, .{});

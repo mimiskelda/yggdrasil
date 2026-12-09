@@ -91,11 +91,11 @@ function treeDigest(repo: string, dir: string): string | null {
   return h.digest('hex');
 }
 
-const RULES_DIRS = ['libs/zig/build-rules', 'libs/roc/build-rules'];
+const RULES_DIR = 'libs/zig/build-rules';
 
 function rulesDirOf(repo: string): string {
-  const dir = RULES_DIRS.map((d) => join(repo, d)).find((d) => existsSync(d));
-  if (!dir) fail(`no build rules directory in ${repo} (looked for ${RULES_DIRS.join(', ')})`);
+  const dir = join(repo, RULES_DIR);
+  if (!existsSync(dir)) fail(`no build rules directory in ${repo} (looked for ${RULES_DIR})`);
   return dir;
 }
 
@@ -104,7 +104,7 @@ function measuredInputs(repo: string): Record<string, string> {
   for (const file of ['sindri', 'mise.toml', 'WORKSPACE.kdl']) {
     if (existsSync(join(repo, file))) inputs[file] = sha256(readFileSync(join(repo, file)));
   }
-  for (const dir of [...RULES_DIRS, 'libs/zig/sindri-rule']) {
+  for (const dir of [RULES_DIR, 'libs/zig/sindri-rule']) {
     const digest = treeDigest(repo, dir);
     if (digest !== null) inputs[dir] = digest;
   }

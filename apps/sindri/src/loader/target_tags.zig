@@ -2,18 +2,6 @@ const std = @import("std");
 const fs_mod = @import("fs.zig");
 const Allocator = std.mem.Allocator;
 
-pub const retired_tags = [_]struct { tag: []const u8, hint: []const u8 }{
-    .{ .tag = "manual", .hint = "wildcards skip publish and serve targets by their rule's PublishInfo or ServeInfo declaration" },
-    .{ .tag = "all-packages", .hint = "a rule declares AllPackagesInfo instead" },
-    .{ .tag = "ci", .hint = "`sindri test` and `sindri check` select tests and checks by TestInfo and CheckInfo" },
-};
-
-pub fn retiredHint(tag: []const u8) ?[]const u8 {
-    const key = tag[0 .. std.mem.findScalar(u8, tag, '=') orelse tag.len];
-    for (retired_tags) |r| if (std.mem.eql(u8, r.tag, key)) return r.hint;
-    return null;
-}
-
 pub const TagError = error{ InvalidTag, UndeclaredTag };
 pub const TemplateError = error{InvalidTemplate};
 pub const ResolveError = TagError || TemplateError || Allocator.Error;
@@ -354,14 +342,6 @@ const test_vocab: Vocabulary = .{
     },
     .derive = &.{"stacks/projects/{project}/aws/{env}/{region}"},
 };
-
-test "retiredHint names the replacement of a retired tag" {
-    try testing.expect(retiredHint("manual") != null);
-    try testing.expect(retiredHint("ci=always") != null);
-    try testing.expect(retiredHint("all-packages") != null);
-    try testing.expect(retiredHint("env=prod") == null);
-    try testing.expect(retiredHint("manually") == null);
-}
 
 test "parseTag enforces the strict tag syntax" {
     const plain = try parseTag("team/core:v1.2_x-y");

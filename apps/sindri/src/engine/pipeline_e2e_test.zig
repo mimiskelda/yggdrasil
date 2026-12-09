@@ -456,21 +456,6 @@ test "rules without a protocol declaration fail the build, naming the file" {
     try std.testing.expect(std.mem.startsWith(u8, diag.get().?, "rules at rules declare no rule protocol: rules/sindri-rule/src/protocol.zig not found"));
 }
 
-test "rules with a Roc rule fail the build before the protocol check, naming the Roc file and the fix" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var fx = try Fixture.init(io, gpa, "workspace \"w\"\nrules_dir \"rules\"\n", "genrule \"x\" {\n    srcs\n}\n");
-    defer fx.deinit(gpa);
-    try fx.writeRule(io, "genrule", wat_fixture.genrule_template);
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 3;\n" });
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/zig_test.roc", .data = "app [rule] {}\n" });
-
-    var diag = pipeline.Diagnostic.init(gpa);
-    defer diag.deinit();
-    try fx.expectBuildError(io, gpa, "//pkg:x", error.RocRules, &diag);
-    try std.testing.expectEqualStrings("rules at rules (rules_dir from WORKSPACE.kdl) contain a Roc rule, rules/zig_test.roc; this Sindri runs Zig rules only (zig_test.zig): update the rules pin to a build-rules release without Roc rules (build-rules 7.0.0 or later; `sindri pin rules <url>`), or port the rule to Zig", diag.get().?);
-}
-
 const OutsideRulesFixture = struct {
     tmp: std.testing.TmpDir,
     tmp_root: [:0]u8,

@@ -5,7 +5,6 @@ const kdl = @import("kdl");
 const workspace_mod = @import("../loader/workspace.zig");
 const fs_mod = @import("../loader/fs.zig");
 const rule_protocol = @import("../loader/rule_protocol.zig");
-const rule_file = @import("../loader/rule_file.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const fetch_mod = @import("../cas/fetch.zig");
 const externals = @import("externals.zig");
@@ -271,7 +270,7 @@ pub const Options = struct {
     target: Target,
     source: []const u8,
     template: ?[]const u8 = null,
-    speaks: rule_protocol.Range = rule_protocol.supported,
+    speaks: u32 = rule_protocol.supported,
     retry_delay: ?Io.Duration = null,
 };
 
@@ -280,7 +279,6 @@ pub const Outcome = struct {
     sha256: []const u8,
     changed: bool,
     protocol: ?Protocol,
-    roc_file: ?[]const u8 = null,
     capabilities: ?plugin_mod.Capabilities = null,
 };
 
@@ -344,7 +342,6 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     }
 
     var protocol: ?Protocol = null;
-    var roc_file: ?[]const u8 = null;
     var capabilities: ?plugin_mod.Capabilities = null;
     var lost_overrides: []const []const u8 = &.{};
     switch (opts.target) {
@@ -362,9 +359,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
                 return err;
             };
             const tree = try Io.Dir.path.join(a, &.{ opts.store_root, rel });
-            roc_file = (try rule_file.scanAbs(io, a, tree)).first_roc;
             protocol = protocolOf(try readProtocolSource(io, a, tree));
-            if (roc_file == null and protocol.? != .speaks) roc_file = try existing(io, a, tree, rule_protocol.roc_platform_path);
             if (overrides.len > 0) {
                 lost_overrides = try rules_source.missingOverrides(io, a, tree, overrides);
             }
@@ -391,12 +386,10 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     } else {
         try out.print("{s}: already pinned, unchanged\n", .{fs_mod.workspace_filename});
     }
-    if (roc_file) |f| {
-        try warn.print("warning: the new rules are Roc rules ({s}); this Sindri runs Zig rules only and will refuse to load them: pin a build-rules release without Roc rules (build-rules 7.0.0 or later)\n", .{f});
-    } else if (protocol) |pr| try warnProtocol(warn, pr, opts.speaks);
+    if (protocol) |pr| try warnProtocol(warn, pr, opts.speaks);
     if (capabilities) |caps| try warnCapabilities(warn, opts.target, caps);
     for (lost_overrides) |name| try warn.print("warning: rules_overlay overrides '{s}', but the new rules have no rule '{s}'; loading fails until the override line is removed from {s}\n", .{ name, name, fs_mod.workspace_filename });
-    return .{ .url = archive_url, .sha256 = checksum.sha256, .changed = changed, .protocol = protocol, .roc_file = roc_file, .capabilities = capabilities };
+    return .{ .url = archive_url, .sha256 = checksum.sha256, .changed = changed, .protocol = protocol, .capabilities = capabilities };
 }
 
 fn readProtocolSource(io: Io, a: Allocator, tree: []const u8) !?[]const u8 {
@@ -407,26 +400,20 @@ fn readProtocolSource(io: Io, a: Allocator, tree: []const u8) !?[]const u8 {
     };
 }
 
-fn existing(io: Io, a: Allocator, tree: []const u8, rel: []const u8) !?[]const u8 {
-    const path = try Io.Dir.path.join(a, &.{ tree, rel });
-    Io.Dir.cwd().access(io, path, .{}) catch return null;
-    return rel;
-}
-
-fn printProtocol(out: *Io.Writer, pr: Protocol, speaks: rule_protocol.Range) !void {
+fn printProtocol(out: *Io.Writer, pr: Protocol, speaks: u32) !void {
     const file = rule_protocol.source_path;
     switch (pr) {
-        .speaks => |v| try out.print("  rule protocol {d}; this Sindri speaks {f}\n", .{ v, speaks }),
+        .speaks => |v| try out.print("  rule protocol {d}; this Sindri speaks {d}\n", .{ v, speaks }),
         .missing => try out.print("  rule protocol: none declared in {s}\n", .{file}),
         .invalid => try out.print("  rule protocol: {s} declares it more than once or not as an integer\n", .{file}),
     }
 }
 
-fn warnProtocol(warn: *Io.Writer, pr: Protocol, speaks: rule_protocol.Range) !void {
+fn warnProtocol(warn: *Io.Writer, pr: Protocol, speaks: u32) !void {
     switch (pr) {
-        .speaks => |v| if (!speaks.contains(v)) {
-            const side = if (v > speaks.max) "update Sindri before building with these rules" else "these rules are older than this Sindri supports; pin newer rules";
-            try warn.print("warning: the new rules speak rule protocol {d}; this Sindri speaks {f}: {s}\n", .{ v, speaks, side });
+        .speaks => |v| if (v != speaks) {
+            const side = if (v > speaks) "update Sindri before building with these rules" else "these rules are older than this Sindri; pin newer rules";
+            try warn.print("warning: the new rules speak rule protocol {d}; this Sindri speaks {d}: {s}\n", .{ v, speaks, side });
         },
         .missing, .invalid => try warn.print("warning: the new rules declare no valid rule protocol in {s}; this Sindri will refuse to load them\n", .{rule_protocol.source_path}),
     }

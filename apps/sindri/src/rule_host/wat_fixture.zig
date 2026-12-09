@@ -321,7 +321,7 @@ pub fn declared(comptime providers: []const u8, comptime template: []const u8) [
     return "pub const declared_providers = .{" ++ providers ++ "};\n" ++ template;
 }
 
-pub const zig_protocol_source = std.fmt.comptimePrint("pub const protocol_version = {d};\n", .{rule_protocol.supported.max});
+pub const zig_protocol_source = std.fmt.comptimePrint("pub const protocol_version = {d};\n", .{rule_protocol.supported});
 
 pub fn withMatchingDeclaration(allocator: Allocator, template: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;

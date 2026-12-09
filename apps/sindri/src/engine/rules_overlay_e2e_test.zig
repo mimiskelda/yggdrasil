@@ -331,21 +331,6 @@ test "an override without an overlay file, or naming a rule the base lacks, fail
     }
 }
 
-test "an overlay with a Roc rule or module fails to load, naming the first Roc file and the Zig file to port it to" {
-    const gpa = testing.allocator;
-    var fx = try Fixture.init(gpa, false);
-    defer fx.deinit(gpa);
-    try fx.overlayFile("stamp.zig", overlayStamp("x"));
-    try fx.overlayFile("extra.roc", "app [rule] {}\n");
-    try fx.overlayFile("Helper.roc", "module []\n");
-    try fx.workspace(gpa, overlay_block);
-    var compiler: wat_fixture.TemplateCompiler = .{};
-    var diag = diagnostic.Diagnostic.init(gpa);
-    defer diag.deinit();
-    try testing.expectError(error.InvalidRulesOverlay, fx.build(gpa, &.{"//libs/a:lib"}, compiler.compiler(), &diag));
-    try testing.expectEqualStrings("rules_overlay \"overlay\" contains a Roc rule or module, overlay/Helper.roc; Sindri runs Zig rules only: port it to overlay/Helper.zig", diag.get().?);
-}
-
 const FailingCompiler = struct {
     inner: wat_fixture.TemplateCompiler = .{},
 
@@ -487,6 +472,6 @@ test "an overlay Zig rule that does not compile names the overlay file and the b
     var diag = diagnostic.Diagnostic.init(gpa);
     defer diag.deinit();
     try testing.expectError(error.ZigCompileFailed, fx.build(gpa, &.{"//libs/a:stamp"}, compiler.compiler(), &diag));
-    const want = std.fmt.comptimePrint("overlay rule 'stamp' (overlay/stamp.zig) for //libs/a:stamp does not compile against the Zig rule library of the base rules (rules_dir from WORKSPACE.kdl, rule protocol {d})", .{@import("../loader/rule_protocol.zig").supported.max});
+    const want = std.fmt.comptimePrint("overlay rule 'stamp' (overlay/stamp.zig) for //libs/a:stamp does not compile against the Zig rule library of the base rules (rules_dir from WORKSPACE.kdl, rule protocol {d})", .{@import("../loader/rule_protocol.zig").supported});
     try testing.expect(std.mem.startsWith(u8, diag.get().?, want));
 }
