@@ -19,14 +19,14 @@ import {
 const config = {
   packages: {
     'apps/sindri': { component: 'sindri' },
-    'libs/roc/build-rules': { component: 'build-rules' },
+    'libs/zig/build-rules': { component: 'build-rules' },
     'libs/zig/plugin-rust': { component: 'plugin-rust', 'initial-version': '2.0.0' },
     'libs/zig/kdl': { component: 'kdl' },
   },
 };
 const manifest = {
   'apps/sindri': '3.0.0',
-  'libs/roc/build-rules': '4.0.0',
+  'libs/zig/build-rules': '4.0.0',
   'libs/zig/plugin-rust': '2.0.0',
   'libs/zig/kdl': '1.4.0',
   'libs/zig/sync-rust': '1.3.0',
@@ -110,7 +110,7 @@ test('sections are read as release-please reads their summaries', () => {
 
 test('every configured manifest version without a tag is reported', () => {
   assert.deepEqual(missingTagProblems({ expected: expectedReleases(config, manifest), tags: new Set([...before, 'sindri-v3.0.0']) }), [
-    'libs/roc/build-rules is at 4.0.0 in .release-please-manifest.json, but tag build-rules-v4.0.0 does not exist',
+    'libs/zig/build-rules is at 4.0.0 in .release-please-manifest.json, but tag build-rules-v4.0.0 does not exist',
     'libs/zig/plugin-rust is at 2.0.0 in .release-please-manifest.json, but tag plugin-rust-v2.0.0 does not exist',
   ]);
 });

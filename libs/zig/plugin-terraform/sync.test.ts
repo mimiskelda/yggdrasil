@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 
 const root = process.env.SINDRI_WORKSPACE_ROOT ?? join(import.meta.dir, '../../..');
 const wasm = join(root, 'sindri-out/libs/zig/plugin-terraform/plugin-terraform.wasm');
-const rules = join(root, 'libs/roc/build-rules');
+const rules = join(root, 'libs/zig/build-rules');
 
 function pinnedToolchain(source: string, name: string): string {
   const lines = source.split('\n');

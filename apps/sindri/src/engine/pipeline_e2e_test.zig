@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 const BuildConfig = select_mod.BuildConfig;
 

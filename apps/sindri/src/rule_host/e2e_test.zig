@@ -255,7 +255,7 @@ fn findRepoFile(io: Io, gpa: Allocator, rel: []const u8) !?[]u8 {
 test "the real genrule.zig compiles with zig and evaluates to its action and DefaultInfo" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const genrule_path = try findRepoFile(io, gpa, "libs/roc/build-rules/genrule.zig") orelse return error.SkipZigTest;
+    const genrule_path = try findRepoFile(io, gpa, "libs/zig/build-rules/genrule.zig") orelse return error.SkipZigTest;
     defer gpa.free(genrule_path);
     const entry_path = try findRepoFile(io, gpa, "libs/zig/sindri-rule/src/entry.zig") orelse return error.SkipZigTest;
     defer gpa.free(entry_path);

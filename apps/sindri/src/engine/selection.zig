@@ -13,7 +13,7 @@ const affected_mod = @import("affected.zig");
 const diagnostic = @import("diagnostic.zig");
 const rule_decl = @import("../loader/rule_decl.zig");
 const rule_decls = @import("rule_decls.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 const rules_source = @import("rules_source.zig");
 const rule_file = @import("../loader/rule_file.zig");
 

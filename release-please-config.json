@@ -5,10 +5,6 @@
       "component": "sindri",
       "release-type": "simple"
     },
-    "libs/roc/build-rules": {
-      "component": "build-rules",
-      "release-type": "simple"
-    },
     "libs/rust/binary-fixture": {
       "component": "rust-binary-fixture",
       "release-type": "simple"
@@ -23,6 +19,10 @@
     },
     "libs/rust/staticlib-fixture": {
       "component": "rust-staticlib-fixture",
+      "release-type": "simple"
+    },
+    "libs/zig/build-rules": {
+      "component": "build-rules",
       "release-type": "simple"
     },
     "libs/zig/curl": {

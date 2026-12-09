@@ -1,7 +1,7 @@
 workspace "yggdrasil"
 // Every build rule is a Zig file `<rules_dir>/<rule>.zig` (Sindri has no
 // built-in rules).
-rules_dir "libs/roc/build-rules"
+rules_dir "libs/zig/build-rules"
 
 // `--affected`: changes here mark every target affected (Sindri itself is built from these).
 // mise.toml, rules_dir's .zig rules, sindri-rule/ and scripts/ and

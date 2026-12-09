@@ -27,4 +27,4 @@ Decision [0160](../../../docs/decisions/0160-no-code-comments.md) bans code comm
 
 - When a comment could be a decision or a tautology, check whether a test or an error message already states it. If one does, it is a tautology.
 - An excuse is never "kept for now". The comment goes and the issue carries the debt.
-- A change to `apps/sindri`, `libs/zig` or `libs/roc/build-rules` is comment-only here, but still follows the benchmark rule in `AGENTS.md`.
+- A change to `apps/sindri`, `libs/zig` or `libs/zig/build-rules` is comment-only here, but still follows the benchmark rule in `AGENTS.md`.

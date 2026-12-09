@@ -6,7 +6,7 @@ const archive_mod = @import("archive.zig");
 const externals = @import("externals.zig");
 const rules_source = @import("rules_source.zig");
 const diagnostic = @import("diagnostic.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 const testing = std.testing;
 
@@ -358,7 +358,7 @@ test "pin refuses an archive that does not match its published checksum" {
 
 test "pin plugin rewrites only that plugin's url and sha256 and reads a module without sindri_plugin as sync protocol 1" {
     const gpa = testing.allocator;
-    const module = try @import("../roc_host/wasm_host.zig").wat2wasm(gpa,
+    const module = try @import("../rule_host/wasm_host.zig").wat2wasm(gpa,
         \\(module (memory (export "memory") 1)
         \\  (func (export "sindri_alloc") (param i32) (result i32) (i32.const 1024))
         \\  (func (export "sindri_resolve") (param i32 i32) (result i64) (i64.const 0)))

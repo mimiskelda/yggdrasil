@@ -1,5 +1,5 @@
 // Repository workflow targets. Every JavaScript/TypeScript operation runs on
-// the mise-pinned Bun canary (see libs/roc/build-rules/README.md).
+// the mise-pinned Bun canary (see libs/zig/build-rules/README.md).
 
 bun_install "install" {
     srcs "package.json" "bun.lock"
@@ -33,8 +33,8 @@ bun_test "test-actions" {
 }
 
 bun_test "test-build-rules" {
-    srcs "libs/roc/build-rules/release_asset.roc" "libs/roc/build-rules/release_asset.test.mjs"
-    paths "libs/roc/build-rules"
+    srcs "libs/zig/build-rules/release_asset.roc" "libs/zig/build-rules/release_asset.test.mjs"
+    paths "libs/zig/build-rules"
 }
 
 bun_test "test-scripts" {

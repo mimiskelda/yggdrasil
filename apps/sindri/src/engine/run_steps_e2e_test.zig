@@ -4,7 +4,7 @@ const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
 const build_events = @import("build_events.zig");
 const test_report = @import("test_report.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 fn withProvider(comptime template: []const u8, comptime name: []const u8) []const u8 {
     return template[0 .. template.len - 2] ++ ",{\"name\":\"" ++ name ++ "\",\"fields\":[]}]}";

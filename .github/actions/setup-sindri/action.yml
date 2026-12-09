@@ -4,7 +4,7 @@ description: >-
   pinned Bun canary/zig/buf toolchain from mise.toml (via jdx/mise-action,
   without mise.toml's rust: Sindri's Rust rules use WORKSPACE.kdl's `rust`
   toolchain, and rustup took 10 to 45 s a job; zig compiles the build rules
-  in libs/roc/build-rules to Wasm, and the Bun rules run every JavaScript and
+  in libs/zig/build-rules to Wasm, and the Bun rules run every JavaScript and
   TypeScript step). Then
   `./sindri --launcher-fetch` tries the prebuilt Sindri binary for the
   checked-out sources (apps/sindri/prebuilt.json, else the hash release
@@ -111,7 +111,7 @@ runs:
       run: |
         set -euo pipefail
         # The ./sindri launcher puts `mise which bun` first on PATH for the Bun
-        # build rules (libs/roc/build-rules/bun_*.zig).
+        # build rules (libs/zig/build-rules/bun_*.zig).
         if ! mise which bun >/dev/null 2>&1; then
           mise install http:bun
         fi

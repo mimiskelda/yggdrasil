@@ -23,13 +23,13 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 - [Sindri Terraform / OpenTofu plugin](libs/zig/plugin-terraform/README.md)
 - [Sindri TypeScript plugin](libs/zig/plugin-typescript/README.md)
 
-### Build rules (`libs/roc/`)
+### Build rules (`libs/zig/build-rules/`)
 
-- [Build Rules](libs/roc/build-rules/README.md) (Zig rules; the directory keeps its old name for now)
+- [Build Rules](libs/zig/build-rules/README.md)
 
 ### Rust (`libs/rust/`)
 
-One root Cargo workspace (`Cargo.toml`, `Cargo.lock`; the target `//:cargo-workspace`), built offline through Sindri ([Rust rules](libs/roc/build-rules/README.md#rust)). Each crate has `:test`, `:fmt-check` and `:clippy` targets, and `//:cargo-lock` checks the lockfile. Crates are released with release-please and never published to crates.io (`publish = false`). [Adding a crate](CONTRIBUTING.md#rust-crates).
+One root Cargo workspace (`Cargo.toml`, `Cargo.lock`; the target `//:cargo-workspace`), built offline through Sindri ([Rust rules](libs/zig/build-rules/README.md#rust)). Each crate has `:test`, `:fmt-check` and `:clippy` targets, and `//:cargo-lock` checks the lockfile. Crates are released with release-please and never published to crates.io (`publish = false`). [Adding a crate](CONTRIBUTING.md#rust-crates).
 
 - [Binary fixture](libs/rust/binary-fixture/README.md) (test fixture of the `rust_binary` and `rust_test` rules)
 - [Cross fixture](libs/rust/cross-fixture/README.md) (test fixture of Rust cross-compilation, `cc`-crate C sources and Rust release assets)

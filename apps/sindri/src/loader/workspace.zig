@@ -1490,7 +1490,7 @@ test "parse WORKSPACE.kdl rules_dir" {
     const outside = [_][2][]const u8{
         .{ "rules_dir \"/abs//rules/\"", "/abs/rules" },
         .{ "rules_dir \"../outside/\"", "../outside" },
-        .{ "rules_dir \"../../libs/./roc/../roc/build-rules\"", "../../libs/roc/build-rules" },
+        .{ "rules_dir \"../../libs/./roc/../roc/build-rules\"", "../../libs/zig/build-rules" },
         .{ "rules_dir \"tools/../../shared\"", "../shared" },
         .{ "rules_dir \"./tools//rules\"", "tools/rules" },
     };

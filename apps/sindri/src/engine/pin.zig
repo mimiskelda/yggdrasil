@@ -12,8 +12,8 @@ const externals = @import("externals.zig");
 const rules_source = @import("rules_source.zig");
 const diagnostic = @import("diagnostic.zig");
 const plugin_mod = @import("plugin.zig");
-const wasm_host = @import("../roc_host/wasm_host.zig");
-const rule_cache = @import("../roc_host/rule_cache.zig");
+const wasm_host = @import("../rule_host/wasm_host.zig");
+const rule_cache = @import("../rule_host/rule_cache.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
 

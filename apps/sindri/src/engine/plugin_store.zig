@@ -6,8 +6,8 @@ const fetch_mod = @import("../cas/fetch.zig");
 const digest_mod = @import("../cas/digest.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const fs_mod = @import("../loader/fs.zig");
-const wasm_host = @import("../roc_host/wasm_host.zig");
-const rule_cache = @import("../roc_host/rule_cache.zig");
+const wasm_host = @import("../rule_host/wasm_host.zig");
+const rule_cache = @import("../rule_host/rule_cache.zig");
 const diagnostic = @import("diagnostic.zig");
 const archive = @import("archive.zig");
 const externals = @import("externals.zig");
@@ -627,7 +627,7 @@ const store_fixture = @import("store_fixture_plugin");
 const sync_fixture = @import("sync_fixture_resolver");
 const TestRegistry = package_store.TestRegistry;
 const TestWorkspace = package_store.TestWorkspace;
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 fn sha256Of(bytes: []const u8) [32]u8 {
     var h: [32]u8 = undefined;

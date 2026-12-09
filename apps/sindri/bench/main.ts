@@ -96,7 +96,7 @@ function measuredInputs(repo: string): Record<string, string> {
   for (const file of ['sindri', 'mise.toml', 'WORKSPACE.kdl']) {
     if (existsSync(join(repo, file))) inputs[file] = sha256(readFileSync(join(repo, file)));
   }
-  for (const dir of ['libs/roc/build-rules', 'libs/zig/sindri-rule']) {
+  for (const dir of ['libs/zig/build-rules', 'libs/zig/sindri-rule']) {
     const digest = treeDigest(repo, dir);
     if (digest !== null) inputs[dir] = digest;
   }
@@ -265,7 +265,7 @@ interface Side {
 }
 
 function setUp(side: Side, dir: string, opts: { seed: number; targets: number; jobs: string[]; launcher: boolean; toolEnv: boolean }): Context {
-  const rulesDir = join(side.repo, 'libs/roc/build-rules');
+  const rulesDir = join(side.repo, 'libs/zig/build-rules');
   const workspace = join(dir, 'workspace');
   rmSync(workspace, { recursive: true, force: true });
   mkdirSync(workspace, { recursive: true });

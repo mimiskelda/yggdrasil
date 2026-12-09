@@ -3,7 +3,7 @@ const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
 const test_report = @import("test_report.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 const test_info = ",{\"name\":\"TestInfo\",\"fields\":[]}]}";
 

@@ -4,7 +4,7 @@ const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
 const test_report = @import("test_report.zig");
 const toolchains = @import("toolchains.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 const host = toolchains.Platform.host;
 

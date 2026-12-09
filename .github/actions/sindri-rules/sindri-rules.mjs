@@ -4,7 +4,7 @@ import path from 'node:path';
 import { STABLE_VERSION_RE, bindTagToHead, readConfig, readManifest, run, sha256Hex, tagFor } from '../lib/release.mjs';
 import { KEEP_HASH_RELEASES, hashReleaseAssets, listReleases, parseSidecar, pruneHashReleases } from '../sindri-prebuilt/sindri-prebuilt.mjs';
 
-export const PROJECT_PATH = 'libs/roc/build-rules';
+export const PROJECT_PATH = 'libs/zig/build-rules';
 export const HASH_RELEASE_PREFIX = 'sindri-rules-';
 export const HASH_RE = /^[0-9a-f]{64}$/;
 export const COMMIT_RE = /^[0-9a-f]{40}$/;

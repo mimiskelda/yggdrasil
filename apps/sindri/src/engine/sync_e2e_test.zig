@@ -3,7 +3,7 @@ const Io = std.Io;
 const testing = std.testing;
 const sync_runner = @import("sync_runner.zig");
 const fixture = @import("sync_fixture_resolver");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 const profile = @import("profile.zig");
 const trace = @import("trace.zig");
 

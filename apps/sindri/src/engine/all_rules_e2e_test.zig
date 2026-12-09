@@ -2,8 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
-const rule_cache = @import("../roc_host/rule_cache.zig");
-const wat_fixture = @import("../roc_host/wat_fixture.zig");
+const rule_cache = @import("../rule_host/rule_cache.zig");
+const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 const testing = std.testing;
 

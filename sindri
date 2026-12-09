@@ -82,7 +82,7 @@ fi
 if [ -n "$ZIG" ]; then
     PATH="$(dirname "$ZIG"):$PATH"
 fi
-# The Bun build rules (libs/roc/build-rules/bun_*.zig) call `bun` from PATH, so
+# The Bun build rules (libs/zig/build-rules/bun_*.zig) call `bun` from PATH, so
 # put the mise-pinned Bun canary first, ahead of any other bun the user has.
 if [ -n "${SINDRI_BUN:-}" ]; then
     PATH="$(dirname "$SINDRI_BUN"):$PATH"
@@ -135,7 +135,7 @@ compute_hash() {
         {
             printf 'sindri-source-hash 4\nzig %s\nwasmtime %s\n' "$zig_pin" "$wasmtime_pin"
             {
-                for f in apps/sindri/wasmtime.version apps/sindri/BUILD.kdl libs/roc/build-rules/zig_compile.zig libs/zig/sindri-rule/src/rust.zig; do
+                for f in apps/sindri/wasmtime.version apps/sindri/BUILD.kdl libs/zig/build-rules/zig_compile.zig libs/zig/sindri-rule/src/rust.zig; do
                     [ -f "$f" ] && printf '%s\n' "$f"
                 done
                 for pkg in $(zig_deps apps/sindri); do
