@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
+const fs_mod = @import("../loader/fs.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const LocalCas = local_cas.LocalCas;
@@ -169,11 +170,18 @@ fn parseLine(line: []const u8) ?struct { path: []const u8, entry: Entry } {
     return .{ .path = path, .entry = entry };
 }
 
+const Ingested = struct {
+    source: Source,
+    within: bool,
+};
+
 pub const SourceCache = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
     entries: EntryMap = .empty,
-    ingested: std.StringHashMapUnmanaged(Source) = .empty,
+    ingested: std.StringHashMapUnmanaged(Ingested) = .empty,
+    contained_dirs: std.StringHashMapUnmanaged(void) = .empty,
+    ws_real: ?[]const u8 = null,
     now_ns: i96,
     dirty: bool = false,
     files_hashed: usize = 0,
@@ -200,16 +208,33 @@ pub const SourceCache = struct {
     pub fn deinit(self: *SourceCache) void {
         self.entries.deinit(self.gpa);
         self.ingested.deinit(self.gpa);
+        self.contained_dirs.deinit(self.gpa);
         self.arena.deinit();
         self.* = undefined;
     }
 
     pub fn ingest(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, rel_path: []const u8) !Source {
+        return self.ingestFrom(io, cas, ws_dir, rel_path, false);
+    }
+
+    pub fn ingestWithin(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, rel_path: []const u8) !Source {
+        return self.ingestFrom(io, cas, ws_dir, rel_path, true);
+    }
+
+    fn ingestFrom(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, rel_path: []const u8, comptime within: bool) !Source {
+        if (within and !fs_mod.isCleanRelativePath(rel_path)) return error.SourceOutsideWorkspace;
         const memo = try self.ingested.getOrPut(self.gpa, rel_path);
-        if (memo.found_existing) return memo.value_ptr.*;
+        if (memo.found_existing) {
+            if (within and !memo.value_ptr.within) {
+                _ = try self.containedStat(io, ws_dir, rel_path);
+                memo.value_ptr.within = true;
+            }
+            return memo.value_ptr.source;
+        }
         errdefer self.ingested.removeByPtr(memo.key_ptr);
 
-        const st = ws_dir.statFile(io, rel_path, .{}) catch |err| {
+        const stat_result = if (within) self.containedStat(io, ws_dir, rel_path) else ws_dir.statFile(io, rel_path, .{});
+        const st = stat_result catch |err| {
             if (err == error.FileNotFound and self.entries.remove(rel_path)) self.dirty = true;
             return err;
         };
@@ -247,8 +272,31 @@ pub const SourceCache = struct {
 
         const source: Source = .{ .digest = digest, .permissions = st.permissions };
         memo.key_ptr.* = path_owned;
-        memo.value_ptr.* = source;
+        memo.value_ptr.* = .{ .source = source, .within = within };
         return source;
+    }
+
+    fn containedStat(self: *SourceCache, io: Io, ws_dir: Io.Dir, rel_path: []const u8) !Io.File.Stat {
+        const own = try ws_dir.statFile(io, rel_path, .{ .follow_symlinks = false });
+        const parent = Io.Dir.path.dirnamePosix(rel_path) orelse "";
+        if (parent.len > 0 and !self.contained_dirs.contains(parent)) {
+            try self.requireInside(io, ws_dir, parent);
+            try self.contained_dirs.put(self.gpa, try self.arena.allocator().dupe(u8, parent), {});
+        }
+        if (own.kind != .sym_link) return own;
+        try self.requireInside(io, ws_dir, rel_path);
+        return ws_dir.statFile(io, rel_path, .{});
+    }
+
+    fn requireInside(self: *SourceCache, io: Io, ws_dir: Io.Dir, rel_path: []const u8) !void {
+        const root = self.ws_real orelse root: {
+            const r = try ws_dir.realPathFileAlloc(io, ".", self.arena.allocator());
+            self.ws_real = r;
+            break :root r;
+        };
+        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const n = try ws_dir.realPathFile(io, rel_path, &buf);
+        if (!fs_mod.isWithinRoot(root, buf[0..n])) return error.SourceOutsideWorkspace;
     }
 
     pub fn save(self: *SourceCache, io: Io, ws_dir: Io.Dir) !void {
@@ -640,4 +688,48 @@ test "save writes atomically, load restores entries, and a corrupt cache file is
         defer cache.deinit();
         try testing.expectEqual(@as(u32, 0), cache.entries.count());
     }
+}
+
+test "ingestWithin refuses a source that resolves outside the workspace and keeps links within it" {
+    const io = testing.io;
+    var fx = try IngestFixture.init("host secret");
+    defer fx.deinit();
+    try fx.tmp.dir.createDirPath(io, "ws/pkg/sub");
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "ws/pkg/real.txt", .data = "inside" });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "ws/pkg/sub/nested.txt", .data = "nested" });
+    const host_file = try std.fmt.allocPrint(testing.allocator, "{s}/src.txt", .{fx.root});
+    defer testing.allocator.free(host_file);
+    var ws = try fx.tmp.dir.openDir(io, "ws", .{});
+    defer ws.close(io);
+    try ws.symLink(io, "../../src.txt", "pkg/relative-leak.txt", .{});
+    try ws.symLink(io, host_file, "pkg/absolute-leak.txt", .{});
+    try ws.symLink(io, "../..", "pkg/host", .{ .is_directory = true });
+    try ws.symLink(io, "real.txt", "pkg/alias.txt", .{});
+    try ws.symLink(io, "sub", "pkg/linked", .{ .is_directory = true });
+
+    var cache = SourceCache.initEmpty(testing.allocator, 0);
+    defer cache.deinit();
+
+    for ([_][]const u8{
+        "pkg/relative-leak.txt",
+        "pkg/absolute-leak.txt",
+        "pkg/host/src.txt",
+        "pkg/../../src.txt",
+        "../src.txt",
+        host_file,
+        "pkg/./real.txt",
+    }) |path| {
+        try testing.expectError(error.SourceOutsideWorkspace, cache.ingestWithin(io, &fx.cas, ws, path));
+    }
+    try testing.expect(!fx.cas.contains(io, Digest.fromBytes("host secret")));
+    try testing.expectEqual(@as(usize, 0), cache.files_hashed);
+
+    const alias = try cache.ingestWithin(io, &fx.cas, ws, "pkg/alias.txt");
+    try testing.expect(alias.digest.eql(Digest.fromBytes("inside")));
+    const nested = try cache.ingestWithin(io, &fx.cas, ws, "pkg/linked/nested.txt");
+    try testing.expect(nested.digest.eql(Digest.fromBytes("nested")));
+
+    const unchecked = try cache.ingest(io, &fx.cas, ws, "pkg/relative-leak.txt");
+    try testing.expect(unchecked.digest.eql(Digest.fromBytes("host secret")));
+    try testing.expectError(error.SourceOutsideWorkspace, cache.ingestWithin(io, &fx.cas, ws, "pkg/relative-leak.txt"));
 }
