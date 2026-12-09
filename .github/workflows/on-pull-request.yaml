@@ -79,8 +79,11 @@ jobs:
       affected: ${{ github.event_name == 'push' || inputs.affected }}
       launcher-optimize: ${{ (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/release-please--branches--main') && 'Debug' || 'ReleaseFast' }}
       save-cache: ${{ github.ref == 'refs/heads/main' }}
-    # A pull request branch writes with the ci-pr token; main and the release
-    # PR are main's code, with ci-main (decision 0084).
+      remote-instance-name: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-please--branches--main') && 'yggdrasil' || 'yggdrasil-branch' }}
+    # A branch writes the instance yggdrasil-branch with the ci-pr token and
+    # reads main's through a fallback; main and the release PR are main's
+    # code, with ci-main on yggdrasil (decision 0084,
+    # 2026-12-08-branch-cache-instance).
     secrets:
       remote-cache-token: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release-please--branches--main') && secrets.DRAUPNIR_TOKEN_CI_MAIN || secrets.DRAUPNIR_TOKEN_CI_PR }}
 
