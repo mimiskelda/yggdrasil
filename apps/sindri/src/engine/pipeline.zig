@@ -291,29 +291,13 @@ pub fn filterPassThroughEnv(
     const vals = host_env.values();
     for (keys, vals) |k, v| {
         if (std.mem.eql(u8, k, rules_source.override_env)) continue;
-        const passes = if (isNamedOnlyEnv(k)) namesEnv(k, pass_through_env) else matchesAnyEnvPattern(k, pass_through_env);
+        const passes = if (std.mem.eql(u8, k, remote_cache_token_env)) fs_mod.containsStr(pass_through_env, k) else matchesAnyEnvPattern(k, pass_through_env);
         if (passes) try filtered.put(k, v);
     }
     return filtered;
 }
 
 pub const remote_cache_token_env = "SINDRI_REMOTE_CACHE_TOKEN";
-
-const named_only_env = [_][]const u8{remote_cache_token_env};
-
-fn isNamedOnlyEnv(key: []const u8) bool {
-    for (named_only_env) |name| {
-        if (std.mem.eql(u8, key, name)) return true;
-    }
-    return false;
-}
-
-fn namesEnv(key: []const u8, patterns: []const []const u8) bool {
-    for (patterns) |pat| {
-        if (std.mem.eql(u8, pat, key)) return true;
-    }
-    return false;
-}
 
 pub fn matchesAnyEnvPattern(key: []const u8, patterns: []const []const u8) bool {
     for (patterns) |pat| {
