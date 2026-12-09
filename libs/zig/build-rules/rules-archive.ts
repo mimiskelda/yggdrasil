@@ -18,7 +18,7 @@ export function isPackaged(rel: string): boolean {
   if (parts[0] === ZIG_RULE_LIBRARY) {
     if (parts[1] !== 'src') return false;
     if (parts.length === 3) return rel.endsWith('.zig');
-    return parts.length === 4 && parts[2] !== 'testdata' && !parts[3].includes('_test.');
+    return parts.length === 4 && parts[2] !== 'testdata' && !(parts[3] ?? '').includes('_test.');
   }
   return parts[0] === 'scripts';
 }
