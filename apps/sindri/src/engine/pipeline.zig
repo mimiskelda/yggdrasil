@@ -17,6 +17,7 @@ const failure_report = @import("failure_report.zig");
 const digest_mod = @import("../cas/digest.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const source_cache = @import("../cas/source_cache.zig");
+const out_stat_mod = @import("out_stat.zig");
 const merkle = @import("../cas/merkle.zig");
 const action_cache = @import("../cas/action_cache.zig");
 const store_dir = @import("../cas/store_dir.zig");
@@ -351,6 +352,10 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
     errdefer summary_arena.deinit();
     const a = summary_arena.allocator();
 
+    var out_stat = try out_stat_mod.OutStat.load(io, gpa, ws_dir);
+    defer out_stat.deinit();
+    defer out_stat.save(io, ws_dir) catch {};
+
     var materialized: std.ArrayList([]const u8) = .empty;
     var seen_outputs: std.StringHashMapUnmanaged(void) = .empty;
     const skip_download = remote_ptr != null and opts.remote.download_outputs == .minimal;
@@ -370,12 +375,14 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
                 }
                 const entry = state.artifacts.getByPath(out_path) orelse return error.MissingBuiltOutput;
                 const digest = entry.digest orelse return error.MissingBuiltOutput;
-                if (remote_ptr) |re| {
-                    try re.downloadBlobToFile(io, gpa, digest, out_dir, out_path, entry.is_executable);
-                } else {
-                    try executor_mod.materializeFile(io, &cas, out_dir, out_path, digest, entry.is_executable, .{
-                        .read_only = false,
-                    });
+                if (!try out_stat.isCurrent(io, out_dir, out_path, digest, entry.is_executable)) {
+                    if (remote_ptr) |re| {
+                        try re.downloadBlobToFile(io, gpa, digest, out_dir, out_path, entry.is_executable);
+                    } else {
+                        try executor_mod.materializeFile(io, &cas, out_dir, out_path, digest, entry.is_executable, .{
+                            .read_only = false,
+                        });
+                    }
                 }
                 const owned = try a.dupe(u8, out_path);
                 gop.key_ptr.* = owned;

@@ -152,6 +152,7 @@ test {
     _ = @import("engine/require_sandbox_e2e_test.zig");
     _ = @import("engine/incompatible_e2e_test.zig");
     _ = @import("engine/pipeline_e2e_test.zig");
+    _ = @import("engine/out_stat.zig");
     _ = @import("engine/shared_store_e2e_test.zig");
     _ = @import("engine/plugin_store_e2e_test.zig");
     _ = pin;
