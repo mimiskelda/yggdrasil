@@ -1,6 +1,6 @@
 # sindri-rule
 
-The Zig library Sindri build rules are written with. A rule is a Zig source file, `<rules_dir>/<rule>.zig`, that Sindri compiles to a Wasm module with the pinned Zig and evaluates in Wasmtime ([decision](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). Every rule is written against it: this repository's rules are in [`libs/zig/build-rules`](../../roc/build-rules/README.md).
+The Zig library Sindri build rules are written with. A rule is a Zig source file, `<rules_dir>/<rule>.zig`, that Sindri compiles to a Wasm module with the pinned Zig and evaluates in Wasmtime ([decision](../../../docs/decisions/2026-12-08-sindri-rules-in-zig.md)). Every rule is written against it: this repository's rules are in [`libs/zig/build-rules`](../build-rules/README.md).
 
 The rules directory reaches this library through `sindri-rule`, a symbolic link in `libs/zig/build-rules`; the rules archive ships `src/*.zig` under `sindri-rule/src/`.
 
