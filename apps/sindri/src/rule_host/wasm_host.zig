@@ -24,6 +24,7 @@ pub const WasmHostError = error{
     WasmLinkFailed,
     WasmInstantiateFailed,
     WasmMissingExport,
+    WasmMissingEntry,
     WasmCallFailed,
     WasmTrap,
     WasmMemoryOutOfBounds,
@@ -516,7 +517,7 @@ pub const WasmHost = struct {
 
         const memory = (try requireExport(context, &instance, "memory", c.WASMTIME_EXTERN_MEMORY, diag)).of.memory;
         const alloc_fn = (try requireExport(context, &instance, "sindri_alloc", c.WASMTIME_EXTERN_FUNC, diag)).of.func;
-        const eval_fn = (try requireExport(context, &instance, entry, c.WASMTIME_EXTERN_FUNC, diag)).of.func;
+        const eval_fn = (requireExport(context, &instance, entry, c.WASMTIME_EXTERN_FUNC, diag) catch return error.WasmMissingEntry).of.func;
 
         const input_len = guestLen(input_json.len) catch |err| {
             diagnostic.report(diag, "input of {d} bytes does not fit a wasm32 guest", .{input_json.len});
@@ -959,8 +960,12 @@ test "WasmHost names a missing export without calling the guest a rule" {
     defer diag.deinit();
 
     const module = try host.moduleFor(wasm, &diag);
-    try std.testing.expectError(error.WasmMissingExport, host.callEntry(gpa, module, "sindri_resolve", "{}", &diag));
+    try std.testing.expectError(error.WasmMissingEntry, host.callEntry(gpa, module, "sindri_resolve", "{}", &diag));
     try std.testing.expectEqualStrings("Wasm module does not export `sindri_resolve`", diag.get().?);
+    const no_memory = try wat2wasm(gpa, "(module (func (export \"sindri_resolve\") (param i32 i32) (result i64) (i64.const 0)))");
+    defer gpa.free(no_memory);
+    try std.testing.expectError(error.WasmMissingExport, host.callEntry(gpa, try host.moduleFor(no_memory, null), "sindri_resolve", "{}", &diag));
+    try std.testing.expectEqualStrings("Wasm module does not export `memory`", diag.get().?);
 }
 
 test "WasmHost links unknown imports as traps: calling one fails the rule" {
