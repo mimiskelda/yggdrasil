@@ -212,7 +212,6 @@ pub fn loadOverlay(
 }
 
 pub const overlay_tree_prefix = "overlay-";
-const overlay_tree_marker = ".composed";
 
 pub fn overlayContextDigest(io: Io, gpa: Allocator, overlay: Overlay, base_context: [32]u8) ![32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -260,34 +259,40 @@ pub fn composeOverlayTree(io: Io, gpa: Allocator, store_root: []const u8, base_a
     }
     var key: [32]u8 = undefined;
     hasher.final(&key);
-    const name = try std.fmt.allocPrint(a, overlay_tree_prefix ++ "{s}", .{&std.fmt.bytesToHex(key, .lower)});
-    const parent_abs = try Io.Dir.path.join(a, &.{ store_root, store_subdir });
-    const final_abs = try Io.Dir.path.join(gpa, &.{ parent_abs, name });
+    const key_hex = std.fmt.bytesToHex(key, .lower);
+    const name = try std.fmt.allocPrint(a, overlay_tree_prefix ++ "{s}", .{&key_hex});
+    const dest_rel = try Io.Dir.path.join(a, &.{ store_subdir, name });
+    const final_abs = try Io.Dir.path.join(gpa, &.{ store_root, dest_rel });
     errdefer gpa.free(final_abs);
 
-    try Io.Dir.cwd().createDirPath(io, parent_abs);
-    var parent = try Io.Dir.openDirAbsolute(io, parent_abs, .{});
-    defer parent.close(io);
-    const marker_rel = try Io.Dir.path.join(a, &.{ name, overlay_tree_marker });
-    if (parent.access(io, marker_rel, .{})) |_| {
-        parent.setTimestampsNow(io, name, .{}) catch {};
-        return final_abs;
-    } else |_| {}
+    var store = try Io.Dir.openDirAbsolute(io, store_root, .{});
+    defer store.close(io);
+    const Fill = struct {
+        files: []const []const u8,
+        contents: []const []const u8,
+        library_abs: []const u8,
 
-    var tmp_buf: [64]u8 = undefined;
-    const tmp_name = try std.fmt.allocPrint(a, ".tmp-{s}", .{local_cas.LocalCas.nextTempName("overlay", &tmp_buf)});
-    try parent.createDirPath(io, tmp_name);
-    errdefer externals.deleteTreeForce(io, parent, tmp_name);
-    var tmp = try parent.openDir(io, tmp_name, .{});
-    defer tmp.close(io);
-    for (files.items, contents) |f, c| try tmp.writeFile(io, .{ .sub_path = f, .data = c });
-    const library_abs = try Io.Dir.path.join(a, &.{ base_abs, rule_file.zig_library_dir });
-    try tmp.symLink(io, library_abs, rule_file.zig_library_dir, .{ .is_directory = true });
-    try tmp.writeFile(io, .{ .sub_path = overlay_tree_marker, .data = "" });
-    Io.Dir.rename(parent, tmp_name, parent, name, io) catch {
-        externals.deleteTreeForce(io, parent, tmp_name);
-        parent.access(io, marker_rel, .{}) catch return error.OverlayTreeUnavailable;
+        fn run(f: *const @This(), io_: Io, tmp: Io.Dir) !void {
+            for (f.files, f.contents) |path, c| try tmp.writeFile(io_, .{ .sub_path = path, .data = c });
+            try tmp.symLink(io_, f.library_abs, rule_file.zig_library_dir, .{ .is_directory = true });
+        }
     };
+    const fill: Fill = .{
+        .files = files.items,
+        .contents = contents,
+        .library_abs = try Io.Dir.path.join(a, &.{ base_abs, rule_file.zig_library_dir }),
+    };
+    try externals.installDir(io, a, store, .{
+        .what = "rules overlay",
+        .name = name,
+        .dest_rel = dest_rel,
+        .marker = &key_hex,
+        .read_only = false,
+    }, "overlay", .{
+        .read_only_failed = "cannot finish {s} '{s}': {s}",
+        .publish_failed = "cannot publish {s} '{s}' to {s}: {s}",
+    }, &fill, Fill.run, null);
+    store.setTimestampsNow(io, dest_rel, .{}) catch {};
     return final_abs;
 }
 

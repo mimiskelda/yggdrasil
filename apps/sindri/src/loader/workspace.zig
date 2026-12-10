@@ -27,13 +27,6 @@ pub const HttpArchiveSpec = struct {
     sha256: []const u8,
 };
 
-pub const GitRepoSpec = struct {
-    name: []const u8,
-    url: []const u8,
-    rev: []const u8,
-    tree_sha256: []const u8,
-};
-
 pub const ToolchainArchive = struct {
     url: []const u8,
     sha256: []const u8,
@@ -72,18 +65,6 @@ pub const ToolchainSpec = struct {
     }
 };
 
-pub const ExternalSpec = union(enum) {
-    http_archive: HttpArchiveSpec,
-    git_repo: GitRepoSpec,
-
-    pub fn name(self: ExternalSpec) []const u8 {
-        return switch (self) {
-            .http_archive => |h| h.name,
-            .git_repo => |g| g.name,
-        };
-    }
-};
-
 pub const PluginModule = union(enum) {
     path: []const u8,
     label: []const u8,
@@ -116,7 +97,7 @@ pub const WorkspaceConfig = struct {
     name: ?[]const u8,
     visibility_rules: []const AllowDepsRule,
     has_visibility_block: bool,
-    externals: []const ExternalSpec,
+    externals: []const HttpArchiveSpec,
     toolchains: []const ToolchainSpec = &.{},
     rules_dir: ?[]const u8 = null,
     rules_archive: ?RulesArchive = null,
@@ -149,9 +130,9 @@ pub const WorkspaceConfig = struct {
         return null;
     }
 
-    pub fn findExternal(self: *const WorkspaceConfig, ext_name: []const u8) ?ExternalSpec {
+    pub fn findExternal(self: *const WorkspaceConfig, ext_name: []const u8) ?HttpArchiveSpec {
         for (self.externals) |ext| {
-            if (std.mem.eql(u8, ext.name(), ext_name)) return ext;
+            if (std.mem.eql(u8, ext.name, ext_name)) return ext;
         }
         return null;
     }
@@ -215,7 +196,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
 
     var name: ?[]const u8 = null;
     var rules: std.ArrayList(AllowDepsRule) = .empty;
-    var externals: std.ArrayList(ExternalSpec) = .empty;
+    var externals: std.ArrayList(HttpArchiveSpec) = .empty;
     var toolchains: std.ArrayList(ToolchainSpec) = .empty;
     var ext_names = std.StringHashMapUnmanaged(void).empty;
     defer ext_names.deinit(allocator);
@@ -315,12 +296,11 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
                     const spec = try parseHttpArchive(a, child, diag);
                     const gop = try ext_names.getOrPut(allocator, spec.name);
                     if (gop.found_existing) return error.InvalidWorkspace;
-                    try externals.append(a, .{ .http_archive = spec });
+                    try externals.append(a, spec);
                 } else if (std.mem.eql(u8, child.name, "git_repo")) {
-                    const spec = try parseGitRepo(a, child, diag);
-                    const gop = try ext_names.getOrPut(allocator, spec.name);
-                    if (gop.found_existing) return error.InvalidWorkspace;
-                    try externals.append(a, .{ .git_repo = spec });
+                    const git_name = if (child.args.len > 0) child.args[0].asString() orelse "" else "";
+                    diagnostic.report(diag, "WORKSPACE.kdl: external git_repo \"{f}\" is no longer supported; remove it (only http_archive externals remain)", .{std.zig.fmtString(git_name)});
+                    return error.InvalidWorkspace;
                 } else {
                     return error.InvalidWorkspace;
                 }
@@ -1024,46 +1004,6 @@ fn parseHttpArchive(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic)
     };
 }
 
-fn parseGitRepo(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!GitRepoSpec {
-    if (node.args.len != 1) return error.InvalidWorkspace;
-    const name = node.args[0].asString() orelse return error.InvalidWorkspace;
-    try requireExternalName(diag, "git_repo", name);
-
-    var url: ?[]const u8 = node.getStringProperty("url");
-    var rev: ?[]const u8 = node.getStringProperty("rev");
-    var tree_sha256: ?[]const u8 = node.getStringProperty("tree_sha256");
-
-    for (node.children) |child| {
-        if (std.mem.eql(u8, child.name, "url")) {
-            if (child.args.len != 1) return error.InvalidWorkspace;
-            url = child.args[0].asString() orelse return error.InvalidWorkspace;
-        } else if (std.mem.eql(u8, child.name, "rev")) {
-            if (child.args.len != 1) return error.InvalidWorkspace;
-            rev = child.args[0].asString() orelse return error.InvalidWorkspace;
-        } else if (std.mem.eql(u8, child.name, "tree_sha256")) {
-            if (child.args.len != 1) return error.InvalidWorkspace;
-            tree_sha256 = child.args[0].asString() orelse return error.InvalidWorkspace;
-        } else {
-            return error.InvalidWorkspace;
-        }
-    }
-
-    const url_v = url orelse return error.InvalidWorkspace;
-    const rev_v = rev orelse return error.InvalidWorkspace;
-    for ([_][2][]const u8{ .{ "url", url_v }, .{ "rev", rev_v } }) |kv| {
-        if (kv[1].len == 0 or kv[1][0] == '-') {
-            diagnostic.report(diag, "WORKSPACE.kdl: git_repo '{s}' {s} \"{f}\" must be non-empty and must not start with '-'", .{ name, kv[0], std.zig.fmtString(kv[1]) });
-            return error.InvalidWorkspace;
-        }
-    }
-    return .{
-        .name = try a.dupe(u8, name),
-        .url = try a.dupe(u8, url_v),
-        .rev = try a.dupe(u8, rev_v),
-        .tree_sha256 = try a.dupe(u8, tree_sha256 orelse return error.InvalidWorkspace),
-    };
-}
-
 test "parse WORKSPACE.kdl visibility rules and enforce layer boundaries" {
     const src =
         \\workspace "hoddmimir"
@@ -1097,7 +1037,7 @@ test "parse WORKSPACE.kdl visibility rules and enforce layer boundaries" {
     try std.testing.expectError(error.VisibilityViolation, ws.checkDependency("infra/vpc", "apps/api"));
 }
 
-test "parse WORKSPACE.kdl external http_archive and git_repo blocks" {
+test "parse WORKSPACE.kdl external http_archive blocks" {
     const src =
         \\workspace "hoddmimir"
         \\external {
@@ -1105,29 +1045,18 @@ test "parse WORKSPACE.kdl external http_archive and git_repo blocks" {
         \\        url "https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz"
         \\        sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         \\    }
-        \\    git_repo "some_lib" {
-        \\        url "https://github.com/org/repo.git"
-        \\        rev "a1b2c3d4e5f6"
-        \\        tree_sha256 "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-        \\    }
         \\}
     ;
 
     var ws = try parse(std.testing.allocator, src);
     defer ws.deinit();
 
-    try std.testing.expectEqual(@as(usize, 2), ws.externals.len);
+    try std.testing.expectEqual(@as(usize, 1), ws.externals.len);
 
-    const zig_tc = ws.findExternal("zig_toolchain").?.http_archive;
+    const zig_tc = ws.findExternal("zig_toolchain").?;
     try std.testing.expectEqualStrings("zig_toolchain", zig_tc.name);
     try std.testing.expectEqualStrings("https://ziglang.org/download/0.14.0/zig-linux-x86_64-0.14.0.tar.xz", zig_tc.url);
     try std.testing.expectEqualStrings("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", zig_tc.sha256);
-
-    const some_lib = ws.findExternal("some_lib").?.git_repo;
-    try std.testing.expectEqualStrings("some_lib", some_lib.name);
-    try std.testing.expectEqualStrings("https://github.com/org/repo.git", some_lib.url);
-    try std.testing.expectEqualStrings("a1b2c3d4e5f6", some_lib.rev);
-    try std.testing.expectEqualStrings("9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", some_lib.tree_sha256);
 
     try std.testing.expect(ws.findExternal("missing") == null);
 }
@@ -1317,9 +1246,7 @@ test "parse WORKSPACE.kdl rejects unsafe toolchain paths, lockfiles and external
         .{ .src = "external { http_archive \"..\" url=\"u\" sha256=\"" ++ sha ++ "\"; }", .message = "http_archive name \"..\"" },
         .{ .src = "external { http_archive \"a\\u{0}b\" url=\"u\" sha256=\"" ++ sha ++ "\"; }", .message = "http_archive name \"a\\x00b\"" },
         .{ .src = "external { http_archive \"\" url=\"u\" sha256=\"" ++ sha ++ "\"; }", .message = "http_archive name \"\"" },
-        .{ .src = "external { git_repo \"../x\" url=\"u\" rev=\"r\" tree_sha256=\"" ++ sha ++ "\"; }", .message = "git_repo name \"../x\"" },
-        .{ .src = "external { git_repo \"x\" url=\"u\" rev=\"--upload-pack=touch /tmp/p\" tree_sha256=\"" ++ sha ++ "\"; }", .message = "git_repo 'x' rev \"--upload-pack=touch /tmp/p\"" },
-        .{ .src = "external { git_repo \"x\" url=\"--config=core.x=y\" rev=\"r\" tree_sha256=\"" ++ sha ++ "\"; }", .message = "git_repo 'x' url \"--config=core.x=y\"" },
+        .{ .src = "external { git_repo \"some_lib\" url=\"u\" rev=\"r\" tree_sha256=\"" ++ sha ++ "\"; }", .message = "external git_repo \"some_lib\" is no longer supported" },
     };
     for (cases) |c| {
         var diag = diagnostic.Diagnostic.init(gpa);
@@ -1342,7 +1269,7 @@ test "parse WORKSPACE.kdl rejects unsafe toolchain paths, lockfiles and external
 
     var ws = try parse(gpa, "toolchain \"a\" version=\"1\" { path \"bin\" \"lib/x\" \".\"; " ++ plat ++ " }\nexternal { http_archive \"tool-a_1.2\" url=\"u\" sha256=\"" ++ sha ++ "\"; }");
     defer ws.deinit();
-    try std.testing.expectEqualStrings("tool-a_1.2", ws.externals[0].name());
+    try std.testing.expectEqualStrings("tool-a_1.2", ws.externals[0].name);
 }
 
 test "parse WORKSPACE.kdl execution block keeps platforms and properties in declaration order" {

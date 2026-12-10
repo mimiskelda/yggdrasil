@@ -22,7 +22,6 @@ const wasm_host = @import("../rule_host/wasm_host.zig");
 const rule_cache = @import("../rule_host/rule_cache.zig");
 const LocalCas = @import("../cas/local_cas.zig").LocalCas;
 const toolchains_mod = @import("toolchains.zig");
-const plugin_store = @import("plugin_store.zig");
 const externals = @import("externals.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
@@ -748,14 +747,12 @@ fn ensurePluginStore(
     } else unreachable;
     var ws_dir = try Io.Dir.openDirAbsolute(ctx.io, ctx.workspace_root, .{});
     defer ws_dir.close(ctx.io);
-    const locks = try s.alloc(plugin_store.Lockfile, ps.lockfiles.len);
     const sums = try s.alloc([32]u8, ps.lockfiles.len);
-    for (ps.lockfiles, locks, sums) |path, *lf, *sum| {
+    for (ps.lockfiles, sums) |path, *sum| {
         sum.* = sha256File(ctx.io, s, ws_dir, path) catch |err| {
             diag.set("cannot read lock file {s} of store \"{s}\" ({s})", .{ path, name, @errorName(err) });
             return err;
         };
-        lf.* = .{ .path = path, .sha256 = sum.* };
     }
     const module: workspace_mod.PluginModule = switch (ps.module) {
         .http => ps.module,
@@ -770,26 +767,8 @@ fn ensurePluginStore(
         return error.PluginModuleUnsupported;
     };
     const host = toolchains_mod.Platform.host;
-    const digest = toolchains_mod.pluginStoreDigest(module_sha256, name, toolchains_mod.lockfilesDigest(ps.lockfiles, sums), host.os, host.arch);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    const dest_rel = try std.fmt.allocPrint(s, toolchains_mod.store_dir ++ "/{s}", .{&hex});
-    try plugin_store.install(ctx.io, ctx.gpa, ctx.workspace_root, &rt.cas, .{
-        .name = name,
-        .plugin = ps.plugin,
-        .module = module,
-        .module_sha256 = module_sha256,
-        .lockfiles = locks,
-        .os = host.os,
-        .arch = host.arch,
-        .dest_rel = dest_rel,
-        .marker = &hex,
-    }, diag);
-    if (Io.Dir.openDirAbsolute(ctx.io, rt.cas.store_path, .{})) |store_val| {
-        var store = store_val;
-        defer store.close(ctx.io);
-        store.setTimestampsNow(ctx.io, dest_rel, .{}) catch {};
-    } else |_| {}
-    const root = try Io.Dir.path.join(s, &.{ rt.cas.store_path, dest_rel });
+    const resolved = try toolchains_mod.resolvePluginStore(s, ps, module, module_sha256, sums, host.os, host.arch);
+    const root = try toolchains_mod.install(ctx.io, ctx.gpa, s, ctx.workspace_root, &rt.cas, &resolved, diag);
     try rt.store_roots.put(s, try s.dupe(u8, name), root);
     return root;
 }
