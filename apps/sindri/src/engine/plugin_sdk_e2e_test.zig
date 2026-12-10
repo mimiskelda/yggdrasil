@@ -68,6 +68,6 @@ test "a plugin built on sindri-plugin reports its panic message instead of a bar
     defer host.deinit();
     var diag = plugin.Diagnostic.init(std.testing.allocator);
     defer diag.deinit();
-    try std.testing.expectError(error.RuleFailed, plugin.query(a, &host, try host.moduleFor(wasm, null), "panic", &diag));
+    try std.testing.expectError(error.GuestFailed, plugin.query(a, &host, try host.moduleFor(wasm, null), "panic", &diag));
     try std.testing.expectEqualStrings("plugin \"panic\": sindri_plugin failed: fixture plugin panicked", diag.get().?);
 }
