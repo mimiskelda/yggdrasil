@@ -827,9 +827,10 @@ fn resolveZigBin(env: *const std.process.Environ.Map) []const u8 {
 
 const RuleBins = struct {
     zig: []const u8 = "zig",
+    search_path: ?[]const u8 = null,
 
     fn resolve(env: *const std.process.Environ.Map) RuleBins {
-        return .{ .zig = resolveZigBin(env) };
+        return .{ .zig = resolveZigBin(env), .search_path = env.get("PATH") };
     }
 };
 
@@ -958,6 +959,7 @@ fn runBuild(
         .config = &ctx.cfg,
         .max_jobs = args.jobs,
         .zig_bin = bins.zig,
+        .zig_search_path = bins.search_path,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
         .action_output = if (args.no_action_output) null else shared_stderr,
@@ -1051,6 +1053,7 @@ fn runRun(
         .host_env = host_env,
         .max_jobs = args.jobs,
         .zig_bin = bins.zig,
+        .zig_search_path = bins.search_path,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
         .action_output = if (args.no_action_output) null else shared_stderr,
@@ -1104,6 +1107,7 @@ fn runTest(
         .host_env = host_env,
         .max_jobs = args.jobs,
         .zig_bin = bins.zig,
+        .zig_search_path = bins.search_path,
         .diagnostic = diag,
         .warn_writer = shared_stderr,
         .remote = try remoteConfig(args, host_env, diag),
@@ -1237,6 +1241,7 @@ const ResolverBuilder = struct {
             .config = self.cfg,
             .max_jobs = self.jobs,
             .zig_bin = self.bins.zig,
+            .zig_search_path = self.bins.search_path,
             .diagnostic = diag,
             .warn_writer = self.warn_writer,
             .remote = remote,

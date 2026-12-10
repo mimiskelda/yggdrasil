@@ -522,7 +522,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 
 - `declared_providers` is a tuple of string literals in one `pub const` declaration starting a line: Sindri reads it from the source text to select targets by provider without compiling the rule, and the library fails a result whose providers differ.
 - `ctx.fail("...", .{...})` fails the rule; the message fails the build as `rule '<rule>' failed for <label>: <message>`. Allocate from `ctx.arena` (`ctx.list`, `ctx.concat`, `ctx.print`); it lives for one evaluation.
-- A rule imports `std` and `sindri_rule` only, never another rule. A family's shared helpers go into the library as `src/<family>.zig`, exported from `root.zig`.
+- A rule imports `std`, `builtin` and `sindri_rule` only, never another rule, and embeds no file: Sindri refuses to compile a rule that does ([Sindri README, Rule evaluation caches](../../../apps/sindri/README.md#rule-evaluation-caches)). A family's shared helpers go into the library as `src/<family>.zig`, exported from `root.zig`.
 - Tests are `test` blocks in the rule file (`sr.testing.Fixture`), run by `./sindri run //libs/zig/build-rules/zig-tests:test`.
 
 Library modules (`sr.<module>`):
@@ -549,7 +549,7 @@ Library modules (`sr.<module>`):
 
 These rules declare the protocol version they speak as `pub const protocol_version = 4;` in `sindri-rule/src/protocol.zig`. Sindri reads that line as text before it reads or evaluates any rule, and refuses rules whose version it does not speak, naming both versions ([Sindri README, Rule protocol](../../../apps/sindri/README.md#rule-protocol)). Keep it a plain integer literal on its own line. Bump it, together with the range Sindri accepts (`apps/sindri/src/loader/rule_protocol.zig`), when the Wasm imports or exports, the input fields Sindri sends or the output fields it reads change shape or meaning. Adding a rule, editing the library's internals or changing a script does not bump it.
 
-Compiled rules are cached under `.sindri/cache/rules`. The cache key covers the rule source, every top-level `.zig` file in this directory, the library's `sindri-rule/src/*.zig` and any file it embeds one directory below `src`, and `zig version` ([Sindri README, Rule evaluation caches](../../../apps/sindri/README.md#rule-evaluation-caches)). Sindri compiles each rule's Wasm to native code once per run and keeps the result under `.sindri/cache/modules`. Rule evaluations are memoized under `.sindri/cache/eval`, keyed on the rule and what it can observe in its input (labels, paths, attrs and provider values, not Sindri's internal ids), so a memoized evaluation is reused by any build that reaches the same target with the same inputs.
+Compiled rules are cached under `.sindri/cache/rules`. The cache key covers the rule source, the library's `sindri-rule/src/*.zig` and any file it embeds one directory below `src`, and `zig version` ([Sindri README, Rule evaluation caches](../../../apps/sindri/README.md#rule-evaluation-caches)). Sindri compiles each rule's Wasm to native code once per run and keeps the result under `.sindri/cache/modules`. Rule evaluations are memoized under `.sindri/cache/eval`, keyed on the rule and what it can observe in its input (labels, paths, attrs and provider values, not Sindri's internal ids), so a memoized evaluation is reused by any build that reaches the same target with the same inputs.
 
 ### Parity goldens
 

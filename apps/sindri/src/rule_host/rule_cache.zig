@@ -9,6 +9,7 @@ const ir = @import("../engine/ir.zig");
 const diagnostic = @import("../engine/diagnostic.zig");
 const wasm_host = @import("wasm_host.zig");
 const eval_pack = @import("eval_pack.zig");
+const rule_imports = @import("rule_imports.zig");
 const rule_file = @import("../loader/rule_file.zig");
 
 pub const Digest = digest_mod.Digest;
@@ -133,12 +134,6 @@ pub fn computeRulesContextDigest(
     defer dir.close(io);
 
     var paths: std.ArrayList([]u8) = .empty;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (rule_file.split(entry.name) == null) continue;
-        try paths.append(a, try a.dupe(u8, entry.name));
-    }
     const library_src = rule_file.zig_library_dir ++ "/src";
     if (dir.openDir(io, library_src, .{ .iterate = true })) |src_dir| {
         var sub = src_dir;
@@ -166,7 +161,7 @@ pub fn computeRulesContextDigest(
     }.lt);
 
     var hasher = Sha256.init(.{});
-    hasher.update("sindri-zig-rules-v1\x00");
+    hasher.update("sindri-zig-rules-v2\x00");
     for (paths.items) |rel| {
         const contents = try dir.readFileAlloc(io, rel, a, .unlimited);
         hasher.update("file\x00");
@@ -269,12 +264,41 @@ pub const RuleEngine = struct {
         self.* = undefined;
     }
 
+    fn inOverlay(self: *const RuleEngine, source_path: []const u8) bool {
+        const root = self.overlay_root orelse return false;
+        return source_path.len > root.len and std.mem.startsWith(u8, source_path, root) and source_path[root.len] == '/';
+    }
+
     pub fn contextFor(self: *const RuleEngine, source_path: []const u8) [32]u8 {
-        const in_overlay = if (self.overlay_root) |root|
-            source_path.len > root.len and std.mem.startsWith(u8, source_path, root) and source_path[root.len] == '/'
-        else
-            false;
-        return if (in_overlay) self.overlay_context_digest else self.context_digest;
+        return if (self.inOverlay(source_path)) self.overlay_context_digest else self.context_digest;
+    }
+
+    fn checkImports(self: *const RuleEngine, source_path: []const u8, diag: ?*Diagnostic) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const allow_helpers = self.inOverlay(source_path);
+        const dir = Io.Dir.path.dirname(source_path) orelse ".";
+        var pending: std.ArrayList([]const u8) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        try pending.append(a, source_path);
+        while (pending.pop()) |path| {
+            const src = Io.Dir.cwd().readFileAllocOptions(self.io, path, a, .unlimited, .of(u8), 0) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            switch (try rule_imports.scan(a, src, allow_helpers)) {
+                .violation => |v| {
+                    diagnostic.report(diag, "{s}", .{try rule_imports.describe(a, path, v, allow_helpers)});
+                    return error.ZigCompileFailed;
+                },
+                .helpers => |helpers| for (helpers) |h| {
+                    const gop = try seen.getOrPut(a, h);
+                    if (gop.found_existing) continue;
+                    try pending.append(a, try Io.Dir.path.join(a, &.{ dir, h }));
+                },
+            }
+        }
     }
 
     pub fn compileRule(self: *RuleEngine, source_path: []const u8, diag: ?*Diagnostic) !Digest {
@@ -529,6 +553,7 @@ pub const RuleEngine = struct {
     }
 
     fn buildWasm(self: *const RuleEngine, source_path: []const u8, diag: ?*Diagnostic) ![]u8 {
+        try self.checkImports(source_path, diag);
         if (self.compiler) |comp| return comp.compileFn(comp.ctx, self.io, self.allocator, source_path);
         return self.invokeZigBuildWasm(source_path, diag);
     }
@@ -1665,7 +1690,7 @@ test "RuleEngine.compileRules runs up to max_jobs compiles at once, and nothing 
     try std.testing.expectEqual(@as(usize, 0), engine.stats.module_compiles);
 }
 
-test "rules context digest covers the Zig rules, the rule library's top-level sources and embedded assets and the zig version, nothing else" {
+test "rules context digest covers the rule library's top-level sources and embedded assets and the zig version, not the rules themselves" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1692,20 +1717,151 @@ test "rules context digest covers the Zig rules, the rule library's top-level so
     const base = try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1");
     try std.testing.expect(!std.mem.eql(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.18.0")));
 
-    for ([_][]const u8{ "rules/genrule.zig", "library/src/root.zig", "library/src/sub/main.go" }) |path| {
+    for ([_][]const u8{ "library/src/root.zig", "library/src/sub/main.go" }) |path| {
         const original = try tmp.dir.readFileAlloc(io, path, gpa, .limited(4096));
         defer gpa.free(original);
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "changed" });
         try std.testing.expect(!std.mem.eql(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1")));
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = original });
     }
-    for ([_][]const u8{ "rules/README.md", "rules/testdata/fixture.zig", "library/build.zig", "library/src/sub/main_test.go", "library/src/testdata/x.json" }) |path| {
+    for ([_][]const u8{ "rules/genrule.zig", "rules/README.md", "rules/testdata/fixture.zig", "library/build.zig", "library/src/sub/main_test.go", "library/src/testdata/x.json" }) |path| {
         try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "changed" });
         try std.testing.expectEqualSlices(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1"));
     }
     try tmp.dir.writeFile(io, .{ .sub_path = "rules/added.zig", .data = "" });
-    try std.testing.expect(!std.mem.eql(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1")));
+    try std.testing.expectEqualSlices(u8, &base, &try computeRulesContextDigest(io, gpa, rules_abs, "0.17.1"));
 }
+
+test "RuleEngine refuses to compile a rule that imports a sibling rule or embeds a file, before any compile" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "genrule.zig", .data = "const std = @import(\"std\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sibling.zig", .data = "const std = @import(\"std\");\nconst g = @import(\"genrule.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "embeds.zig", .data = "const g = @embedFile(\"genrule.zig\");\n" });
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var host = try WasmHost.init(gpa);
+    defer host.deinit();
+    var engine = try RuleEngine.init(io, gpa, &cas, &host);
+    defer engine.deinit();
+    var stub: wat_fixture.TemplateCompiler = .{};
+    engine.compiler = stub.compiler();
+
+    const cases = [_]struct { file: []const u8, message: []const u8 }{
+        .{ .file = "sibling.zig", .message = ":2: rule imports \"genrule.zig\"; a rule imports only std, builtin and sindri_rule" },
+        .{ .file = "embeds.zig", .message = ":1: rule uses @embedFile; a rule imports only std, builtin and sindri_rule, and embeds no files" },
+    };
+    for (cases) |c| {
+        const path = try Io.Dir.path.join(gpa, &.{ root, c.file });
+        defer gpa.free(path);
+        var diag = Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expectError(error.ZigCompileFailed, engine.compileRule(path, &diag));
+        try std.testing.expect(std.mem.startsWith(u8, diag.get().?, path));
+        try std.testing.expect(std.mem.endsWith(u8, diag.get().?, c.message));
+    }
+    try std.testing.expectEqual(@as(usize, 0), stub.compiles);
+}
+
+test "RuleEngine.compileRules records a rejected import as a compile failure and compiles the other rules" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.zig", .data = "{\"depsets\":[],\"actions\":[],\"run_spec\":null,\"providers\":[]}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "const g = @import(\"ok.zig\");\n" });
+    const ok_path = try Io.Dir.path.join(gpa, &.{ root, "ok.zig" });
+    defer gpa.free(ok_path);
+    const bad_path = try Io.Dir.path.join(gpa, &.{ root, "bad.zig" });
+    defer gpa.free(bad_path);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var host = try WasmHost.init(gpa);
+    defer host.deinit();
+    var engine = try RuleEngine.init(io, gpa, &cas, &host);
+    defer engine.deinit();
+    var stub: wat_fixture.TemplateCompiler = .{};
+    engine.compiler = stub.compiler();
+
+    try engine.compileRules(&.{ ok_path, bad_path });
+    try std.testing.expectEqual(@as(usize, 1), stub.compiles);
+    _ = try engine.compileRule(ok_path, null);
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.ZigCompileFailed, engine.compileRule(bad_path, &diag));
+    try std.testing.expect(std.mem.endsWith(u8, diag.get().?, ":1: rule imports \"ok.zig\"; a rule imports only std, builtin and sindri_rule"));
+}
+
+test "RuleEngine lets an overlay rule import its helpers and checks the helpers' imports too" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "overlay");
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const overlay_root = try Io.Dir.path.join(gpa, &.{ root, "overlay" });
+    defer gpa.free(overlay_root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/svc.zig", .data = "const a = @import(\"A.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/A.zig", .data = "const b = @import(\"B.zig\");\nconst a = @import(\"A.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/B.zig", .data = "const sr = @import(\"sindri_rule\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "base.zig", .data = "const a = @import(\"A.zig\");\n" });
+    const rule_path = try Io.Dir.path.join(gpa, &.{ overlay_root, "svc.zig" });
+    defer gpa.free(rule_path);
+    const base_path = try Io.Dir.path.join(gpa, &.{ root, "base.zig" });
+    defer gpa.free(base_path);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var host = try WasmHost.init(gpa);
+    defer host.deinit();
+    var engine = try RuleEngine.init(io, gpa, &cas, &host);
+    defer engine.deinit();
+    engine.overlay_root = overlay_root;
+    var counting: CountingCompiler = .{};
+    engine.compiler = counting.compiler();
+
+    try std.testing.expectError(error.Counted, engine.compileRule(rule_path, null));
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+
+    var base_diag = Diagnostic.init(gpa);
+    defer base_diag.deinit();
+    try std.testing.expectError(error.ZigCompileFailed, engine.compileRule(base_path, &base_diag));
+    try std.testing.expect(std.mem.endsWith(u8, base_diag.get().?, ":1: rule imports \"A.zig\"; a rule imports only std, builtin and sindri_rule"));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "overlay/B.zig", .data = "const g = @import(\"genrule.zig\");\n" });
+    engine.overlay_context_digest = @splat(9);
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.ZigCompileFailed, engine.compileRule(rule_path, &diag));
+    const b_path = try Io.Dir.path.join(gpa, &.{ overlay_root, "B.zig" });
+    defer gpa.free(b_path);
+    try std.testing.expect(std.mem.startsWith(u8, diag.get().?, b_path));
+    try std.testing.expect(std.mem.endsWith(u8, diag.get().?, ":1: rule imports \"genrule.zig\"; a rule or overlay helper imports only std, builtin, sindri_rule and the overlay's uppercase helper modules"));
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+}
+
+const CountingCompiler = struct {
+    calls: usize = 0,
+
+    fn compile(ctx: *anyopaque, _: Io, _: Allocator, _: []const u8) anyerror![]u8 {
+        const self: *CountingCompiler = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
+        return error.Counted;
+    }
+
+    fn compiler(self: *CountingCompiler) RuleCompiler {
+        return .{ .ctx = self, .compileFn = compile };
+    }
+};
 
 test "RuleEngine.contextFor picks the overlay's context for a rule in the overlay and the base context otherwise" {
     const gpa = std.testing.allocator;
