@@ -39,5 +39,7 @@ test "the store must be a store name" {
     var t = testing.Fixture.init();
     defer t.deinit();
     try t.expectFailure(@This(), try t.withAttrs(module, &.{.{ "store", .{ .bool = true } }}), "attribute 'store' must be a string");
-    try t.expectFailure(@This(), try t.withAttrs(module, &.{.{ "store", testing.str("go-modules") }}), "attribute 'store' must name a WORKSPACE.kdl store (letters, digits and '_'), got 'go-modules'");
+    try t.expectFailure(@This(), try t.withAttrs(module, &.{.{ "store", testing.str("go-modules") }}), "attribute 'store' must name a WORKSPACE.kdl store (a lowercase letter, then [a-z0-9_]), got 'go-modules'");
+    try t.expectFailure(@This(), try t.withAttrs(module, &.{.{ "store", testing.str("GoModules") }}), "attribute 'store' must name a WORKSPACE.kdl store (a lowercase letter, then [a-z0-9_]), got 'GoModules'");
+    try t.expectFailure(@This(), try t.withAttrs(module, &.{.{ "store", testing.str("1go") }}), "attribute 'store' must name a WORKSPACE.kdl store (a lowercase letter, then [a-z0-9_]), got '1go'");
 }

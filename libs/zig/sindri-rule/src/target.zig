@@ -125,6 +125,14 @@ pub fn asFix(ctx: *Context, out: Output) Error!Output {
     return withMarker(ctx, out, "FixInfo");
 }
 
+pub fn asPublish(ctx: *Context, out: Output) Error!Output {
+    return withMarker(ctx, out, "PublishInfo");
+}
+
+pub fn asServe(ctx: *Context, out: Output) Error!Output {
+    return withMarker(ctx, out, "ServeInfo");
+}
+
 pub fn asAllPackages(ctx: *Context, out: Output) Error!Output {
     return withMarker(ctx, out, "AllPackagesInfo");
 }

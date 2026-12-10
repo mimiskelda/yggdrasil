@@ -4,6 +4,7 @@ const attr = @import("attr.zig");
 const cmd_mod = @import("cmd.zig");
 const action = @import("action.zig");
 const target = @import("target.zig");
+const toolchain = @import("toolchain.zig");
 const Context = root.Context;
 const Error = root.Error;
 const Input = root.Input;
@@ -63,7 +64,7 @@ pub fn providers(ctx: *Context, input: Input) Error!Providers {
         error.Absent => return .builtin,
         error.NotAString => return ctx.fail("attribute 'providers' must name a plugin store declared in WORKSPACE.kdl", .{}),
     };
-    if (name.len == 0) return ctx.fail("attribute 'providers' must name a plugin store declared in WORKSPACE.kdl", .{});
+    if (!toolchain.isName(name)) return ctx.fail("attribute 'providers' must name a plugin store declared in WORKSPACE.kdl", .{});
     return .{ .store = name };
 }
 
@@ -209,7 +210,7 @@ pub fn vendorTarget(ctx: *Context, input: Input) Error!Output {
         .pass_through_env = &.{"*"},
         .toolchains = try ctx.list([]const u8, &.{t.toolchain}),
     });
-    return target.withMarker(ctx, out, "PublishInfo");
+    return target.asPublish(ctx, out);
 }
 
 pub const offline_env = [_]EnvVar{
@@ -263,7 +264,7 @@ pub fn changeTarget(ctx: *Context, input: Input, change: Change) Error!Output {
         .toolchains = try ctx.list([]const u8, &.{t.toolchain}),
         .locks = try ctx.list([]const u8, &.{try ctx.print("terraform:{s}", .{dir})}),
     });
-    return if (change == .plan) out else target.withMarker(ctx, out, "PublishInfo");
+    return if (change == .plan) out else target.asPublish(ctx, out);
 }
 
 fn builtinInit(ctx: *Context, init: Cmd) Error!Cmd {

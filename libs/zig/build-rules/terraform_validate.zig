@@ -95,6 +95,7 @@ test "validate takes providers from a plugin store" {
     const bad = "attribute 'providers' must name a plugin store declared in WORKSPACE.kdl";
     try t.expectFailure(@This(), try t.withAttrs(module_input, &.{.{ "providers", testing.str("") }}), bad);
     try t.expectFailure(@This(), try t.withAttrs(module_input, &.{.{ "providers", .{ .bool = true } }}), bad);
+    try t.expectFailure(@This(), try t.withAttrs(module_input, &.{.{ "providers", testing.str("Tf-Live") }}), bad);
 }
 
 test "validate takes vendored remote modules" {

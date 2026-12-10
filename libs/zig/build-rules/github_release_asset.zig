@@ -65,7 +65,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
         .entrypoint = try ctx.list([]const u8, &.{ "/bin/sh", "-c", script, "--", input.label, info.path, info.version_file }),
         .pass_through_env = &.{ "PATH", "HOME", "TMPDIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_REPO", "GH_HOST" },
     });
-    return release.addProvider(ctx, try target.withMarker(ctx, out, "PublishInfo"), info);
+    return release.addProvider(ctx, try target.asPublish(ctx, out), info);
 }
 
 fn anyPublishes(deps: []const sr.Dep) bool {
