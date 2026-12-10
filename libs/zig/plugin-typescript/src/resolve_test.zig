@@ -4,8 +4,13 @@ const root = @import("root.zig");
 const resolve = @import("resolve.zig");
 
 const File = resolve.File;
+const Skips = @import("sindri_plugin").sync.Skips;
 
 fn run(a: std.mem.Allocator, unsorted: []const File) ![]const resolve.Package {
+    return runSkipping(a, unsorted, .{});
+}
+
+fn runSkipping(a: std.mem.Allocator, unsorted: []const File, skips: Skips) ![]const resolve.Package {
     const files = try a.dupe(File, unsorted);
     std.mem.sort(File, files, {}, struct {
         fn lt(_: void, x: File, y: File) bool {
@@ -13,7 +18,7 @@ fn run(a: std.mem.Allocator, unsorted: []const File) ![]const resolve.Package {
         }
     }.lt);
     var message: []const u8 = "";
-    return resolve.resolve(a, files, &message);
+    return resolve.resolve(a, files, skips, &message);
 }
 
 fn find(packages: []const resolve.Package, dir: []const u8) !resolve.Package {
@@ -273,7 +278,7 @@ test "an invalid package.json fails with its path" {
     defer arena.deinit();
     const a = arena.allocator();
     var message: []const u8 = "";
-    try testing.expectError(error.InvalidInput, resolve.resolve(a, &.{.{ .path = "libs/ts/a/package.json", .contents = "{" }}, &message));
+    try testing.expectError(error.InvalidInput, resolve.resolve(a, &.{.{ .path = "libs/ts/a/package.json", .contents = "{" }}, .{}, &message));
     try testing.expectEqualStrings("libs/ts/a/package.json: not a valid package.json", message);
 }
 
@@ -285,34 +290,89 @@ test "bare specifiers map to package names" {
     }
 }
 
-test "respond answers both requests over JSON" {
+test "a target of a skipped rule is not returned, in the directories the skip covers" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const build =
+        \\bun_test "test" {
+        \\    srcs "main.test.ts"
+        \\}
+        \\bun_run "run" {
+        \\    entry_point "main.ts"
+        \\}
+    ;
+    const files = [_]File{
+        .{ .path = "apps/x/BUILD.kdl", .contents = build },
+        .{ .path = "apps/x/main.ts", .contents = "import 'zod';" },
+        .{ .path = "apps/x/main.test.ts", .contents = "import 'zod';" },
+        .{ .path = "apps/y/BUILD.kdl", .contents = build },
+        .{ .path = "apps/y/main.ts", .contents = "import 'zod';" },
+        .{ .path = "apps/y/main.test.ts", .contents = "import 'zod';" },
+        .{ .path = "libs/ts/a/package.json", .contents = "{\"name\": \"@mimiskelda/a\"}" },
+        .{ .path = "libs/ts/a/index.ts", .contents = "" },
+    };
+    var got: std.ArrayList([]const u8) = .empty;
+    for (try runSkipping(a, &files, .{ .list = &.{
+        .{ .rule = "bun_test", .in = &.{"**"} },
+        .{ .rule = "bun_run", .in = &.{"apps/y"} },
+    } })) |p| try got.append(a, try std.fmt.allocPrint(a, "{s}:{s} {s}", .{ p.dir, p.name, p.rule }));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "apps/x:run bun_run", "libs/ts/a:a ts_library" }), got.items);
+}
+
+test "declare lists ts_library as required and any existing target as maintained" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Declared = struct {
+        protocol: i64,
+        files: []const []const u8,
+        rules: []const struct { rule: []const u8, kind: []const u8, when: []const u8 },
+        options: []const std.json.Value,
+    };
+    const got = try std.json.parseFromSliceLeaky(Declared, a, try root.respond(a, "{\"protocol\":2,\"request\":\"declare\",\"stores\":[]}"), .{});
+    try testing.expectEqual(2, got.protocol);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "**/package.json", "**/BUILD.kdl", "**/tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts" }), got.files);
+    try testing.expectEqual(0, got.options.len);
+    try testing.expectEqual(2, got.rules.len);
+    try testing.expectEqualStrings("ts_library", got.rules[0].rule);
+    try testing.expectEqualStrings("required", got.rules[0].kind);
+    try testing.expectEqualStrings("*", got.rules[1].rule);
+    try testing.expectEqualStrings("existing", got.rules[1].kind);
+}
+
+test "respond answers a resolve request over JSON, applying its skips" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const files = try std.json.parseFromSliceLeaky(std.json.Value, a, try root.respond(a, "{\"protocol\": 1, \"request\": \"files\"}"), .{});
-    try testing.expectEqual(1, files.object.get("protocol").?.integer);
-    try testing.expect(files.object.get("files").?.array.items.len > 0);
-
     const resolved = try root.respond(a,
-        \\{"protocol": 1, "request": "resolve", "files": [
+        \\{"protocol": 2, "request": "resolve", "stores": [], "skip": [], "options": {}, "files": [
         \\  {"path": "libs/ts/a/index.ts", "contents": "import '@mimiskelda/b';"},
         \\  {"path": "libs/ts/a/package.json", "contents": "{\"name\": \"@mimiskelda/a\"}"}
         \\]}
     );
     try testing.expectEqualStrings(
-        \\{"protocol":1,"packages":[{"dir":"libs/ts/a","targets":[{"rule":"ts_library","name":"a","srcs":["package.json"],"globs":["*.ts"],"files":["index.ts","package.json"],"provides":["@mimiskelda/a"],"deps":[{"import":"@mimiskelda/b"}]}]}]}
+        \\{"protocol":2,"packages":[{"dir":"libs/ts/a","targets":[{"rule":"ts_library","name":"a","srcs":["package.json"],"globs":["*.ts"],"files":["index.ts","package.json"],"provides":["@mimiskelda/a"],"deps":[{"import":"@mimiskelda/b"}]}]}]}
     , resolved);
 
-    const with_target = try root.respond(a,
-        \\{"protocol": 1, "request": "resolve", "files": [
+    const target_files =
         \\  {"path": "apps/x/BUILD.kdl", "contents": "bun_run \"run\" { entry_point \"run.ts\"; }"},
         \\  {"path": "apps/x/run.ts", "contents": "import '@mimiskelda/b';"}
-        \\]}
-    );
+    ;
+    const with_target = try root.respond(a, "{\"protocol\": 2, \"request\": \"resolve\", \"skip\": [], \"options\": {}, \"files\": [\n" ++ target_files ++ "\n]}");
     try testing.expectEqualStrings(
-        \\{"protocol":1,"packages":[{"dir":"apps/x","targets":[{"rule":"bun_run","name":"run","srcs":[],"globs":[],"provides":[],"deps":[{"import":"@mimiskelda/b"}]}]}]}
+        \\{"protocol":2,"packages":[{"dir":"apps/x","targets":[{"rule":"bun_run","name":"run","srcs":[],"globs":[],"provides":[],"deps":[{"import":"@mimiskelda/b"}]}]}]}
     , with_target);
 
-    try testing.expectEqualStrings("{\"error\":\"unsupported protocol\"}", try root.respond(a, "{\"protocol\": 2, \"request\": \"files\"}"));
+    const skipped = try root.respond(a, "{\"protocol\": 2, \"request\": \"resolve\", \"skip\": [{\"rule\": \"bun_run\", \"in\": [\"apps/**\"]}], \"options\": {}, \"files\": [\n" ++ target_files ++ "\n]}");
+    try testing.expectEqualStrings("{\"protocol\":2,\"packages\":[]}", skipped);
+}
+
+test "respond refuses another sync protocol, the protocol 1 files request and an unknown request" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"unsupported sync protocol 1\"}", try root.respond(a, "{\"protocol\": 1, \"request\": \"files\"}"));
+    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"unknown request\"}", try root.respond(a, "{\"protocol\": 2, \"request\": \"files\"}"));
 }

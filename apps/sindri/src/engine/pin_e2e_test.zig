@@ -235,7 +235,7 @@ test "pin fills a rules block or a plugin whose url and sha256 are still placeho
     const sha = sha256Hex(archive);
     const sidecar = try std.fmt.allocPrint(gpa, "{s}  sindri-rules.tar.gz\n", .{&sha});
     defer gpa.free(sidecar);
-    const module = try wat_fixture.pluginReplyWasm(gpa, "{\"protocol\":1,\"capabilities\":{\"sync\":1}}");
+    const module = try wat_fixture.pluginReplyWasm(gpa, "{\"protocol\":1,\"capabilities\":{\"sync\":2}}");
     defer gpa.free(module);
     const module_sha = sha256Hex(module);
     const module_sidecar = try std.fmt.allocPrint(gpa, "{s}  plugin-typescript.wasm\n", .{&module_sha});
@@ -416,7 +416,7 @@ test "pin refuses an archive that does not match its published checksum" {
 
 test "pin plugin rewrites only that plugin's url and sha256 and prints the capabilities its sindri_plugin reports" {
     const gpa = testing.allocator;
-    const module = try wat_fixture.pluginReplyWasm(gpa, "{\"protocol\":1,\"capabilities\":{\"sync\":1}}");
+    const module = try wat_fixture.pluginReplyWasm(gpa, "{\"protocol\":1,\"capabilities\":{\"sync\":2}}");
     defer gpa.free(module);
     const sha = sha256Hex(module);
     const sidecar = try std.fmt.allocPrint(gpa, "{s}  plugin-typescript.wasm\n", .{&sha});
@@ -439,7 +439,7 @@ test "pin plugin rewrites only that plugin's url and sha256 and prints the capab
     const outcome = try run.result;
     try testing.expectEqual(null, outcome.protocol);
     try testing.expect(std.mem.find(u8, run.out.written(), "plugin \"typescript\": http://") != null);
-    try testing.expect(std.mem.find(u8, run.out.written(), "\n  capabilities: sync protocol 1\n") != null);
+    try testing.expect(std.mem.find(u8, run.out.written(), "\n  capabilities: sync protocol 2\n") != null);
     try testing.expectEqualStrings("", run.warn.written());
     const after = try fx.workspace(gpa);
     defer gpa.free(after);
@@ -477,8 +477,8 @@ test "pin plugin prints each capability's protocol, warns about each one this Si
     const gpa = testing.allocator;
     const cases = [_]struct { reply: []const u8, printed: []const u8, warned: []const u8 }{
         .{
-            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":3}}",
-            .printed = "  capabilities: sync protocol 1, store protocol 3\n",
+            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3}}",
+            .printed = "  capabilities: sync protocol 2, store protocol 3\n",
             .warned = "",
         },
         .{
@@ -487,9 +487,9 @@ test "pin plugin prints each capability's protocol, warns about each one this Si
             .warned = "warning: the new plugin \"typescript\" offers `store` protocol 1; this Sindri speaks store protocol 3: pin a newer plugin\n",
         },
         .{
-            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3}}",
-            .printed = "  capabilities: sync protocol 2, store protocol 3\n",
-            .warned = "warning: the new plugin \"typescript\" offers `sync` protocol 2; this Sindri speaks sync protocol 1: update Sindri before using it\n",
+            .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":3,\"store\":3}}",
+            .printed = "  capabilities: sync protocol 3, store protocol 3\n",
+            .warned = "warning: the new plugin \"typescript\" offers `sync` protocol 3; this Sindri speaks sync protocol 2: update Sindri before using it\n",
         },
         .{
             .reply = "{\"protocol\":1,\"capabilities\":{\"later\":1}}",

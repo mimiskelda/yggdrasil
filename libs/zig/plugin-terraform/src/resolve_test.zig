@@ -4,6 +4,7 @@ const root = @import("root.zig");
 const resolve = @import("resolve.zig");
 
 const File = resolve.File;
+const Skips = @import("sindri_plugin").sync.Skips;
 
 fn sorted(a: std.mem.Allocator, unsorted: []const File) ![]const File {
     const files = try a.dupe(File, unsorted);
@@ -16,12 +17,12 @@ fn sorted(a: std.mem.Allocator, unsorted: []const File) ![]const File {
 }
 
 fn run(a: std.mem.Allocator, unsorted: []const File) ![]const resolve.Package {
-    return runWith(a, unsorted, &.{});
+    return runWith(a, unsorted, &.{}, .{});
 }
 
-fn runWith(a: std.mem.Allocator, unsorted: []const File, stores: []const resolve.Store) ![]const resolve.Package {
+fn runWith(a: std.mem.Allocator, unsorted: []const File, stores: []const resolve.Store, skips: Skips) ![]const resolve.Package {
     var message: []const u8 = "";
-    return resolve.resolve(a, try sorted(a, unsorted), stores, &message);
+    return resolve.resolve(a, try sorted(a, unsorted), stores, skips, &message);
 }
 
 fn summary(a: std.mem.Allocator, packages: []const resolve.Package) ![]const []const u8 {
@@ -52,11 +53,19 @@ fn expectTargets(files: []const File, expected: []const []const u8) !void {
 }
 
 fn expectTargetsWith(files: []const File, stores: []const resolve.Store, expected: []const []const u8) !void {
+    return expectResolved(files, stores, .{}, expected);
+}
+
+fn expectSkipping(files: []const File, skips: Skips, expected: []const []const u8) !void {
+    return expectResolved(files, &.{}, skips, expected);
+}
+
+fn expectResolved(files: []const File, stores: []const resolve.Store, skips: Skips, expected: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var out: std.ArrayList([]const u8) = .empty;
-    for (try runWith(a, files, stores)) |p| {
+    for (try runWith(a, files, stores, skips)) |p| {
         if (std.mem.eql(u8, p.rule, resolve.rule)) continue;
         try testing.expect(p.files == null and p.srcs.len == 0 and p.globs.len == 0 and p.deps.len == 1);
         const d = p.deps[0].target;
@@ -74,7 +83,7 @@ fn expectFailure(files: []const File, expected: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     var message: []const u8 = "";
-    try testing.expectError(error.InvalidInput, resolve.resolve(a, try sorted(a, files), &.{}, &message));
+    try testing.expectError(error.InvalidInput, resolve.resolve(a, try sorted(a, files), &.{}, .{}, &message));
     try testing.expectEqualStrings(expected, message);
 }
 
@@ -580,24 +589,119 @@ test "localModule" {
     try testing.expectEqual(@as(?[]const u8, null), try resolve.localModule(a, "a", ".."));
 }
 
-test "respond: the files and resolve requests" {
+test "a rule skipped in the whole scope is not created anywhere" {
+    try expectSkipping(&.{
+        .{ .path = "infra/live/main.tf", .contents = "module \"net\" {\n  source = \"../modules/network\"\n}\n" },
+        .{ .path = "infra/modules/network/main.tf", .contents = "" },
+        .{ .path = "infra/tools/main.tf", .contents = "" },
+    }, .{ .list = &.{.{ .rule = "terraform_apply", .in = &.{"**"} }} }, &.{
+        "infra/live:fmt-check terraform_fmt_check -> :live",
+        "infra/live:fmt terraform_fmt -> :live",
+        "infra/live:validate terraform_validate -> :live",
+        "infra/live:plan terraform_plan -> :live",
+        "infra/modules/network:fmt-check terraform_fmt_check -> :network",
+        "infra/modules/network:fmt terraform_fmt -> :network",
+        "infra/modules/network:validate terraform_validate -> :network",
+        "infra/tools:fmt-check terraform_fmt_check -> :tools",
+        "infra/tools:fmt terraform_fmt -> :tools",
+        "infra/tools:validate terraform_validate -> :tools",
+        "infra/tools:plan terraform_plan -> :tools",
+    });
+}
+
+test "a rule skipped in a directory glob is not created in the directories it matches" {
+    try expectSkipping(&.{
+        .{ .path = "infra/live/main.tf", .contents = "" },
+        .{ .path = "infra/modules/main.tf", .contents = "" },
+        .{ .path = "infra/modules/dns/main.tf", .contents = "" },
+    }, .{ .list = &.{
+        .{ .rule = "terraform_plan", .in = &.{"infra/modules/**"} },
+        .{ .rule = "terraform_apply", .in = &.{"infra/modules/**"} },
+        .{ .rule = "terraform_fmt", .in = &.{"infra/live"} },
+    } }, &.{
+        "infra/live:fmt-check terraform_fmt_check -> :live",
+        "infra/live:validate terraform_validate -> :live",
+        "infra/live:plan terraform_plan -> :live",
+        "infra/live:apply terraform_apply -> :live",
+        "infra/modules:fmt-check terraform_fmt_check -> :modules",
+        "infra/modules:fmt terraform_fmt -> :modules",
+        "infra/modules:validate terraform_validate -> :modules",
+        "infra/modules/dns:fmt-check terraform_fmt_check -> :dns",
+        "infra/modules/dns:fmt terraform_fmt -> :dns",
+        "infra/modules/dns:validate terraform_validate -> :dns",
+    });
+}
+
+test "an existing target of a skipped rule is not returned, and still counts as set up" {
+    try expectSkipping(&.{
+        .{ .path = "a/BUILD.kdl", .contents = "terraform_module \"a\" {}\nterraform_plan \"preview\" { deps \":a\" }\n" },
+        .{ .path = "a/main.tf", .contents = "" },
+    }, .{ .list = &.{.{ .rule = "terraform_plan", .in = &.{"**"} }} }, &.{
+        "a:fmt-check terraform_fmt_check -> :a",
+        "a:fmt terraform_fmt -> :a",
+        "a:validate terraform_validate -> :a",
+    });
+}
+
+test "declare lists terraform_module as required and every companion as a default with its target name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Declared = struct {
+        protocol: i64,
+        files: []const []const u8,
+        rules: []const struct { rule: []const u8, kind: []const u8, name: ?[]const u8 = null, when: []const u8 },
+        options: []const std.json.Value,
+    };
+    const got = try std.json.parseFromSliceLeaky(Declared, a, try root.respond(a,
+        \\{"protocol":2,"request":"declare","stores":[]}
+    ), .{});
+    try testing.expectEqual(2, got.protocol);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "**/BUILD.kdl", "**/.terraform.lock.hcl", "**/modules.json", "**/*.tf", "**/*.tofu", "**/*.tf.json", "**/*.tofu.json" }), got.files);
+    try testing.expectEqual(0, got.options.len);
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (got.rules) |r| {
+        try testing.expect(r.when.len > 0);
+        try lines.append(a, try std.fmt.allocPrint(a, "{s} {s} {s}", .{ r.rule, r.kind, r.name orelse "-" }));
+    }
+    try testing.expectEqualDeep(@as([]const []const u8, &.{
+        "terraform_module required -",
+        "terraform_fmt_check default fmt-check",
+        "terraform_fmt default fmt",
+        "terraform_validate default validate",
+        "terraform_plan default plan",
+        "terraform_apply default apply",
+        "terraform_modules_vendor default modules-vendor",
+    }), lines.items);
+}
+
+test "respond: the resolve request, with stores and skips" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":1,"files":["**/BUILD.kdl","**/.terraform.lock.hcl","**/modules.json","**/*.tf","**/*.tofu","**/*.tf.json","**/*.tofu.json"]}
+        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}
+    , try root.respond(a,
+        \\{"protocol":2,"request":"resolve","files":[{"path":"a/main.tf","contents":"module \"b\" {\n source = \"../b\"\n}\n"},{"path":"b/main.tf","contents":""}],"stores":[],"skip":[],"options":{}}
+    ));
+    try testing.expectEqualStrings(
+        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}],"attrs":{"providers":"tf_a"}},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]}]}
+    , try root.respond(a,
+        \\{"protocol":2,"request":"resolve","files":[{"path":"a/main.tf","contents":"resource \"aws_vpc\" \"v\" {}\n"}],"stores":[{"name":"tf_a","lockfile":"a/.terraform.lock.hcl"}],"skip":[{"rule":"terraform_apply","in":["**"]},{"rule":"terraform_fmt_check","in":["a"]}],"options":{}}
+    ));
+}
+
+test "respond refuses another sync protocol, the protocol 1 files request and an unknown request" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings(
+        \\{"protocol":2,"error":"unsupported sync protocol 1"}
     , try root.respond(a, "{\"protocol\":1,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
-        \\{"protocol":1,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}
-    , try root.respond(a,
-        \\{"protocol":1,"request":"resolve","files":[{"path":"a/main.tf","contents":"module \"b\" {\n source = \"../b\"\n}\n"},{"path":"b/main.tf","contents":""}]}
-    ));
-    try testing.expectEqualStrings(
-        \\{"protocol":1,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}],"attrs":{"providers":"tf_a"}},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]}]}
-    , try root.respond(a,
-        \\{"protocol":1,"request":"resolve","files":[{"path":"a/main.tf","contents":"resource \"aws_vpc\" \"v\" {}\n"}],"stores":[{"name":"tf_a","lockfile":"a/.terraform.lock.hcl"}]}
-    ));
-    try testing.expectEqualStrings(
-        \\{"error":"unsupported protocol"}
+        \\{"protocol":2,"error":"unknown request"}
     , try root.respond(a, "{\"protocol\":2,\"request\":\"files\"}"));
+    try testing.expectEqualStrings(
+        \\{"protocol":2,"error":"malformed request"}
+    , try root.respond(a, "{\"request\":\"declare\"}"));
 }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const sdk = @import("sindri_plugin");
 const go_mod = @import("go_mod.zig");
 const go_source = @import("go_source.zig");
 const go_root = @import("go_root.zig");
@@ -9,7 +10,45 @@ pub const file_globs = [_][]const u8{ "**/*.go", "**/go.mod", "**/go.sum", "**/g
 
 pub const workspace_target = "go-workspace";
 
-const reserved = [_][]const u8{ "test", "vet", "fmt", "fmt-check", workspace_target };
+const workspace_rule = "go_workspace";
+const library_rule = "go_library";
+const binary_rule = "go_binary";
+
+const Companion = struct {
+    rule: []const u8,
+    name: []const u8,
+    when: []const u8,
+    reads_deps: bool,
+    tests_only: bool = false,
+};
+
+const companions = [_]Companion{
+    .{ .rule = "go_test", .name = "test", .when = "every package with _test.go files", .reads_deps = true, .tests_only = true },
+    .{ .rule = "go_vet", .name = "vet", .when = "every package", .reads_deps = true },
+    .{ .rule = "go_fmt", .name = "fmt", .when = "every package", .reads_deps = false },
+    .{ .rule = "go_fmt_check", .name = "fmt-check", .when = "every package", .reads_deps = false },
+};
+
+const rules = [_]sdk.sync.Rule{
+    .{ .rule = workspace_rule, .kind = .required, .name = workspace_target, .when = "every go.work, and every go.mod outside one; every Go target depends on it" },
+    .{ .rule = library_rule, .kind = .required, .when = "every Go package other than main, named after its import path" },
+    .{ .rule = binary_rule, .kind = .default, .when = "every main package, named after its import path" },
+} ++ companionRules();
+
+fn companionRules() [companions.len]sdk.sync.Rule {
+    var out: [companions.len]sdk.sync.Rule = undefined;
+    for (companions, &out) |c, *r| r.* = .{ .rule = c.rule, .kind = .default, .name = c.name, .when = c.when };
+    return out;
+}
+
+pub const declaration: sdk.sync.Declaration = .{ .files = &file_globs, .rules = &rules };
+
+const reserved = blk: {
+    var names: [companions.len + 1][]const u8 = undefined;
+    for (companions, names[0..companions.len]) |c, *n| n.* = c.name;
+    names[companions.len] = workspace_target;
+    break :blk names;
+};
 
 pub const File = struct {
     path: []const u8,
@@ -56,7 +95,7 @@ pub fn isGoFile(p: []const u8) bool {
     return std.mem.endsWith(u8, base, ".go") and base.len > 3 and base[0] != '.' and base[0] != '_' and !path.ignoredDir(path.dirname(p));
 }
 
-pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message: *[]const u8) Error![]const Target {
+pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: sdk.sync.Skips, message: *[]const u8) Error![]const Target {
     var fm: go_root.FileMap = .empty;
     for (files) |f| {
         if (!path.ignoredDir(path.dirname(f.path))) try fm.put(a, f.path, f.contents);
@@ -142,7 +181,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
                     break;
                 }
             }
-            var t = try fileTarget(a, dir, if (binary) "go_binary" else "go_library", name, non_test.items, ws, true);
+            var t = try fileTarget(a, dir, if (binary) binary_rule else library_rule, name, non_test.items, ws, true);
             t.provides = try a.dupe([]const u8, &.{import_path});
             try out.append(a, t);
         }
@@ -150,16 +189,16 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
         for (all.items) |s| {
             if (std.mem.endsWith(u8, s.name, "_test.go")) has_tests = true;
         }
-        if (has_tests) try out.append(a, try fileTarget(a, dir, "go_test", "test", all.items, ws, true));
-        try out.append(a, try fileTarget(a, dir, "go_vet", "vet", all.items, ws, true));
-        try out.append(a, try fileTarget(a, dir, "go_fmt", "fmt", all.items, null, false));
-        try out.append(a, try fileTarget(a, dir, "go_fmt_check", "fmt-check", all.items, null, false));
+        for (companions) |c| {
+            if (c.tests_only and !has_tests) continue;
+            try out.append(a, try fileTarget(a, dir, c.rule, c.name, all.items, if (c.reads_deps) ws else null, c.reads_deps));
+        }
     }
 
     for (roots.values()) |r| {
         try out.append(a, .{
             .dir = r.dir,
-            .rule = "go_workspace",
+            .rule = workspace_rule,
             .name = workspace_target,
             .srcs = r.inputs,
             .files = r.inputs,
@@ -168,7 +207,32 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
     }
 
     std.mem.sort(Target, out.items, {}, targetLessThan);
-    return out.items;
+    return withoutSkipped(a, out.items, skips);
+}
+
+fn withoutSkipped(a: Allocator, targets: []const Target, skips: sdk.sync.Skips) Allocator.Error![]const Target {
+    var skipped: std.StringHashMapUnmanaged(void) = .empty;
+    for (targets) |t| {
+        if (skips.has(t.rule, t.dir)) try skipped.put(a, try label(a, t.dir, t.name), {});
+    }
+    if (skipped.count() == 0) return targets;
+    var kept: std.ArrayList(Target) = .empty;
+    for (targets) |t| {
+        if (skipped.contains(try label(a, t.dir, t.name))) continue;
+        var deps: std.ArrayList(Dep) = .empty;
+        for (t.deps) |d| switch (d) {
+            .target => |x| if (!skipped.contains(try label(a, x.dir, x.name))) try deps.append(a, d),
+            .import => try deps.append(a, d),
+        };
+        var copy = t;
+        copy.deps = deps.items;
+        try kept.append(a, copy);
+    }
+    return kept.items;
+}
+
+fn label(a: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    return std.mem.concat(a, u8, &.{ dir, ":", name });
 }
 
 fn targetLessThan(_: void, x: Target, y: Target) bool {

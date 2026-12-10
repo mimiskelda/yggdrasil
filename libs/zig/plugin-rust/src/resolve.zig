@@ -2,7 +2,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
 const toml = @import("toml.zig");
-const glob = @import("sindri_plugin").glob;
+const sdk = @import("sindri_plugin");
+const glob = sdk.glob;
 
 pub const file_globs = [_][]const u8{ "**/Cargo.toml", "**/BUILD.kdl", "**/*.rs" };
 
@@ -16,8 +17,28 @@ pub const lockfile_rule = "cargo_lockfile";
 pub const lockfile_target = "cargo-lock";
 pub const provides_prefix = "cargo:";
 
-const crate_rules = [_][]const u8{ "rust_library", "rust_static_library", "rust_binary" };
-const test_rules = [_][]const u8{ "rust_test", "rust_clippy" };
+const library_rule = "rust_library";
+const static_library_rule = "rust_static_library";
+const binary_rule = "rust_binary";
+const test_rule = "rust_test";
+const test_target = "test";
+const clippy_rule = "rust_clippy";
+const clippy_target = "clippy";
+
+const crate_rules = [_][]const u8{ library_rule, static_library_rule, binary_rule };
+const test_rules = [_][]const u8{ test_rule, clippy_rule };
+
+const declared_rules = [_]sdk.sync.Rule{
+    .{ .rule = library_rule, .kind = .required, .when = "every crate with a library, named after the crate" },
+    .{ .rule = static_library_rule, .kind = .default, .when = "every crate whose [lib] crate-type is staticlib, named after the crate" },
+    .{ .rule = binary_rule, .kind = .default, .when = "every binary of a crate" },
+    .{ .rule = test_rule, .kind = .default, .name = test_target, .when = "every crate with a library or a binary" },
+    .{ .rule = clippy_rule, .kind = .default, .name = clippy_target, .when = "every crate with a library or a binary" },
+    .{ .rule = lockfile_rule, .kind = .default, .name = lockfile_target, .when = "the root Cargo workspace, or each cargo_lockfile target the root BUILD.kdl declares" },
+    .{ .rule = deps_rule, .kind = .existing, .when = "each rust_deps target the root BUILD.kdl declares" },
+};
+
+pub const declaration: sdk.sync.Declaration = .{ .files = &file_globs, .rules = &declared_rules };
 const test_dirs = [_][]const u8{ "tests", "benches", "examples" };
 const created_globs = [_][]const u8{ "src/**/*.rs", "tests/**/*.rs", "benches/**/*.rs", "examples/**/*.rs" };
 
@@ -57,7 +78,7 @@ const Crate = struct {
     primary: ?[]const u8 = null,
 };
 
-pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]const Package {
+pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message: *[]const u8) Error![]const Package {
     var manifests: std.StringHashMapUnmanaged(void) = .empty;
     var builds: std.StringHashMapUnmanaged([]const u8) = .empty;
     var root: ?*toml.Table = null;
@@ -158,7 +179,32 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
             return std.mem.lessThan(u8, x.dir, y.dir);
         }
     }.lt);
-    return out.items;
+    return withoutSkipped(a, out.items, skips);
+}
+
+fn withoutSkipped(a: Allocator, packages: []const Package, skips: sdk.sync.Skips) Allocator.Error![]const Package {
+    var skipped: std.StringHashMapUnmanaged(void) = .empty;
+    for (packages) |p| {
+        if (skips.has(p.rule, p.dir)) try skipped.put(a, try label(a, p.dir, p.name), {});
+    }
+    if (skipped.count() == 0) return packages;
+    var kept: std.ArrayList(Package) = .empty;
+    for (packages) |p| {
+        if (skipped.contains(try label(a, p.dir, p.name))) continue;
+        var deps: std.ArrayList(Dep) = .empty;
+        for (p.deps) |d| switch (d) {
+            .target => |t| if (!skipped.contains(try label(a, t.dir, t.name))) try deps.append(a, d),
+            .import => try deps.append(a, d),
+        };
+        var copy = p;
+        copy.deps = deps.items;
+        try kept.append(a, copy);
+    }
+    return kept.items;
+}
+
+fn label(a: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
+    return std.mem.concat(a, u8, &.{ dir, ":", name });
 }
 
 const Workspace = struct {
@@ -244,12 +290,12 @@ fn crateTargets(a: Allocator, out: *std.ArrayList(Package), crate: *Crate, build
     for (try binaries(a, crate)) |bin| {
         const name = if (lib != null and std.mem.eql(u8, bin, crate.name)) try std.mem.concat(a, u8, &.{ bin, "-bin" }) else bin;
         const owns_key = lib == null and std.mem.eql(u8, bin, crate.name);
-        try out.append(a, try crate_shape.target(a, "rust_binary", name, if (owns_key) provides else &.{}));
+        try out.append(a, try crate_shape.target(a, binary_rule, name, if (owns_key) provides else &.{}));
         if (crate.primary == null or owns_key) crate.primary = name;
     }
     if (crate.primary == null) return;
-    try out.append(a, try test_shape.target(a, "rust_test", "test", &.{}));
-    try out.append(a, try test_shape.target(a, "rust_clippy", "clippy", &.{}));
+    try out.append(a, try test_shape.target(a, test_rule, test_target, &.{}));
+    try out.append(a, try test_shape.target(a, clippy_rule, clippy_target, &.{}));
 
     if (build) |source| {
         const path = try std.mem.concat(a, u8, &.{ crate.dir, "/BUILD.kdl" });
@@ -304,11 +350,11 @@ const Shape = struct {
 fn libraryRule(a: Allocator, crate: *const Crate) Allocator.Error!?[]const u8 {
     const lib = tableField(crate.manifest, "lib");
     if (lib) |l| {
-        for (try stringArray(a, l, "crate-type")) |t| if (std.mem.eql(u8, t, "staticlib")) return "rust_static_library";
-        return "rust_library";
+        for (try stringArray(a, l, "crate-type")) |t| if (std.mem.eql(u8, t, "staticlib")) return static_library_rule;
+        return library_rule;
     }
     if (boolField(tableField(crate.manifest, "package").?, "autolib") == false) return null;
-    for (crate.crate_files.items) |f| if (std.mem.eql(u8, f, "src/lib.rs")) return "rust_library";
+    for (crate.crate_files.items) |f| if (std.mem.eql(u8, f, "src/lib.rs")) return library_rule;
     return null;
 }
 
@@ -335,11 +381,11 @@ fn binaries(a: Allocator, crate: *const Crate) Allocator.Error![]const []const u
 }
 
 fn prebuiltDeps(rule: []const u8, declared: []const Declared) ?[]const u8 {
-    const name = if (std.mem.eql(u8, rule, "rust_test"))
+    const name = if (std.mem.eql(u8, rule, test_rule))
         deps_test_target
-    else if (std.mem.eql(u8, rule, "rust_clippy"))
+    else if (std.mem.eql(u8, rule, clippy_rule))
         deps_clippy_target
-    else if (std.mem.eql(u8, rule, "rust_binary") or std.mem.eql(u8, rule, "rust_static_library"))
+    else if (std.mem.eql(u8, rule, binary_rule) or std.mem.eql(u8, rule, static_library_rule))
         deps_release_target
     else
         return null;

@@ -14,7 +14,7 @@ fn pack(out: []const u8) i64 {
 }
 
 export fn sindri_plugin(_: i32, _: i32) i64 {
-    return pack("{\"protocol\":1,\"capabilities\":{\"sync\":1}}");
+    return pack("{\"protocol\":1,\"capabilities\":{\"sync\":2}}");
 }
 
 export fn sindri_resolve(ptr: i32, len: i32) i64 {
@@ -29,17 +29,27 @@ fn respond(input: []const u8) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     var jws: std.json.Stringify = .{ .writer = &out.writer };
     try jws.beginObject();
-    if (std.mem.eql(u8, kind, "files")) {
+    if (std.mem.eql(u8, kind, "declare")) {
         try jws.objectField("protocol");
-        try jws.write(1);
+        try jws.write(2);
         try jws.objectField("files");
         try jws.write(&[_][]const u8{"**/*.fixture"});
+        try jws.objectField("rules");
+        try jws.write(.{
+            .{ .rule = "fixture_lib", .kind = "required", .when = "every .fixture file" },
+            .{ .rule = "fixture_test", .kind = "default", .when = "a .fixture file with a `test` line" },
+            .{ .rule = "fixture_extra", .kind = "existing", .when = "a .fixture file with an `extra` line" },
+        });
+        try jws.objectField("options");
+        try jws.write(.{.{ .name = "suffix", .type = "string", .about = "appended to each test target's name" }});
         try jws.endObject();
         return out.written();
     }
 
+    const skips = request.object.get("skip").?.array.items;
+    const suffix = if (request.object.get("options").?.object.get("suffix")) |v| v.string else "-test";
     try jws.objectField("protocol");
-    try jws.write(1);
+    try jws.write(2);
     try jws.objectField("packages");
     try jws.beginArray();
     for (request.object.get("files").?.array.items) |file| {
@@ -115,12 +125,52 @@ fn respond(input: []const u8) ![]const u8 {
         }
         try jws.endArray();
         try jws.endObject();
+        var wants_test = false;
+        var wants_extra = false;
+        var obeys_skip = true;
+        lines = std.mem.splitScalar(u8, contents, '\n');
+        while (lines.next()) |line| {
+            const l = std.mem.trim(u8, line, " \r");
+            if (std.mem.eql(u8, l, "test")) wants_test = true;
+            if (std.mem.eql(u8, l, "extra")) wants_extra = true;
+            if (std.mem.eql(u8, l, "ignore-skip")) obeys_skip = false;
+        }
+        const extras = [_]struct { wanted: bool, rule: []const u8, suffix: []const u8 }{
+            .{ .wanted = wants_test, .rule = "fixture_test", .suffix = suffix },
+            .{ .wanted = wants_extra, .rule = "fixture_extra", .suffix = "-extra" },
+        };
+        for (extras) |e| {
+            if (!e.wanted or (obeys_skip and skipped(skips, e.rule, dir))) continue;
+            try jws.beginObject();
+            try jws.objectField("rule");
+            try jws.write(e.rule);
+            try jws.objectField("name");
+            try jws.write(try std.fmt.allocPrint(gpa, "{s}{s}", .{ name, e.suffix }));
+            try jws.objectField("deps");
+            try jws.write(.{.{ .dir = dir, .name = name }});
+            try jws.endObject();
+        }
         try jws.endArray();
         try jws.endObject();
     }
     try jws.endArray();
     try jws.endObject();
     return out.written();
+}
+
+fn skipped(skips: []const std.json.Value, rule: []const u8, dir: []const u8) bool {
+    for (skips) |skip| {
+        if (!std.mem.eql(u8, skip.object.get("rule").?.string, rule)) continue;
+        for (skip.object.get("in").?.array.items) |pattern| {
+            const p = pattern.string;
+            if (std.mem.eql(u8, p, "**") or std.mem.eql(u8, p, dir)) return true;
+            if (std.mem.endsWith(u8, p, "/**")) {
+                const prefix = p[0 .. p.len - 3];
+                if (std.mem.eql(u8, dir, prefix) or (std.mem.startsWith(u8, dir, prefix) and dir.len > prefix.len and dir[prefix.len] == '/')) return true;
+            }
+        }
+    }
+    return false;
 }
 
 fn value(line: []const u8, prefix: []const u8) ?[]const u8 {

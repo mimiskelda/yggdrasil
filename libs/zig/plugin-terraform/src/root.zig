@@ -6,7 +6,7 @@ pub const resolve = @import("resolve.zig");
 pub const lock = @import("lock.zig");
 pub const store = @import("store.zig");
 
-pub const protocol_version = sdk.reply.protocol_version;
+pub const protocol_version = sdk.sync.protocol_version;
 
 pub fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     return sdk.reply.handshake(a, input, .{ .sync = protocol_version, .store = store.protocol_version });
@@ -17,26 +17,24 @@ const Request = struct {
     request: []const u8,
     files: []const resolve.File = &.{},
     stores: []const resolve.Store = &.{},
+    skip: []const sdk.sync.Skip = &.{},
 };
 
 pub fn respond(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     const request = std.json.parseFromSliceLeaky(Request, a, input, .{ .ignore_unknown_fields = true }) catch
-        return failure(a, "malformed request");
-    if (request.protocol != protocol_version) return failure(a, "unsupported protocol");
-
-    var out: std.Io.Writer.Allocating = .init(a);
-    var jws: std.json.Stringify = .{ .writer = &out.writer };
-    if (std.mem.eql(u8, request.request, "files")) {
-        jws.write(.{ .protocol = protocol_version, .files = resolve.file_globs }) catch return error.OutOfMemory;
-        return out.written();
-    }
-    if (!std.mem.eql(u8, request.request, "resolve")) return failure(a, "unknown request");
+        return sdk.sync.failure(a, "malformed request");
+    if (request.protocol != protocol_version)
+        return sdk.sync.failure(a, try std.fmt.allocPrint(a, "unsupported sync protocol {d}", .{request.protocol}));
+    if (std.mem.eql(u8, request.request, "declare")) return sdk.sync.declare(a, resolve.declaration);
+    if (!std.mem.eql(u8, request.request, "resolve")) return sdk.sync.failure(a, "unknown request");
 
     var message: []const u8 = "";
-    const packages = resolve.resolve(a, request.files, request.stores, &message) catch |err| switch (err) {
-        error.InvalidInput => return failure(a, message),
+    const packages = resolve.resolve(a, request.files, request.stores, .{ .list = request.skip }, &message) catch |err| switch (err) {
+        error.InvalidInput => return sdk.sync.failure(a, message),
         error.OutOfMemory => return error.OutOfMemory,
     };
+    var out: std.Io.Writer.Allocating = .init(a);
+    var jws: std.json.Stringify = .{ .writer = &out.writer };
     writePackages(&jws, packages) catch return error.OutOfMemory;
     return out.written();
 }
@@ -95,10 +93,6 @@ fn writePackages(jws: *std.json.Stringify, packages: []const resolve.Package) st
     }
     try jws.endArray();
     try jws.endObject();
-}
-
-fn failure(a: Allocator, message: []const u8) Allocator.Error![]const u8 {
-    return sdk.reply.json(a, .{ .@"error" = message });
 }
 
 test {

@@ -1,6 +1,6 @@
 # plugin-terraform
 
-The Terraform / OpenTofu [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 1), which finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan, apply and module vendoring targets next to it; and `store` (store protocol 3), which turns a `.terraform.lock.hcl` into an offline provider mirror ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md) and [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md); the rules are in [`libs/zig/build-rules`](../build-rules/README.md#terraform--opentofu).
+The Terraform / OpenTofu [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 2), which finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan, apply and module vendoring targets next to it; and `store` (store protocol 3), which turns a `.terraform.lock.hcl` into an offline provider mirror ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md) and [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md); the rules are in [`libs/zig/build-rules`](../build-rules/README.md#terraform--opentofu).
 
 ```kdl
 // WORKSPACE.kdl
@@ -91,6 +91,37 @@ terraform_apply "apply" {
 - **No `toolchain` or `binary`.** The targets use the rules' defaults (`opentofu`, `tofu`). A workspace on HashiCorp Terraform adds `toolchain "terraform"` and `binary "terraform"` to them by hand; `sync` keeps only `srcs` and `deps` in line and leaves other attributes alone. A workspace that replaces `terraform_plan` or `terraform_apply` with a rule of its own under the same name gets the same targets.
 - **Wildcards.** `sindri check //...` runs every `fmt-check` and `validate`. `sindri run //...` runs every `fmt` and `plan` (which needs the backend's credentials); `apply` declares `PublishInfo`, so a wildcard skips it.
 
+## Declared rules and skips
+
+The plugin answers Sindri's `declare` request with the rules it can emit ([decision `2026-12-10-sync-plugins-declare-their-rules`](../../../docs/decisions/2026-12-10-sync-plugins-declare-their-rules.md)). The companions come from one table in `src/resolve.zig`, which both creates their targets and declares them, so a new companion is one row there:
+
+| Rule | Kind | Default name | When |
+|:--|:--|:--|:--|
+| `terraform_module` | required | the directory name (`root` at the workspace root) | every directory with Terraform files |
+| `terraform_fmt_check` | default | `fmt-check` | every directory with Terraform files |
+| `terraform_fmt` | default | `fmt` | every directory with Terraform files |
+| `terraform_validate` | default | `validate` | a module whose local module calls all resolve, whose providers are pinned by a store and whose remote modules are vendored |
+| `terraform_plan` | default | `plan` | a root module (one no other module calls) whose `BUILD.kdl` has no Terraform command target yet |
+| `terraform_apply` | default | `apply` | as `terraform_plan` |
+| `terraform_modules_vendor` | default | `modules-vendor` | a root module that calls a remote module, itself or through its local modules |
+
+A rule the workspace lacks is skipped with a warning (a missing `terraform_module` fails `sync`). To turn a companion off, skip it in the plugin's `sync` block:
+
+```kdl
+plugin "terraform" wasm="//libs/zig/plugin-terraform:wasm" {
+    sync {
+        include "infra/**"
+        skip "terraform_apply"
+        skip "terraform_plan" "terraform_modules_vendor" in="infra/modules/**"
+    }
+}
+```
+
+- `skip "<rule>"` covers the whole scope; `in="<glob>"` covers the module directories it matches (`infra/modules/**` covers `infra/modules` itself).
+- The plugin returns no target of a skipped rule in a directory the skip covers, neither a new one nor one the `BUILD.kdl` already has. An existing target of a skipped rule is left alone, not removed: `sync` treats it as hand-written and no longer keeps its `deps` in line. Delete it by hand to remove it.
+- An existing target of a skipped rule still counts for [roots](#format-validate-plan-and-apply-targets): a module whose `BUILD.kdl` has a `terraform_plan` gets no `apply`, whether or not `terraform_plan` is skipped.
+- `terraform_module` cannot be skipped: use `exclude` to keep the plugin out of directories.
+
 ## Remote modules
 
 `validate` cannot download a remote module, so the module's remote modules are vendored into the workspace and committed; git history is their pin ([decision `2026-12-07-terraform-remote-modules-vendored`](../../../docs/decisions/2026-12-07-terraform-remote-modules-vendored.md)).
@@ -126,7 +157,7 @@ An invalid `.tf.json` or `BUILD.kdl` fails `sync` with the file's path; malforme
 
 - `src/hcl.zig`: the module-call scanner (HCL and JSON).
 - `src/resolve.zig`: modules, targets and deps.
-- `src/root.zig`: the JSON protocol.
+- `src/root.zig`: the JSON protocol (`declare` and `resolve`).
 - `src/wasm.zig`: the exports Sindri calls, through [sindri-plugin](../sindri-plugin/README.md).
 
 ## Store

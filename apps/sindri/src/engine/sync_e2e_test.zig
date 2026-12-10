@@ -7,6 +7,9 @@ const wat_fixture = @import("../rule_host/wat_fixture.zig");
 const profile = @import("profile.zig");
 const trace = @import("trace.zig");
 
+const fixture_rules = [_][]const u8{ "fixture_lib", "fixture_test", "fixture_extra" };
+var rule_path: [64]u8 = undefined;
+
 const Workspace = struct {
     tmp: testing.TmpDir,
     root: [:0]const u8,
@@ -17,8 +20,11 @@ const Workspace = struct {
         errdefer tmp.cleanup();
         try tmp.dir.createDirPath(io, "resolvers");
         try tmp.dir.writeFile(io, .{ .sub_path = "resolvers/fixture.wasm", .data = fixture.wasm });
+        try tmp.dir.createDirPath(io, "rules");
+        for (fixture_rules) |rule| try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&rule_path, "rules/{s}.zig", .{rule}), .data = "" });
         try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data =
             \\workspace "t"
+            \\rules_dir "rules"
             \\plugin "fixture" wasm="resolvers/fixture.wasm" {
             \\    sync {
             \\        include "libs/**"
@@ -38,6 +44,8 @@ const Workspace = struct {
 
     fn sync(self: *Workspace, opts: struct {
         check: bool = false,
+        strict: bool = false,
+        warn: ?*std.Io.Writer = null,
         patterns: []const []const u8 = &.{},
         builder: ?sync_runner.ModuleBuilder = null,
         profile: profile.Sink = .{},
@@ -48,6 +56,8 @@ const Workspace = struct {
             .workspace_root = self.root,
             .patterns = opts.patterns,
             .check = opts.check,
+            .strict = opts.strict,
+            .warn = opts.warn,
             .module_builder = opts.builder,
             .diagnostic = diag,
             .out = out,
@@ -296,6 +306,7 @@ test "sync fails without a plugin with a sync capability, and builds every plugi
     try testing.expectEqualStrings("WORKSPACE.kdl declares no plugin with a `sync` capability (`plugin \"<name>\" wasm=\"...\" { sync { include \"...\" } }`)", diag.get().?);
 
     try write(ws.tmp.dir, "WORKSPACE.kdl",
+        \\rules_dir "rules"
         \\plugin "fixture" wasm="//tools:resolver" {
         \\    sync { include "libs/**"; }
         \\}
@@ -346,6 +357,7 @@ test "the resolve request lists the stores of the resolver's own plugin" {
     defer diag.deinit();
 
     try write(ws.tmp.dir, "WORKSPACE.kdl",
+        \\rules_dir "rules"
         \\plugin "fixture" wasm="resolvers/fixture.wasm" {
         \\    sync { include "libs/**"; }
         \\    store "s_live" lockfile="libs/a/a.lock"
@@ -397,8 +409,8 @@ test "a plugin whose sindri_plugin offers no sync or another sync protocol fails
     try testing.expectEqual(2, (try ws.sync(.{ .check = true }, &out.writer, &diag)).files);
 
     const cases = [_]struct { reply: []const u8, msg: []const u8 }{
-        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"store\":1}}", .msg = "plugin \"fixture\" has no `sync` capability, which this Sindri needs at protocol 1" },
-        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":1}}", .msg = "plugin \"fixture\" offers `sync` protocol 2, but this Sindri speaks sync protocol 1; update Sindri" },
+        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"store\":1}}", .msg = "plugin \"fixture\" has no `sync` capability, which this Sindri needs at protocol 2" },
+        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":1}}", .msg = "plugin \"fixture\" offers `sync` protocol 1, but this Sindri speaks sync protocol 2; update the plugin" },
     };
     for (cases) |case| {
         const module = try wat_fixture.pluginReplyWasm(testing.allocator, case.reply);
@@ -471,6 +483,7 @@ fn sha256Hex(bytes: []const u8) [64]u8 {
 fn pinPlugin(ws: *Workspace, url: []const u8, sha256: []const u8) !void {
     const src = try std.fmt.allocPrint(testing.allocator,
         \\workspace "t"
+        \\rules_dir "rules"
         \\plugin "fixture" url="{s}" sha256="{s}" {{
         \\    sync {{
         \\        include "libs/**"
@@ -603,4 +616,185 @@ test "a pinned plugin whose cached module is corrupt is removed from the CAS and
     try testing.expectEqualStrings("plugin \"fixture\": the cached module of " ++ url ++ " does not match its pinned sha256; removed it from the CAS, rerun to download it again", diag.get().?);
     try testing.expectError(error.FileNotFound, ws.tmp.dir.statFile(testing.io, blob, .{}));
     try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
+}
+
+fn writeSyncBlock(ws: *Workspace, extra: []const u8) !void {
+    const src = try std.fmt.allocPrint(testing.allocator,
+        \\workspace "t"
+        \\rules_dir "rules"
+        \\plugin "fixture" wasm="resolvers/fixture.wasm" {{
+        \\    sync {{
+        \\        include "libs/**"
+        \\{s}
+        \\    }}
+        \\}}
+        \\
+    , .{extra});
+    defer testing.allocator.free(src);
+    try write(ws.tmp.dir, "WORKSPACE.kdl", src);
+}
+
+const Run = struct {
+    out: std.Io.Writer.Allocating = .init(testing.allocator),
+    warn: std.Io.Writer.Allocating = .init(testing.allocator),
+    diag: sync_runner.Diagnostic = .init(testing.allocator),
+
+    fn deinit(self: *Run) void {
+        self.out.deinit();
+        self.warn.deinit();
+        self.diag.deinit();
+    }
+
+    fn sync(self: *Run, ws: *Workspace, opts: struct { check: bool = false, strict: bool = false }) !sync_runner.Summary {
+        self.out.clearRetainingCapacity();
+        self.warn.clearRetainingCapacity();
+        return ws.sync(.{ .check = opts.check, .strict = opts.strict, .warn = &self.warn.writer }, &self.out.writer, &self.diag);
+    }
+};
+
+const test_files = [_][2][]const u8{
+    .{ "libs/a/a.fixture", "test\n" },
+    .{ "libs/b/b.fixture", "test\n" },
+};
+
+const a_with_test = "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n}\nfixture_test \"a-test\" {\n    deps \":a\"\n}\n";
+const a_lib_only = "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n}\n";
+
+test "a default rule is created unless the plugin's sync block skips it, everywhere or in a glob of directories, silently" {
+    var ws = try Workspace.init(&test_files);
+    defer ws.deinit();
+    var run: Run = .{};
+    defer run.deinit();
+
+    _ = try run.sync(&ws, .{});
+    try ws.expectFile("libs/a/BUILD.kdl", a_with_test);
+
+    var fresh = try Workspace.init(&test_files);
+    defer fresh.deinit();
+    try writeSyncBlock(&fresh, "        skip \"fixture_test\"");
+    _ = try run.sync(&fresh, .{});
+    try fresh.expectFile("libs/a/BUILD.kdl", a_lib_only);
+    try fresh.expectFile("libs/b/BUILD.kdl", "fixture_lib \"b\" {\n    srcs \"b.fixture\"\n}\n");
+    try testing.expectEqualStrings("", run.warn.written());
+
+    var per_dir = try Workspace.init(&test_files);
+    defer per_dir.deinit();
+    try writeSyncBlock(&per_dir, "        skip \"fixture_test\" in=\"libs/b/**\"");
+    _ = try run.sync(&per_dir, .{});
+    try per_dir.expectFile("libs/a/BUILD.kdl", a_with_test);
+    try per_dir.expectFile("libs/b/BUILD.kdl", "fixture_lib \"b\" {\n    srcs \"b.fixture\"\n}\n");
+    try testing.expectEqualStrings("", run.warn.written());
+}
+
+test "a skip leaves an existing target of the skipped rule alone" {
+    var ws = try Workspace.init(&test_files);
+    defer ws.deinit();
+    var run: Run = .{};
+    defer run.deinit();
+    const hand = "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n}\n\nfixture_test \"a-test\" {\n    deps \"//libs/old:old\"\n}\n";
+    try write(ws.tmp.dir, "libs/a/BUILD.kdl", hand);
+    try writeSyncBlock(&ws, "        skip \"fixture_test\"");
+    _ = try run.sync(&ws, .{});
+    try ws.expectFile("libs/a/BUILD.kdl", hand);
+}
+
+test "a default rule the workspace lacks is skipped with a warning; --check still passes and --strict fails" {
+    var ws = try Workspace.init(&test_files);
+    defer ws.deinit();
+    try ws.tmp.dir.deleteFile(testing.io, "rules/fixture_test.zig");
+    var run: Run = .{};
+    defer run.deinit();
+    const warning = "warning: plugin \"fixture\" emits rule \"fixture_test\", which the workspace's rules do not provide, so sync skips it; add the rule, or add `skip \"fixture_test\"` to the plugin's `sync` block\n";
+
+    try testing.expectError(error.SyncWarnings, run.sync(&ws, .{ .strict = true }));
+    try testing.expectEqualStrings(warning, run.warn.written());
+    try testing.expectEqualStrings("sync --strict: 1 warning(s) above; add each rule to the workspace's rules or `skip` it in the plugin's `sync` block", run.diag.get().?);
+    try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
+
+    try testing.expectEqual(2, (try run.sync(&ws, .{})).files);
+    try testing.expectEqualStrings(warning, run.warn.written());
+    try ws.expectFile("libs/a/BUILD.kdl", a_lib_only);
+    try testing.expectEqual(0, (try run.sync(&ws, .{ .check = true })).files);
+    try testing.expectEqualStrings(warning, run.warn.written());
+
+    try writeSyncBlock(&ws, "        skip \"fixture_test\"");
+    _ = try run.sync(&ws, .{ .check = true, .strict = true });
+    try testing.expectEqualStrings("", run.warn.written());
+}
+
+test "a required rule the workspace lacks fails sync, and so does a workspace with no rules" {
+    var ws = try Workspace.init(&test_files);
+    defer ws.deinit();
+    var run: Run = .{};
+    defer run.deinit();
+    try ws.tmp.dir.deleteFile(testing.io, "rules/fixture_lib.zig");
+    try testing.expectError(error.MissingRule, run.sync(&ws, .{}));
+    try testing.expectEqualStrings("plugin \"fixture\" cannot sync without rule \"fixture_lib\", which the workspace's rules do not provide; add it to the rules (or the rules overlay), or remove the plugin's `sync` block", run.diag.get().?);
+
+    try write(ws.tmp.dir, "WORKSPACE.kdl", "workspace \"t\"\nplugin \"fixture\" wasm=\"resolvers/fixture.wasm\" {\n    sync { include \"libs/**\"; }\n}\n");
+    try testing.expectError(error.NoRulesSource, run.sync(&ws, .{}));
+    try testing.expectEqualStrings("sync checks each plugin's rules against the workspace's rules, and WORKSPACE.kdl names none: add `rules_dir \"<path>\"` or a `rules { http_archive ... }` block, or pass --rules-dir=<dir>", run.diag.get().?);
+    try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
+}
+
+test "a skip naming a rule the plugin does not declare, or its required rule, fails sync naming the plugin" {
+    var ws = try Workspace.init(&test_files);
+    defer ws.deinit();
+    var run: Run = .{};
+    defer run.deinit();
+    try writeSyncBlock(&ws, "        skip \"fixture_bin\"");
+    try testing.expectError(error.InvalidSyncConfig, run.sync(&ws, .{}));
+    try testing.expectEqualStrings("plugin \"fixture\": `skip \"fixture_bin\"` names a rule the plugin does not emit (it declares \"fixture_lib\", \"fixture_test\", \"fixture_extra\")", run.diag.get().?);
+    try writeSyncBlock(&ws, "        skip \"fixture_lib\" in=\"libs/a/**\"");
+    try testing.expectError(error.InvalidSyncConfig, run.sync(&ws, .{}));
+    try testing.expectEqualStrings("plugin \"fixture\": `skip \"fixture_lib\"`: the plugin cannot sync without rule \"fixture_lib\"; use `exclude` to keep it out of directories", run.diag.get().?);
+    try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
+}
+
+test "a plugin that returns an undeclared rule, or a skipped one, fails sync and writes nothing" {
+    var run: Run = .{};
+    defer run.deinit();
+
+    var undeclared = try Workspace.init(&.{ .{ "libs/a/a.fixture", "" }, .{ "libs/b/b.fixture", "rule fixture_bin\n" } });
+    defer undeclared.deinit();
+    try testing.expectError(error.InvalidResolverOutput, run.sync(&undeclared, .{}));
+    try testing.expectEqualStrings("plugin \"fixture\" returned //libs/b:b, a fixture_bin target, but does not declare rule \"fixture_bin\"", run.diag.get().?);
+    try testing.expectError(error.FileNotFound, undeclared.read("libs/a/BUILD.kdl"));
+
+    var ignores = try Workspace.init(&.{ .{ "libs/a/a.fixture", "test\n" }, .{ "libs/b/b.fixture", "test\nignore-skip\n" } });
+    defer ignores.deinit();
+    try writeSyncBlock(&ignores, "        skip \"fixture_test\" in=\"libs/b\"");
+    try testing.expectError(error.InvalidResolverOutput, run.sync(&ignores, .{}));
+    try testing.expectEqualStrings("plugin \"fixture\" returned //libs/b:b-test, a fixture_test target, but rule \"fixture_test\" is skipped there", run.diag.get().?);
+    try testing.expectError(error.FileNotFound, ignores.read("libs/a/BUILD.kdl"));
+}
+
+test "a target of a rule the plugin only maintains is never created, and an existing one is kept in line" {
+    var ws = try Workspace.init(&.{.{ "libs/a/a.fixture", "extra\n" }});
+    defer ws.deinit();
+    var run: Run = .{};
+    defer run.deinit();
+    try testing.expectError(error.InvalidResolverOutput, run.sync(&ws, .{}));
+    try testing.expectEqualStrings("plugin \"fixture\" returned //libs/a:a-extra, a fixture_extra target libs/a/BUILD.kdl lacks; the plugin declares that it only maintains existing fixture_extra targets", run.diag.get().?);
+    try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
+
+    try write(ws.tmp.dir, "libs/a/BUILD.kdl", "fixture_extra \"a-extra\"\n");
+    _ = try run.sync(&ws, .{});
+    try ws.expectFile("libs/a/BUILD.kdl", "fixture_extra \"a-extra\" {\n    deps \":a\"\n}\n\nfixture_lib \"a\" {\n    srcs \"a.fixture\"\n}\n");
+}
+
+test "an option the plugin declares reaches it, and one it does not fails sync" {
+    var ws = try Workspace.init(&.{.{ "libs/a/a.fixture", "test\n" }});
+    defer ws.deinit();
+    var run: Run = .{};
+    defer run.deinit();
+    try writeSyncBlock(&ws, "        option \"speed\" \"fast\"");
+    try testing.expectError(error.InvalidSyncConfig, run.sync(&ws, .{}));
+    try testing.expectEqualStrings("plugin \"fixture\": option \"speed\" is not one the plugin accepts (it accepts \"suffix\")", run.diag.get().?);
+    try writeSyncBlock(&ws, "        option \"suffix\" #true");
+    try testing.expectError(error.InvalidSyncConfig, run.sync(&ws, .{}));
+    try testing.expectEqualStrings("plugin \"fixture\": option \"suffix\" takes one string", run.diag.get().?);
+    try writeSyncBlock(&ws, "        option \"suffix\" \"-check\"");
+    _ = try run.sync(&ws, .{});
+    try ws.expectFile("libs/a/BUILD.kdl", "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n}\nfixture_test \"a-check\" {\n    deps \":a\"\n}\n");
 }

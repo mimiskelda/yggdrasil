@@ -130,6 +130,7 @@ test {
     _ = affected_plugin;
     _ = sync;
     _ = sync_runner;
+    _ = @import("engine/sync_rules.zig");
     _ = @import("engine/sync_e2e_test.zig");
     _ = selection;
     _ = rules_source;

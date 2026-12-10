@@ -1,13 +1,18 @@
 const std = @import("std");
 const testing = std.testing;
+const sdk = @import("sindri_plugin");
 const root = @import("root.zig");
 const resolve = @import("resolve.zig");
 
 const File = resolve.File;
 
 fn run(a: std.mem.Allocator, unsorted: []const File) ![]const resolve.Package {
+    return runSkipping(a, unsorted, &.{});
+}
+
+fn runSkipping(a: std.mem.Allocator, unsorted: []const File, skip: []const sdk.sync.Skip) ![]const resolve.Package {
     var message: []const u8 = "";
-    return resolve.resolve(a, try sorted(a, unsorted), &message);
+    return resolve.resolve(a, try sorted(a, unsorted), .{ .list = skip }, &message);
 }
 
 fn sorted(a: std.mem.Allocator, unsorted: []const File) ![]const File {
@@ -25,7 +30,7 @@ fn expectFailure(unsorted: []const File, expected: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     var message: []const u8 = "";
-    try testing.expectError(error.InvalidInput, resolve.resolve(a, try sorted(a, unsorted), &message));
+    try testing.expectError(error.InvalidInput, resolve.resolve(a, try sorted(a, unsorted), .{}, &message));
     try testing.expectEqualStrings(expected, message);
 }
 
@@ -345,26 +350,137 @@ test "errors name the file" {
     }, "libs/rust/a/BUILD.kdl: not valid KDL");
 }
 
-test "respond: the files request and a resolve round trip" {
+test "respond: the declare request lists the file globs and every rule sync can emit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings(
+        \\{"protocol":2,"files":["**/Cargo.toml","**/BUILD.kdl","**/*.rs"],"rules":[
+    ++
+        \\{"rule":"rust_library","kind":"required","when":"every crate with a library, named after the crate"},
+    ++
+        \\{"rule":"rust_static_library","kind":"default","when":"every crate whose [lib] crate-type is staticlib, named after the crate"},
+    ++
+        \\{"rule":"rust_binary","kind":"default","when":"every binary of a crate"},
+    ++
+        \\{"rule":"rust_test","kind":"default","name":"test","when":"every crate with a library or a binary"},
+    ++
+        \\{"rule":"rust_clippy","kind":"default","name":"clippy","when":"every crate with a library or a binary"},
+    ++
+        \\{"rule":"cargo_lockfile","kind":"default","name":"cargo-lock","when":"the root Cargo workspace, or each cargo_lockfile target the root BUILD.kdl declares"},
+    ++
+        \\{"rule":"rust_deps","kind":"existing","when":"each rust_deps target the root BUILD.kdl declares"}],"options":[]}
+    , try root.respond(arena.allocator(), "{\"protocol\":2,\"request\":\"declare\",\"stores\":[]}"));
+}
+
+test "respond: a resolve round trip, and errors carry the protocol" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":1,"files":["**/Cargo.toml","**/BUILD.kdl","**/*.rs"]}
-    , try root.respond(a, "{\"protocol\":1,\"request\":\"files\"}"));
-    try testing.expectEqualStrings(
-        \\{"protocol":1,"packages":[{"dir":"","targets":[{"rule":"cargo_lockfile","name":"cargo-lock","srcs":["a/Cargo.toml"],"globs":["a/src/**/*.rs"],"files":["a/Cargo.toml","a/src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"}]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_test","name":"test","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_clippy","name":"clippy","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
+        \\{"protocol":2,"packages":[{"dir":"","targets":[{"rule":"cargo_lockfile","name":"cargo-lock","srcs":["a/Cargo.toml"],"globs":["a/src/**/*.rs"],"files":["a/Cargo.toml","a/src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"}]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_test","name":"test","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_clippy","name":"clippy","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
     , try root.respond(a,
-        \\{"protocol":1,"request":"resolve","files":[
+        \\{"protocol":2,"request":"resolve","stores":[],"skip":[],"options":{},"files":[
         \\{"path":"Cargo.toml","contents":"[workspace]\nmembers = [\"a\"]\n"},
         \\{"path":"a/Cargo.toml","contents":"[package]\nname = \"a\"\n"},
         \\{"path":"a/src/lib.rs","contents":""}]}
     ));
     try testing.expectEqualStrings(
-        \\{"error":"a/Cargo.toml: not valid TOML"}
+        \\{"protocol":2,"error":"a/Cargo.toml: not valid TOML"}
     , try root.respond(a,
-        \\{"protocol":1,"request":"resolve","files":[
+        \\{"protocol":2,"request":"resolve","stores":[],"skip":[],"options":{},"files":[
         \\{"path":"Cargo.toml","contents":"[workspace]\nmembers = [\"a\"]\n"},
         \\{"path":"a/Cargo.toml","contents":"name ="}]}
     ));
+}
+
+test "respond: sync protocol 1, the old files request and malformed JSON are refused" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings(
+        \\{"protocol":2,"error":"unsupported sync protocol 1"}
+    , try root.respond(a, "{\"protocol\":1,\"request\":\"files\"}"));
+    try testing.expectEqualStrings(
+        \\{"protocol":2,"error":"unknown request"}
+    , try root.respond(a, "{\"protocol\":2,\"request\":\"files\"}"));
+    try testing.expectEqualStrings(
+        \\{"protocol":2,"error":"malformed request"}
+    , try root.respond(a, "{"));
+}
+
+test "respond: the skip list reaches the reply" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings(
+        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
+    , try root.respond(arena.allocator(),
+        \\{"protocol":2,"request":"resolve","stores":[],"options":{},"files":[
+        \\{"path":"Cargo.toml","contents":"[workspace]\nmembers = [\"a\"]\n"},
+        \\{"path":"a/Cargo.toml","contents":"[package]\nname = \"a\"\n"},
+        \\{"path":"a/src/lib.rs","contents":""}],
+        \\"skip":[{"rule":"cargo_lockfile","in":["**"]},{"rule":"rust_test","in":["**"]},{"rule":"rust_clippy","in":["a"]}]}
+    ));
+}
+
+const skip_files = [_]File{
+    .{ .path = "Cargo.toml", .contents = workspace_manifest },
+    .{ .path = "BUILD.kdl", .contents = "rust_deps \"cargo-deps-test\" {}\nrust_deps \"cargo-deps-clippy\" {}\nrust_deps \"cargo-deps-release\" {}\n" },
+    .{ .path = "libs/rust/app/Cargo.toml", .contents = "[package]\nname = \"app\"\n" },
+    .{ .path = "libs/rust/app/src/main.rs", .contents = "" },
+    .{ .path = "libs/rust/app/BUILD.kdl", .contents = "rust_binary \"app-linux\" {}\nrust_clippy \"clippy-strict\" {}\n" },
+    .{ .path = "libs/rust/lib/Cargo.toml", .contents = "[package]\nname = \"lib\"\n" },
+    .{ .path = "libs/rust/lib/src/lib.rs", .contents = "" },
+};
+
+test "a default rule skipped in the whole scope drops its targets, the existing ones too" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = try runSkipping(a, &skip_files, &.{
+        .{ .rule = "rust_clippy", .in = &.{"**"} },
+        .{ .rule = "cargo_lockfile", .in = &.{"**"} },
+    });
+    try expectTargets(a, packages, &.{
+        "rust_deps :cargo-deps-test",
+        "rust_deps :cargo-deps-clippy",
+        "rust_deps :cargo-deps-release",
+        "rust_binary libs/rust/app:app",
+        "rust_test libs/rust/app:test",
+        "rust_binary libs/rust/app:app-linux",
+        "rust_library libs/rust/lib:lib",
+        "rust_test libs/rust/lib:test",
+    });
+}
+
+test "a default rule skipped in a directory glob is dropped there and kept elsewhere" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = try runSkipping(a, &skip_files, &.{
+        .{ .rule = "rust_test", .in = &.{"libs/rust/lib"} },
+        .{ .rule = "rust_binary", .in = &.{"libs/rust/app/**"} },
+    });
+    try expectTargets(a, packages, &.{
+        "cargo_lockfile :cargo-lock",
+        "rust_deps :cargo-deps-test",
+        "rust_deps :cargo-deps-clippy",
+        "rust_deps :cargo-deps-release",
+        "rust_test libs/rust/app:test",
+        "rust_clippy libs/rust/app:clippy",
+        "rust_clippy libs/rust/app:clippy-strict",
+        "rust_library libs/rust/lib:lib",
+        "rust_clippy libs/rust/lib:clippy",
+    });
+}
+
+test "rust_deps skipped at the root: no prebuilt target, and no target depends on one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = try runSkipping(a, &skip_files, &.{.{ .rule = "rust_deps", .in = &.{"**"} }});
+    for (packages) |p| try testing.expect(!std.mem.eql(u8, p.rule, "rust_deps"));
+    try expectDeps(a, try find(packages, "libs/rust/app", "app"), &.{ ":cargo-workspace", ":zig-cc-runtime" });
+    try expectDeps(a, try find(packages, "libs/rust/app", "app-linux"), &.{ ":cargo-workspace", ":zig-cc-runtime" });
+    try expectDeps(a, try find(packages, "libs/rust/app", "test"), &.{ ":cargo-workspace", ":zig-cc-runtime" });
+    try expectDeps(a, try find(packages, "libs/rust/app", "clippy"), &.{ ":cargo-workspace", ":zig-cc-runtime" });
 }
