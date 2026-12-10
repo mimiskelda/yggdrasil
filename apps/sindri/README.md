@@ -320,6 +320,16 @@ zig build run -- query --rules
 
 `sindri --help` lists every flag.
 
+A `WORKSPACE.kdl` or `BUILD.kdl` that fails to load is reported with its path, line and column and the offending line, whether it is a KDL syntax error or a target, attribute or node Sindri rejects:
+
+```text
+error: libs/zig/kdl/BUILD.kdl:4:5: zig_test "test": `timeout`: invalid attribute value
+        timeout "soon"
+        ^
+```
+
+`WORKSPACE.kdl` accepts only the top-level nodes this README describes (`workspace`, `rules_dir`, `rules`, `rules_overlay`, `tags`, `plugin`, `affected`, `timeout`, `flaky_attempts`, `visibility`, `execution`, `toolchain`, `external`); any other one, a typo or a node an older Sindri read, fails the load naming it ([decision](../../docs/decisions/2026-12-09-sindri-rejects-unknown-workspace-nodes.md)). A dependency on a missing package or target names the target that depends on it, and a dependency cycle prints the chain of labels that closes it.
+
 ## Globs
 
 A `glob` node inside a list attribute (`srcs { glob "src/**/*.ts" "*.json" }`) expands to the package-relative files its patterns match, each pattern's matches sorted. `*` and `?` stay within one path segment and a `**` segment matches any number of segments. An `exclude` child drops the files any of its patterns match, for every pattern of that `glob`:

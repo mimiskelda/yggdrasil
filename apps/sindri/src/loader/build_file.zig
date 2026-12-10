@@ -9,6 +9,8 @@ const glob_match = @import("glob_match.zig");
 const timeout_mod = @import("timeout.zig");
 const attempts_mod = @import("attempts.zig");
 const exec_constraint = @import("exec_constraint.zig");
+const diagnostic = @import("../engine/diagnostic.zig");
+const kdl_report = @import("kdl_report.zig");
 
 pub const Label = label_mod.Label;
 pub const BuildConfig = select_mod.BuildConfig;
@@ -123,7 +125,149 @@ pub fn parseBuildFile(
     config: *const BuildConfig,
     glob_expander: ?GlobExpander,
 ) !Package {
-    var doc = try kdl.parse(allocator, source);
+    return parseBuildFileReporting(allocator, package_path, source, config, glob_expander, null);
+}
+
+fn parseTarget(
+    a: Allocator,
+    pkg_copy: []const u8,
+    package_tags: []const []const u8,
+    node: kdl.Node,
+    config: *const BuildConfig,
+    glob_expander: ?GlobExpander,
+    seen_names: *std.StringHashMap(void),
+    failure: *Failure,
+) !Target {
+    const target_name_raw = try targetNameOf(node);
+    failure.target = target_name_raw;
+
+    const gop = try seen_names.getOrPut(target_name_raw);
+    if (gop.found_existing) return error.DuplicateTarget;
+
+    const target_name = try a.dupe(u8, target_name_raw);
+    const rule_name = try a.dupe(u8, node.name);
+    const canonical = try (Label{ .package = pkg_copy, .name = target_name }).formatAlloc(a);
+    const target_tags = try targetTagsOf(a, package_tags, node);
+
+    var srcs: std.ArrayList([]const u8) = .empty;
+    var src_globs: std.ArrayList(SrcGlob) = .empty;
+    var deps: std.ArrayList([]const u8) = .empty;
+    var attrs: std.ArrayList(AttrEntry) = .empty;
+
+    var target_timeout: ?timeout_mod.Limit = null;
+    var target_attempts: ?u32 = null;
+    var target_runs_on: ?exec_constraint.Constraint = null;
+
+    for (node.properties) |prop| {
+        failure.offset = prop.span.start;
+        failure.attr = prop.key;
+        if (std.mem.eql(u8, prop.key, timeout_attr) or std.mem.eql(u8, prop.key, attempts_attr) or
+            std.mem.eql(u8, prop.key, runs_on_attr)) return error.InvalidAttribute;
+        try upsertAttr(a, &attrs, prop.key, try convertScalarValue(a, prop.value));
+    }
+
+    for (node.children) |child| {
+        failure.offset = child.name_span.start;
+        failure.attr = child.name;
+        if (std.mem.eql(u8, child.name, tags_attr)) {
+            continue;
+        } else if (std.mem.eql(u8, child.name, timeout_attr)) {
+            if (target_timeout != null) return error.InvalidAttribute;
+            target_timeout = try timeoutOf(child);
+        } else if (std.mem.eql(u8, child.name, attempts_attr)) {
+            if (target_attempts != null) return error.InvalidAttribute;
+            target_attempts = try attemptsOf(child);
+        } else if (std.mem.eql(u8, child.name, runs_on_attr)) {
+            if (target_runs_on != null) return error.InvalidAttribute;
+            if (child.properties.len != 0) return error.InvalidAttribute;
+            target_runs_on = try runsOnOf(child, config);
+        } else if (std.mem.eql(u8, child.name, "srcs")) {
+            try evalStringListNode(a, child, config, glob_expander, &srcs, &src_globs);
+        } else if (std.mem.eql(u8, child.name, "deps")) {
+            var raw_deps: std.ArrayList([]const u8) = .empty;
+            try evalStringListNode(a, child, config, null, &raw_deps, null);
+            for (raw_deps.items) |raw_dep| {
+                const parsed_lbl = try Label.parseRelative(raw_dep, pkg_copy);
+                const canon_dep = try parsed_lbl.formatAlloc(a);
+                try deps.append(a, canon_dep);
+            }
+        } else {
+            const attr_val = try evalAttrNode(a, child, config, glob_expander);
+            try upsertAttr(a, &attrs, child.name, attr_val);
+        }
+    }
+
+    std.mem.sort(AttrEntry, attrs.items, {}, struct {
+        fn lessThan(_: void, x: AttrEntry, y: AttrEntry) bool {
+            return std.mem.order(u8, x.key, y.key) == .lt;
+        }
+    }.lessThan);
+
+    return .{
+        .label = canonical,
+        .package = pkg_copy,
+        .name = target_name,
+        .rule = rule_name,
+        .srcs = try srcs.toOwnedSlice(a),
+        .src_globs = if (src_globs.items.len == 0) &.{} else try src_globs.toOwnedSlice(a),
+        .deps = try deps.toOwnedSlice(a),
+        .attrs = try attrs.toOwnedSlice(a),
+        .tags = target_tags,
+        .timeout = target_timeout,
+        .flaky_attempts = target_attempts,
+        .runs_on = target_runs_on,
+    };
+}
+
+pub fn buildFilePath(buf: []u8, package_path: []const u8) []const u8 {
+    if (package_path.len == 0) return fs_mod.build_filename;
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ package_path, fs_mod.build_filename }) catch fs_mod.build_filename;
+}
+
+const Failure = struct {
+    offset: usize,
+    target: ?[]const u8 = null,
+    attr: ?[]const u8 = null,
+
+    fn report(self: Failure, d: *diagnostic.Diagnostic, path: []const u8, source: []const u8, rule: []const u8, err: anyerror) void {
+        const what = describeError(err);
+        if (self.target) |t| {
+            if (self.attr) |attr| {
+                kdl_report.at(d, path, source, self.offset, "{f} \"{f}\": `{f}`: {s}", .{ std.zig.fmtString(rule), std.zig.fmtString(t), std.zig.fmtString(attr), what });
+            } else {
+                kdl_report.at(d, path, source, self.offset, "{f} \"{f}\": {s}", .{ std.zig.fmtString(rule), std.zig.fmtString(t), what });
+            }
+        } else {
+            kdl_report.at(d, path, source, self.offset, "`{f}` node: {s}", .{ std.zig.fmtString(rule), what });
+        }
+    }
+};
+
+fn describeError(err: anyerror) []const u8 {
+    return switch (err) {
+        error.InvalidTarget => "a target is a rule name with one string argument, its target name, which has no `:`, `/` or `\\`",
+        error.DuplicateTarget => "another target in this file has the same name",
+        error.InvalidAttribute => "invalid attribute value",
+        error.InvalidGlob => "invalid glob",
+        error.NoSelectMatch => "no `select` branch matches this build and it has no `default`",
+        error.AmbiguousSelectMatch => "more than one `select` branch matches this build",
+        error.InvalidSelectBranch => "invalid `select` branch",
+        error.InvalidLabel => "invalid label",
+        else => @errorName(err),
+    };
+}
+
+pub fn parseBuildFileReporting(
+    allocator: Allocator,
+    package_path: []const u8,
+    source: []const u8,
+    config: *const BuildConfig,
+    glob_expander: ?GlobExpander,
+    diag: ?*diagnostic.Diagnostic,
+) !Package {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buildFilePath(&path_buf, package_path);
+    var doc = try kdl_report.parse(allocator, path, source, diag);
     defer doc.deinit();
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -131,87 +275,22 @@ pub fn parseBuildFile(
     const a = arena.allocator();
 
     const pkg_copy = try a.dupe(u8, package_path);
-    const package_tags = try packageDefaultTags(a, doc.nodes);
+    const package_tags = packageDefaultTags(a, doc.nodes) catch |err| {
+        if (diag) |d| if (packageBlockOffset(doc.nodes)) |offset| (Failure{ .offset = offset }).report(d, path, source, "package", err);
+        return err;
+    };
 
     var targets: std.ArrayList(Target) = .empty;
     var seen_names = std.StringHashMap(void).init(a);
 
     for (doc.nodes) |node| {
         if (isPackageBlock(node)) continue;
-        const target_name_raw = try targetNameOf(node);
-
-        const gop = try seen_names.getOrPut(target_name_raw);
-        if (gop.found_existing) return error.DuplicateTarget;
-
-        const target_name = try a.dupe(u8, target_name_raw);
-        const rule_name = try a.dupe(u8, node.name);
-        const canonical = try (Label{ .package = pkg_copy, .name = target_name }).formatAlloc(a);
-        const target_tags = try targetTagsOf(a, package_tags, node);
-
-        var srcs: std.ArrayList([]const u8) = .empty;
-        var src_globs: std.ArrayList(SrcGlob) = .empty;
-        var deps: std.ArrayList([]const u8) = .empty;
-        var attrs: std.ArrayList(AttrEntry) = .empty;
-
-        var target_timeout: ?timeout_mod.Limit = null;
-        var target_attempts: ?u32 = null;
-        var target_runs_on: ?exec_constraint.Constraint = null;
-
-        for (node.properties) |prop| {
-            if (std.mem.eql(u8, prop.key, timeout_attr) or std.mem.eql(u8, prop.key, attempts_attr) or
-                std.mem.eql(u8, prop.key, runs_on_attr)) return error.InvalidAttribute;
-            try upsertAttr(a, &attrs, prop.key, try convertScalarValue(a, prop.value));
-        }
-
-        for (node.children) |child| {
-            if (std.mem.eql(u8, child.name, tags_attr)) {
-                continue;
-            } else if (std.mem.eql(u8, child.name, timeout_attr)) {
-                if (target_timeout != null) return error.InvalidAttribute;
-                target_timeout = try timeoutOf(child);
-            } else if (std.mem.eql(u8, child.name, attempts_attr)) {
-                if (target_attempts != null) return error.InvalidAttribute;
-                target_attempts = try attemptsOf(child);
-            } else if (std.mem.eql(u8, child.name, runs_on_attr)) {
-                if (target_runs_on != null) return error.InvalidAttribute;
-                if (child.properties.len != 0) return error.InvalidAttribute;
-                target_runs_on = try runsOnOf(child, config);
-            } else if (std.mem.eql(u8, child.name, "srcs")) {
-                try evalStringListNode(a, child, config, glob_expander, &srcs, &src_globs);
-            } else if (std.mem.eql(u8, child.name, "deps")) {
-                var raw_deps: std.ArrayList([]const u8) = .empty;
-                try evalStringListNode(a, child, config, null, &raw_deps, null);
-                for (raw_deps.items) |raw_dep| {
-                    const parsed_lbl = try Label.parseRelative(raw_dep, pkg_copy);
-                    const canon_dep = try parsed_lbl.formatAlloc(a);
-                    try deps.append(a, canon_dep);
-                }
-            } else {
-                const attr_val = try evalAttrNode(a, child, config, glob_expander);
-                try upsertAttr(a, &attrs, child.name, attr_val);
-            }
-        }
-
-        std.mem.sort(AttrEntry, attrs.items, {}, struct {
-            fn lessThan(_: void, x: AttrEntry, y: AttrEntry) bool {
-                return std.mem.order(u8, x.key, y.key) == .lt;
-            }
-        }.lessThan);
-
-        try targets.append(a, .{
-            .label = canonical,
-            .package = pkg_copy,
-            .name = target_name,
-            .rule = rule_name,
-            .srcs = try srcs.toOwnedSlice(a),
-            .src_globs = if (src_globs.items.len == 0) &.{} else try src_globs.toOwnedSlice(a),
-            .deps = try deps.toOwnedSlice(a),
-            .attrs = try attrs.toOwnedSlice(a),
-            .tags = target_tags,
-            .timeout = target_timeout,
-            .flaky_attempts = target_attempts,
-            .runs_on = target_runs_on,
-        });
+        var failure: Failure = .{ .offset = node.name_span.start };
+        const target = parseTarget(a, pkg_copy, package_tags, node, config, glob_expander, &seen_names, &failure) catch |err| {
+            if (diag) |d| failure.report(d, path, source, node.name, err);
+            return err;
+        };
+        try targets.append(a, target);
     }
 
     return .{
@@ -274,7 +353,13 @@ pub const PackageIndex = struct {
 };
 
 pub fn indexBuildFile(allocator: Allocator, package_path: []const u8, source: []const u8) !PackageIndex {
-    var doc = try kdl.parse(allocator, source);
+    return indexBuildFileReporting(allocator, package_path, source, null);
+}
+
+pub fn indexBuildFileReporting(allocator: Allocator, package_path: []const u8, source: []const u8, diag: ?*diagnostic.Diagnostic) !PackageIndex {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buildFilePath(&path_buf, package_path);
+    var doc = try kdl_report.parse(allocator, path, source, diag);
     defer doc.deinit();
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -282,25 +367,22 @@ pub fn indexBuildFile(allocator: Allocator, package_path: []const u8, source: []
     const a = arena.allocator();
 
     const pkg_copy = try a.dupe(u8, package_path);
-    const package_tags = try packageDefaultTags(a, doc.nodes);
+    const package_tags = packageDefaultTags(a, doc.nodes) catch |err| {
+        if (diag) |d| if (packageBlockOffset(doc.nodes)) |offset| (Failure{ .offset = offset }).report(d, path, source, "package", err);
+        return err;
+    };
 
     var entries: std.ArrayList(IndexEntry) = .empty;
     var seen_names = std.StringHashMap(void).init(a);
 
     for (doc.nodes) |node| {
         if (isPackageBlock(node)) continue;
-        const target_name_raw = try targetNameOf(node);
-
-        const gop = try seen_names.getOrPut(target_name_raw);
-        if (gop.found_existing) return error.DuplicateTarget;
-
-        const target_name = try a.dupe(u8, target_name_raw);
-        try entries.append(a, .{
-            .name = target_name,
-            .label = try (Label{ .package = pkg_copy, .name = target_name }).formatAlloc(a),
-            .rule = try a.dupe(u8, node.name),
-            .tags = try targetTagsOf(a, package_tags, node),
-        });
+        var failure: Failure = .{ .offset = node.name_span.start };
+        const entry = indexTarget(a, pkg_copy, package_tags, node, &seen_names, &failure) catch |err| {
+            if (diag) |d| failure.report(d, path, source, node.name, err);
+            return err;
+        };
+        try entries.append(a, entry);
     }
 
     return .{
@@ -310,7 +392,40 @@ pub fn indexBuildFile(allocator: Allocator, package_path: []const u8, source: []
     };
 }
 
+fn indexTarget(
+    a: Allocator,
+    pkg_copy: []const u8,
+    package_tags: []const []const u8,
+    node: kdl.Node,
+    seen_names: *std.StringHashMap(void),
+    failure: *Failure,
+) !IndexEntry {
+    const target_name_raw = try targetNameOf(node);
+    failure.target = target_name_raw;
+
+    const gop = try seen_names.getOrPut(target_name_raw);
+    if (gop.found_existing) return error.DuplicateTarget;
+
+    const target_name = try a.dupe(u8, target_name_raw);
+    return .{
+        .name = target_name,
+        .label = try (Label{ .package = pkg_copy, .name = target_name }).formatAlloc(a),
+        .rule = try a.dupe(u8, node.name),
+        .tags = try targetTagsOf(a, package_tags, node),
+    };
+}
+
 const tags_attr = "tags";
+
+fn packageBlockOffset(nodes: []const kdl.Node) ?usize {
+    var found: ?usize = null;
+    for (nodes) |node| {
+        if (!isPackageBlock(node)) continue;
+        if (found != null) return node.name_span.start;
+        found = node.name_span.start;
+    }
+    return found;
+}
 
 fn isPackageBlock(node: kdl.Node) bool {
     return std.mem.eql(u8, node.name, "package") and node.args.len == 0;
@@ -837,6 +952,70 @@ test "a target name a label cannot address is rejected by both parsers" {
         try std.testing.expectError(error.InvalidTarget, parseBuildFile(gpa, "p", src, &cfg, null));
         try std.testing.expectError(error.InvalidTarget, indexBuildFile(gpa, "p", src));
     }
+}
+
+test "a BUILD.kdl error names the file, line, target and attribute in both parsers" {
+    const gpa = std.testing.allocator;
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    const cases = [_]struct { src: []const u8, full: []const u8, index: ?[]const u8 = null }{
+        .{
+            .src = "genrule \"a\" {\n    cmd \"true\"\n    flaky_attempts 0\n}\n",
+            .full = "pkg/BUILD.kdl:3:5: genrule \"a\": `flaky_attempts`: invalid attribute value\n        flaky_attempts 0\n        ^",
+        },
+        .{
+            .src = "genrule \"a\" mode=\"x\" timeout=\"5s\"\n",
+            .full = "pkg/BUILD.kdl:1:22: genrule \"a\": `timeout`: invalid attribute value\n    genrule \"a\" mode=\"x\" timeout=\"5s\"\n                         ^",
+        },
+        .{
+            .src = "genrule \"a\"\ngenrule \"a\"\n",
+            .full = "pkg/BUILD.kdl:2:1: genrule \"a\": another target in this file has the same name\n    genrule \"a\"\n    ^",
+            .index = "pkg/BUILD.kdl:2:1: genrule \"a\": another target in this file has the same name\n    genrule \"a\"\n    ^",
+        },
+        .{
+            .src = "genrule \"a\"\ngenrule \"b/c\"\n",
+            .full = "pkg/BUILD.kdl:2:1: `genrule` node: a target is a rule name with one string argument, its target name, which has no `:`, `/` or `\\`\n    genrule \"b/c\"\n    ^",
+            .index = "pkg/BUILD.kdl:2:1: `genrule` node: a target is a rule name with one string argument, its target name, which has no `:`, `/` or `\\`\n    genrule \"b/c\"\n    ^",
+        },
+        .{
+            .src = "genrule \"a\" {\n    deps \"//x:y:z\"\n}\n",
+            .full = "pkg/BUILD.kdl:2:5: genrule \"a\": `deps`: invalid label\n        deps \"//x:y:z\"\n        ^",
+        },
+        .{
+            .src = "genrule \"a\" {\n    out {\n        select {\n            os=\"windows\" \"a.exe\"\n        }\n    }\n}\n",
+            .full = "pkg/BUILD.kdl:2:5: genrule \"a\": `out`: no `select` branch matches this build and it has no `default`\n        out {\n        ^",
+        },
+        .{
+            .src = "genrule \"a\" {\n    cmd \"\\q\"\n}\n",
+            .full = "pkg/BUILD.kdl:2:9: invalid escape in string\n        cmd \"\\q\"\n            ^",
+            .index = "pkg/BUILD.kdl:2:9: invalid escape in string\n        cmd \"\\q\"\n            ^",
+        },
+    };
+    for (cases) |c| {
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expect(std.meta.isError(parseBuildFileReporting(gpa, "pkg", c.src, &cfg, null, &diag)));
+        try std.testing.expectEqualStrings(c.full, diag.get().?);
+        var index_diag = diagnostic.Diagnostic.init(gpa);
+        defer index_diag.deinit();
+        if (c.index) |want| {
+            try std.testing.expect(std.meta.isError(indexBuildFileReporting(gpa, "pkg", c.src, &index_diag)));
+            try std.testing.expectEqualStrings(want, index_diag.get().?);
+        } else {
+            var index = try indexBuildFileReporting(gpa, "pkg", c.src, &index_diag);
+            index.deinit();
+        }
+    }
+}
+
+test "a root package's errors name BUILD.kdl alone" {
+    const gpa = std.testing.allocator;
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.UnclosedChildrenBlock, parseBuildFileReporting(gpa, "", "genrule \"a\" {\n", &cfg, null, &diag));
+    try std.testing.expectEqualStrings("BUILD.kdl:1:13: children block `{` is never closed\n    genrule \"a\" {\n                ^", diag.get().?);
 }
 
 test "a repeated attribute keeps one entry, the last one given" {

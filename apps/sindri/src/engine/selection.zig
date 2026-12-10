@@ -228,6 +228,8 @@ pub fn select(
             if (slot.err) |err| {
                 if (slot.bad_tag) |bad| {
                     diagnostic.report(diag, "target {s} has tag '{s}' that WORKSPACE.kdl does not declare (add it to the `tags` block)", .{ slot.bad_label, bad });
+                } else if (slot.message) |m| {
+                    diagnostic.report(diag, "{s}", .{m});
                 } else {
                     diagnostic.report(diag, "failed to read {s}/BUILD.kdl ({s})", .{ if (pkg_path.len == 0) "." else pkg_path, @errorName(err) });
                 }
@@ -981,6 +983,7 @@ const IndexSlot = struct {
     err: ?anyerror = null,
     bad_label: []const u8 = "",
     bad_tag: ?[]const u8 = null,
+    message: ?[]const u8 = null,
 };
 
 fn indexWorker(io: Io, ws_root: []const u8, vocab: *const tags_mod.Vocabulary, slot: *IndexSlot) void {
@@ -992,12 +995,16 @@ fn indexWorker(io: Io, ws_root: []const u8, vocab: *const tags_mod.Vocabulary, s
 fn indexPackage(io: Io, ws_root: []const u8, vocab: *const tags_mod.Vocabulary, slot: *IndexSlot) !void {
     const a = slot.arena.allocator();
     const src = try readBuildFile(io, a, ws_root, slot.pkg);
-    const index = try build_file.indexBuildFile(a, slot.pkg, src);
+    var diag = diagnostic.Diagnostic.init(a);
+    const index = build_file.indexBuildFileReporting(a, slot.pkg, src, &diag) catch |err| {
+        slot.message = diag.get();
+        return err;
+    };
     const tags = try a.alloc([]const []const u8, index.targets.len);
     for (index.targets, tags) |entry, *out| {
         out.* = tags_mod.resolveTags(a, vocab, slot.pkg, entry.tags) catch |err| {
             slot.bad_label = entry.label;
-            slot.bad_tag = firstBadTag(a, vocab, slot.pkg, entry.tags);
+            slot.bad_tag = tags_mod.firstUndeclaredTag(a, vocab, slot.pkg, entry.tags);
             return err;
         };
     }
@@ -1288,12 +1295,6 @@ fn matchesAnyKind(kinds: []const []const u8, rule: []const u8) bool {
         if (glob_match.match(k, rule)) return true;
     }
     return false;
-}
-
-fn firstBadTag(a: Allocator, vocab: *const tags_mod.Vocabulary, pkg: []const u8, raw: []const []const u8) []const u8 {
-    if (vocab.firstInvalidTag(raw)) |t| return t;
-    const derived = tags_mod.deriveTags(a, vocab.derive, pkg) catch return "?";
-    return vocab.firstInvalidTag(derived) orelse "?";
 }
 
 const Fixture = struct {

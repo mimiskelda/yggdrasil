@@ -6,6 +6,7 @@ const tags_mod = @import("target_tags.zig");
 const timeout_mod = @import("timeout.zig");
 const attempts_mod = @import("attempts.zig");
 const diagnostic = @import("../engine/diagnostic.zig");
+const kdl_report = @import("kdl_report.zig");
 const Allocator = std.mem.Allocator;
 
 pub const rule_scripts_mount = "rule_scripts";
@@ -183,12 +184,29 @@ pub const RulesOverlay = struct {
     }
 };
 
+const workspace_file = "WORKSPACE.kdl";
+
+const top_level_nodes = "`workspace`, `rules_dir`, `rules`, `rules_overlay`, `tags`, `plugin`, `affected`, `timeout`, `flaky_attempts`, `visibility`, `execution`, `toolchain` and `external`";
+
+fn reportNodeError(d: *diagnostic.Diagnostic, source: []const u8, node: kdl.Node, before: ?[]const u8) void {
+    const now = d.get();
+    if (now != null and now.?.ptr != if (before) |b| b.ptr else null) {
+        const msg = now.?;
+        const unlocated = workspace_file ++ ": ";
+        if (std.mem.startsWith(u8, msg, workspace_file ++ ":") and !std.mem.startsWith(u8, msg, unlocated)) return;
+        const text = if (std.mem.startsWith(u8, msg, unlocated)) msg[unlocated.len..] else msg;
+        kdl_report.at(d, workspace_file, source, node.name_span.start, "{s}", .{text});
+    } else {
+        kdl_report.at(d, workspace_file, source, node.name_span.start, "invalid `{f}` node", .{std.zig.fmtString(node.name)});
+    }
+}
+
 pub fn parse(allocator: Allocator, source: []const u8) WorkspaceError!WorkspaceConfig {
     return parseReporting(allocator, source, null);
 }
 
 pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnostic.Diagnostic) WorkspaceError!WorkspaceConfig {
-    var doc = try kdl.parse(allocator, source);
+    var doc = try kdl_report.parse(allocator, workspace_file, source, diag);
     defer doc.deinit();
 
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -216,6 +234,8 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
     var execution_platforms: ?[]const ExecutionPlatform = null;
 
     for (doc.nodes) |node| {
+        const before = if (diag) |d| d.get() else null;
+        errdefer if (diag) |d| reportNodeError(d, source, node, before);
         if (std.mem.eql(u8, node.name, "workspace")) {
             if (node.args.len > 0) {
                 if (node.args[0].asString()) |s| {
@@ -305,6 +325,9 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
                     return error.InvalidWorkspace;
                 }
             }
+        } else {
+            if (diag) |d| kdl_report.at(d, workspace_file, source, node.name_span.start, "unknown node \"{f}\" is not read: remove it or correct its name (WORKSPACE.kdl accepts {s})", .{ std.zig.fmtString(node.name), top_level_nodes });
+            return error.InvalidWorkspace;
         }
     }
     if (rules_dir != null and rules_archive != null) {
@@ -1622,7 +1645,7 @@ test "a store's lockfile children append lock files after lockfile=, in order, a
         .{ .children = "lockfile \"a/go.sum\" \"a/go.sum\"", .msg = "plugin \"go\": store \"s\" lists lock file a/go.sum twice" },
         .{ .children = "lockfile \"go.work.sum\"", .msg = "plugin \"go\": store \"s\" lists lock file go.work.sum twice" },
         .{ .children = "lockfile \"a/go.sum\"; lockfile \"a/go.sum\"", .msg = "plugin \"go\": store \"s\" lists lock file a/go.sum twice" },
-        .{ .children = "lockfile \"../go.sum\"", .msg = "WORKSPACE.kdl: store 's' lockfile \"../go.sum\" must be \".\" or a relative path without empty, \".\" or \"..\" components, ':', '\\' or NUL" },
+        .{ .children = "lockfile \"../go.sum\"", .msg = "store 's' lockfile \"../go.sum\" must be \".\" or a relative path without empty, \".\" or \"..\" components, ':', '\\' or NUL" },
         .{ .children = "lockfile \".\"", .msg = "plugin \"go\": store \"s\": lock file \".\" is not a file" },
         .{ .children = "lockfile", .msg = "plugin \"go\": store \"s\": a `lockfile` child needs at least one path" },
         .{ .children = "registry \"x\"", .msg = "plugin \"go\": store \"s\" takes only `lockfile \"<path>\" ...` children" },
@@ -1634,8 +1657,14 @@ test "a store's lockfile children append lock files after lockfile=, in order, a
         var diag = diagnostic.Diagnostic.init(gpa);
         defer diag.deinit();
         try std.testing.expectError(error.InvalidWorkspace, parseReporting(gpa, src, &diag));
-        try std.testing.expectEqualStrings(c.msg, diag.get().?);
+        try expectLocated(gpa, "WORKSPACE.kdl:1:1: ", c.msg, diag.get().?);
     }
+}
+
+fn expectLocated(gpa: Allocator, location: []const u8, msg: []const u8, got: []const u8) !void {
+    const want = try std.mem.concat(gpa, u8, &.{ location, msg });
+    defer gpa.free(want);
+    try std.testing.expectEqualStrings(want, got[0 .. std.mem.findScalar(u8, got, '\n') orelse got.len]);
 }
 
 test "parse WORKSPACE.kdl refuses a plugin without exactly one well-formed module source" {
@@ -1659,7 +1688,34 @@ test "parse WORKSPACE.kdl refuses a plugin without exactly one well-formed modul
         var diag = diagnostic.Diagnostic.init(std.testing.allocator);
         defer diag.deinit();
         try std.testing.expectError(error.InvalidWorkspace, parseReporting(std.testing.allocator, src, &diag));
-        if (c.msg) |m| try std.testing.expectEqualStrings(m, diag.get().?);
+        if (c.msg) |m| try expectLocated(std.testing.allocator, "WORKSPACE.kdl:1:1: ", m, diag.get().?);
+    }
+}
+
+test "parse WORKSPACE.kdl rejects an unknown top-level node, naming it and where it is" {
+    const gpa = std.testing.allocator;
+    var diag = diagnostic.Diagnostic.init(gpa);
+    defer diag.deinit();
+    try std.testing.expectError(error.InvalidWorkspace, parseReporting(gpa, "workspace \"w\"\nvisibilty {\n}\n", &diag));
+    try std.testing.expectEqualStrings(
+        "WORKSPACE.kdl:2:1: unknown node \"visibilty\" is not read: remove it or correct its name (WORKSPACE.kdl accepts " ++ top_level_nodes ++ ")\n    visibilty {\n    ^",
+        diag.get().?,
+    );
+    try std.testing.expectError(error.InvalidWorkspace, parse(gpa, "sync {\n}\n"));
+}
+
+test "parse WORKSPACE.kdl locates syntax errors and nodes that fail without a message of their own" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { src: []const u8, msg: []const u8 }{
+        .{ .src = "workspace \"w\" {\n", .msg = "WORKSPACE.kdl:1:15: children block `{` is never closed\n    workspace \"w\" {\n                  ^" },
+        .{ .src = "workspace \"w\"\nrules_dir \"a\"\n  rules_dir \"b\"\n", .msg = "WORKSPACE.kdl:3:3: invalid `rules_dir` node\n      rules_dir \"b\"\n      ^" },
+        .{ .src = "visibility {\n    allow_deps to=\"x\"\n}\n", .msg = "WORKSPACE.kdl:1:1: invalid `visibility` node\n    visibility {\n    ^" },
+    };
+    for (cases) |c| {
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expect(std.meta.isError(parseReporting(gpa, c.src, &diag)));
+        try std.testing.expectEqualStrings(c.msg, diag.get().?);
     }
 }
 

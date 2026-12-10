@@ -168,6 +168,12 @@ pub fn deriveTags(
     return out.toOwnedSlice(allocator);
 }
 
+pub fn firstUndeclaredTag(allocator: Allocator, vocab: *const Vocabulary, package_path: []const u8, raw_tags: []const []const u8) []const u8 {
+    if (vocab.firstInvalidTag(raw_tags)) |t| return t;
+    const derived = deriveTags(allocator, vocab.derive, package_path) catch return "?";
+    return vocab.firstInvalidTag(derived) orelse "?";
+}
+
 pub fn resolveTags(
     allocator: Allocator,
     vocab: *const Vocabulary,
