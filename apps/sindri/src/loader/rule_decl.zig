@@ -9,11 +9,13 @@ pub const test_info = "TestInfo";
 pub const Marker = enum {
     all_packages,
     workspace,
+    store,
 
     pub fn provider(self: Marker) []const u8 {
         return switch (self) {
             .all_packages => "AllPackagesInfo",
             .workspace => "WorkspaceInfo",
+            .store => "StoreInfo",
         };
     }
 };

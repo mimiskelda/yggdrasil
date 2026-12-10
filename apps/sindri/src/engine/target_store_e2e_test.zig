@@ -390,3 +390,32 @@ test "a run spec mounts a target-defined store under its role, and rejects a rol
     try testing.expectError(error.InvalidStoreRole, rejected.run());
     try testing.expectEqualStrings("rule for //run:r requested store //lock:store as role 'zig', which is the name of a toolchain or WORKSPACE.kdl store; choose another role", diag.get().?);
 }
+
+test "analyzeStores returns each target's store definition without building its label plugin" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(io, gpa, label_plugin_workspace, "base http://127.0.0.1:1\n", consumer_build, plugin_genrule);
+    defer fx.deinit(gpa);
+    var cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    var compiler: wat_fixture.TemplateCompiler = .{};
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var diag = pipeline.Diagnostic.init(gpa);
+    defer diag.deinit();
+    const defs = pipeline.analyzeStores(io, gpa, arena.allocator(), .{
+        .workspace_root = fx.root,
+        .target_labels = &.{ "//lock:store", "//lock:plain" },
+        .config = &cfg,
+        .rule_compiler = compiler.compiler(),
+        .diagnostic = &diag,
+    }) catch |err| {
+        std.debug.print("analysis failed: {s}\n", .{diag.get() orelse @errorName(err)});
+        return err;
+    };
+    try testing.expectEqual(@as(usize, 2), defs.len);
+    try testing.expectEqualStrings("fixture", defs[0].?.plugin);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"lock/registry.lock"}), defs[0].?.lockfiles);
+    try testing.expect(defs[1] == null);
+    try testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "sindri-out/tools/plugin.wasm", .{}));
+}

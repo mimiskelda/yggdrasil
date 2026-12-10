@@ -44,7 +44,7 @@ fn crossPlatform(ctx: *sr.Context, input: sr.Input) sr.Error!?Platform {
 const testing = sr.testing;
 
 fn binInput(t: *testing.Fixture, attrs: []const struct { []const u8, sr.Value }) !sr.Input {
-    const ws: go.Workspace = .{ .dir = "libs/go", .work = false, .store = "go_modules" };
+    const ws: go.Workspace = .{ .dir = "libs/go", .work = false, .store = "//libs/go:go-workspace" };
     return t.withAttrs(.{ .pkg = "libs/go/cmd/hello", .name = "hello", .srcs = &.{"main.go"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{try go.workspaceDep(&t.ctx, "//libs/go:go-workspace", ws)}) }, attrs);
 }
 
@@ -56,7 +56,8 @@ test "builds the package from its workspace root into dist on the target and cop
     try std.testing.expectEqual(@as(usize, 1), out.actions.len);
     const a = out.actions[0];
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"dist/libs/go/cmd/hello/hello"}), a.outputs);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "go", "go_modules" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"go"}), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "go_modules", .label = "//libs/go:go-workspace" }}), a.stores);
     try std.testing.expect(std.mem.endsWith(u8, a.argv[2], "\n(cd 'libs/go' && 'go' 'build' '-trimpath' '-o' '../../dist/libs/go/cmd/hello/hello' './cmd/hello')"));
     try std.testing.expectEqual(sr.Exec.target, a.exec);
     try std.testing.expectEqual(sr.Exec.target, out.run_spec.?.exec);

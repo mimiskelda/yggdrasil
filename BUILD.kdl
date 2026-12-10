@@ -205,5 +205,4 @@ run_test "rust-toolchain-check" {
 
 go_workspace "go-workspace" {
     srcs "go.mod" "go.sum"
-    store "go_modules"
 }

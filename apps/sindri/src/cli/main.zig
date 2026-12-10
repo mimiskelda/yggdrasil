@@ -512,6 +512,7 @@ const Context = struct {
                     .build_events = null,
                 };
                 aff.plugins.module_builder = builder.moduleBuilder();
+                aff.plugins.store_analyzer = builder.storeAnalyzer();
             }
         }
         ctx.selection = try sindri.selection.select(io, gpa, workspace_root, cwd_abs, &ctx.cfg, env, .{
@@ -710,7 +711,7 @@ fn runQueryExpression(
         .build_events = null,
     };
     var result = sindri.query.run(io, gpa, workspace_root, cwd_abs, &cfg, env, .{
-        .affected_plugins = .{ .store_root = store_root, .module_builder = builder.moduleBuilder() },
+        .affected_plugins = .{ .store_root = store_root, .module_builder = builder.moduleBuilder(), .store_analyzer = builder.storeAnalyzer() },
         .rules = &rules,
         .expression = expression,
         .kinds = args.kinds,
@@ -1246,6 +1247,26 @@ const ResolverBuilder = struct {
 
     fn moduleBuilder(self: *ResolverBuilder) sindri.sync_runner.ModuleBuilder {
         return .{ .ctx = self, .buildFn = build };
+    }
+
+    fn storeAnalyzer(self: *ResolverBuilder) sindri.selection.StoreAnalyzer {
+        return .{ .ctx = self, .analyzeFn = analyze };
+    }
+
+    fn analyze(ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*sindri.Diagnostic) anyerror![]const ?sindri.selection.StoreDef {
+        const self: *ResolverBuilder = @ptrCast(@alignCast(ctx));
+        return sindri.pipeline.analyzeStores(self.io, self.gpa, a, .{
+            .workspace_root = self.workspace_root,
+            .store_root = self.store_root,
+            .rules = self.rules,
+            .target_labels = labels,
+            .config = self.cfg,
+            .max_jobs = self.jobs,
+            .zig_bin = self.bins.zig,
+            .zig_search_path = self.bins.search_path,
+            .diagnostic = diag,
+            .warn_writer = self.warn_writer,
+        });
     }
 
     fn build(ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*sindri.Diagnostic) anyerror![]const []const u8 {

@@ -18,9 +18,7 @@ function pinnedToolchain(source: string, name: string): string {
 
 const go = pinnedToolchain(readFileSync(join(root, 'WORKSPACE.kdl'), 'utf8'), 'go');
 
-function workspaceKdl(stores: string): string {
-  return `workspace "t"\nrules_dir "rules"\n${go}\nplugin "go" wasm="plugin-go.wasm" {\n    sync {\n        include "**"\n    }\n${stores}}\n`;
-}
+const workspaceKdl = `workspace "t"\nrules_dir "rules"\n${go}\nplugin "go" wasm="plugin-go.wasm" {\n    sync {\n        include "**"\n    }\n}\n`;
 
 function h1(seed: string): string {
   return `h1:${new Bun.CryptoHasher('sha256').update(seed).digest('base64')}`;
@@ -59,7 +57,7 @@ afterAll(() => {
 });
 
 const single: Record<string, string> = {
-  'WORKSPACE.kdl': workspaceKdl('    store "go_modules" { lockfile "go.sum" }\n'),
+  'WORKSPACE.kdl': workspaceKdl,
   'go.mod': 'module example.com/mono\n\ngo 1.24\n\nrequire (\n\texample.com/one v1.0.0\n\texample.com/two v1.0.0\n)\n',
   'go.sum': sum('example.com/one v1.0.0', 'example.com/two v1.0.0'),
   'apps/one/main.go':
@@ -101,7 +99,7 @@ test('sync --check reports drift in a single-module workspace, and sync writes i
   const rootBuild = readFileSync(join(dir, 'BUILD.kdl'), 'utf8');
   const ws = block(rootBuild, 'go_workspace "go-workspace"');
   expect(ws).toContain('srcs "go.mod" "go.sum"');
-  expect(ws).toContain('store "go_modules"');
+  expect(ws).not.toContain('store');
 
   const one = readFileSync(join(dir, 'apps/one/BUILD.kdl'), 'utf8');
   const oneBin = block(one, 'go_binary "one"');
@@ -137,7 +135,7 @@ test('sync --check reports drift in a single-module workspace, and sync writes i
 
 test('sync turns a cross-module import in a go.work workspace into a dep', () => {
   const files: Record<string, string> = {
-    'WORKSPACE.kdl': workspaceKdl('    store "go_work" {\n        lockfile "go.work.sum" "beta/go.sum"\n    }\n'),
+    'WORKSPACE.kdl': workspaceKdl,
     'go.work': 'go 1.24\n\nuse (\n\t./alpha\n\t./beta\n\t./gamma\n)\n',
     'go.work.sum': sum('example.com/extra v1.0.0'),
     'alpha/go.mod': 'module example.com/alpha\n\ngo 1.24\n',
@@ -157,7 +155,7 @@ test('sync turns a cross-module import in a go.work workspace into a dep', () =>
 
   const ws = block(readFileSync(join(dir, 'BUILD.kdl'), 'utf8'), 'go_workspace "go-workspace"');
   expect(ws).toContain('srcs "alpha/go.mod" "beta/go.mod" "beta/go.sum" "gamma/go.mod" "go.work" "go.work.sum"');
-  expect(ws).toContain('store "go_work"');
+  expect(ws).not.toContain('store');
   const beta = block(readFileSync(join(dir, 'beta/cmd/beta/BUILD.kdl'), 'utf8'), 'go_binary "beta"');
   expect(beta).toContain('deps "//:go-workspace" "//alpha:alpha"');
   const gamma = block(readFileSync(join(dir, 'gamma/BUILD.kdl'), 'utf8'), 'go_library "gamma"');
@@ -166,22 +164,4 @@ test('sync turns a cross-module import in a go.work workspace into a dep', () =>
 
   const clean = sindri(dir, 'sync', '--check');
   expect(clean.code).toBe(0);
-}, 120_000);
-
-test('sync fails when the store of a go.work workspace misses a module go.sum', () => {
-  const dir = workspace({
-    'WORKSPACE.kdl': workspaceKdl('    store "go_work" { lockfile "p/go.sum" }\n'),
-    'go.work': 'go 1.24\n\nuse (\n\t./p\n\t./r\n)\n',
-    'p/go.mod': 'module example.com/p\n\ngo 1.24\n\nrequire example.com/x v1.0.0\n',
-    'p/go.sum': sum('example.com/x v1.0.0'),
-    'p/p.go': 'package p\n',
-    'r/go.mod': 'module example.com/r\n\ngo 1.24\n\nrequire example.com/y v1.0.0\n',
-    'r/go.sum': sum('example.com/y v1.0.0'),
-    'r/r.go': 'package r\n',
-  });
-
-  const result = sindri(dir, 'sync');
-  expect(result.code).not.toBe(0);
-  expect(result.out).toContain('store "go_work" must list "r/go.sum": the Go workspace at the root pins modules in it');
-  expect(existsSync(join(dir, 'p/BUILD.kdl'))).toBe(false);
 }, 120_000);

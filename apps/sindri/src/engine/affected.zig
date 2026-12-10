@@ -342,6 +342,7 @@ pub const IndexTarget = struct {
     deps: []const []const u8,
     all_packages: bool = false,
     rule: []const u8 = "",
+    defines_store: bool = false,
 };
 
 pub const BuildFileChange = struct {

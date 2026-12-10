@@ -51,7 +51,7 @@ const quoteGoSum = lines(pins.text, pins.textMod, pins.quote310, pins.quote310Mo
 const idsGoSum = lines(pins.uuid160, pins.uuid160Mod);
 
 const files: Record<string, string> = {
-  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${go}\nplugin "go" wasm="plugin-go.wasm" {\n    sync {\n        include "**"\n    }\n    store "go_modules" { lockfile "go.sum" }\n    store "go_work_modules" {\n        lockfile "work/q/go.sum" "work/i/go.sum"\n    }\n    affected "**/go.work" "**/go.work.sum" "**/go.mod" "**/go.sum"\n}\n`,
+  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${go}\nplugin "go" wasm="plugin-go.wasm" {\n    sync {\n        include "**"\n    }\n    affected "**/go.work" "**/go.work.sum" "**/go.mod" "**/go.sum"\n}\n`,
   '.gitignore': '.sindri/\nsindri-out/\n',
   'BUILD.kdl': 'genrule "lock-digest" {\n    srcs "go.sum"\n    outs "lock-digest.txt"\n    cmd "cksum go.sum > lock-digest.txt"\n}\n',
   'go.mod': rootGoMod(),

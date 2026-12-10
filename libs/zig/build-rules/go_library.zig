@@ -12,7 +12,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 const testing = sr.testing;
 
 fn libInput(t: *testing.Fixture, pkg: []const u8) !sr.Input {
-    return .{ .pkg = pkg, .name = "greeting", .srcs = &.{"greeting.go"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{try go.workspaceDep(&t.ctx, "//:go-workspace", .{ .dir = "", .work = false, .store = "go_modules" })}) };
+    return .{ .pkg = pkg, .name = "greeting", .srcs = &.{"greeting.go"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{try go.workspaceDep(&t.ctx, "//:go-workspace", .{ .dir = "", .work = false, .store = "//:go-workspace" })}) };
 }
 
 test "groups the package's sources with the workspace files and the imported packages" {

@@ -64,27 +64,17 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
 // The Go plugin (libs/zig/plugin-go/README.md). `sync` derives the Go
 // targets of every Go workspace root (a go.work, or a go.mod outside one) from
 // go.mod, go.work and the `.go` files' imports; directories named testdata or
-// vendor hold no packages. `store`s
-// hold every Go module the listed go.sum / go.work.sum files pin, as a read-only, extracted Go module cache that Go
-// actions use with GOPROXY=off: `go_modules` for the root go.mod,
-// `go_work_fixture` for the libs/go/work-fixture go.work (one store per Go
-// workspace, listing every module's go.sum), and the store fixtures of the
-// plugin itself. `affected` claims the Go lock files and narrows a change to
-// them by reading the imports its packages reach from its own module store,
-// with no generated file to commit.
+// vendor hold no packages. Each `go_workspace` target defines the plugin's
+// store of the modules its go.sum and go.work.sum files pin, a read-only,
+// extracted Go module cache that Go actions mount as `go_modules` with
+// GOPROXY=off; the plugin's own fixtures use `plugin_store` targets.
+// `affected` claims the Go lock files and narrows a change to them by reading
+// the imports its packages reach from its own module store, with no generated
+// file to commit.
 plugin "go" wasm="//libs/zig/plugin-go:wasm" {
     sync {
         include "**"
         exclude "apps/sindri/testdata/**"
-    }
-    store "go_modules" {
-        lockfile "go.sum"
-    }
-    store "go_work_fixture" {
-        lockfile "libs/go/work-fixture/quote/go.sum" "libs/go/work-fixture/ids/go.sum"
-    }
-    store "go_fixture_work" {
-        lockfile "libs/zig/plugin-go/testdata/work/go.work.sum" "libs/zig/plugin-go/testdata/work/greet/go.sum"
     }
     affected "**/go.work" "**/go.work.sum" "**/go.mod" "**/go.sum"
 }

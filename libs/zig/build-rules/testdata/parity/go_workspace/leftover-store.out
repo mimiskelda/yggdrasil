@@ -1,0 +1,1 @@
+{"error":"attribute 'store' was removed: go_workspace defines its store from its go.sum and go.work.sum srcs"}
