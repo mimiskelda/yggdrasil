@@ -94,6 +94,16 @@ describe('rejectedArgs', () => {
     assert.equal(rejectedArgs(testSelect, 0, { exitCode: 2, stderr: 'error: UnknownCommand\nUsage:\n  sindri query ...\n' }), true);
   });
 
+  test('skips a scenario whose first run hits a flag or command the binary names as unknown or as another command\'s', () => {
+    for (const stderr of [
+      'error: unknown flag `--provides`\nrun `sindri help query` for its usage\n',
+      'error: unknown command `test`\nrun `sindri help` for usage\n',
+      'error: `--affected` is not a flag of `sindri test`; it belongs to `sindri query`\nrun `sindri help test` for its usage\n',
+    ]) {
+      assert.equal(rejectedArgs(provides, 0, { exitCode: 2, stderr }), true);
+    }
+  });
+
   test('fails a scenario that does not opt in, or whose later run hits an unknown flag', () => {
     assert.equal(rejectedArgs(query, 0, unknownFlag), false);
     assert.equal(rejectedArgs(provides, 1, unknownFlag), false);
@@ -104,6 +114,7 @@ describe('rejectedArgs', () => {
     assert.equal(rejectedArgs(provides, 0, { exitCode: 2, stderr: 'error: MissingValue\n' }), false);
     assert.equal(rejectedArgs(provides, 0, { exitCode: 2, stderr: 'error: cannot load //l0/p0: UnknownFlagged\n' }), false);
     assert.equal(rejectedArgs(provides, 0, { exitCode: 2, stderr: 'error: cannot load //l0/p0: UnknownCommand\n' }), false);
+    assert.equal(rejectedArgs(provides, 0, { exitCode: 2, stderr: 'error: cannot load //l0/p0: unknown flag `x`\n' }), false);
     assert.equal(rejectedArgs(provides, 0, { exitCode: 0, stderr: '' }), false);
   });
 });

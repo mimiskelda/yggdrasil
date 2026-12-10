@@ -70,13 +70,23 @@ const CliArgs = struct {
     }
 };
 
+const ArgProblem = struct {
+    arg: []const u8 = "",
+    next: ?[]const u8 = null,
+
+    fn at(argv: []const []const u8, i: usize) ArgProblem {
+        return .{ .arg = argv[i], .next = if (i + 1 < argv.len) argv[i + 1] else null };
+    }
+};
+
 fn parseArgs(allocator: Allocator, argv: []const []const u8) !CliArgs {
-    var bare_word: ?[]const u8 = null;
-    return parseArgsReporting(allocator, argv, &bare_word);
+    var problem: ArgProblem = .{};
+    return parseArgsReporting(allocator, argv, &problem);
 }
 
-fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word: *?[]const u8) !CliArgs {
+fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, problem: *ArgProblem) !CliArgs {
     if (argv.len < 2) return error.MissingCommand;
+    problem.* = .at(argv, 1);
     const cmd: Command = if (std.mem.eql(u8, argv[1], "query"))
         .query
     else if (std.mem.eql(u8, argv[1], "build"))
@@ -138,6 +148,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
     var i: usize = 2;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
+        problem.* = .at(argv, i);
         if (std.mem.eql(u8, arg, "--")) {
             if (cmd != .run and cmd != .@"test") return error.UnknownFlag;
             try run_args.appendSlice(allocator, argv[i + 1 ..]);
@@ -154,14 +165,17 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
             rules_dir = v orelse return error.MissingFlagValue;
             if (rules_dir.?.len == 0) return error.InvalidFlagValue;
         } else if (matchFlagValue(arg, "--tags", argv, &i)) |v| {
+            if (cmd == .sync) return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
             if (val.len == 0) return error.InvalidFlagValue;
             try tag_filters.append(allocator, val);
         } else if (matchFlagValue(arg, "--kind", argv, &i)) |v| {
+            if (cmd == .sync) return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
             if (val.len == 0) return error.InvalidFlagValue;
             try kinds.append(allocator, val);
         } else if (matchFlagValue(arg, "--provides", argv, &i)) |v| {
+            if (cmd == .sync) return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
             if (val.len == 0) return error.InvalidFlagValue;
             try providers.append(allocator, val);
@@ -170,8 +184,10 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
             if (val.len == 0) return error.InvalidFlagValue;
             try excludes.append(allocator, val);
         } else if (std.mem.eql(u8, arg, "--affected")) {
+            if (cmd == .sync) return error.UnknownFlag;
             affected = .{};
         } else if (std.mem.startsWith(u8, arg, "--affected=")) {
+            if (cmd == .sync) return error.UnknownFlag;
             const val = arg["--affected=".len..];
             if (val.len == 0) return error.InvalidFlagValue;
             affected = .{ .base_ref = val };
@@ -185,13 +201,14 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
             if (cmd != .query) return error.UnknownFlag;
             list_rules = true;
         } else if (std.mem.eql(u8, arg, "--allow-empty")) {
+            if (cmd == .sync) return error.UnknownFlag;
             allow_empty = true;
         } else if (matchFlagValue(arg, "--output", argv, &i)) |v| {
             if (cmd != .query) return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
             output = std.meta.stringToEnum(OutputFormat, val) orelse return error.InvalidFlagValue;
         } else if (matchFlagValue(arg, "--remote-executor", argv, &i)) |v| {
-            if (cmd == .query) return error.UnknownFlag;
+            if (cmd == .query or cmd == .sync) return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
             if (val.len == 0) return error.InvalidFlagValue;
             remote_executor = val;
@@ -206,7 +223,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
         } else if (std.mem.eql(u8, arg, "--no-progress")) {
             no_progress = true;
         } else if (std.mem.eql(u8, arg, "--no-action-output")) {
-            if (cmd == .query) return error.UnknownFlag;
+            if (cmd == .query or cmd == .sync) return error.UnknownFlag;
             no_action_output = true;
         } else if (matchFlagValue(arg, "--remote-cache-transport", argv, &i)) |v| {
             if (cmd == .query) return error.UnknownFlag;
@@ -220,7 +237,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
             if (cmd == .query) return error.UnknownFlag;
             remote_instance_name = v orelse return error.MissingFlagValue;
         } else if (matchFlagValue(arg, "--remote-platform", argv, &i)) |v| {
-            if (cmd == .query) return error.UnknownFlag;
+            if (cmd == .query or cmd == .sync) return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
             remote_platform = sindri.toolchains.Platform.parse(val) orelse return error.InvalidFlagValue;
         } else if (matchFlagValue(arg, "--download-outputs", argv, &i)) |v| {
@@ -236,7 +253,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
             if (path.len == 0) return error.InvalidFlagValue;
             build_event_path = path;
         } else if (std.mem.eql(u8, arg, "--ci")) {
-            if (cmd == .query) return error.UnknownFlag;
+            if (cmd == .query or cmd == .sync) return error.UnknownFlag;
             ci_mode = true;
         } else if (std.mem.eql(u8, arg, "-j") or std.mem.eql(u8, arg, "--jobs")) {
             if (cmd == .query) return error.UnknownFlag;
@@ -271,7 +288,6 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
         } else if (cmd == .query and std.mem.eql(u8, arg, "-")) {
             try patterns.append(allocator, arg);
         } else if (isBareDashWord(arg)) {
-            bare_word.* = arg;
             return error.BareDashWord;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
@@ -280,13 +296,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, bare_word:
         }
     }
 
-    if (cmd == .sync) {
-        const selection_or_executor = tag_filters.items.len > 0 or kinds.items.len > 0 or providers.items.len > 0 or affected != null or
-            allow_empty or remote_executor != null or remote_platform != null or
-            ci_mode or no_action_output;
-        if (selection_or_executor) return error.UnknownFlag;
-    }
-
+    problem.* = .{};
     const has_filter = tag_filters.items.len > 0 or kinds.items.len > 0 or providers.items.len > 0 or affected != null;
     var has_include = false;
     for (patterns.items) |p| {
@@ -454,7 +464,7 @@ const Context = struct {
         const t_select = if (trace != null) sindri.trace.now(io) else 0;
         defer if (trace) |t| t.span("select", .phase, t_select, sindri.trace.now(io), .{});
         const start_dir = args.cwd orelse ".";
-        const workspace_root = try sindri.fs.findWorkspaceRoot(io, gpa, start_dir);
+        const workspace_root = try findWorkspace(io, gpa, args.cwd, diag);
         errdefer gpa.free(workspace_root);
         const cwd_abs = try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
         defer gpa.free(cwd_abs);
@@ -663,7 +673,7 @@ fn runQueryExpression(
     const t_select = Io.Timestamp.now(io, .awake).nanoseconds;
     const t_trace = if (trace != null) sindri.trace.now(io) else 0;
     const start_dir = args.cwd orelse ".";
-    const workspace_root = try sindri.fs.findWorkspaceRoot(io, gpa, start_dir);
+    const workspace_root = try findWorkspace(io, gpa, args.cwd, diag);
     defer gpa.free(workspace_root);
     const cwd_abs = try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
     defer gpa.free(cwd_abs);
@@ -1135,7 +1145,7 @@ fn runSync(
     defer if (progress) |p| p.stop();
     if (progress) |p| p.setPhase(.sync, 0);
     const start_dir = args.cwd orelse ".";
-    const workspace_root = try sindri.fs.findWorkspaceRoot(io, gpa, start_dir);
+    const workspace_root = try findWorkspace(io, gpa, args.cwd, diag);
     defer gpa.free(workspace_root);
     const cwd_abs = try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
     defer gpa.free(cwd_abs);
@@ -1261,7 +1271,13 @@ const CacheArgs = struct {
 };
 
 fn parseCacheArgs(argv: []const []const u8) !CacheArgs {
+    var problem: ArgProblem = .{};
+    return parseCacheArgsReporting(argv, &problem);
+}
+
+fn parseCacheArgsReporting(argv: []const []const u8, problem: *ArgProblem) !CacheArgs {
     if (argv.len == 0) return error.MissingCommand;
+    problem.* = .at(argv, 0);
     var out: CacheArgs = .{ .action = if (std.mem.eql(u8, argv[0], "info"))
         .info
     else if (std.mem.eql(u8, argv[0], "gc"))
@@ -1271,6 +1287,7 @@ fn parseCacheArgs(argv: []const []const u8) !CacheArgs {
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
+        problem.* = .at(argv, i);
         if (matchFlagValue(arg, "--max-size", argv, &i)) |v| {
             if (out.action != .gc) return error.UnknownFlag;
             out.max_size = parseByteSize(v orelse return error.MissingFlagValue) orelse return error.InvalidFlagValue;
@@ -1280,24 +1297,37 @@ fn parseCacheArgs(argv: []const []const u8) !CacheArgs {
             out.ci_mode = true;
         } else return error.UnknownFlag;
     }
+    problem.* = .{ .arg = "--max-size" };
     if (out.action == .gc and out.max_size == null) return error.MissingFlagValue;
+    problem.* = .{};
     return out;
 }
 
 fn cacheStore(io: Io, gpa: Allocator, args: CacheArgs, env: *const std.process.Environ.Map) ![]u8 {
     const start_dir = args.cwd orelse ".";
-    const ws_root = sindri.fs.findWorkspaceRoot(io, gpa, start_dir) catch try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
+    const ws_root = sindri.fs.findWorkspaceRoot(io, gpa, start_dir) catch blk: {
+        const real = try Io.Dir.cwd().realPathFileAlloc(io, start_dir, gpa);
+        defer gpa.free(real);
+        break :blk try gpa.dupe(u8, real);
+    };
     defer gpa.free(ws_root);
     return sindri.cas.store_dir.resolve(gpa, ws_root, .fromMap(env), args.ci_mode);
 }
 
 fn runCache(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map, out: *Io.Writer, err_out: *Io.Writer) !u8 {
     const store_dir = sindri.cas.store_dir;
-    const args = parseCacheArgs(argv) catch |err| {
-        try err_out.print("error: {s}\nusage: sindri cache info | sindri cache gc --max-size=<N>[K|M|G]\n", .{@errorName(err)});
+    var problem: ArgProblem = .{};
+    const args = parseCacheArgsReporting(argv, &problem) catch |err| {
+        try reportArgError(gpa, err_out, err, "cache", problem);
         return 2;
     };
-    const store_path = try cacheStore(io, gpa, args, env);
+    const store_path = cacheStore(io, gpa, args, env) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => {
+            try err_out.print("error: --cwd {s}: no such directory\n", .{args.cwd orelse "."});
+            return 1;
+        },
+        else => return err,
+    };
     defer gpa.free(store_path);
     var store = Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => {
@@ -1347,11 +1377,18 @@ const PinArgs = struct {
 };
 
 fn parsePinArgs(argv: []const []const u8) !PinArgs {
+    var problem: ArgProblem = .{};
+    return parsePinArgsReporting(argv, &problem);
+}
+
+fn parsePinArgsReporting(argv: []const []const u8, problem: *ArgProblem) !PinArgs {
     if (argv.len == 0) return error.MissingCommand;
+    problem.* = .at(argv, 0);
     var i: usize = 1;
     const target: sindri.pin.Target = if (std.mem.eql(u8, argv[0], "rules"))
         .rules
     else if (std.mem.eql(u8, argv[0], "plugin")) blk: {
+        problem.* = .{ .arg = "<name>" };
         if (argv.len < 2 or std.mem.startsWith(u8, argv[1], "-")) return error.MissingArgument;
         i = 2;
         break :blk .{ .plugin = argv[1] };
@@ -1360,6 +1397,7 @@ fn parsePinArgs(argv: []const []const u8) !PinArgs {
     var out: PinArgs = .{ .target = target, .source = undefined };
     while (i < argv.len) : (i += 1) {
         const arg = argv[i];
+        problem.* = .at(argv, i);
         if (matchFlagValue(arg, "--from", argv, &i)) |v| {
             out.template = v orelse return error.MissingFlagValue;
         } else if (matchFlagValue(arg, "--cwd", argv, &i)) |v| {
@@ -1373,25 +1411,29 @@ fn parsePinArgs(argv: []const []const u8) !PinArgs {
             source = arg;
         }
     }
+    problem.* = .{ .arg = "<source>" };
     out.source = source orelse return error.MissingArgument;
+    problem.* = .{};
     return out;
 }
 
-const pin_usage = "usage: sindri pin rules <source> [--from=<URL template>] | sindri pin plugin <name> <source> [--from=<URL template>]\n";
-
 fn runPin(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.process.Environ.Map, out: *Io.Writer, err_out: *Io.Writer) !u8 {
-    const args = parsePinArgs(argv) catch |err| {
-        try err_out.print("error: {s}\n" ++ pin_usage, .{@errorName(err)});
+    var problem: ArgProblem = .{};
+    const args = parsePinArgsReporting(argv, &problem) catch |err| {
+        try reportArgError(gpa, err_out, err, "pin", problem);
         return 2;
     };
-    const ws_root = try sindri.fs.findWorkspaceRoot(io, gpa, args.cwd orelse ".");
+    var diag = sindri.Diagnostic.init(gpa);
+    defer diag.deinit();
+    const ws_root = findWorkspace(io, gpa, args.cwd, &diag) catch |err| {
+        try printError(io, err_out, err, &diag);
+        return 1;
+    };
     defer gpa.free(ws_root);
     const store_path = try sindri.cas.store_dir.resolve(gpa, ws_root, .fromMap(env), args.ci_mode);
     defer gpa.free(store_path);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    var diag = sindri.Diagnostic.init(gpa);
-    defer diag.deinit();
     _ = sindri.pin.run(io, arena.allocator(), .{
         .ws_root = ws_root,
         .store_root = store_path,
@@ -1403,6 +1445,126 @@ fn runPin(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
         return 1;
     };
     return 0;
+}
+
+const flag_commands = [_][]const u8{ "query", "build", "run", "check", "test", "sync", "cache", "pin" };
+
+fn flagName(arg: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, arg, "--")) return arg[0 .. std.mem.indexOfScalar(u8, arg, '=') orelse arg.len];
+    if (parseShortJobs(arg) != null) return "-j";
+    return arg;
+}
+
+fn flagValue(problem: ArgProblem) []const u8 {
+    if (std.mem.startsWith(u8, problem.arg, "--")) if (std.mem.indexOfScalar(u8, problem.arg, '=')) |eq| return problem.arg[eq + 1 ..];
+    if (parseShortJobs(problem.arg)) |v| return v;
+    return problem.next orelse "";
+}
+
+fn acceptsFlag(gpa: Allocator, command: []const u8, problem: ArgProblem) bool {
+    var buf: [4][]const u8 = undefined;
+    var list: std.ArrayList([]const u8) = .initBuffer(&buf);
+    const is_cache = std.mem.eql(u8, command, "cache");
+    const is_pin = std.mem.eql(u8, command, "pin");
+    if (is_cache) {
+        list.appendAssumeCapacity("gc");
+    } else if (is_pin) {
+        list.appendAssumeCapacity("rules");
+    } else {
+        list.appendAssumeCapacity("sindri");
+        list.appendAssumeCapacity(command);
+    }
+    list.appendAssumeCapacity(problem.arg);
+    if (problem.next) |next| list.appendAssumeCapacity(next);
+    var reparse: ArgProblem = .{};
+    const result: anyerror!void = if (is_cache)
+        if (parseCacheArgsReporting(list.items, &reparse)) |_| {} else |err| err
+    else if (is_pin)
+        if (parsePinArgsReporting(list.items, &reparse)) |_| {} else |err| err
+    else if (parseArgsReporting(gpa, list.items, &reparse)) |parsed| {
+        var owned = parsed;
+        owned.deinit(gpa);
+    } else |err| err;
+    result catch |err| return !(err == error.UnknownFlag and reparse.arg.ptr == problem.arg.ptr) and err != error.OutOfMemory;
+    return true;
+}
+
+fn writeArgError(w: *Io.Writer, err: anyerror, command: ?[]const u8, problem: ArgProblem, owners: []const []const u8) Io.Writer.Error!void {
+    try w.writeAll("error: ");
+    switch (err) {
+        error.MissingCommand => if (command) |c| try w.print("`sindri {s}` needs a subcommand", .{c}) else try w.writeAll("missing command"),
+        error.UnknownCommand => if (command) |c|
+            try w.print("unknown `sindri {s}` subcommand `{s}`", .{ c, problem.arg })
+        else
+            try w.print("unknown command `{s}`", .{problem.arg}),
+        error.UnknownFlag => if (owners.len == 0 or command == null)
+            try w.print("unknown flag `{s}`", .{flagName(problem.arg)})
+        else {
+            try w.print("`{s}` is not a flag of `sindri {s}`; it belongs to", .{ flagName(problem.arg), command.? });
+            for (owners, 0..) |owner, i| {
+                const sep = if (i == 0) " " else if (i + 1 == owners.len) " and " else ", ";
+                try w.print("{s}`sindri {s}`", .{ sep, owner });
+            }
+        },
+        error.BareDashWord => try w.print("unknown flag `{s}`; to exclude the package `{s}`, write `--exclude {s}`", .{ problem.arg, problem.arg[1..], problem.arg[1..] }),
+        error.MissingFlagValue => try w.print("`{s}` needs a value", .{flagName(problem.arg)}),
+        error.InvalidFlagValue => try w.print("invalid value `{s}` for `{s}`", .{ flagValue(problem), flagName(problem.arg) }),
+        error.MissingArgument => try w.print("missing {s}", .{problem.arg}),
+        error.UnexpectedArgument => try w.print("unexpected argument `{s}`", .{problem.arg}),
+        error.MissingTarget => try w.print("`sindri {s}` needs a target pattern or a filter (--affected, --tags, --provides)", .{command orelse "build"}),
+        error.RulesListingTakesNoSelector => try w.writeAll("`--rules` takes no pattern, filter or --output=graph|dot"),
+        error.ConflictingRemoteFlags => try w.writeAll("--remote-cache and --remote-executor are exclusive"),
+        else => try w.writeAll(@errorName(err)),
+    }
+    try w.writeByte('\n');
+    if (command) |c| try w.print("run `sindri help {s}` for its usage\n", .{c}) else try w.writeAll("run `sindri help` for usage\n");
+}
+
+fn reportArgError(gpa: Allocator, w: *Io.Writer, err: anyerror, command: ?[]const u8, problem: ArgProblem) Io.Writer.Error!void {
+    var buf: [flag_commands.len][]const u8 = undefined;
+    var n: usize = 0;
+    if (err == error.UnknownFlag) if (command) |current| for (flag_commands) |c| {
+        if (std.mem.eql(u8, c, current) or !acceptsFlag(gpa, c, problem)) continue;
+        buf[n] = c;
+        n += 1;
+    };
+    try writeArgError(w, err, command, problem, buf[0..n]);
+    try w.flush();
+}
+
+fn findWorkspace(io: Io, gpa: Allocator, cwd: ?[]const u8, diag: *sindri.Diagnostic) ![]u8 {
+    return sindri.fs.findWorkspaceRoot(io, gpa, cwd orelse ".") catch |err| {
+        switch (err) {
+            error.WorkspaceNotFound => diag.set("no {s} in {s} or any directory above it", .{ sindri.fs.workspace_filename, cwd orelse "the current directory" }),
+            error.FileNotFound, error.NotDir => if (cwd) |dir| diag.set("--cwd {s}: no such directory", .{dir}),
+            else => {},
+        }
+        return err;
+    };
+}
+
+const HelpRequest = union(enum) {
+    text: []const u8,
+    unknown: []const u8,
+};
+
+fn isHelpFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help");
+}
+
+fn helpRequest(argv: []const []const u8) ?HelpRequest {
+    if (argv.len < 2) return null;
+    if (isHelpFlag(argv[1])) return .{ .text = full_help };
+    if (std.mem.eql(u8, argv[1], "help")) {
+        if (argv.len == 2) return .{ .text = full_help };
+        return if (commandHelp(argv[2])) |text| .{ .text = text } else .{ .unknown = argv[2] };
+    }
+    const text = commandHelp(argv[1]) orelse return null;
+    for (argv[2..]) |arg| {
+        if (std.mem.eql(u8, arg, "--")) break;
+        if (isHelpFlag(arg)) return .{ .text = text };
+    }
+    return null;
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -1422,11 +1584,17 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
     var stderr_file_writer: Io.File.Writer = .initStreaming(stderr, io, &stderr_buf);
     var stderr_writer = &stderr_file_writer.interface;
 
-    if (argv.len >= 2 and (std.mem.eql(u8, argv[1], "-h") or std.mem.eql(u8, argv[1], "--help") or std.mem.eql(u8, argv[1], "help"))) {
-        try printUsage(stdout_writer);
-        try stdout_writer.flush();
-        return 0;
-    }
+    if (helpRequest(argv)) |request| switch (request) {
+        .text => |text| {
+            try stdout_writer.writeAll(text);
+            try stdout_writer.flush();
+            return 0;
+        },
+        .unknown => |name| {
+            try reportArgError(gpa, stderr_writer, error.UnknownCommand, null, .{ .arg = name });
+            return 2;
+        },
+    };
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "pin")) {
         const code = runPin(io, gpa, argv[2..], env, stdout_writer, stderr_writer) catch |err| blk: {
             try stderr_writer.print("error: {s}\n", .{@errorName(err)});
@@ -1446,17 +1614,14 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
         return code;
     }
 
-    var bare_word: ?[]const u8 = null;
-    var parsed = parseArgsReporting(gpa, argv, &bare_word) catch |err| {
-        if (err == error.BareDashWord) {
-            const word = bare_word.?;
-            try stderr_writer.print("error: unknown flag `{s}`; to exclude the package `{s}`, write `--exclude {s}`\n", .{ word, word[1..], word[1..] });
+    var problem: ArgProblem = .{};
+    var parsed = parseArgsReporting(gpa, argv, &problem) catch |err| {
+        if (err == error.MissingCommand) {
+            try stderr_writer.writeAll(full_help);
             try stderr_writer.flush();
             return 2;
         }
-        try stderr_writer.print("error: {s}\n", .{@errorName(err)});
-        try printUsage(stderr_writer);
-        try stderr_writer.flush();
+        try reportArgError(gpa, stderr_writer, err, if (err == error.UnknownCommand) null else argv[1], problem);
         return 2;
     };
     defer parsed.deinit(gpa);
@@ -1653,161 +1818,271 @@ fn writeTraceFile(io: Io, gpa: Allocator, path: []const u8, trace: *const sindri
     try trace.writeJson(gpa, &file_writer.interface);
 }
 
-fn printUsage(writer: *Io.Writer) !void {
-    try writer.writeAll(
-        \\Usage:
-        \\  sindri query [selectors... | expression] [--output=label|json|graph|dot] [config flags]
-        \\  sindri query --rules [--output=label|json]
-        \\  sindri build [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [--all-rules] [remote flags] [config flags]
-        \\  sindri run   [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
-        \\  sindri check [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
-        \\  sindri test  [selectors...] [-j <N>|-j<N>|--jobs <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
-        \\  sindri sync  [patterns...] [--check] [-j <N>|-j<N>|--jobs <N>] [remote cache flags] [config flags]
-        \\  sindri cache info | gc --max-size=<N>[K|M|G]
-        \\  sindri pin   rules <source> | plugin <name> <source> [--from=<URL template>]
-        \\  sindri help | -h | --help
-        \\
-        \\Selectors (patterns choose the universe; filters narrow it):
-        \\  //pkg:target            one target (`//pkg` is short for `//pkg:<basename>`)
-        \\  //pkg:all, //pkg:*      every target in a package
-        \\  //pkg/...               every target in pkg and all packages beneath it
-        \\  //a/*/b/...             `*` matches exactly one path segment
-        \\  :t, sub:t, sub/...      relative to --cwd (default: current directory)
-        \\  -<pattern>              exclude (also --exclude <pattern>); order does not matter
-        \\                          needs a `/`, `:` or `*` (or `-...`); else use --exclude <pattern>
-        \\  --tags <filter>         `,` = AND, `!` = NOT, `|` = OR within a term, e.g.
-        \\                          --tags 'tier=1|2,owner=payments,!slow'; repeat to AND more
-        \\  --provides <provider>   keep targets whose rule declares the provider (repeatable = OR),
-        \\                          e.g. TestInfo, PublishInfo, ReleaseAssetInfo, ExecutableInfo
-        \\  --kind <rule>           deprecated: keep targets whose rule matches (glob, repeatable = OR)
-        \\  --affected[=<ref>]      keep targets whose sources, BUILD.kdl, or transitive deps
-        \\                          changed since merge-base(<ref>, HEAD), uncommitted included,
-        \\                          and every target whose rule declares WorkspaceInfo.
-        \\                          Default ref: origin/$GITHUB_BASE_REF (CI), else origin/main
-        \\  --allow-empty           an empty selection is not an error (exit 0, nothing to do)
-        \\  With filters but no pattern the universe is //... . Publish and serve targets
-        \\  (PublishInfo, ServeInfo) match only when named explicitly, unless --provides asks
-        \\  for them. Filters pick roots; their deps are always built.
-        \\
-        \\Query output:
-        \\  --output=label          matched labels, one per line (default)
-        \\  --output=json           {"targets":[...],"stats":{...},"affected":{...}}
-        \\  --output=graph          resolved graph JSON of the matched roots and their deps
-        \\  --output=dot            Graphviz DOT of the matched targets and the edges between them
-        \\
-        \\Query expressions (one quoted argument; --provides/--kind/--tags/--exclude/--affected filter
-        \\  the result):
-        \\  deps(x[, depth])  rdeps(universe, x[, depth])  somepath(a, b)  allpaths(a, b)
-        \\  owner(file, ...)  kind(rule-glob, x)  provides(provider, x)  tags('filter', x)
-        \\  attr(name, value-glob, x)
-        \\  affected([ref])   a + b, a union b   a ^ b, a intersect b   a - b, a except b
-        \\  e.g. sindri query "rdeps(//..., //libs/zig/kdl:kdl)" --provides TestInfo
-        \\
-        \\Run: all selected targets are built in one scheduler pass. Then every runnable
-        \\  dependency runs once (dependencies first, no args), then the selected targets run
-        \\  one after another in label order with the same `-- args`, stopping at the first
-        \\  non-zero exit. Every selected target must be runnable. A serve target (ServeInfo)
-        \\  runs alone. --dry-run passes SINDRI_DRY_RUN=1 to every publish target (PublishInfo),
-        \\  which then reports what it would do; it fails when no publish target is selected.
-        \\
-        \\Keep going (build, run, check): -k, --keep-going
-        \\  A failed or timed-out action no longer stops the build: actions that do not depend
-        \\  on it still run, the ones that do are skipped. With run, a target runs unless its
-        \\  build or a runnable target it depends on failed, and a failed run does not stop
-        \\  the others. Every failure is reported, then a summary of what failed and what was
-        \\  skipped; the exit code is non-zero. Without it, the first failure stops everything.
-        \\
-        \\All rules (build): --all-rules compiles every rule in the rules root (each top-level
-        \\  <name>.zig) besides the selected targets' rules, fetching them from the
-        \\  remote cache first and uploading the ones it compiles; a rule that fails to compile
-        \\  fails the build.
-        \\  No selector is needed: `sindri build --all-rules` compiles the rules and builds nothing.
-        \\
-        \\Rules (query): --rules lists every rule with its source, one per line: the rule, then
-        \\  `base`, `overlay (added)` or `overlay (overrides base)` (WORKSPACE.kdl `rules_overlay`),
-        \\  then its file. It takes no selector.
-        \\
-        \\Check: `run` of the selected targets whose rule declares CheckInfo (format, lint, type
-        \\  and drift checks), e.g. sindri check --affected; a selection without a check fails
-        \\  unless --allow-empty. Hermetic checks are cached actions that run in parallel; checks
-        \\  that are run steps run up to -j at a time (WorkspaceInfo ones one at a time), each
-        \\  printing its output when it finishes.
-        \\
-        \\Test: builds and runs the selected targets whose rule declares TestInfo (bun_test,
-        \\  zig_test, rust_test, smoke_test), never evaluating the others. It keeps going
-        \\  after a failure like -k, prints the output of every failed test, then one line per
-        \\  test (PASSED, FAILED, TIMED OUT, or SKIPPED when a dependency failed; `(cached)` when
-        \\  nothing ran) and the totals; the exit code is 1 when any test did not pass.
-        \\  `-- args` go to every test's run step (a cached test then re-runs, uncached).
-        \\  A failed or timed-out test action or run step runs again, past every cache, up to
-        \\  the test's `flaky_attempts` (target child, else WORKSPACE.kdl per rule, else 1);
-        \\  --flaky-attempts=<N> overrides it. A test that passes after a failed attempt is
-        \\  FLAKY (exit 0), with each failed attempt's log under .sindri/logs/.
-        \\
-        \\Incompatible actions (build, run, check, test): an action that must run on the target
-        \\  platform (--os/--arch; its rule's `exec`, or the target's `runs_on "target"`) cannot
-        \\  when the build executes on another one (a remote executor that does not offer it).
-        \\  Run steps always run on the host, so for run, check and test a run step that must run on
-        \\  the target platform cannot when the target platform is not the host.
-        \\  The build then fails at the end of analysis, before anything runs, listing every such
-        \\  target. --skip-incompatible skips them and what depends on them instead, named
-        \\  targets included, with a notice; they are reported as incompatible (INCOMPATIBLE in
-        \\  the test summary) and do not change the exit code.
-        \\
-        \\Sync: runs the plugins WORKSPACE.kdl declares with a `sync` capability
-        \\  (`plugin "<name>" wasm=... { sync { include ... } }`) and brings the deps of the
-        \\  targets they derive (default: //...) in line with the sources, creating missing
-        \\  targets; `(keep)` deps and `package { sync #false }` are left alone.
-        \\  --check writes nothing, prints what would change and exits 1 on drift. Plugins
-        \\  named by a label are built first, together, through the remote cache if one is set;
-        \\  ones pinned by url= and sha256= are downloaded once, verified, into the store.
-        \\
-        \\Cache: builds keep the CAS, action cache, rule caches and toolchains in one store that
-        \\  every worktree on the machine shares: $SINDRI_CACHE_DIR, else (outside CI)
-        \\  ${XDG_CACHE_HOME:-~/.cache}/sindri/store/v1; SINDRI_CACHE_DIR=workspace or CI=true keep
-        \\  it in <workspace>/.sindri. `cache info` prints its size; `cache gc` waits for running
-        \\  builds, then deletes least recently used entries until it fits in --max-size.
-        \\
-        \\Pin: points WORKSPACE.kdl's `rules { http_archive ... }`, or a `plugin "<name>"`
-        \\  pinned by url=, at another published file and rewrites only its url= and sha256=.
-        \\  <source> is the file's URL (checked against <URL>.sha256) or the URL of a checksum
-        \\  file (`<sha256>  <file name>`, the file beside it). With --from, <source> is a version
-        \\  or digest put in place of every {} in the template. It downloads and verifies the
-        \\  file, prints the new rules' protocol version or the new plugin's capabilities and
-        \\  their protocol versions, and warns when this Sindri does not speak one.
-        \\
-        \\Config flags:  --os <os>  --arch <arch>  --feature <name>  --cwd <dir>
-        \\Rules:         --rules-dir <dir> (or SINDRI_RULES_DIR) builds with a local rules checkout
-        \\               instead of WORKSPACE.kdl's rules_dir or pinned rules archive; relative
-        \\               to the workspace root. With it, --affected marks every target.
-        \\Diagnosis:     --trace <file>  write a Chrome trace (open in Perfetto) of phases and actions
-        \\Events:        --build-event-file <file>  write the build's events as they happen, one JSON
-        \\               object per line (experimental; apps/sindri/docs/build-events.md)
-        \\Output:        build, run, check and test print the stdout and stderr of every successful action,
-        \\               executed or cached, on stderr; --no-action-output turns that off.
-        \\               On a terminal, a live progress tree shows the phase and the running
-        \\               actions; --no-progress, SINDRI_NO_PROGRESS=1 or --ci turn it off
-        \\Remote flags:  --remote-executor=<url>  --remote-instance-name=<name>  --remote-platform=<os>-<arch>
-        \\               --download-outputs=<toplevel|all|minimal> (build, run, check, test)  --ci
-        \\Remote cache:  --remote-cache=<url> (or SINDRI_REMOTE_CACHE)  --no-remote-cache-upload
-        \\               --remote-cache-transport=<grpc|grpc-web> (or SINDRI_REMOTE_CACHE_TRANSPORT)
-        \\               --remote-cache-max-upload=<size>
-        \\               actions run locally; results are reused from and uploaded to the cache.
-        \\               grpc-web sends blobs over 4 MiB as plain HTTP and, by default, skips
-        \\               uploading actions with an output over 95M (sizes take K, M or G).
-        \\               SINDRI_REMOTE_CACHE_TOKEN is the bearer token; uploads need it.
-        \\               SINDRI_REMOTE_INSTANCE_NAME stands in for --remote-instance-name.
-        \\               Exclusive with --remote-executor.
-        \\
-        \\Examples:
-        \\  sindri query //stacks/projects/*/aws/prod/...
-        \\  sindri build //stacks/projects/ledger/... -//stacks/projects/ledger/aws/sandbox/...
-        \\  sindri run //stacks/projects/ledger/aws/*/us-east-1:plan
-        \\  sindri test --affected=origin/main --allow-empty
-        \\  sindri query --provides PublishInfo //apps/...
-        \\
-    );
+const HelpTopic = struct {
+    name: []const u8,
+    usage: []const u8,
+    sections: []const []const u8,
+};
+
+const help_topics = [_]HelpTopic{
+    .{ .name = "query", .usage = usage_query, .sections = &.{ help_selectors, help_query_output, help_query_expressions, help_rules_listing, help_flags } },
+    .{ .name = "build", .usage = usage_build, .sections = &.{ help_selectors, help_keep_going, help_all_rules, help_incompatible, help_flags } },
+    .{ .name = "run", .usage = usage_run, .sections = &.{ help_selectors, help_run, help_keep_going, help_incompatible, help_flags } },
+    .{ .name = "check", .usage = usage_check, .sections = &.{ help_selectors, help_check, help_keep_going, help_incompatible, help_flags } },
+    .{ .name = "test", .usage = usage_test, .sections = &.{ help_selectors, help_test, help_incompatible, help_flags } },
+    .{ .name = "sync", .usage = usage_sync, .sections = &.{ help_sync, help_flags } },
+    .{ .name = "cache", .usage = usage_cache, .sections = &.{help_cache} },
+    .{ .name = "pin", .usage = usage_pin, .sections = &.{help_pin} },
+};
+
+fn joinHelp(comptime usage: []const u8, comptime sections: []const []const u8) []const u8 {
+    comptime {
+        var text: []const u8 = "Usage:\n" ++ usage ++ "\n";
+        for (sections, 0..) |section, i| text = text ++ (if (i == 0) "" else "\n") ++ section;
+        return text;
+    }
 }
+
+const full_help = joinHelp(
+    usage_query ++ usage_build ++ usage_run ++ usage_check ++ usage_test ++ usage_sync ++ usage_cache ++ usage_pin ++ usage_help,
+    &.{ help_selectors, help_query_output, help_query_expressions, help_run, help_keep_going, help_all_rules, help_rules_listing, help_check, help_test, help_incompatible, help_sync, help_cache, help_pin, help_flags, help_examples },
+);
+
+fn commandHelp(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "help")) return full_help;
+    inline for (help_topics) |topic| if (std.mem.eql(u8, name, topic.name)) return comptime joinHelp(topic.usage, topic.sections);
+    return null;
+}
+
+const usage_query =
+    \\  sindri query [selectors... | expression] [--output=label|json|graph|dot] [config flags]
+    \\  sindri query --rules [--output=label|json]
+    \\
+;
+
+const usage_build =
+    \\  sindri build [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [--all-rules] [remote flags] [config flags]
+    \\
+;
+
+const usage_run =
+    \\  sindri run   [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [--dry-run] [remote flags] [config flags] [-- args...]
+    \\
+;
+
+const usage_check =
+    \\  sindri check [selectors...] [-j <N>|-j<N>|--jobs <N>] [-k] [--skip-incompatible] [remote flags] [config flags]
+    \\
+;
+
+const usage_test =
+    \\  sindri test  [selectors...] [-j <N>|-j<N>|--jobs <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
+    \\
+;
+
+const usage_sync =
+    \\  sindri sync  [patterns...] [--check] [-j <N>|-j<N>|--jobs <N>] [remote cache flags] [config flags]
+    \\
+;
+
+const usage_cache =
+    \\  sindri cache info | gc --max-size=<N>[K|M|G]
+    \\
+;
+
+const usage_pin =
+    \\  sindri pin   rules <source> | plugin <name> <source> [--from=<URL template>]
+    \\
+;
+
+const usage_help =
+    \\  sindri help [<command>] | <command> --help | -h | --help
+    \\
+;
+
+const help_selectors =
+    \\Selectors (patterns choose the universe; filters narrow it):
+    \\  //pkg:target            one target (`//pkg` is short for `//pkg:<basename>`)
+    \\  //pkg:all, //pkg:*      every target in a package
+    \\  //pkg/...               every target in pkg and all packages beneath it
+    \\  //a/*/b/...             `*` matches exactly one path segment
+    \\  :t, sub:t, sub/...      relative to --cwd (default: current directory)
+    \\  -<pattern>              exclude (also --exclude <pattern>); order does not matter
+    \\                          needs a `/`, `:` or `*` (or `-...`); else use --exclude <pattern>
+    \\  --tags <filter>         `,` = AND, `!` = NOT, `|` = OR within a term, e.g.
+    \\                          --tags 'tier=1|2,owner=payments,!slow'; repeat to AND more
+    \\  --provides <provider>   keep targets whose rule declares the provider (repeatable = OR),
+    \\                          e.g. TestInfo, PublishInfo, ReleaseAssetInfo, ExecutableInfo
+    \\  --kind <rule>           deprecated: keep targets whose rule matches (glob, repeatable = OR)
+    \\  --affected[=<ref>]      keep targets whose sources, BUILD.kdl, or transitive deps
+    \\                          changed since merge-base(<ref>, HEAD), uncommitted included,
+    \\                          and every target whose rule declares WorkspaceInfo.
+    \\                          Default ref: origin/$GITHUB_BASE_REF (CI), else origin/main
+    \\  --allow-empty           an empty selection is not an error (exit 0, nothing to do)
+    \\  With filters but no pattern the universe is //... . Publish and serve targets
+    \\  (PublishInfo, ServeInfo) match only when named explicitly, unless --provides asks
+    \\  for them. Filters pick roots; their deps are always built.
+    \\
+;
+
+const help_query_output =
+    \\Query output:
+    \\  --output=label          matched labels, one per line (default)
+    \\  --output=json           {"targets":[...],"stats":{...},"affected":{...}}
+    \\  --output=graph          resolved graph JSON of the matched roots and their deps
+    \\  --output=dot            Graphviz DOT of the matched targets and the edges between them
+    \\
+;
+
+const help_query_expressions =
+    \\Query expressions (one quoted argument; --provides/--kind/--tags/--exclude/--affected filter
+    \\  the result):
+    \\  deps(x[, depth])  rdeps(universe, x[, depth])  somepath(a, b)  allpaths(a, b)
+    \\  owner(file, ...)  kind(rule-glob, x)  provides(provider, x)  tags('filter', x)
+    \\  attr(name, value-glob, x)
+    \\  affected([ref])   a + b, a union b   a ^ b, a intersect b   a - b, a except b
+    \\  e.g. sindri query "rdeps(//..., //libs/zig/kdl:kdl)" --provides TestInfo
+    \\
+;
+
+const help_run =
+    \\Run: all selected targets are built in one scheduler pass. Then every runnable
+    \\  dependency runs once (dependencies first, no args), then the selected targets run
+    \\  one after another in label order with the same `-- args`, stopping at the first
+    \\  non-zero exit. Every selected target must be runnable. A serve target (ServeInfo)
+    \\  runs alone. --dry-run passes SINDRI_DRY_RUN=1 to every publish target (PublishInfo),
+    \\  which then reports what it would do; it fails when no publish target is selected.
+    \\
+;
+
+const help_keep_going =
+    \\Keep going (build, run, check): -k, --keep-going
+    \\  A failed or timed-out action no longer stops the build: actions that do not depend
+    \\  on it still run, the ones that do are skipped. With run, a target runs unless its
+    \\  build or a runnable target it depends on failed, and a failed run does not stop
+    \\  the others. Every failure is reported, then a summary of what failed and what was
+    \\  skipped; the exit code is non-zero. Without it, the first failure stops everything.
+    \\
+;
+
+const help_all_rules =
+    \\All rules (build): --all-rules compiles every rule in the rules root (each top-level
+    \\  <name>.zig) besides the selected targets' rules, fetching them from the
+    \\  remote cache first and uploading the ones it compiles; a rule that fails to compile
+    \\  fails the build.
+    \\  No selector is needed: `sindri build --all-rules` compiles the rules and builds nothing.
+    \\
+;
+
+const help_rules_listing =
+    \\Rules (query): --rules lists every rule with its source, one per line: the rule, then
+    \\  `base`, `overlay (added)` or `overlay (overrides base)` (WORKSPACE.kdl `rules_overlay`),
+    \\  then its file. It takes no selector.
+    \\
+;
+
+const help_check =
+    \\Check: `run` of the selected targets whose rule declares CheckInfo (format, lint, type
+    \\  and drift checks), e.g. sindri check --affected; a selection without a check fails
+    \\  unless --allow-empty. Hermetic checks are cached actions that run in parallel; checks
+    \\  that are run steps run up to -j at a time (WorkspaceInfo ones one at a time), each
+    \\  printing its output when it finishes.
+    \\
+;
+
+const help_test =
+    \\Test: builds and runs the selected targets whose rule declares TestInfo (bun_test,
+    \\  zig_test, rust_test, smoke_test), never evaluating the others. It keeps going
+    \\  after a failure like -k, prints the output of every failed test, then one line per
+    \\  test (PASSED, FAILED, TIMED OUT, or SKIPPED when a dependency failed; `(cached)` when
+    \\  nothing ran) and the totals; the exit code is 1 when any test did not pass.
+    \\  `-- args` go to every test's run step (a cached test then re-runs, uncached).
+    \\  A failed or timed-out test action or run step runs again, past every cache, up to
+    \\  the test's `flaky_attempts` (target child, else WORKSPACE.kdl per rule, else 1);
+    \\  --flaky-attempts=<N> overrides it. A test that passes after a failed attempt is
+    \\  FLAKY (exit 0), with each failed attempt's log under .sindri/logs/.
+    \\
+;
+
+const help_incompatible =
+    \\Incompatible actions (build, run, check, test): an action that must run on the target
+    \\  platform (--os/--arch; its rule's `exec`, or the target's `runs_on "target"`) cannot
+    \\  when the build executes on another one (a remote executor that does not offer it).
+    \\  Run steps always run on the host, so for run, check and test a run step that must run on
+    \\  the target platform cannot when the target platform is not the host.
+    \\  The build then fails at the end of analysis, before anything runs, listing every such
+    \\  target. --skip-incompatible skips them and what depends on them instead, named
+    \\  targets included, with a notice; they are reported as incompatible (INCOMPATIBLE in
+    \\  the test summary) and do not change the exit code.
+    \\
+;
+
+const help_sync =
+    \\Sync: runs the plugins WORKSPACE.kdl declares with a `sync` capability
+    \\  (`plugin "<name>" wasm=... { sync { include ... } }`) and brings the deps of the
+    \\  targets they derive (default: //...) in line with the sources, creating missing
+    \\  targets; `(keep)` deps and `package { sync #false }` are left alone.
+    \\  --check writes nothing, prints what would change and exits 1 on drift. Plugins
+    \\  named by a label are built first, together, through the remote cache if one is set;
+    \\  ones pinned by url= and sha256= are downloaded once, verified, into the store.
+    \\
+;
+
+const help_cache =
+    \\Cache: builds keep the CAS, action cache, rule caches and toolchains in one store that
+    \\  every worktree on the machine shares: $SINDRI_CACHE_DIR, else (outside CI)
+    \\  ${XDG_CACHE_HOME:-~/.cache}/sindri/store/v1; SINDRI_CACHE_DIR=workspace or CI=true keep
+    \\  it in <workspace>/.sindri. `cache info` prints its size; `cache gc` waits for running
+    \\  builds, then deletes least recently used entries until it fits in --max-size.
+    \\
+;
+
+const help_pin =
+    \\Pin: points WORKSPACE.kdl's `rules { http_archive ... }`, or a `plugin "<name>"`
+    \\  pinned by url=, at another published file and rewrites only its url= and sha256=.
+    \\  <source> is the file's URL (checked against <URL>.sha256) or the URL of a checksum
+    \\  file (`<sha256>  <file name>`, the file beside it). With --from, <source> is a version
+    \\  or digest put in place of every {} in the template. It downloads and verifies the
+    \\  file, prints the new rules' protocol version or the new plugin's capabilities and
+    \\  their protocol versions, and warns when this Sindri does not speak one.
+    \\
+;
+
+const help_flags =
+    \\Config flags:  --os <os>  --arch <arch>  --feature <name>  --cwd <dir>
+    \\Rules:         --rules-dir <dir> (or SINDRI_RULES_DIR) builds with a local rules checkout
+    \\               instead of WORKSPACE.kdl's rules_dir or pinned rules archive; relative
+    \\               to the workspace root. With it, --affected marks every target.
+    \\Diagnosis:     --trace <file>  write a Chrome trace (open in Perfetto) of phases and actions
+    \\Events:        --build-event-file <file>  write the build's events as they happen, one JSON
+    \\               object per line (experimental; apps/sindri/docs/build-events.md)
+    \\Output:        build, run, check and test print the stdout and stderr of every successful action,
+    \\               executed or cached, on stderr; --no-action-output turns that off.
+    \\               On a terminal, a live progress tree shows the phase and the running
+    \\               actions; --no-progress, SINDRI_NO_PROGRESS=1 or --ci turn it off
+    \\Remote flags:  --remote-executor=<url>  --remote-instance-name=<name>  --remote-platform=<os>-<arch>
+    \\               --download-outputs=<toplevel|all|minimal> (build, run, check, test)  --ci
+    \\Remote cache:  --remote-cache=<url> (or SINDRI_REMOTE_CACHE)  --no-remote-cache-upload
+    \\               --remote-cache-transport=<grpc|grpc-web> (or SINDRI_REMOTE_CACHE_TRANSPORT)
+    \\               --remote-cache-max-upload=<size>
+    \\               actions run locally; results are reused from and uploaded to the cache.
+    \\               grpc-web sends blobs over 4 MiB as plain HTTP and, by default, skips
+    \\               uploading actions with an output over 95M (sizes take K, M or G).
+    \\               SINDRI_REMOTE_CACHE_TOKEN is the bearer token; uploads need it.
+    \\               SINDRI_REMOTE_INSTANCE_NAME stands in for --remote-instance-name.
+    \\               Exclusive with --remote-executor.
+    \\
+;
+
+const help_examples =
+    \\Examples:
+    \\  sindri query //stacks/projects/*/aws/prod/...
+    \\  sindri build //stacks/projects/ledger/... -//stacks/projects/ledger/aws/sandbox/...
+    \\  sindri run //stacks/projects/ledger/aws/*/us-east-1:plan
+    \\  sindri test --affected=origin/main --allow-empty
+    \\  sindri query --provides PublishInfo //apps/...
+    \\
+;
 
 test "the --affected lockfile and plugin attribution appears in the JSON output and the stderr notes" {
     const gpa = std.testing.allocator;
@@ -1913,9 +2188,9 @@ test "parseArgs accepts --trace <file> on every command and rejects an empty pat
 test "parseArgs rejects single-dash words that name no package or target instead of excluding nothing" {
     const gpa = std.testing.allocator;
     for ([_][]const u8{ "-ci", "-help", "-dry-run", "-foo", "-jx", "-j4x" }) |word| {
-        var bare_word: ?[]const u8 = null;
-        try std.testing.expectError(error.BareDashWord, parseArgsReporting(gpa, &.{ "sindri", "build", "//a:b", word }, &bare_word));
-        try std.testing.expectEqualStrings(word, bare_word.?);
+        var problem: ArgProblem = .{};
+        try std.testing.expectError(error.BareDashWord, parseArgsReporting(gpa, &.{ "sindri", "build", "//a:b", word }, &problem));
+        try std.testing.expectEqualStrings(word, problem.arg);
     }
     for ([_][]const u8{ "-affected=origin/main", "-exclude=//a:c", "-cwd=x" }) |word| {
         try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "build", "//a:b", word }));
@@ -3047,4 +3322,142 @@ test "runCli writes the invocation's start and end to --build-event-file, also w
     const err_out = try tmp.dir.readFileAlloc(io, "stderr", gpa, .limited(1 << 16));
     defer gpa.free(err_out);
     try std.testing.expect(std.mem.find(u8, err_out, "cannot create --build-event-file") != null);
+}
+
+const CliRun = struct {
+    code: u8,
+    stdout: []u8,
+    stderr: []u8,
+
+    fn deinit(self: CliRun, gpa: Allocator) void {
+        gpa.free(self.stdout);
+        gpa.free(self.stderr);
+    }
+};
+
+fn runCliForTest(io: Io, gpa: Allocator, dir: Io.Dir, argv: []const []const u8) !CliRun {
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("SINDRI_CACHE_DIR", "workspace");
+    const stdout = try dir.createFile(io, "stdout", .{ .truncate = true });
+    const stderr = try dir.createFile(io, "stderr", .{ .truncate = true });
+    const code = runCli(io, gpa, argv, &env, stdout, stderr);
+    stdout.close(io);
+    stderr.close(io);
+    const out = try dir.readFileAlloc(io, "stdout", gpa, .limited(1 << 20));
+    errdefer gpa.free(out);
+    const err_out = try dir.readFileAlloc(io, "stderr", gpa, .limited(1 << 20));
+    return .{ .code = try code, .stdout = out, .stderr = err_out };
+}
+
+test "runCli names the offending flag or value and points at the command's help instead of printing the full usage" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { argv: []const []const u8, stderr: []const u8 }{
+        .{ .argv = &.{ "sindri", "sync", "--affected" }, .stderr = "error: `--affected` is not a flag of `sindri sync`; it belongs to `sindri query`, `sindri build`, `sindri run`, `sindri check` and `sindri test`\nrun `sindri help sync` for its usage\n" },
+        .{ .argv = &.{ "sindri", "build", "--check", "//a:b" }, .stderr = "error: `--check` is not a flag of `sindri build`; it belongs to `sindri sync`\nrun `sindri help build` for its usage\n" },
+        .{ .argv = &.{ "sindri", "build", "//a:b", "--", "x" }, .stderr = "error: `--` is not a flag of `sindri build`; it belongs to `sindri run` and `sindri test`\nrun `sindri help build` for its usage\n" },
+        .{ .argv = &.{ "sindri", "build", "//a:b", "--max-size=1G" }, .stderr = "error: `--max-size` is not a flag of `sindri build`; it belongs to `sindri cache`\nrun `sindri help build` for its usage\n" },
+        .{ .argv = &.{ "sindri", "build", "//a:b", "--bogus=1" }, .stderr = "error: unknown flag `--bogus`\nrun `sindri help build` for its usage\n" },
+        .{ .argv = &.{ "sindri", "build", "//a:b", "--jobs", "many" }, .stderr = "error: invalid value `many` for `--jobs`\nrun `sindri help build` for its usage\n" },
+        .{ .argv = &.{ "sindri", "build", "//a:b", "-j0" }, .stderr = "error: invalid value `0` for `-j`\nrun `sindri help build` for its usage\n" },
+        .{ .argv = &.{ "sindri", "query", "//a:b", "--output=xml" }, .stderr = "error: invalid value `xml` for `--output`\nrun `sindri help query` for its usage\n" },
+        .{ .argv = &.{ "sindri", "query", "//a:b", "--exclude" }, .stderr = "error: `--exclude` needs a value\nrun `sindri help query` for its usage\n" },
+        .{ .argv = &.{ "sindri", "build", "-foo" }, .stderr = "error: unknown flag `-foo`; to exclude the package `foo`, write `--exclude foo`\nrun `sindri help build` for its usage\n" },
+        .{ .argv = &.{ "sindri", "test" }, .stderr = "error: `sindri test` needs a target pattern or a filter (--affected, --tags, --provides)\nrun `sindri help test` for its usage\n" },
+        .{ .argv = &.{ "sindri", "frobnicate" }, .stderr = "error: unknown command `frobnicate`\nrun `sindri help` for usage\n" },
+        .{ .argv = &.{ "sindri", "help", "frobnicate" }, .stderr = "error: unknown command `frobnicate`\nrun `sindri help` for usage\n" },
+        .{ .argv = &.{ "sindri", "cache", "gc" }, .stderr = "error: `--max-size` needs a value\nrun `sindri help cache` for its usage\n" },
+        .{ .argv = &.{ "sindri", "cache", "gc", "--max-size=lots" }, .stderr = "error: invalid value `lots` for `--max-size`\nrun `sindri help cache` for its usage\n" },
+        .{ .argv = &.{ "sindri", "cache", "clean" }, .stderr = "error: unknown `sindri cache` subcommand `clean`\nrun `sindri help cache` for its usage\n" },
+        .{ .argv = &.{ "sindri", "cache", "info", "--affected" }, .stderr = "error: `--affected` is not a flag of `sindri cache`; it belongs to `sindri query`, `sindri build`, `sindri run`, `sindri check` and `sindri test`\nrun `sindri help cache` for its usage\n" },
+        .{ .argv = &.{ "sindri", "pin", "plugin" }, .stderr = "error: missing <name>\nrun `sindri help pin` for its usage\n" },
+        .{ .argv = &.{ "sindri", "pin", "rules", "--ci" }, .stderr = "error: missing <source>\nrun `sindri help pin` for its usage\n" },
+        .{ .argv = &.{ "sindri", "pin", "rules", "a", "b" }, .stderr = "error: unexpected argument `b`\nrun `sindri help pin` for its usage\n" },
+    };
+    for (cases) |case| {
+        const result = try runCliForTest(io, gpa, tmp.dir, case.argv);
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 2), result.code);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expectEqualStrings(case.stderr, result.stderr);
+    }
+}
+
+test "runCli prints a command's help for <command> --help, <command> -h and help <command>" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const full = try runCliForTest(io, gpa, tmp.dir, &.{ "sindri", "--help" });
+    defer full.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), full.code);
+    for ([_][]const u8{ "query", "build", "run", "check", "test", "sync", "cache", "pin" }) |command| {
+        const forms = [_][]const []const u8{
+            &.{ "sindri", "help", command },
+            &.{ "sindri", command, "--help" },
+            &.{ "sindri", command, "info", "//a:b", "-h" },
+        };
+        var first: ?CliRun = null;
+        defer if (first) |r| r.deinit(gpa);
+        for (forms) |argv| {
+            const result = try runCliForTest(io, gpa, tmp.dir, argv);
+            try std.testing.expectEqual(@as(u8, 0), result.code);
+            try std.testing.expectEqualStrings("", result.stderr);
+            if (first) |f| {
+                defer result.deinit(gpa);
+                try std.testing.expectEqualStrings(f.stdout, result.stdout);
+            } else first = result;
+        }
+        const text = first.?.stdout;
+        const usage_line = try std.fmt.allocPrint(gpa, "Usage:\n  sindri {s} ", .{command});
+        defer gpa.free(usage_line);
+        try std.testing.expect(std.mem.startsWith(u8, text, usage_line));
+        try std.testing.expect(text.len < full.stdout.len);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| try std.testing.expect(std.mem.find(u8, full.stdout, line) != null);
+    }
+    const build_help = try runCliForTest(io, gpa, tmp.dir, &.{ "sindri", "build", "--help" });
+    defer build_help.deinit(gpa);
+    try std.testing.expect(std.mem.find(u8, build_help.stdout, "--all-rules compiles every rule") != null);
+    try std.testing.expect(std.mem.find(u8, build_help.stdout, "Query output:") == null);
+    try std.testing.expect(helpRequest(&.{ "sindri", "run", "//a:b", "--", "--help" }) == null);
+}
+
+test "runCli explains a --cwd that does not exist and a start directory outside any workspace" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const missing = try Io.Dir.path.join(gpa, &.{ root, "missing" });
+    defer gpa.free(missing);
+    const missing_msg = try std.fmt.allocPrint(gpa, "error: --cwd {s}: no such directory\n", .{missing});
+    defer gpa.free(missing_msg);
+    for ([_][]const []const u8{
+        &.{ "sindri", "query", "//...", "--cwd", missing },
+        &.{ "sindri", "sync", "--cwd", missing },
+        &.{ "sindri", "pin", "rules", "x", "--cwd", missing },
+        &.{ "sindri", "cache", "info", "--cwd", missing },
+    }) |argv| {
+        const result = try runCliForTest(io, gpa, tmp.dir, argv);
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 1), result.code);
+        try std.testing.expectEqualStrings(missing_msg, result.stderr);
+    }
+    for ([_][]const []const u8{
+        &.{ "sindri", "query", "//...", "--cwd", "/" },
+        &.{ "sindri", "pin", "rules", "x", "--cwd", "/" },
+    }) |argv| {
+        const result = try runCliForTest(io, gpa, tmp.dir, argv);
+        defer result.deinit(gpa);
+        try std.testing.expectEqual(@as(u8, 1), result.code);
+        try std.testing.expectEqualStrings("error: no WORKSPACE.kdl in / or any directory above it\n", result.stderr);
+    }
+    const cache = try runCliForTest(io, gpa, tmp.dir, &.{ "sindri", "cache", "info", "--cwd", "/" });
+    defer cache.deinit(gpa);
+    try std.testing.expectEqual(@as(u8, 0), cache.code);
 }
