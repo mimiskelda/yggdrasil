@@ -4,7 +4,7 @@ const attr = @import("attr.zig");
 const cmd_mod = @import("cmd.zig");
 const action = @import("action.zig");
 const target = @import("target.zig");
-const toolchain = @import("toolchain.zig");
+const store_mod = @import("store.zig");
 const Context = root.Context;
 const Error = root.Error;
 const Input = root.Input;
@@ -17,6 +17,12 @@ const Step = action.Step;
 
 pub const provider_name = "TerraformModuleInfo";
 
+pub const store_plugin = "terraform";
+
+pub const store_role = "terraform_providers";
+
+pub const lock_name = ".terraform.lock.hcl";
+
 const empty_plugin_dir = "SINDRI_TF_NO_PLUGINS";
 
 pub const Tool = struct { toolchain: []const u8, binary: []const u8 };
@@ -25,9 +31,34 @@ pub fn tool(input: Input) Tool {
     return .{ .toolchain = attr.stringOr(input, "toolchain", "opentofu"), .binary = attr.stringOr(input, "binary", "tofu") };
 }
 
-pub fn moduleProvider(ctx: *Context, input: Input) Error!Provider {
-    const dir = if (input.pkg.len == 0) "." else input.pkg;
-    return .{ .name = provider_name, .fields = try ctx.list(root.ProviderField, &.{.{ .key = "dir", .value = .{ .string = dir } }}) };
+pub const Module = struct { dir: []const u8, store: []const u8 };
+
+pub fn moduleProvider(ctx: *Context, m: Module) Error!Provider {
+    return .{ .name = provider_name, .fields = try ctx.list(root.ProviderField, &.{
+        .{ .key = "dir", .value = .{ .string = m.dir } },
+        .{ .key = "store", .value = .{ .string = m.store } },
+    }) };
+}
+
+pub fn moduleTarget(ctx: *Context, input: Input) Error!Output {
+    const has_lock = root.contains(input.srcs, lock_name);
+    const m: Module = .{ .dir = if (input.pkg.len == 0) "." else input.pkg, .store = if (has_lock) input.label else "" };
+    var out = try target.sourceGroup(ctx, input);
+    out.providers = try ctx.concat(Provider, &.{ out.providers, &.{try moduleProvider(ctx, m)} });
+    if (!has_lock) {
+        out.providers = try ctx.concat(Provider, &.{ out.providers, &.{try store_mod.provider(ctx, .{ .label = input.label, .plugin = store_plugin })} });
+        return out;
+    }
+    return store_mod.addDefinition(ctx, out, try store_mod.define(ctx, input, store_plugin, &.{lock_name}));
+}
+
+pub fn module(ctx: *Context, input: Input) Error!Module {
+    const found = try target.depProviders(ctx, Module, input, provider_name, decodeModule);
+    return switch (found.len) {
+        1 => found[0],
+        0 => ctx.fail("deps must include a terraform_module target (it provides {s})", .{provider_name}),
+        else => ctx.fail("deps must include exactly one terraform_module target, found {d}", .{found.len}),
+    };
 }
 
 pub fn moduleDir(ctx: *Context, input: Input) Error![]const u8 {
@@ -57,22 +88,13 @@ pub fn fmtCheckSteps(ctx: *Context, t: Tool, dir: []const u8) Error![]const Step
     });
 }
 
-pub const Providers = union(enum) { builtin, store: []const u8 };
-
-pub fn providers(ctx: *Context, input: Input) Error!Providers {
-    const name = attr.strictString(input, "providers") catch |err| switch (err) {
-        error.Absent => return .builtin,
-        error.NotAString => return ctx.fail("attribute 'providers' must name a plugin store declared in WORKSPACE.kdl", .{}),
-    };
-    if (!toolchain.isName(name)) return ctx.fail("attribute 'providers' must name a plugin store declared in WORKSPACE.kdl", .{});
-    return .{ .store = name };
+pub fn rejectProviders(ctx: *Context, input: Input) Error!void {
+    try attr.reject(ctx, input, "providers", "attribute 'providers' was removed: terraform_validate takes the providers from its terraform_module's store, defined by the module's own " ++ lock_name);
 }
 
-pub fn validateToolchains(ctx: *Context, t: Tool, p: Providers) Error![]const []const u8 {
-    return switch (p) {
-        .builtin => ctx.list([]const u8, &.{t.toolchain}),
-        .store => |name| ctx.list([]const u8, &.{ t.toolchain, name }),
-    };
+pub fn validateStores(ctx: *Context, m: Module) Error![]const root.StoreRequest {
+    if (m.store.len == 0) return &.{};
+    return ctx.list(root.StoreRequest, &.{.{ .role = store_role, .label = m.store }});
 }
 
 pub const Modules = union(enum) { not_vendored, vendored: []const u8 };
@@ -106,14 +128,11 @@ pub fn vendorLabel(ctx: *Context, dir: []const u8) Error![]const u8 {
 }
 
 pub fn validateSteps(ctx: *Context, t: Tool, dir: []const u8) Error![]const Step {
-    return validateStepsFrom(ctx, t, dir, .builtin);
+    return validateStepsWith(ctx, t, .{ .dir = dir, .store = "" }, .not_vendored);
 }
 
-pub fn validateStepsFrom(ctx: *Context, t: Tool, dir: []const u8, p: Providers) Error![]const Step {
-    return validateStepsWith(ctx, t, dir, p, .not_vendored);
-}
-
-pub fn validateStepsWith(ctx: *Context, t: Tool, dir: []const u8, p: Providers, m: Modules) Error![]const Step {
+pub fn validateStepsWith(ctx: *Context, t: Tool, module_info: Module, m: Modules) Error![]const Step {
+    const dir = module_info.dir;
     const plain_init = try (try (try (try inModule(ctx, t, dir, "init")).flag(ctx, "-backend=false")).flag(ctx, "-input=false")).flag(ctx, "-no-color");
     const init = switch (m) {
         .not_vendored => plain_init,
@@ -124,23 +143,20 @@ pub fn validateStepsWith(ctx: *Context, t: Tool, dir: []const u8, p: Providers, 
     var scratch: []const []const u8 = undefined;
     var init_cmd: Cmd = undefined;
     var hint: []const u8 = undefined;
-    switch (p) {
-        .builtin => {
-            scratch = builtin_scratch;
-            init_cmd = try builtinInit(ctx, init);
-            hint = switch (m) {
-                .not_vendored => try offlineHint(ctx, dir),
-                .vendored => |v| try ctx.print("{s}: init failed offline. {s} {s}", .{ dir, builtin_sentence, try modulesSentence(ctx, dir, v) }),
-            };
-        },
-        .store => |name| {
-            scratch = store_scratch;
-            init_cmd = try storeInit(ctx, init, name);
-            hint = switch (m) {
-                .not_vendored => try storeHint(ctx, dir, name),
-                .vendored => |v| try ctx.print("{s} {s}", .{ try storeHint(ctx, dir, name), try modulesSentence(ctx, dir, v) }),
-            };
-        },
+    if (module_info.store.len == 0) {
+        scratch = builtin_scratch;
+        init_cmd = try builtinInit(ctx, init);
+        hint = switch (m) {
+            .not_vendored => try offlineHint(ctx, dir),
+            .vendored => |v| try ctx.print("{s}: init failed offline. {s} {s}", .{ dir, builtin_sentence, try modulesSentence(ctx, dir, v) }),
+        };
+    } else {
+        scratch = store_scratch;
+        init_cmd = try storeInit(ctx, init);
+        hint = switch (m) {
+            .not_vendored => try storeHint(ctx, dir, module_info.store),
+            .vendored => |v| try ctx.print("{s} {s}", .{ try storeHint(ctx, dir, module_info.store), try modulesSentence(ctx, dir, v) }),
+        };
     }
     var steps: std.ArrayList(Step) = .empty;
     try steps.append(ctx.arena, .{ .scratch = try ctx.list([]const u8, scratch) });
@@ -225,11 +241,11 @@ pub const offline_env = [_]EnvVar{
 };
 
 pub fn cachedCheck(ctx: *Context, input: Input, t: Tool, steps: []const Step, env: []const EnvVar) Error!Output {
-    return cachedCheckWith(ctx, input, try ctx.list([]const u8, &.{t.toolchain}), steps, env);
+    return cachedCheckWith(ctx, input, try ctx.list([]const u8, &.{t.toolchain}), &.{}, steps, env);
 }
 
-pub fn cachedCheckWith(ctx: *Context, input: Input, toolchains: []const []const u8, steps: []const Step, env: []const EnvVar) Error!Output {
-    var a = try (try action.Action.init(0).steps(ctx, steps)).toolchains(ctx, toolchains);
+pub fn cachedCheckWith(ctx: *Context, input: Input, toolchains: []const []const u8, stores: []const root.StoreRequest, steps: []const Step, env: []const EnvVar) Error!Output {
+    var a = try (try (try action.Action.init(0).steps(ctx, steps)).toolchains(ctx, toolchains)).stores(ctx, stores);
     for (env) |e| a = try a.env(ctx, e.key, e.value);
     return target.asCheck(ctx, .{
         .depsets = try ctx.list(root.DepsetDecl, &.{ try target.inputsDepset(ctx, input), .{} }),
@@ -271,8 +287,8 @@ fn builtinInit(ctx: *Context, init: Cmd) Error!Cmd {
     return init.args(ctx, &.{Arg.optEqOf("-plugin-dir", .{ .env = empty_plugin_dir })});
 }
 
-fn storeInit(ctx: *Context, init: Cmd, name: []const u8) Error!Cmd {
-    return (try init.flag(ctx, "-lockfile=readonly")).args(ctx, &.{Arg.optEqOf("-plugin-dir", .{ .toolchain = name })});
+fn storeInit(ctx: *Context, init: Cmd) Error!Cmd {
+    return (try init.flag(ctx, "-lockfile=readonly")).args(ctx, &.{Arg.optEqOf("-plugin-dir", .{ .toolchain = store_role })});
 }
 
 const builtin_sentence = "terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and does not download providers.";
@@ -306,8 +322,8 @@ fn offlineHint(ctx: *Context, dir: []const u8) Error![]const u8 {
     return ctx.print("{s}: init failed offline. terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and local modules, and does not download providers or remote modules.", .{dir});
 }
 
-fn storeHint(ctx: *Context, dir: []const u8, name: []const u8) Error![]const u8 {
-    return ctx.print("{s}: init failed offline. terraform_validate takes the module's providers from the store \"{s}\" (the lock file pinned in WORKSPACE.kdl); a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed.", .{ dir, name });
+fn storeHint(ctx: *Context, dir: []const u8, label: []const u8) Error![]const u8 {
+    return ctx.print("{s}: init failed offline. terraform_validate takes the module's providers from the store {s} defines from {s}; a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed.", .{ dir, label, try vendoredPath(ctx, dir, lock_name) });
 }
 
 fn planOnDryRun(ctx: *Context, plan: Cmd, change: Cmd) Error!Step {
@@ -329,12 +345,19 @@ fn decodeDir(p: Provider) ?[]const u8 {
     return if (v == .string) v.string else null;
 }
 
+fn decodeModule(p: Provider) ?Module {
+    const dir = target.providerField(p, "dir") orelse return null;
+    const store = target.providerField(p, "store") orelse return null;
+    if (dir != .string or store != .string) return null;
+    return .{ .dir = dir.string, .store = store.string };
+}
+
 const testing = @import("testing.zig");
 
 fn moduleDep(comptime label: []const u8, comptime dir: []const u8) root.Dep {
     return .{ .label = label, .providers = &.{
         .{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 4 } }} },
-        .{ .name = provider_name, .fields = &.{.{ .key = "dir", .value = .{ .string = dir } }} },
+        .{ .name = provider_name, .fields = &.{ .{ .key = "dir", .value = .{ .string = dir } }, .{ .key = "store", .value = .{ .string = "" } } } },
     } };
 }
 
@@ -352,12 +375,38 @@ test "moduleDir finds the one terraform_module dep" {
     try std.testing.expectEqualStrings("dep //a:bad has a malformed TerraformModuleInfo provider", ctx.message);
 }
 
-test "moduleProvider names the package directory, '.' for the root" {
+test "a module names its directory, '.' for the root, and defines the store only from its own lock file" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
-    try std.testing.expectEqualDeep(Provider{ .name = "TerraformModuleInfo", .fields = &.{.{ .key = "dir", .value = .{ .string = "." } }} }, try moduleProvider(ctx, .{ .pkg = "" }));
-    try std.testing.expectEqualDeep(Provider{ .name = "TerraformModuleInfo", .fields = &.{.{ .key = "dir", .value = .{ .string = "infra/live" } }} }, try moduleProvider(ctx, .{ .pkg = "infra/live" }));
+    const live: Input = .{ .label = "//infra/live:live", .pkg = "infra/live", .name = "live", .srcs = &.{ ".terraform.lock.hcl", "main.tf" }, .src_artifact_ids = &.{ 1, 2 } };
+    const out = try moduleTarget(ctx, live);
+    try std.testing.expectEqualDeep(root.StoreDef{ .plugin = "terraform", .lockfiles = &.{"infra/live/.terraform.lock.hcl"} }, out.store.?);
+    const consumer: Input = .{ .deps = &.{.{ .label = live.label, .providers = out.providers }} };
+    const m = try module(ctx, consumer);
+    try std.testing.expectEqualDeep(Module{ .dir = "infra/live", .store = "//infra/live:live" }, m);
+    try std.testing.expectEqualDeep(@as([]const root.StoreRequest, &.{.{ .role = "terraform_providers", .label = "//infra/live:live" }}), try validateStores(ctx, m));
+
+    var at_root = live;
+    at_root.label = "//:root";
+    at_root.pkg = "";
+    try std.testing.expectEqualDeep(root.StoreDef{ .plugin = "terraform", .lockfiles = &.{".terraform.lock.hcl"} }, (try moduleTarget(ctx, at_root)).store.?);
+
+    var nested_lock = live;
+    nested_lock.srcs = &.{ "sub/.terraform.lock.hcl", "main.tf" };
+    const bare = try moduleTarget(ctx, nested_lock);
+    try std.testing.expectEqual(@as(?root.StoreDef, null), bare.store);
+    try std.testing.expectEqualDeep(store_mod.StoreInfo{ .label = "//infra/live:live", .plugin = "terraform" }, store_mod.decode(bare.providers[2]).?);
+    const bare_module = try module(ctx, .{ .deps = &.{.{ .label = live.label, .providers = bare.providers }} });
+    try std.testing.expectEqualDeep(Module{ .dir = "infra/live", .store = "" }, bare_module);
+    try std.testing.expectEqual(@as(usize, 0), (try validateStores(ctx, bare_module)).len);
+}
+
+test "a TerraformModuleInfo without a store field is malformed" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    try std.testing.expectError(error.RuleFailed, module(&t.ctx, .{ .deps = &.{.{ .label = "//a:old", .providers = &.{.{ .name = provider_name, .fields = &.{.{ .key = "dir", .value = .{ .string = "a" } }} }} }} }));
+    try std.testing.expectEqualStrings("dep //a:old has a malformed TerraformModuleInfo provider", t.ctx.message);
 }
 
 test "tool defaults to OpenTofu and builds fmt and in-module commands" {

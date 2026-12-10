@@ -16,7 +16,6 @@ const Request = struct {
     protocol: i64,
     request: []const u8,
     files: []const resolve.File = &.{},
-    stores: []const resolve.Store = &.{},
     skip: []const sdk.sync.Skip = &.{},
 };
 
@@ -29,7 +28,7 @@ pub fn respond(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, request.request, "resolve")) return sdk.sync.failure(a, "unknown request");
 
     var message: []const u8 = "";
-    const packages = resolve.resolve(a, request.files, request.stores, .{ .list = request.skip }, &message) catch |err| switch (err) {
+    const packages = resolve.resolve(a, request.files, .{ .list = request.skip }, &message) catch |err| switch (err) {
         error.InvalidInput => return sdk.sync.failure(a, message),
         error.OutOfMemory => return error.OutOfMemory,
     };
