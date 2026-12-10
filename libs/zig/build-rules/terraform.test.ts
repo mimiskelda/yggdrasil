@@ -317,7 +317,7 @@ test('validate installs a fake provider offline from the plugin store and gets a
   assert.equal(registry.requests.length, 3, registry.requests.join('\n'));
 });
 
-test('validate fails with the read-only lock message when the lock lacks a provider the module requires', { timeout: 15 * 60_000 }, async (t) => {
+test('validate fails with the store hint when the module requires a provider its lock does not pin', { timeout: 15 * 60_000 }, async (t) => {
   const registry = await fakeRegistry(t);
   const root = storeWorkspace(t);
   writeModule(root, 'fake', {
@@ -327,9 +327,11 @@ test('validate fails with the read-only lock message when the lock lacks a provi
 
   const validate = await sindriAsync(root, ['build', '//fake:validate']);
   assert.notEqual(validate.status, 0, validate.output);
-  assert.match(validate.output, /Provider dependency changes detected/);
-  assert.match(validate.output, /lock\s+file is read-only/);
-  assert.match(validate.output, /^\s*fake: init failed offline\. terraform_validate takes the module's providers from the store \/\/fake:fake defines from fake\/\.terraform\.lock\.hcl/m);
+  assert.match(validate.output, /acme\/other was not found\s+in any of the search locations/);
+  assert.match(
+    validate.output,
+    /^\s*fake: init failed offline\. terraform_validate takes the module's providers from the store \/\/fake:fake defines from fake\/\.terraform\.lock\.hcl/m,
+  );
 });
 
 test('the plugin store refuses a provider whose served zip the lock does not pin', { timeout: 15 * 60_000 }, async (t) => {
