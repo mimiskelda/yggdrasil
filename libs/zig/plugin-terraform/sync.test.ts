@@ -83,6 +83,7 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   expect(drift.out).toContain('//modules/network:network: + terraform_module target');
   expect(drift.out).toContain('//live:fmt-check: + terraform_fmt_check target');
   expect(drift.out).toContain('//live:plan: + terraform_plan target');
+  expect(drift.out).toContain('//live:destroy: + terraform_destroy target');
   expect(drift.out).toContain('//modules/network:validate: + terraform_validate target');
   expect(drift.out).not.toContain('//live:validate');
   expect(drift.out).not.toContain('//modules/network:plan');
@@ -99,6 +100,7 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   );
   expect(live).toContain('terraform_plan "plan" {\n    deps ":live"\n}\n');
   expect(live).toContain('terraform_apply "apply" {\n    deps ":live"\n}\n');
+  expect(live).toContain('terraform_destroy "destroy" {\n    deps ":live"\n}\n');
   expect(live).not.toContain('terraform_validate');
   const network = readFileSync(join(dir, 'modules/network/BUILD.kdl'), 'utf8');
   expect(network).toContain('terraform_module "network" {');
@@ -106,6 +108,7 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   expect(network).not.toContain('.terraform.lock.hcl');
   expect(network).toContain('terraform_validate "validate" {\n    deps ":network"\n}\n');
   expect(network).not.toContain('terraform_plan');
+  expect(network).not.toContain('terraform_destroy');
   expect(readFileSync(join(dir, 'modules/unused/BUILD.kdl'), 'utf8')).toContain('terraform_module "unused" {');
   const pinned = readFileSync(join(dir, 'pinned/BUILD.kdl'), 'utf8');
   expect(pinned).toContain('terraform_module "pinned" {\n    srcs ".terraform.lock.hcl" {\n        glob "*.tf"\n    }\n}\n');
@@ -127,8 +130,9 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
 
   writeFileSync(join(dir, 'live/BUILD.kdl'), live.replace('terraform_apply "apply" {\n    deps ":live"\n}\n', ''));
   const deleted = sindri('sync', '--check');
-  expect(deleted.out).not.toContain('//live:apply');
-  expect(deleted.code).toBe(0);
+  expect(deleted.out).toContain('//live:apply: + terraform_apply target');
+  expect(deleted.code).toBe(1);
+  expect(sindri('sync').code).toBe(0);
 }, 120_000);
 
 test(
@@ -166,6 +170,31 @@ test(
   },
   15 * 60_000,
 );
+
+test('skip "terraform_destroy" in the sync block stops destroy targets, and leaves existing ones alone', () => {
+  const workspace = readFileSync(join(dir, 'WORKSPACE.kdl'), 'utf8');
+  const skipping = (skip: string) => workspace.replace('        include "**"\n', `        include "**"\n        ${skip}\n`);
+  try {
+    writeFileSync(join(dir, 'WORKSPACE.kdl'), skipping('skip "terraform_destroy"'));
+    writeFileSync(
+      join(dir, 'pinned/BUILD.kdl'),
+      readFileSync(join(dir, 'pinned/BUILD.kdl'), 'utf8').replace('terraform_destroy "destroy" {\n    deps ":pinned"\n}\n', ''),
+    );
+    const skipped = sindri('sync', '--check');
+    expect(skipped.out).not.toContain('terraform_destroy');
+    expect(skipped.code).toBe(0);
+    expect(readFileSync(join(dir, 'live/BUILD.kdl'), 'utf8')).toContain('terraform_destroy "destroy" {\n    deps ":live"\n}\n');
+
+    writeFileSync(join(dir, 'WORKSPACE.kdl'), skipping('skip "terraform_destroy" in="live"'));
+    const scoped = sindri('sync', '--check');
+    expect(scoped.out).toContain('//pinned:destroy: + terraform_destroy target');
+    expect(scoped.out).not.toContain('//live:destroy');
+    expect(scoped.code).toBe(1);
+  } finally {
+    writeFileSync(join(dir, 'WORKSPACE.kdl'), workspace);
+    expect(sindri('sync').code).toBe(0);
+  }
+}, 120_000);
 
 test('sync drops the vendored tree from srcs when it is gone', () => {
   rmSync(join(dir, 'vendored/terraform_modules'), { recursive: true });

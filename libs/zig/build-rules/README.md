@@ -395,9 +395,13 @@ terraform_plan "plan" {
 terraform_apply "apply" {
     deps ":live"
 }
+
+terraform_destroy "destroy" {
+    deps ":live"
+}
 ```
 
-The [`terraform` sync resolver](../../zig/plugin-terraform/README.md#format-validate-plan-and-apply-targets) creates these targets, and `terraform_fmt` ones, next to each module it finds ([decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md)).
+The [`terraform` sync resolver](../../zig/plugin-terraform/README.md#format-validate-plan-apply-and-destroy-targets) creates these targets, and `terraform_fmt` ones, next to each module it finds: `fmt-check`, `fmt` and `validate` (when it can run offline) for every module, and `plan`, `apply` and `destroy` for every root module, whenever they are missing; a workspace turns one off with `skip "<rule>"` in the plugin's `sync` block ([decision `2026-12-10-terraform-roots-get-plan-apply-and-destroy`](../../../docs/decisions/2026-12-10-terraform-roots-get-plan-apply-and-destroy.md)).
 
 - `terraform_fmt_check.zig`: `<binary> fmt -check -diff <dir>` in a cached, sandboxed action, which fails with the diff. Only the module's own directory is checked; a called module has its own target. Declares `CheckInfo`.
 - `terraform_fmt.zig`: `<binary> fmt [args after --] <dir>`, a run target that rewrites the files in the workspace. Declares `FixInfo`.
