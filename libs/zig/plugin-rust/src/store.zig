@@ -4,7 +4,7 @@ const sdk = @import("sindri_plugin");
 const json = sdk.reply.json;
 const cargo_lock = @import("cargo_lock.zig");
 
-pub const protocol_version = 3;
+pub const protocol_version = 4;
 pub const download_base = "https://static.crates.io/crates";
 
 const Lockfile = struct {
@@ -15,7 +15,6 @@ const Lockfile = struct {
 const Request = struct {
     protocol: i64,
     request: []const u8,
-    store: []const u8 = "",
     lockfiles: []const Lockfile,
     round: i64 = 0,
 };
@@ -64,7 +63,7 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         message.* = try std.fmt.allocPrint(a, "unexpected store round {d}: the crate store takes 1 round", .{request.round});
         return error.InvalidInput;
     }
-    const lockfile = try sdk.store.onlyLockfile(Lockfile, a, request.store, request.lockfiles, message);
+    const lockfile = try sdk.store.onlyLockfile(Lockfile, a, request.lockfiles, message);
     var parse_message: []const u8 = "";
     const lock = cargo_lock.parse(a, lockfile.contents, &parse_message) catch |err| switch (err) {
         error.InvalidInput => {

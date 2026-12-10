@@ -253,31 +253,31 @@ test "a lockfile change it cannot attribute is global, naming the lockfile" {
     try expectDecisionGlobal("bun.lock: Sindri sent no contents", try affected.decide(a, &.{"bun.lock"}, &.{}, &.{}));
 }
 
-test "respond speaks affected protocol 2 in one round" {
+test "respond speaks affected protocol 3 in one round" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"files":["bun.lock"]}
+        \\{"protocol":3,"files":["bun.lock"]}
     , try affected.respond(a,
-        \\{"protocol": 2, "request": "files", "changed": [{"path": "package.json", "kind": "modified"}]}
+        \\{"protocol": 3, "request": "files", "changed": [{"path": "package.json", "kind": "modified"}]}
     ));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[""],"targets":[]}
+        \\{"protocol":3,"packages":[""],"targets":[]}
     , try affected.respond(a,
-        \\{"protocol": 2, "request": "affected", "round": 0,
+        \\{"protocol": 3, "request": "affected", "round": 0,
         \\ "changed": [{"path": "package.json", "kind": "modified"}],
         \\ "files": [{"path": "bun.lock", "kind": "unchanged", "head": "{}"},
         \\           {"path": "package.json", "kind": "modified", "base": "{\"name\": \"r\"}", "head": "{\"name\": \"s\"}"}],
-        \\ "stores": [{"name": "//:bun-workspace", "lockfiles": ["bun.lock"]}],
+        \\ "stores": [{"label": "//:bun-workspace", "lockfiles": ["bun.lock"]}],
         \\ "targets": [{"label": "//:bun-workspace", "package": "", "rule": "bun_workspace", "srcs": ["package.json", "bun.lock"], "reads": ["package.json"]}]}
     ));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"global":"bun.lock: the lockfile was deleted"}
+        \\{"protocol":3,"global":"bun.lock: the lockfile was deleted"}
     , try affected.respond(a,
-        \\{"protocol": 2, "request": "affected", "round": 0, "changed": [{"path": "bun.lock", "kind": "deleted"}],
+        \\{"protocol": 3, "request": "affected", "round": 0, "changed": [{"path": "bun.lock", "kind": "deleted"}],
         \\ "files": [{"path": "bun.lock", "kind": "deleted", "base": "{}"}], "stores": [], "targets": []}
     ));
-    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"unsupported affected protocol\"}", try affected.respond(a, "{\"protocol\": 1, \"request\": \"files\"}"));
-    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"this plugin reads no store, so it takes 1 round\"}", try affected.respond(a, "{\"protocol\": 2, \"request\": \"affected\", \"round\": 1}"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"unsupported affected protocol\"}", try affected.respond(a, "{\"protocol\": 2, \"request\": \"files\"}"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"this plugin reads no store, so it takes 1 round\"}", try affected.respond(a, "{\"protocol\": 3, \"request\": \"affected\", \"round\": 1}"));
 }

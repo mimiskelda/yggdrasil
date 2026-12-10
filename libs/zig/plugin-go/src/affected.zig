@@ -11,7 +11,7 @@ const semver = @import("semver.zig");
 const sync = @import("sync.zig");
 const path = @import("path.zig");
 
-pub const protocol_version = 2;
+pub const protocol_version = 3;
 
 pub const file_globs = [_][]const u8{ "**/*.go", "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum" };
 
@@ -39,7 +39,7 @@ pub const Candidate = struct {
 };
 
 pub const StoreDecl = struct {
-    name: []const u8,
+    label: []const u8,
     lockfiles: []const []const u8 = &.{},
 };
 
@@ -49,7 +49,7 @@ pub const StoreFile = struct {
 };
 
 pub const StoreReply = struct {
-    name: []const u8 = "",
+    label: []const u8 = "",
     files: []const StoreFile = &.{},
     missing: []const []const u8 = &.{},
 };
@@ -125,7 +125,7 @@ pub fn respond(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     };
     if (pending) |p| {
         const reply = request.store orelse return json(a, .{ .protocol = protocol_version, .@"error" = "a read round came back without \"store\"" });
-        if (!std.mem.eql(u8, reply.name, p.store)) return json(a, .{ .protocol = protocol_version, .@"error" = "a read round came back for another store" });
+        if (!std.mem.eql(u8, reply.label, p.store)) return json(a, .{ .protocol = protocol_version, .@"error" = "a read round came back for another store" });
         try learn(a, &knowledge, p, reply);
     }
 
@@ -712,7 +712,7 @@ fn analyze(an: *Analysis, base: *const FileMap, head: *const FileMap, stores: []
     for (stores) |s| {
         for (h.lockfiles) |l| {
             if (contains(s.lockfiles, l)) {
-                an.store = s.name;
+                an.store = s.label;
                 break;
             }
         }

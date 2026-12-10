@@ -96,14 +96,6 @@ pub const SyncResolverSpec = struct {
     options: []const SyncOption = &.{},
 };
 
-pub const PluginStoreSpec = struct {
-    name: []const u8,
-    plugin: []const u8,
-    module: PluginModule,
-    lockfile: []const u8,
-    lockfiles: []const []const u8,
-};
-
 pub const PluginSpec = struct {
     name: []const u8,
     module: PluginModule,
@@ -130,7 +122,6 @@ pub const WorkspaceConfig = struct {
     timeouts: timeout_mod.Timeouts = .{},
     flaky_attempts: attempts_mod.Attempts = .{},
     sync_resolvers: []const SyncResolverSpec = &.{},
-    plugin_stores: []const PluginStoreSpec = &.{},
     affected_plugins: []const AffectedPluginSpec = &.{},
     plugins: []const PluginSpec = &.{},
     execution_platforms: []const ExecutionPlatform = &.{},
@@ -150,13 +141,6 @@ pub const WorkspaceConfig = struct {
     pub fn findPlugin(self: *const WorkspaceConfig, plugin_name: []const u8) ?PluginSpec {
         for (self.plugins) |p| {
             if (std.mem.eql(u8, p.name, plugin_name)) return p;
-        }
-        return null;
-    }
-
-    pub fn findPluginStore(self: *const WorkspaceConfig, store_name: []const u8) ?PluginStoreSpec {
-        for (self.plugin_stores) |s| {
-            if (std.mem.eql(u8, s.name, store_name)) return s;
         }
         return null;
     }
@@ -249,7 +233,6 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
     var timeouts: ?timeout_mod.Timeouts = null;
     var flaky_attempts: ?attempts_mod.Attempts = null;
     var sync_resolvers: std.ArrayList(SyncResolverSpec) = .empty;
-    var plugin_stores: std.ArrayList(PluginStoreSpec) = .empty;
     var affected_plugins: std.ArrayList(AffectedPluginSpec) = .empty;
     var plugin_names: std.ArrayList([]const u8) = .empty;
     var plugins: std.ArrayList(PluginSpec) = .empty;
@@ -282,7 +265,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             try once(diag, vocab != null, "tags");
             vocab = try parseTagsBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "plugin")) {
-            try plugins.append(a, try parsePlugin(a, node, &plugin_names, &sync_resolvers, &plugin_stores, &affected_plugins, diag));
+            try plugins.append(a, try parsePlugin(a, node, &plugin_names, &sync_resolvers, &affected_plugins, diag));
         } else if (std.mem.eql(u8, node.name, "affected")) {
             try once(diag, global_inputs != null, "affected");
             global_inputs = try parseAffectedBlock(a, node, diag);
@@ -332,21 +315,10 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         diagnostic.report(diag, "WORKSPACE.kdl names two rules sources: keep either `rules_dir` or the `rules` block", .{});
         return error.InvalidWorkspace;
     }
-    {
-        var names = std.StringHashMapUnmanaged(void).empty;
-        defer names.deinit(allocator);
-        for (toolchains.items) |tc| try names.put(allocator, tc.name, {});
-        for (plugin_stores.items) |ps| {
-            if ((try names.getOrPut(allocator, ps.name)).found_existing) {
-                diagnostic.report(diag, "WORKSPACE.kdl: store \"{s}\" (plugin \"{s}\") takes a name a toolchain or another store already has", .{ ps.name, ps.plugin });
-                return error.InvalidWorkspace;
-            }
-        }
-        if (names.contains(rule_scripts_mount)) {
-            diagnostic.report(diag, "WORKSPACE.kdl: '{s}' is reserved for the rules root's scripts/ mount; no toolchain or plugin store may take that name", .{rule_scripts_mount});
-            return error.InvalidWorkspace;
-        }
-    }
+    for (toolchains.items) |tc| if (std.mem.eql(u8, tc.name, rule_scripts_mount)) {
+        diagnostic.report(diag, "WORKSPACE.kdl: '{s}' is reserved for the rules root's scripts/ mount; no toolchain may take that name", .{rule_scripts_mount});
+        return error.InvalidWorkspace;
+    };
 
     return .{
         .arena = arena,
@@ -363,7 +335,6 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         .timeouts = timeouts orelse .{},
         .flaky_attempts = flaky_attempts orelse .{},
         .sync_resolvers = try sync_resolvers.toOwnedSlice(a),
-        .plugin_stores = try plugin_stores.toOwnedSlice(a),
         .affected_plugins = try affected_plugins.toOwnedSlice(a),
         .plugins = try plugins.toOwnedSlice(a),
         .execution_platforms = execution_platforms orelse &.{},
@@ -631,7 +602,6 @@ fn parsePlugin(
     node: kdl.Node,
     names: *std.ArrayList([]const u8),
     resolvers: *std.ArrayList(SyncResolverSpec),
-    stores: *std.ArrayList(PluginStoreSpec),
     affected: *std.ArrayList(AffectedPluginSpec),
     diag: ?*diagnostic.Diagnostic,
 ) WorkspaceError!PluginSpec {
@@ -683,7 +653,9 @@ fn parsePlugin(
             }
             try resolvers.append(a, .{ .name = name, .module = module, .include = include.items, .exclude = exclude.items, .skips = skips.items, .options = options.items });
         } else if (std.mem.eql(u8, child.name, "store")) {
-            try stores.append(a, try parsePluginStore(a, name, module, child, diag));
+            const shown = if (child.args.len > 0) child.args[0].asString() orelse "<name>" else "<name>";
+            diagnostic.report(diag, "plugin \"{s}\": WORKSPACE.kdl no longer declares stores; delete `store \"{f}\"` and let the target that owns the lock files define it in BUILD.kdl (go_workspace, cargo_workspace, bun_workspace, terraform_module, or `plugin_store \"<name>\" {{ plugin \"{s}\"; srcs \"<lock file>\" ... }}`), then request it by role and that target's label", .{ name, std.zig.fmtString(shown), name });
+            return error.InvalidWorkspace;
         } else if (std.mem.eql(u8, child.name, "affected")) {
             const usage = "`affected` takes one or more workspace-relative globs of the files the plugin narrows, e.g. `affected \"**/go.mod\" \"**/go.sum\"`, once";
             if (has_affected or child.args.len == 0 or child.properties.len != 0 or child.children.len != 0) {
@@ -698,7 +670,7 @@ fn parsePlugin(
             };
             try affected.append(a, .{ .name = name, .module = module, .claims = claims });
         } else {
-            diagnostic.report(diag, "plugin \"{s}\": '{s}' is not `sync`, `store` or `affected`", .{ name, child.name });
+            diagnostic.report(diag, "plugin \"{s}\": '{s}' is not `sync` or `affected`", .{ name, child.name });
             return error.InvalidWorkspace;
         }
     }
@@ -738,65 +710,6 @@ fn parseSyncOption(a: Allocator, plugin: []const u8, node: kdl.Node, diag: ?*dia
         };
     }
     return .{ .name = try a.dupe(u8, name), .values = values };
-}
-
-fn parsePluginStore(a: Allocator, plugin: []const u8, module: PluginModule, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!PluginStoreSpec {
-    if (node.args.len != 1) return reject(diag, "plugin \"{s}\": `store \"<name>\"` takes one name", .{plugin});
-    const name = node.args[0].asString() orelse return reject(diag, "plugin \"{s}\": a store name must be a string", .{plugin});
-    if (!isToolchainName(name)) {
-        diagnostic.report(diag, "plugin \"{s}\": store name \"{f}\" must start with a lowercase letter and use only [a-z0-9_]", .{ plugin, std.zig.fmtString(name) });
-        return error.InvalidWorkspace;
-    }
-    for (node.properties) |prop| {
-        if (std.mem.eql(u8, prop.key, "lockfile")) {
-            const shown = prop.value.asString() orelse "<path>";
-            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\": `lockfile=` is no longer accepted; name every lock file in one `lockfile` child, in order: `store \"{s}\" {{ lockfile \"{f}\" }}`", .{ plugin, name, name, std.zig.fmtString(shown) });
-            return error.InvalidWorkspace;
-        }
-        diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" takes no properties, only one `lockfile \"<path>\" ...` child", .{ plugin, name });
-        return error.InvalidWorkspace;
-    }
-    var lockfiles: std.ArrayList([]const u8) = .empty;
-    var seen_node = false;
-    for (node.children) |child| {
-        if (!std.mem.eql(u8, child.name, "lockfile") or child.properties.len != 0 or child.children.len != 0) {
-            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" takes only one `lockfile \"<path>\" ...` child", .{ plugin, name });
-            return error.InvalidWorkspace;
-        }
-        if (seen_node) {
-            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" has a second `lockfile` child; list every lock file in one `lockfile` node, in order", .{ plugin, name });
-            return error.InvalidWorkspace;
-        }
-        seen_node = true;
-        if (child.args.len == 0) {
-            diagnostic.report(diag, "plugin \"{s}\": store \"{s}\": a `lockfile` child needs at least one path", .{ plugin, name });
-            return error.InvalidWorkspace;
-        }
-        for (child.args) |arg| {
-            const v = arg.asString() orelse return reject(diag, "plugin \"{s}\": store \"{s}\": a lock file path must be a string", .{ plugin, name });
-            if (std.mem.eql(u8, v, ".")) {
-                diagnostic.report(diag, "plugin \"{s}\": store \"{s}\": lock file \".\" is not a file", .{ plugin, name });
-                return error.InvalidWorkspace;
-            }
-            try requireSafePath(diag, "store", name, "lockfile", v);
-            for (lockfiles.items) |seen| if (std.mem.eql(u8, seen, v)) {
-                diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" lists lock file {s} twice", .{ plugin, name, v });
-                return error.InvalidWorkspace;
-            };
-            try lockfiles.append(a, try a.dupe(u8, v));
-        }
-    }
-    if (!seen_node) {
-        diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" names no lock file; add a `lockfile \"<path>\" ...` child", .{ plugin, name });
-        return error.InvalidWorkspace;
-    }
-    return .{
-        .name = try a.dupe(u8, name),
-        .plugin = plugin,
-        .module = module,
-        .lockfile = lockfiles.items[0],
-        .lockfiles = try lockfiles.toOwnedSlice(a),
-    };
 }
 
 fn parsePluginModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!PluginModule {
@@ -1604,7 +1517,7 @@ test "parse WORKSPACE.kdl tags vocabulary and affected global_inputs" {
     try std.testing.expect(empty.tags.declared);
 }
 
-test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
+test "parse WORKSPACE.kdl plugins with sync and affected capabilities" {
     var ws = try parse(std.testing.allocator,
         \\plugin "typescript" wasm="//libs/zig/plugin-ts:wasm" {
         \\    sync {
@@ -1623,12 +1536,6 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
         \\        skip "terraform_destroy"
         \\        skip "terraform_apply" "terraform_plan" in="infra/modules/**"
         \\        option "mode" "a" #true
-        \\    }
-        \\    store "tf_live" {
-        \\        lockfile "infra/live/.terraform.lock.hcl"
-        \\    }
-        \\    store "tf_dev" {
-        \\        lockfile "infra/dev/.terraform.lock.hcl"
         \\    }
         \\}
         \\plugin "go" wasm="tools/go.wasm" {
@@ -1665,17 +1572,10 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
     try std.testing.expect(tf_options[0].values[1].bool);
     try std.testing.expectEqual(0, ts.skips.len);
 
-    try std.testing.expectEqual(2, ws.plugin_stores.len);
-    const live = ws.findPluginStore("tf_live").?;
-    try std.testing.expectEqualStrings("terraform", live.plugin);
-    try std.testing.expectEqualStrings("infra/live/.terraform.lock.hcl", live.lockfile);
-    try std.testing.expectEqual(@as(usize, 1), live.lockfiles.len);
-    try std.testing.expectEqualStrings("https://example.com/plugin-terraform.wasm", live.module.http.url);
-    try std.testing.expect(ws.findPluginStore("terraform") == null);
     try std.testing.expectEqual(5, ws.plugins.len);
     try std.testing.expectEqualStrings("unused.wasm", ws.findPlugin("unused").?.module.path);
     try std.testing.expectEqualStrings("//libs/zig/plugin-ts:wasm", ws.findPlugin("typescript").?.module.label);
-    try std.testing.expect(ws.findPlugin("tf_live") == null);
+    try std.testing.expect(ws.findPlugin("plugin-ts") == null);
 
     const invalid = [_][]const u8{
         "plugin \"a\" wasm=\"a.wasm\" {\n    sync\n}",
@@ -1696,9 +1596,6 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
         "plugin \"a\" wasm=\"a.wasm\"\nplugin \"a\" wasm=\"b.wasm\"",
         "plugin \"a\" wasm=\"a.wasm\" { other \"x\" }",
         "plugin \"a\" \"b\" wasm=\"a.wasm\"",
-        "plugin \"a\" wasm=\"a.wasm\" { store \"S\" { lockfile \"x.lock\" } }",
-        "plugin \"a\" wasm=\"a.wasm\" { store \"s\" { lockfile \"x.lock\" }; store \"s\" { lockfile \"y.lock\" } }",
-        "plugin \"a\" wasm=\"a.wasm\" { store \"rule_scripts\" { lockfile \"x.lock\" } }",
         "plugin \"a\" wasm=\"a.wasm\" { affected }",
         "plugin \"a\" wasm=\"a.wasm\" { affected \"/abs/go.mod\" }",
         "plugin \"a\" wasm=\"a.wasm\" { affected \"\" }",
@@ -1710,50 +1607,21 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
     }
 }
 
-test "a store names its lock files in one lockfile child, in order, and a missing, second or invalid node, a duplicate or unsafe path, or a property is refused naming it" {
+test "a store child is refused, naming the target that defines a store instead" {
     const gpa = std.testing.allocator;
-    var ws = try parse(gpa,
-        \\plugin "go" wasm="go.wasm" {
-        \\    store "go_modules" {
-        \\        lockfile "go.work.sum" "app/go.sum" "lib/go.sum"
-        \\    }
-        \\    store "single" {
-        \\        lockfile "one/go.sum"
-        \\    }
-        \\}
-    );
-    defer ws.deinit();
-    const multi = ws.findPluginStore("go_modules").?;
-    try std.testing.expectEqualStrings("go.work.sum", multi.lockfile);
-    try std.testing.expectEqual(@as(usize, 3), multi.lockfiles.len);
-    for ([_][]const u8{ "go.work.sum", "app/go.sum", "lib/go.sum" }, multi.lockfiles) |want, got| try std.testing.expectEqualStrings(want, got);
-    const single = ws.findPluginStore("single").?;
-    try std.testing.expectEqualStrings("one/go.sum", single.lockfile);
-    try std.testing.expectEqual(@as(usize, 1), single.lockfiles.len);
-    try std.testing.expectEqualStrings("one/go.sum", single.lockfiles[0]);
-
-    const cases = [_]struct { store: []const u8, msg: []const u8 }{
-        .{ .store = "store \"s\"", .msg = "plugin \"go\": store \"s\" names no lock file; add a `lockfile \"<path>\" ...` child" },
-        .{ .store = "store \"s\" { }", .msg = "plugin \"go\": store \"s\" names no lock file; add a `lockfile \"<path>\" ...` child" },
-        .{ .store = "store \"s\" lockfile=\"go.sum\"", .msg = "plugin \"go\": store \"s\": `lockfile=` is no longer accepted; name every lock file in one `lockfile` child, in order: `store \"s\" { lockfile \"go.sum\" }`" },
-        .{ .store = "store \"s\" lockfile=\"go.work.sum\" { lockfile \"a/go.sum\"; }", .msg = "plugin \"go\": store \"s\": `lockfile=` is no longer accepted; name every lock file in one `lockfile` child, in order: `store \"s\" { lockfile \"go.work.sum\" }`" },
-        .{ .store = "store \"s\" registry=\"y\" { lockfile \"a/go.sum\"; }", .msg = "plugin \"go\": store \"s\" takes no properties, only one `lockfile \"<path>\" ...` child" },
-        .{ .store = "store \"s\" { lockfile \"a/go.sum\"; lockfile \"b/go.sum\"; }", .msg = "plugin \"go\": store \"s\" has a second `lockfile` child; list every lock file in one `lockfile` node, in order" },
-        .{ .store = "store \"s\" { lockfile \"a/go.sum\" \"a/go.sum\"; }", .msg = "plugin \"go\": store \"s\" lists lock file a/go.sum twice" },
-        .{ .store = "store \"s\" { lockfile \"../go.sum\"; }", .msg = "store 's' lockfile \"../go.sum\" must be \".\" or a relative path without empty, \".\" or \"..\" components, ':', '\\' or NUL" },
-        .{ .store = "store \"s\" { lockfile \".\"; }", .msg = "plugin \"go\": store \"s\": lock file \".\" is not a file" },
-        .{ .store = "store \"s\" { lockfile; }", .msg = "plugin \"go\": store \"s\": a `lockfile` child needs at least one path" },
-        .{ .store = "store \"s\" { lockfile 1; }", .msg = "plugin \"go\": store \"s\": a lock file path must be a string" },
-        .{ .store = "store \"s\" { registry \"x\"; }", .msg = "plugin \"go\": store \"s\" takes only one `lockfile \"<path>\" ...` child" },
-        .{ .store = "store \"s\" { lockfile \"a/go.sum\" optional=#true; }", .msg = "plugin \"go\": store \"s\" takes only one `lockfile \"<path>\" ...` child" },
+    const cases = [_]struct { store: []const u8, shown: []const u8 }{
+        .{ .store = "store \"go_modules\" { lockfile \"go.sum\"; }", .shown = "go_modules" },
+        .{ .store = "store lockfile=\"go.sum\"", .shown = "<name>" },
     };
     for (cases) |c| {
-        const src = try std.fmt.allocPrint(gpa, "plugin \"go\" wasm=\"go.wasm\" {{ {s}; }}", .{c.store});
+        const src = try std.fmt.allocPrint(gpa, "plugin \"go\" wasm=\"go.wasm\" {{ sync {{ include \"**\"; }}; {s}; }}", .{c.store});
         defer gpa.free(src);
         var diag = diagnostic.Diagnostic.init(gpa);
         defer diag.deinit();
         try std.testing.expectError(error.InvalidWorkspace, parseReporting(gpa, src, &diag));
-        try expectLocated(gpa, "WORKSPACE.kdl:1:1: ", c.msg, diag.get().?);
+        const msg = try std.fmt.allocPrint(gpa, "plugin \"go\": WORKSPACE.kdl no longer declares stores; delete `store \"{s}\"` and let the target that owns the lock files define it in BUILD.kdl (go_workspace, cargo_workspace, bun_workspace, terraform_module, or `plugin_store \"<name>\" {{ plugin \"go\"; srcs \"<lock file>\" ... }}`), then request it by role and that target's label", .{c.shown});
+        defer gpa.free(msg);
+        try expectLocated(gpa, "WORKSPACE.kdl:1:1: ", msg, diag.get().?);
     }
 }
 

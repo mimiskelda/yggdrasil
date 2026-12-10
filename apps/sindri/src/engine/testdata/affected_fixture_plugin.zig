@@ -1,7 +1,7 @@
 const std = @import("std");
 
 const gpa = std.heap.wasm_allocator;
-const protocol = 2;
+const protocol = 3;
 
 export fn sindri_alloc(len: i32) i32 {
     const buf = gpa.alloc(u8, @intCast(len)) catch unreachable;
@@ -9,7 +9,7 @@ export fn sindri_alloc(len: i32) i32 {
 }
 
 export fn sindri_plugin(_: i32, _: i32) i64 {
-    return pack("{\"protocol\":1,\"capabilities\":{\"affected\":2,\"store\":3}}");
+    return pack("{\"protocol\":1,\"capabilities\":{\"affected\":3,\"store\":4}}");
 }
 
 export fn sindri_affected(ptr: i32, len: i32) i64 {
@@ -20,7 +20,7 @@ export fn sindri_affected(ptr: i32, len: i32) i64 {
 
 export fn sindri_store(ptr: i32, len: i32) i64 {
     const input = @as([*]const u8, @ptrFromInt(@as(usize, @intCast(ptr))))[0..@intCast(len)];
-    const out = storePlan(input) catch |err| std.json.Stringify.valueAlloc(gpa, .{ .protocol = 3, .@"error" = @errorName(err) }, .{}) catch unreachable;
+    const out = storePlan(input) catch |err| std.json.Stringify.valueAlloc(gpa, .{ .protocol = 4, .@"error" = @errorName(err) }, .{}) catch unreachable;
     return pack(out);
 }
 
@@ -99,7 +99,7 @@ fn respond(input: []const u8) ![]const u8 {
     const request = (try std.json.parseFromSliceLeaky(std.json.Value, gpa, input, .{})).object;
     const kind = optString(request, "request") orelse return failure("missing request kind", .{});
 
-    if (std.mem.eql(u8, kind, "files")) return "{\"protocol\":2,\"files\":[\"**/deps.lock\",\"**/uses.txt\"]}";
+    if (std.mem.eql(u8, kind, "files")) return "{\"protocol\":3,\"files\":[\"**/deps.lock\",\"**/uses.txt\"]}";
     if (!std.mem.eql(u8, kind, "affected")) return failure("unknown request {s}", .{kind});
 
     const files = request.get("files").?.array.items;
@@ -206,7 +206,7 @@ fn storePlan(input: []const u8) ![]const u8 {
     var jws: std.json.Stringify = .{ .writer = &out.writer };
     try jws.beginObject();
     try jws.objectField("protocol");
-    try jws.write(3);
+    try jws.write(4);
     try jws.objectField("store");
     try jws.beginObject();
     try jws.objectField("files");
@@ -231,7 +231,7 @@ const LockRef = struct { store: []const u8, path: []const u8 };
 fn changedStoreLock(request: std.json.ObjectMap, changed: []const std.json.Value) ?LockRef {
     const stores = request.get("stores") orelse return null;
     for (stores.array.items) |st| for (st.object.get("lockfiles").?.array.items) |lf| {
-        for (changed) |c| if (std.mem.eql(u8, c.object.get("path").?.string, lf.string)) return .{ .store = st.object.get("name").?.string, .path = lf.string };
+        for (changed) |c| if (std.mem.eql(u8, c.object.get("path").?.string, lf.string)) return .{ .store = st.object.get("label").?.string, .path = lf.string };
     };
     return null;
 }

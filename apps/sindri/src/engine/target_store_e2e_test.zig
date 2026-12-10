@@ -15,6 +15,11 @@ const store_owner_rule =
     "\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":0}}]}]," ++
     "\"store\":{\"plugin\":\x01\"plugin\":\x02,\"lockfiles\":[\x01\"lockfile\":\x02]}}";
 
+const store_locks_rule =
+    "{\"depsets\":[{\"direct\":\x01\"src_artifact_ids\":\x02,\"generated\":[],\"transitive\":[]}],\"actions\":[],\"run_spec\":null," ++
+    "\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":0}}]}]," ++
+    "\"store\":{\"plugin\":\x01\"plugin\":\x02,\"lockfiles\":\x01\"lockfiles\":\x02}}";
+
 const store_consumer_rule =
     "{\"depsets\":[{\"direct\":[],\"generated\":[],\"transitive\":[]}," ++
     "{\"direct\":[],\"generated\":[\"\x04\"package\":\x02/out.txt\"],\"transitive\":[]}]," ++
@@ -93,6 +98,7 @@ const Fixture = struct {
         for ([_][2][]const u8{
             .{ "rules/genrule.zig", wat_fixture.genrule_template },
             .{ "rules/store_owner.zig", store_owner_rule },
+            .{ "rules/store_locks.zig", store_locks_rule },
             .{ "rules/store_consumer.zig", store_consumer_rule },
             .{ "rules/plain.zig", plain_rule },
             .{ "rules/store_runner.zig", store_runner_rule },
@@ -290,7 +296,7 @@ test "a store request fails at analysis unless its label is a dep that defines a
         .{
             .build = "store_consumer \"x\" {\n    deps \"//lock:store\"\n    role \"zig\"\n    store \"//lock:store\"\n}\n",
             .err = error.InvalidStoreRole,
-            .message = "rule for //pkg:x requested store //lock:store as role 'zig', which is the name of a toolchain or WORKSPACE.kdl store; choose another role",
+            .message = "rule for //pkg:x requested store //lock:store as role 'zig', which is the name of a toolchain; choose another role",
         },
         .{
             .build = "store_consumer \"x\" {\n    deps \"//lock:store\"\n    role \"Pkgs\"\n    store \"//lock:store\"\n}\n",
@@ -327,8 +333,92 @@ test "a label plugin whose own build requests a target-defined store it serves f
         \\
     );
     defer fx.deinit(gpa);
-    try fx.expectError(&.{"//pkg:x"}, error.ToolchainUnavailableForPlatform, "rule for //tools:plugin requested store //lock:store as role 'pkgs', but its plugin \"fixture\" is built from //tools:plugin, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path");
+    const message = "rule for //tools:plugin requested store //lock:store as role 'pkgs', but its plugin \"fixture\" is built from //tools:plugin, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path";
+    try fx.expectError(&.{"//pkg:x"}, error.ToolchainUnavailableForPlatform, message);
     try testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "sindri-out/pkg/out.txt", .{}));
+    try fx.expectError(&.{"//tools:plugin"}, error.ToolchainUnavailableForPlatform, message);
+}
+
+test "a store with several lock files reads a pin from the second and is keyed again when that file changes" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit(gpa);
+    const first_lock = try std.fmt.allocPrint(gpa, "base {s}\n", .{reg.base});
+    defer gpa.free(first_lock);
+    const second_lock = reg.lock[first_lock.len..];
+    var fx = try Fixture.init(io, gpa, label_plugin_workspace, first_lock, consumer_build, plugin_genrule);
+    defer fx.deinit(gpa);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "lock/BUILD.kdl", .data =
+        \\store_locks "store" {
+        \\    srcs "registry.lock" "deps/second.lock"
+        \\    plugin "fixture"
+        \\    lockfiles "lock/registry.lock" "lock/deps/second.lock"
+        \\}
+        \\
+    });
+    try fx.tmp.dir.createDirPath(io, "lock/deps");
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "lock/deps/second.lock", .data = second_lock });
+    const routes = reg.routes();
+    const x: []const []const u8 = &.{"//pkg:x"};
+
+    var built: BuildCall = .{ .fx = &fx, .labels = x };
+    try testing.expectEqual(@as(usize, 2), try serveWhile(reg.server, 2, &routes, &built));
+    const out = try fx.tmp.dir.readFileAlloc(io, "sindri-out/pkg/out.txt", gpa, .limited(256));
+    defer gpa.free(out);
+    try testing.expectEqualStrings("alpha\n", out);
+
+    var unchanged: BuildCall = .{ .fx = &fx, .labels = x };
+    try testing.expectEqual(@as(usize, 0), try serveWhile(reg.server, 0, &routes, &unchanged));
+    try testing.expectEqual(@as(usize, 0), unchanged.executed);
+
+    const edited = try std.fmt.allocPrint(gpa, "{s}mode normalize\n", .{second_lock});
+    defer gpa.free(edited);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "lock/deps/second.lock", .data = edited });
+    var rekeyed: BuildCall = .{ .fx = &fx, .labels = x };
+    try testing.expectEqual(@as(usize, 1), try serveWhile(reg.server, 1, &routes, &rekeyed));
+    try testing.expectEqual(@as(usize, 1), rekeyed.executed);
+}
+
+test "every label plugin is built before a build, since any target may define a store it serves" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(io, gpa,
+        \\workspace "w"
+        \\rules_dir "rules"
+        \\plugin "fixture" wasm="//tools:plugin" {
+        \\    sync { include "pkg/**"; }
+        \\}
+        \\
+    , "", "plain \"x\"\n", plugin_genrule);
+    defer fx.deinit(gpa);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "lock/BUILD.kdl", .data = "plain \"plain\"\n" });
+
+    var summary = try fx.build(&.{"//pkg:x"}, null);
+    defer summary.deinit();
+    const built = try fx.tmp.dir.readFileAlloc(io, "sindri-out/tools/plugin.wasm", gpa, .limited(1 << 20));
+    defer gpa.free(built);
+    try testing.expectEqualSlices(u8, store_fixture.wasm, built);
+}
+
+test "a build of only label plugins builds them once, in the build itself" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var fx = try Fixture.init(io, gpa, label_plugin_workspace, "base http://127.0.0.1:1\n", consumer_build, plugin_genrule);
+    defer fx.deinit(gpa);
+    const plugin: []const []const u8 = &.{"//tools:plugin"};
+
+    var first = try fx.build(plugin, null);
+    defer first.deinit();
+    try testing.expectEqual(@as(usize, 1), first.stats.executed);
+    const built = try fx.tmp.dir.readFileAlloc(io, "sindri-out/tools/plugin.wasm", gpa, .limited(1 << 20));
+    defer gpa.free(built);
+    try testing.expectEqualSlices(u8, store_fixture.wasm, built);
+
+    var second = try fx.build(plugin, null);
+    defer second.deinit();
+    try testing.expectEqual(@as(usize, 0), second.stats.executed);
+    try testing.expectEqual(@as(usize, 1), second.stats.cache_hits);
 }
 
 test "a run spec mounts a target-defined store under its role, and rejects a role that names a toolchain" {
@@ -388,7 +478,7 @@ test "a run spec mounts a target-defined store under its role, and rejects a rol
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "run/BUILD.kdl", .data = "store_runner \"r\" {\n    deps \"//lock:store\"\n    role \"zig\"\n    store \"//lock:store\"\n}\n" });
     var rejected: Run = .{ .fx = &fx, .env = &host_env, .diag = &diag };
     try testing.expectError(error.InvalidStoreRole, rejected.run());
-    try testing.expectEqualStrings("rule for //run:r requested store //lock:store as role 'zig', which is the name of a toolchain or WORKSPACE.kdl store; choose another role", diag.get().?);
+    try testing.expectEqualStrings("rule for //run:r requested store //lock:store as role 'zig', which is the name of a toolchain; choose another role", diag.get().?);
 }
 
 test "analyzeStores returns each target's store definition without building its label plugin" {

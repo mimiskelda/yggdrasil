@@ -128,15 +128,14 @@ test "a go.work with three modules: cross-module imports become deps, every modu
     });
 }
 
-test "the go_workspace target has no attributes, and the resolve request's stores are ignored" {
+test "the go_workspace target has no attributes" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const files = try std.json.Stringify.valueAlloc(a, work, .{});
-    const request = try std.fmt.allocPrint(a, "{{\"protocol\":2,\"request\":\"resolve\",\"files\":{s},\"skip\":[],\"options\":{{}},\"stores\":[{{\"name\":\"elsewhere\",\"lockfiles\":[\"x/go.sum\"]}}]}}", .{files});
+    const request = try std.fmt.allocPrint(a, "{{\"protocol\":3,\"request\":\"resolve\",\"files\":{s},\"skip\":[],\"options\":{{}}}}", .{files});
     const out = try root.resolve(a, request);
-    try testing.expect(std.mem.startsWith(u8, out, "{\"protocol\":2,\"packages\":[{\"dir\":\"\",\"targets\":[{\"rule\":\"go_workspace\",\"name\":\"go-workspace\",\"srcs\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"globs\":[],\"files\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"provides\":[],\"deps\":[]}"));
-    try testing.expectEqualStrings(out, try root.resolve(a, try std.fmt.allocPrint(a, "{{\"protocol\":2,\"request\":\"resolve\",\"files\":{s},\"skip\":[],\"options\":{{}}}}", .{files})));
+    try testing.expect(std.mem.startsWith(u8, out, "{\"protocol\":3,\"packages\":[{\"dir\":\"\",\"targets\":[{\"rule\":\"go_workspace\",\"name\":\"go-workspace\",\"srcs\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"globs\":[],\"files\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"provides\":[],\"deps\":[]}"));
 }
 
 test "go.work errors: a use without go.mod, a replace outside the workspace, a malformed go.mod" {
@@ -206,7 +205,7 @@ test "the declare request lists the file globs and every rule sync can emit" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings(
-        "{\"protocol\":2,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\"],\"rules\":[" ++
+        "{\"protocol\":3,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\"],\"rules\":[" ++
             "{\"rule\":\"go_workspace\",\"kind\":\"required\",\"name\":\"go-workspace\",\"when\":\"every go.work, and every go.mod outside one; every Go target depends on it\"}," ++
             "{\"rule\":\"go_library\",\"kind\":\"required\",\"when\":\"every Go package other than main, named after its import path\"}," ++
             "{\"rule\":\"go_binary\",\"kind\":\"default\",\"when\":\"every main package, named after its import path\"}," ++
@@ -215,7 +214,7 @@ test "the declare request lists the file globs and every rule sync can emit" {
             "{\"rule\":\"go_fmt\",\"kind\":\"default\",\"name\":\"fmt\",\"when\":\"every package\"}," ++
             "{\"rule\":\"go_fmt_check\",\"kind\":\"default\",\"name\":\"fmt-check\",\"when\":\"every package\"}" ++
             "],\"options\":[]}",
-        try root.resolve(arena.allocator(), "{\"protocol\":2,\"request\":\"declare\",\"stores\":[]}"),
+        try root.resolve(arena.allocator(), "{\"protocol\":3,\"request\":\"declare\"}"),
     );
 }
 
@@ -223,9 +222,9 @@ test "a request of sync protocol 1, the old files request, an unknown request an
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"unsupported sync protocol 1\"}", try root.resolve(a, "{\"protocol\":1,\"request\":\"files\"}"));
-    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"unknown request\"}", try root.resolve(a, "{\"protocol\":2,\"request\":\"files\"}"));
-    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"malformed resolve request\"}", try root.resolve(a, "{"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"unsupported sync protocol 1\"}", try root.resolve(a, "{\"protocol\":1,\"request\":\"files\"}"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"unknown request\"}", try root.resolve(a, "{\"protocol\":3,\"request\":\"files\"}"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"malformed resolve request\"}", try root.resolve(a, "{"));
 }
 
 test "a rule skipped in the whole scope is never emitted" {
@@ -266,12 +265,12 @@ test "the resolve request's skip list reaches the reply" {
     defer arena.deinit();
     const a = arena.allocator();
     const out = try root.resolve(a,
-        \\{"protocol":2,"request":"resolve","stores":[],"options":{},
+        \\{"protocol":3,"request":"resolve","options":{},
         \\"skip":[{"rule":"go_vet","in":["**"]},{"rule":"go_fmt","in":["**"]},{"rule":"go_fmt_check","in":["lib"]}],
         \\"files":[{"path":"go.mod","contents":"module example.com/m\n"},{"path":"lib/lib.go","contents":"package lib\n"}]}
     );
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"","targets":[{"rule":"go_workspace","name":"go-workspace","srcs":["go.mod"],"globs":[],"files":["go.mod"],"provides":[],"deps":[]}]},{"dir":"lib","targets":[{"rule":"go_library","name":"lib","srcs":["lib.go"],"globs":[],"files":["lib.go"],"provides":["example.com/m/lib"],"deps":[{"dir":"","name":"go-workspace"}]}]}]}
+        \\{"protocol":3,"packages":[{"dir":"","targets":[{"rule":"go_workspace","name":"go-workspace","srcs":["go.mod"],"globs":[],"files":["go.mod"],"provides":[],"deps":[]}]},{"dir":"lib","targets":[{"rule":"go_library","name":"lib","srcs":["lib.go"],"globs":[],"files":["lib.go"],"provides":["example.com/m/lib"],"deps":[{"dir":"","name":"go-workspace"}]}]}]}
     , out);
 }
 

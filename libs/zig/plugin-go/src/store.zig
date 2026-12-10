@@ -4,7 +4,7 @@ const sdk = @import("sindri_plugin");
 const go_sum = @import("go_sum.zig");
 const module_path = @import("module_path.zig");
 
-pub const protocol_version = 3;
+pub const protocol_version = 4;
 pub const proxy = "https://proxy.golang.org";
 
 pub const Lockfile = struct {
@@ -17,7 +17,6 @@ pub const Entry = sdk.store.Entry;
 const Request = struct {
     protocol: i64,
     request: []const u8,
-    store: []const u8 = "",
     lockfiles: []const Lockfile,
     round: i64 = 0,
     listing: []const Entry = &.{},

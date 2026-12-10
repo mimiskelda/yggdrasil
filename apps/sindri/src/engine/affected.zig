@@ -290,28 +290,45 @@ pub fn diffBuildFile(allocator: Allocator, old_source: ?[]const u8, new_source: 
     return .{ .targets = try names.toOwnedSlice(allocator) };
 }
 
-fn workspaceFingerprints(allocator: Allocator, doc: kdl.Document) Allocator.Error![]u64 {
-    var list: std.ArrayList(u64) = .empty;
-    errdefer list.deinit(allocator);
+const Fingerprints = struct {
+    nodes: []u64,
+    plugins: []PluginPin,
+};
+
+const PluginPin = struct {
+    name: []const u8,
+    pin: u64,
+};
+
+fn workspaceFingerprints(allocator: Allocator, doc: kdl.Document) Allocator.Error!Fingerprints {
+    var nodes: std.ArrayList(u64) = .empty;
+    errdefer nodes.deinit(allocator);
+    var plugins: std.ArrayList(PluginPin) = .empty;
+    errdefer plugins.deinit(allocator);
     for (doc.nodes) |node| {
         if (std.mem.eql(u8, node.name, "tags")) continue;
         if (std.mem.eql(u8, node.name, "plugin")) {
-            const kept = try allocator.alloc(kdl.Node, node.children.len);
-            defer allocator.free(kept);
-            var n: usize = 0;
-            for (node.children) |child| if (!std.mem.eql(u8, child.name, "sync")) {
-                kept[n] = child;
-                n += 1;
-            };
-            if (n == 0) continue;
-            var without_sync = node;
-            without_sync.children = kept[0..n];
-            try list.append(allocator, try fingerprintNode(allocator, without_sync, .none));
+            var module = node;
+            module.children = &.{};
+            const name = if (node.args.len > 0) node.args[0].asString() orelse "" else "";
+            try plugins.append(allocator, .{ .name = name, .pin = try fingerprintNode(allocator, module, .none) });
             continue;
         }
-        try list.append(allocator, try fingerprintNode(allocator, node, .none));
+        try nodes.append(allocator, try fingerprintNode(allocator, node, .none));
     }
-    return list.toOwnedSlice(allocator);
+    return .{ .nodes = try nodes.toOwnedSlice(allocator), .plugins = try plugins.toOwnedSlice(allocator) };
+}
+
+fn pluginPinChanged(old: []const PluginPin, new: []const PluginPin) bool {
+    for (old) |o| {
+        for (new) |n| {
+            if (std.mem.eql(u8, o.name, n.name)) {
+                if (o.pin != n.pin) return true;
+                break;
+            }
+        } else return true;
+    }
+    return false;
 }
 
 pub fn workspaceChangedIgnoringTags(allocator: Allocator, old_source: ?[]const u8, new_source: []const u8) Allocator.Error!bool {
@@ -328,10 +345,12 @@ pub fn workspaceChangedIgnoringTags(allocator: Allocator, old_source: ?[]const u
     defer new_doc.deinit();
 
     const a = try workspaceFingerprints(allocator, old_doc);
-    defer allocator.free(a);
+    defer allocator.free(a.nodes);
+    defer allocator.free(a.plugins);
     const b = try workspaceFingerprints(allocator, new_doc);
-    defer allocator.free(b);
-    return !std.mem.eql(u64, a, b);
+    defer allocator.free(b.nodes);
+    defer allocator.free(b.plugins);
+    return !std.mem.eql(u64, a.nodes, b.nodes) or pluginPinChanged(a.plugins, b.plugins);
 }
 
 pub const IndexTarget = struct {
@@ -857,34 +876,35 @@ test "workspaceChangedIgnoringTags ignores the tag vocabulary only" {
     const synced = old ++ "\nplugin \"ts\" wasm=\"r.wasm\" {\n    sync { include \"**\"; }\n}\n";
     try testing.expect(!try workspaceChangedIgnoringTags(a, old, synced));
     const resynced = old ++ "\nplugin \"ts\" url=\"https://e.invalid/r2.wasm\" sha256=\"2222222222222222222222222222222222222222222222222222222222222222\" {\n    sync { include \"apps/**\"; }\n}\n";
-    try testing.expect(!try workspaceChangedIgnoringTags(a, synced, resynced));
+    try testing.expect(try workspaceChangedIgnoringTags(a, synced, resynced));
     try testing.expect(try workspaceChangedIgnoringTags(a, old, bumped));
     try testing.expect(try workspaceChangedIgnoringTags(a, null, old));
     try testing.expect(try workspaceChangedIgnoringTags(a, old, "workspace {"));
 }
 
-test "workspaceChangedIgnoringTags counts a plugin with a store, whose url and sha256 change action keys" {
+test "workspaceChangedIgnoringTags counts a plugin's module changing or the plugin going, since a target-defined store keys on it, but not its children or a new plugin" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const plugin =
         \\plugin "tf" url="https://e.invalid/tf-{s}.wasm" sha256="{s}" {{
         \\    sync {{ include "{s}"; }}
-        \\    store "tf_live" {{
-        \\        lockfile "infra/live/.terraform.lock.hcl"
-        \\    }}
+        \\    affected "{s}"
         \\}}
         \\
     ;
     const one = "1111111111111111111111111111111111111111111111111111111111111111";
-    const old = try std.fmt.allocPrint(a, plugin, .{ "1", one, "infra/**" });
-    const rescoped = try std.fmt.allocPrint(a, plugin, .{ "1", one, "apps/**" });
-    const repinned = try std.fmt.allocPrint(a, plugin, .{ "2", "2222222222222222222222222222222222222222222222222222222222222222", "infra/**" });
+    const old = try std.fmt.allocPrint(a, plugin, .{ "1", one, "infra/**", "**/.terraform.lock.hcl" });
+    const rescoped = try std.fmt.allocPrint(a, plugin, .{ "1", one, "apps/**", "infra/.terraform.lock.hcl" });
+    const repinned = try std.fmt.allocPrint(a, plugin, .{ "2", "2222222222222222222222222222222222222222222222222222222222222222", "infra/**", "**/.terraform.lock.hcl" });
+    const added = try std.fmt.allocPrint(a, "{s}plugin \"go\" wasm=\"//tools:go\"\n", .{old});
+    const relabelled = try std.fmt.allocPrint(a, "{s}plugin \"go\" wasm=\"//tools:go2\"\n", .{old});
     try testing.expect(!try workspaceChangedIgnoringTags(a, old, rescoped));
     try testing.expect(try workspaceChangedIgnoringTags(a, old, repinned));
     try testing.expect(try workspaceChangedIgnoringTags(a, null, old));
-    const storeless = "plugin \"tf\" url=\"https://e.invalid/tf-1.wasm\" sha256=\"" ++ one ++ "\" {\n    sync { include \"infra/**\"; }\n}\n";
-    try testing.expect(try workspaceChangedIgnoringTags(a, old, storeless));
+    try testing.expect(!try workspaceChangedIgnoringTags(a, old, added));
+    try testing.expect(try workspaceChangedIgnoringTags(a, added, old));
+    try testing.expect(try workspaceChangedIgnoringTags(a, added, relabelled));
 }
 
 const sample_targets = [_]IndexTarget{

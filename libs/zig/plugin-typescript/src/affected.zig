@@ -10,7 +10,7 @@ const sdk = @import("sindri_plugin");
 const json = sdk.reply.json;
 const bun_lock = @import("bun_lock.zig");
 
-pub const protocol_version = 2;
+pub const protocol_version = 3;
 
 pub const lockfile_name = "bun.lock";
 pub const manifest_name = "package.json";

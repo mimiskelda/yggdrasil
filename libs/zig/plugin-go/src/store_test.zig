@@ -34,7 +34,6 @@ fn send(a: std.mem.Allocator, c: Call) ![]const u8 {
     try jws.write(.{
         .protocol = c.protocol,
         .request = c.request,
-        .store = "go_modules",
         .lockfiles = c.lockfiles,
         .platform = .{ .os = "linux", .arch = "x86_64" },
         .round = c.round,
@@ -55,7 +54,7 @@ fn expectError(c: Call, expected: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const parsed = try std.json.parseFromSliceLeaky(struct { protocol: i64, @"error": []const u8 }, a, try send(a, c), .{});
-    try testing.expectEqual(@as(i64, 3), parsed.protocol);
+    try testing.expectEqual(@as(i64, 4), parsed.protocol);
     try testing.expectEqualStrings(expected, parsed.@"error");
 }
 
@@ -73,7 +72,7 @@ fn parsePlan(a: std.mem.Allocator, c: Call) !Plan {
 }
 
 test "the plan for one module downloads its go.mod and zip, pinned by checked, and writes .info and .ziphash" {
-    try expectReply(.{ .lockfiles = &.{.{ .path = "go.sum", .contents = toml_lines }} }, "{\"protocol\":3,\"store\":{\"archives\":[" ++
+    try expectReply(.{ .lockfiles = &.{.{ .path = "go.sum", .contents = toml_lines }} }, "{\"protocol\":4,\"store\":{\"archives\":[" ++
         "{\"url\":\"https://proxy.golang.org/github.com/!burnt!sushi/toml/@v/v1.6.0.mod\",\"checked\":\"" ++ toml_mod ++ "\",\"format\":\"file\",\"dest\":\"cache/download/github.com/!burnt!sushi/toml/@v/v1.6.0.mod\"}," ++
         "{\"url\":\"https://proxy.golang.org/github.com/!burnt!sushi/toml/@v/v1.6.0.zip\",\"checked\":\"" ++ toml_zip ++ "\",\"format\":\"zip\",\"strip_components\":3,\"dest\":\"github.com/!burnt!sushi/toml@v1.6.0\"}]," ++
         "\"files\":[" ++
@@ -136,7 +135,7 @@ test "the same module version pinned to different hashes in two lock files names
 }
 
 test "empty lock files make an empty store" {
-    try expectReply(.{ .lockfiles = &.{ .{ .path = "go.work.sum", .contents = "" }, .{ .path = "app/go.sum", .contents = "" } } }, "{\"protocol\":3,\"store\":{\"archives\":[],\"files\":[],\"check\":true}}");
+    try expectReply(.{ .lockfiles = &.{ .{ .path = "go.work.sum", .contents = "" }, .{ .path = "app/go.sum", .contents = "" } } }, "{\"protocol\":4,\"store\":{\"archives\":[],\"files\":[],\"check\":true}}");
 }
 
 test "a malformed lock file fails naming it and the line" {
@@ -145,7 +144,7 @@ test "a malformed lock file fails naming it and the line" {
 
 test "another protocol, request or round is refused" {
     const lockfiles = &[_]Lockfile{.{ .path = "go.sum", .contents = toml_lines }};
-    try expectError(.{ .protocol = 2, .lockfiles = lockfiles }, "unsupported store protocol 2");
+    try expectError(.{ .protocol = 3, .lockfiles = lockfiles }, "unsupported store protocol 3");
     try expectError(.{ .request = "fetch", .lockfiles = lockfiles }, "unknown store request \"fetch\"");
     try expectError(.{ .round = 1, .lockfiles = lockfiles }, "unexpected store round 1: the Go module store fetches nothing");
 }
@@ -166,14 +165,14 @@ const check_locks = &[_]Lockfile{
 };
 
 test "the check round verifies every module whose files hash to its pin" {
-    try expectReply(.{ .request = "check", .lockfiles = check_locks, .round = 1, .listing = &lib_listing }, "{\"protocol\":3,\"ok\":true,\"verified\":[\"" ++ lib_mod_dest ++ "\",\"" ++ lib_dir ++ "\",\"cache/download/github.com/!burnt!sushi/toml/@v/v1.6.0.mod\"]}");
+    try expectReply(.{ .request = "check", .lockfiles = check_locks, .round = 1, .listing = &lib_listing }, "{\"protocol\":4,\"ok\":true,\"verified\":[\"" ++ lib_mod_dest ++ "\",\"" ++ lib_dir ++ "\",\"cache/download/github.com/!burnt!sushi/toml/@v/v1.6.0.mod\"]}");
 }
 
 test "the check round does not depend on the listing's order or the case of its hashes" {
     var shuffled = lib_listing;
     std.mem.reverse(Entry, &shuffled);
     shuffled[2].sha256 = "3EA66A23367F14BD3E79EBD5C296779A4C3C40EF3A2035E23863B56AB5894BC5";
-    try expectReply(.{ .request = "check", .lockfiles = check_locks, .listing = &shuffled }, "{\"protocol\":3,\"ok\":true,\"verified\":[\"" ++ lib_mod_dest ++ "\",\"" ++ lib_dir ++ "\",\"cache/download/github.com/!burnt!sushi/toml/@v/v1.6.0.mod\"]}");
+    try expectReply(.{ .request = "check", .lockfiles = check_locks, .listing = &shuffled }, "{\"protocol\":4,\"ok\":true,\"verified\":[\"" ++ lib_mod_dest ++ "\",\"" ++ lib_dir ++ "\",\"cache/download/github.com/!burnt!sushi/toml/@v/v1.6.0.mod\"]}");
 }
 
 test "the check round rejects a changed file" {
@@ -182,7 +181,7 @@ test "the check round rejects a changed file" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const reply = try send(arena.allocator(), .{ .request = "check", .lockfiles = check_locks, .listing = &listing });
-    try testing.expect(std.mem.startsWith(u8, reply, "{\"protocol\":3,\"error\":\"example.com/Mixed/lib v1.0.0-RC.1: lib/go.sum:1 pins " ++ lib_zip ++ " but the store's " ++ lib_dir ++ " hashes to h1:"));
+    try testing.expect(std.mem.startsWith(u8, reply, "{\"protocol\":4,\"error\":\"example.com/Mixed/lib v1.0.0-RC.1: lib/go.sum:1 pins " ++ lib_zip ++ " but the store's " ++ lib_dir ++ " hashes to h1:"));
 }
 
 test "the check round rejects a missing file" {
@@ -195,7 +194,7 @@ test "the check round rejects an extra file" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const reply = try send(arena.allocator(), .{ .request = "check", .lockfiles = check_locks, .listing = &listing });
-    try testing.expect(std.mem.startsWith(u8, reply, "{\"protocol\":3,\"error\":\"example.com/Mixed/lib v1.0.0-RC.1: lib/go.sum:1 pins " ++ lib_zip ++ " but the store's " ++ lib_dir ++ " hashes to h1:"));
+    try testing.expect(std.mem.startsWith(u8, reply, "{\"protocol\":4,\"error\":\"example.com/Mixed/lib v1.0.0-RC.1: lib/go.sum:1 pins " ++ lib_zip ++ " but the store's " ++ lib_dir ++ " hashes to h1:"));
 }
 
 test "the check round rejects a changed go.mod download" {

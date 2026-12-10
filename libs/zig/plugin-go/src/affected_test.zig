@@ -103,7 +103,7 @@ fn run(a: Allocator, base: []const Pair, head: []const Pair, store: []const Pair
     for (head) |f| {
         if (std.mem.endsWith(u8, f.path, "go.sum")) try lockfiles.append(a, f.path);
     }
-    const stores = [_]affected.StoreDecl{.{ .name = "go_modules", .lockfiles = lockfiles.items }};
+    const stores = [_]affected.StoreDecl{.{ .label = "//:go-workspace", .lockfiles = lockfiles.items }};
 
     var state: ?std.json.Value = null;
     var store_reply: ?std.json.Value = null;
@@ -111,7 +111,7 @@ fn run(a: Allocator, base: []const Pair, head: []const Pair, store: []const Pair
     while (round < 64) : (round += 1) {
         var out: std.Io.Writer.Allocating = .init(a);
         var jws: std.json.Stringify = .{ .writer = &out.writer };
-        try jws.write(.{ .protocol = 2, .request = "affected", .round = round, .changed = changed.items, .files = files.items, .stores = stores, .targets = targets, .state = state, .store = store_reply });
+        try jws.write(.{ .protocol = 3, .request = "affected", .round = round, .changed = changed.items, .files = files.items, .stores = stores, .targets = targets, .state = state, .store = store_reply });
         const reply = try std.json.parseFromSliceLeaky(std.json.Value, a, try affected.respond(a, out.written()), .{});
         const read = reply.object.get("read") orelse return .{ .json = reply, .rounds = round };
         state = reply.object.get("state");
@@ -128,7 +128,7 @@ fn run(a: Allocator, base: []const Pair, head: []const Pair, store: []const Pair
             try file_values.append(.{ .object = obj });
         }
         var sr: std.json.ObjectMap = .empty;
-        try sr.put(a, "name", read.object.get("store").?);
+        try sr.put(a, "label", read.object.get("store").?);
         try sr.put(a, "files", .{ .array = file_values });
         try sr.put(a, "missing", .{ .array = .fromOwnedSlice(a, missing.items) });
         store_reply = .{ .object = sr };
@@ -293,7 +293,7 @@ test "a module missing from the store falls back to global" {
     const store = try singleStore(a, head, &.{});
     var kept: std.ArrayList(Pair) = .empty;
     for (store) |f| if (std.mem.find(u8, f.path, "m2/@v/v1.0.0.ziphash") == null) try kept.append(a, f);
-    try expectGlobal(try run(a, try single(a, .{}), try single(a, head), kept.items, &single_targets), "example.com/m2@v1.0.0 is not in store \"go_modules\"");
+    try expectGlobal(try run(a, try single(a, .{}), try single(a, head), kept.items, &single_targets), "example.com/m2@v1.0.0 is not in store \"//:go-workspace\"");
 }
 
 test "a go.mod missing from the store keeps every target of the workspace" {
@@ -442,11 +442,11 @@ test "the files request asks for Go sources and lock files, and a request of ano
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        "{\"protocol\":2,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\"]}",
-        try affected.respond(a, "{\"protocol\":2,\"request\":\"files\",\"changed\":[]}"),
+        "{\"protocol\":3,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\"]}",
+        try affected.respond(a, "{\"protocol\":3,\"request\":\"files\",\"changed\":[]}"),
     );
     try testing.expectEqualStrings(
-        "{\"protocol\":2,\"error\":\"unsupported affected protocol\"}",
-        try affected.respond(a, "{\"protocol\":1,\"request\":\"files\"}"),
+        "{\"protocol\":3,\"error\":\"unsupported affected protocol\"}",
+        try affected.respond(a, "{\"protocol\":2,\"request\":\"files\"}"),
     );
 }

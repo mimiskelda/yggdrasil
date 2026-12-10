@@ -378,8 +378,8 @@ test "declare lists bun_workspace and ts_library as required and any existing ta
         rules: []const struct { rule: []const u8, kind: []const u8, name: ?[]const u8 = null, when: []const u8 },
         options: []const std.json.Value,
     };
-    const got = try std.json.parseFromSliceLeaky(Declared, a, try root.respond(a, "{\"protocol\":2,\"request\":\"declare\",\"stores\":[]}"), .{});
-    try testing.expectEqual(2, got.protocol);
+    const got = try std.json.parseFromSliceLeaky(Declared, a, try root.respond(a, "{\"protocol\":3,\"request\":\"declare\"}"), .{});
+    try testing.expectEqual(3, got.protocol);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "**/package.json", "**/bun.lock", "**/bunfig.toml", "**/BUILD.kdl", "**/tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts" }), got.files);
     try testing.expectEqual(0, got.options.len);
     try testing.expectEqual(3, got.rules.len);
@@ -399,32 +399,32 @@ test "respond answers a resolve request over JSON, applying its skips" {
     const a = arena.allocator();
 
     const resolved = try root.respond(a,
-        \\{"protocol": 2, "request": "resolve", "stores": [], "skip": [], "options": {}, "files": [
+        \\{"protocol": 3, "request": "resolve", "skip": [], "options": {}, "files": [
         \\  {"path": "libs/ts/a/index.ts", "contents": "import '@mimiskelda/b';"},
         \\  {"path": "libs/ts/a/package.json", "contents": "{\"name\": \"@mimiskelda/a\"}"}
         \\]}
     );
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"libs/ts/a","targets":[{"rule":"ts_library","name":"a","srcs":["package.json"],"globs":["*.ts"],"files":["index.ts","package.json"],"provides":["@mimiskelda/a"],"deps":[{"import":"@mimiskelda/b"}]}]}]}
+        \\{"protocol":3,"packages":[{"dir":"libs/ts/a","targets":[{"rule":"ts_library","name":"a","srcs":["package.json"],"globs":["*.ts"],"files":["index.ts","package.json"],"provides":["@mimiskelda/a"],"deps":[{"import":"@mimiskelda/b"}]}]}]}
     , resolved);
 
     const target_files =
         \\  {"path": "apps/x/BUILD.kdl", "contents": "bun_run \"run\" { entry_point \"run.ts\"; }"},
         \\  {"path": "apps/x/run.ts", "contents": "import '@mimiskelda/b';"}
     ;
-    const with_target = try root.respond(a, "{\"protocol\": 2, \"request\": \"resolve\", \"skip\": [], \"options\": {}, \"files\": [\n" ++ target_files ++ "\n]}");
+    const with_target = try root.respond(a, "{\"protocol\": 3, \"request\": \"resolve\", \"skip\": [], \"options\": {}, \"files\": [\n" ++ target_files ++ "\n]}");
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"apps/x","targets":[{"rule":"bun_run","name":"run","srcs":[],"globs":[],"provides":[],"deps":[{"import":"@mimiskelda/b"}]}]}]}
+        \\{"protocol":3,"packages":[{"dir":"apps/x","targets":[{"rule":"bun_run","name":"run","srcs":[],"globs":[],"provides":[],"deps":[{"import":"@mimiskelda/b"}]}]}]}
     , with_target);
 
-    const skipped = try root.respond(a, "{\"protocol\": 2, \"request\": \"resolve\", \"skip\": [{\"rule\": \"bun_run\", \"in\": [\"apps/**\"]}], \"options\": {}, \"files\": [\n" ++ target_files ++ "\n]}");
-    try testing.expectEqualStrings("{\"protocol\":2,\"packages\":[]}", skipped);
+    const skipped = try root.respond(a, "{\"protocol\": 3, \"request\": \"resolve\", \"skip\": [{\"rule\": \"bun_run\", \"in\": [\"apps/**\"]}], \"options\": {}, \"files\": [\n" ++ target_files ++ "\n]}");
+    try testing.expectEqualStrings("{\"protocol\":3,\"packages\":[]}", skipped);
 }
 
 test "respond refuses another sync protocol, the protocol 1 files request and an unknown request" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"unsupported sync protocol 1\"}", try root.respond(a, "{\"protocol\": 1, \"request\": \"files\"}"));
-    try testing.expectEqualStrings("{\"protocol\":2,\"error\":\"unknown request\"}", try root.respond(a, "{\"protocol\": 2, \"request\": \"files\"}"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"unsupported sync protocol 1\"}", try root.respond(a, "{\"protocol\": 1, \"request\": \"files\"}"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"unknown request\"}", try root.respond(a, "{\"protocol\": 3, \"request\": \"files\"}"));
 }

@@ -1,6 +1,6 @@
 # plugin-typescript
 
-The `typescript` [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with three capabilities: `sync` (sync protocol 2), which derives the deps of TypeScript `ts_library` targets, and of the targets that run TypeScript no library owns, from their imports, and writes each Bun workspace root's `bun_workspace` target; `store` (store protocol 3), which turns a `bun.lock` into Bun's package cache ([Store](#store)); and `affected` (affected protocol 2), which narrows a `bun.lock` or root `package.json` change to the workspace packages whose dependencies changed ([Affected](#affected)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Rationale: [decision 0034](../../../docs/decisions/0034-sindri-sync-resolvers.md), and [decision 0063](../../../docs/decisions/0063-sindri-sync-unowned-typescript.md) for TypeScript no library owns.
+The `typescript` [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with three capabilities: `sync` (sync protocol 3), which derives the deps of TypeScript `ts_library` targets, and of the targets that run TypeScript no library owns, from their imports, and writes each Bun workspace root's `bun_workspace` target; `store` (store protocol 4), which turns a `bun.lock` into Bun's package cache ([Store](#store)); and `affected` (affected protocol 3), which narrows a `bun.lock` or root `package.json` change to the workspace packages whose dependencies changed ([Affected](#affected)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Rationale: [decision 0034](../../../docs/decisions/0034-sindri-sync-resolvers.md), and [decision 0063](../../../docs/decisions/0063-sindri-sync-unowned-typescript.md) for TypeScript no library owns.
 
 ```kdl
 // WORKSPACE.kdl
@@ -95,7 +95,7 @@ A specifier that is not a plain string literal (or a template literal without su
 
 ## Store
 
-A `bun_workspace` target defines the plugin's store from the `bun.lock` among its `srcs`: the tree of Bun's install cache for every package the lock pins ([decision](../../../docs/decisions/2026-12-10-bun-workspace-defines-the-package-store.md)). The store is named by the target's label, and no `store` node is declared on the plugin. Sync writes the target ([Packages and targets](#packages-and-targets)), so a consuming workspace declares nothing more:
+A `bun_workspace` target defines the plugin's store from the `bun.lock` among its `srcs`: the tree of Bun's install cache for every package the lock pins ([decision](../../../docs/decisions/2026-12-10-bun-workspace-defines-the-package-store.md)). The store is named by the target's label; the plugin node declares no store. Sync writes the target ([Packages and targets](#packages-and-targets)), so a consuming workspace declares nothing more:
 
 ```kdl
 // BUILD.kdl at the Bun workspace root
@@ -104,7 +104,7 @@ bun_workspace "bun-workspace" {
 }
 ```
 
-Installing Bun rules request it as role `bun_packages`, with the label their deps' `BunWorkspaceInfo` names, and find it at `$SINDRI_TOOLCHAIN_BUN_PACKAGES`; a `genrule` names it with `stores "bun_packages=//:bun-workspace"`. A store is built for the execution platform and the plugin module, so this repository builds the plugin from `wasm="//libs/zig/plugin-typescript:wasm"` before the build computes its keys; the nested build that makes it cannot itself use the store ([Store capability](../../../apps/sindri/README.md#store-capability)). It replaces the `store "bun_packages"` node of earlier releases ([decision](../../../docs/decisions/2026-12-07-bun-packages-from-the-typescript-plugin.md)) and the engine-native `bun_packages` node before it.
+Installing Bun rules request it as role `bun_packages`, with the label their deps' `BunWorkspaceInfo` names, and find it at `$SINDRI_TOOLCHAIN_BUN_PACKAGES`; a `genrule` names it with `stores "bun_packages=//:bun-workspace"`. A store is built for the execution platform and the plugin module, so this repository builds the plugin from `wasm="//libs/zig/plugin-typescript:wasm"` before each build's analysis; the nested build that makes it cannot itself use the store ([Store capability](../../../apps/sindri/README.md#store-capability)).
 
 - **What it reads.** One lock file: a store given more fails naming them. `lockfileVersion` 1 or 2 and the `packages` object, trailing commas allowed. Workspace, `link:`, `file:` and `root:` entries are skipped; a git or tarball-URL dependency, a malformed entry, or two entries for the same `<name>@<version>` with different integrity fail the store with the lock's path (`bun.lock: package "x": ...`).
 - **Which packages.** Those whose `os` and `cpu` (npm's rules, `!` negations included) match the execution platform, with Sindri's names mapped onto npm's: `macos` is `darwin`, `aarch64` is `arm64`, `x86_64` is `x64`, `linux` is `linux`. Any other os or arch fails the store.
@@ -113,7 +113,7 @@ Installing Bun rules request it as role `bun_packages`, with the label their dep
 
 ## Affected
 
-The plugin narrows `--affected` for the files the plugin node claims ([affected protocol 2](../../../apps/sindri/README.md#writing-an-affected-plugin)):
+The plugin narrows `--affected` for the files the plugin node claims ([affected protocol 3](../../../apps/sindri/README.md#writing-an-affected-plugin)):
 
 ```kdl
 plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
@@ -121,7 +121,7 @@ plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
 }
 ```
 
-Every installing Bun target reads `bun.lock` through its `bun_workspace` dep, so without the plugin a one-line lock change makes every Bun target affected. The plugin reads no store and answers in one round; the diff is [decision 0031](../../../docs/decisions/0031-sindri-affected-bun-lockfile.md)'s, which moved here from the engine.
+Every installing Bun target reads `bun.lock` through its `bun_workspace` dep, so without the plugin a one-line lock change makes every Bun target affected. The plugin reads no store and answers in one round; the diff semantics are [decision 0031](../../../docs/decisions/0031-sindri-affected-bun-lockfile.md)'s, kept by [the decision that moved them into the plugin](../../../docs/decisions/2026-12-10-bun-workspace-defines-the-package-store.md).
 
 - **Inputs.** The changed claimed files at both revisions, and the `bun.lock` beside each changed `package.json`.
 - **A changed `bun.lock`.** Both revisions are parsed. A workspace package changed when its `workspaces` entry changed (a direct dependency added, removed or re-ranged; a package added or removed), or when its dependency closure on either side reaches a changed name: its declared deps, every `packages` entry installed under a reached name (the last component of the key), their `dependencies`, `optionalDependencies` and `peerDependencies`, and the workspace packages they link to. A name changed when the set of its entries differs; several versions of a name count as one. The answer is the changed packages' directories under the lock's directory (the root package `""` is the lock's directory itself).
