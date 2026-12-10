@@ -16,6 +16,7 @@ const test_report = @import("test_report.zig");
 const failure_report = @import("failure_report.zig");
 const digest_mod = @import("../cas/digest.zig");
 const local_cas = @import("../cas/local_cas.zig");
+const CasDigest = digest_mod.Digest;
 const source_cache = @import("../cas/source_cache.zig");
 const out_stat_mod = @import("out_stat.zig");
 const merkle = @import("../cas/merkle.zig");
@@ -310,6 +311,12 @@ pub fn matchesAnyEnvPattern(key: []const u8, patterns: []const []const u8) bool 
     return false;
 }
 
+const StaleOutput = struct {
+    path: []const u8,
+    digest: CasDigest,
+    is_executable: bool,
+};
+
 pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
     defer if (opts.progress) |p| p.stop();
     var cas = try LocalCas.openFor(io, gpa, opts.workspace_root, opts.store_root);
@@ -327,18 +334,19 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
 
     if (remote_ptr) |re| {
         if (opts.remote.download_outputs == .all) {
+            var wanted: std.ArrayList(CasDigest) = .empty;
+            defer wanted.deinit(gpa);
             var it = state.rule_outputs.valueIterator();
             while (it.next()) |ro| {
                 for (ro.actions) |act| {
                     for (act.outputs) |out_path| {
                         if (state.artifacts.getByPath(out_path)) |entry| {
-                            if (entry.digest) |d| {
-                                try re.ensureBlobInLocalCas(io, gpa, d);
-                            }
+                            if (entry.digest) |d| try wanted.append(gpa, d);
                         }
                     }
                 }
             }
+            try re.ensureBlobsInLocalCas(io, gpa, wanted.items);
         }
     }
 
@@ -360,6 +368,7 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
     defer out_stat.save(io, ws_dir) catch {};
 
     var materialized: std.ArrayList([]const u8) = .empty;
+    var stale: std.ArrayList(StaleOutput) = .empty;
     var seen_outputs: std.StringHashMapUnmanaged(void) = .empty;
     const skip_download = remote_ptr != null and opts.remote.download_outputs == .minimal;
     const root_outputs = try a.alloc([]const []const u8, state.root_labels.len);
@@ -378,20 +387,29 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
                 }
                 const entry = state.artifacts.getByPath(out_path) orelse return error.MissingBuiltOutput;
                 const digest = entry.digest orelse return error.MissingBuiltOutput;
-                if (!try out_stat.isCurrent(io, out_dir, out_path, digest, entry.is_executable)) {
-                    if (remote_ptr) |re| {
-                        try re.downloadBlobToFile(io, gpa, digest, out_dir, out_path, entry.is_executable);
-                    } else {
-                        try executor_mod.materializeFile(io, &cas, out_dir, out_path, digest, entry.is_executable, .{
-                            .read_only = false,
-                        });
-                    }
-                }
                 const owned = try a.dupe(u8, out_path);
                 gop.key_ptr.* = owned;
+                if (!try out_stat.isCurrent(io, out_dir, out_path, digest, entry.is_executable))
+                    try stale.append(a, .{ .path = owned, .digest = digest, .is_executable = entry.is_executable });
                 try materialized.append(a, owned);
                 try own.append(a, owned);
             }
+        }
+    }
+
+    if (remote_ptr) |re| {
+        var small: std.ArrayList(CasDigest) = .empty;
+        defer small.deinit(gpa);
+        for (stale.items) |o| if (re.batchable(o.digest)) try small.append(gpa, o.digest);
+        try re.ensureBlobsInLocalCas(io, gpa, small.items);
+    }
+    for (stale.items) |o| {
+        if (remote_ptr) |re| {
+            try re.downloadBlobToFile(io, gpa, o.digest, out_dir, o.path, o.is_executable);
+        } else {
+            try executor_mod.materializeFile(io, &cas, out_dir, o.path, o.digest, o.is_executable, .{
+                .read_only = false,
+            });
         }
     }
 
@@ -1500,7 +1518,12 @@ fn prepareRun(
     const entries = try gpa.alloc(merkle.TreeEntry, run_ids.len);
     defer gpa.free(entries);
     if (ctx) |c| try c.treeEntries(run_ids, entries) else try state.artifacts.treeEntries(run_ids, entries);
-    if (remote_ptr) |re| for (entries) |e| try re.ensureBlobInLocalCas(io, gpa, e.digest);
+    if (remote_ptr) |re| {
+        const digests = try gpa.alloc(CasDigest, entries.len);
+        defer gpa.free(digests);
+        for (digests, entries) |*d, e| d.* = e.digest;
+        try re.ensureBlobsInLocalCas(io, gpa, digests);
+    }
 
     var run_tree = try merkle.buildTree(gpa, entries);
     defer run_tree.deinit();
