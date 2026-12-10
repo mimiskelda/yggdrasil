@@ -100,16 +100,11 @@ pub const all_members_present: Step = .{ .script = .{ .lines = all_members_prese
 
 pub fn cachedOutput(ctx: *Context, input: Input, a: root.Action) Error!Output {
     const copy: []const Step = if (a.outputs.len == 0) &.{} else try ctx.list(Step, &.{.{ .copy_to_workspace = a.outputs }});
-    return .{
-        .depsets = try ctx.list(root.DepsetDecl, &.{ try target_mod.inputsDepset(ctx, input), .{ .generated = a.outputs } }),
-        .actions = try ctx.list(root.Action, &.{a}),
-        .run_spec = .{
-            .entrypoint = try action.render(ctx, copy, .workspace),
-            .pass_through_env = &.{ "PATH", "HOME", "TMPDIR" },
-            .input_depset = 1,
-        },
-        .providers = try ctx.list(Provider, &.{try target_mod.defaultInfo(ctx, 1)}),
-    };
+    return target_mod.cachedOutput(ctx, input, a, .{
+        .entrypoint = try action.render(ctx, copy, .workspace),
+        .pass_through_env = &.{ "PATH", "HOME", "TMPDIR" },
+        .input_depset = 1,
+    });
 }
 
 pub const DepsMode = union(enum) { @"test", clippy, build: []const u8 };

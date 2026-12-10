@@ -77,7 +77,7 @@ test "a library, a binary over it and a static library: targets, files and deps"
     const a = arena.allocator();
     const packages = try run(a, &.{
         .{ .path = "Cargo.toml", .contents = workspace_manifest },
-        .{ .path = "BUILD.kdl", .contents = "ts_library \"cargo-workspace\" { srcs \"Cargo.toml\" }\nrust_deps \"cargo-deps-test\" {}\nrust_deps \"cargo-deps-clippy\" {}\nrust_deps \"cargo-deps-release\" {}\n" },
+        .{ .path = "BUILD.kdl", .contents = "filegroup \"cargo-workspace\" { srcs \"Cargo.toml\" }\nrust_deps \"cargo-deps-test\" {}\nrust_deps \"cargo-deps-clippy\" {}\nrust_deps \"cargo-deps-release\" {}\n" },
         .{ .path = "libs/rust/lib/Cargo.toml", .contents = try manifest(a, "lib-crate", "[dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n") },
         .{ .path = "libs/rust/lib/src/lib.rs", .contents = "" },
         .{ .path = "libs/rust/lib/src/inner/mod.rs", .contents = "" },

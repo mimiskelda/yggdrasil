@@ -110,17 +110,12 @@ pub fn cachedTarget(ctx: *Context, input: Input, spec: CachedSpec) Error!Output 
     const act = try built.build(ctx);
     const copy: []const Step = if (act.outputs.len == 0) &.{} else try ctx.list(Step, &.{.{ .copy_to_workspace = act.outputs }});
     const replay = try ctx.concat(Step, &.{ copy, &.{ .stop_unless_args, workspace_install }, spec.steps });
-    return .{
-        .depsets = try ctx.list(root.DepsetDecl, &.{ try target.inputsDepset(ctx, input), .{ .generated = act.outputs } }),
-        .actions = try ctx.list(root.Action, &.{act}),
-        .run_spec = .{
-            .entrypoint = try action.render(ctx, replay, .workspace),
-            .pass_through_env = &pass_through_env,
-            .input_depset = 1,
-            .toolchains = &run_toolchains,
-        },
-        .providers = try ctx.list(root.Provider, &.{try target.defaultInfo(ctx, 1)}),
-    };
+    return target.cachedOutput(ctx, input, act, .{
+        .entrypoint = try action.render(ctx, replay, .workspace),
+        .pass_through_env = &pass_through_env,
+        .input_depset = 1,
+        .toolchains = &run_toolchains,
+    });
 }
 
 pub fn actionPrelude(ctx: *Context, install: bool) Error![]const Step {

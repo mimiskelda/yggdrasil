@@ -82,6 +82,7 @@ test {
     _ = pattern;
     _ = workspace;
     _ = @import("loader/kdl_report.zig");
+    _ = @import("loader/validate.zig");
     _ = select;
     _ = fs;
     _ = build_file;

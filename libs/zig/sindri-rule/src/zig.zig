@@ -99,21 +99,15 @@ pub fn target(ctx: *Context, input: Input, spec: Spec) Error!Output {
     if (spec.archive.len != 0) built = try built.env(ctx, rust.zig_cache_epoch.key, rust.zig_cache_epoch.value);
     var a = try built.build(ctx);
     if (network) a.platform_properties = try ctx.list(root.KeyValue, &.{.{ .key = "requires-network", .value = "true" }});
-    const base_providers: []const Provider = if (spec.archive.len == 0)
-        try ctx.list(Provider, &.{try target_mod.defaultInfo(ctx, 1)})
-    else
-        try ctx.list(Provider, &.{ try target_mod.defaultInfo(ctx, 1), try cacheInfo(ctx, spec.archive) });
-    return .{
-        .depsets = try ctx.list(root.DepsetDecl, &.{ try target_mod.inputsDepset(ctx, input), .{ .generated = a.outputs } }),
-        .actions = try ctx.list(root.Action, &.{a}),
-        .run_spec = if (builds_only) null else .{
-            .entrypoint = try action.render(ctx, &.{ .stop_unless_args, .{ .run = run_cmd } }, .workspace),
-            .pass_through_env = &pass_through_env,
-            .input_depset = 1,
-            .toolchains = toolchains,
-        },
-        .providers = try ctx.concat(Provider, &.{ base_providers, install.providers }),
-    };
+    var out = try target_mod.cachedOutput(ctx, input, a, if (builds_only) null else .{
+        .entrypoint = try action.render(ctx, &.{ .stop_unless_args, .{ .run = run_cmd } }, .workspace),
+        .pass_through_env = &pass_through_env,
+        .input_depset = 1,
+        .toolchains = toolchains,
+    });
+    const cache_providers: []const Provider = if (spec.archive.len == 0) &.{} else try ctx.list(Provider, &.{try cacheInfo(ctx, spec.archive)});
+    out.providers = try ctx.concat(Provider, &.{ out.providers, cache_providers, install.providers });
+    return out;
 }
 
 pub fn build(ctx: *Context, pkg: []const u8, step: []const u8) Error!Cmd {

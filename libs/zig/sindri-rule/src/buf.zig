@@ -80,17 +80,12 @@ pub fn cachedTarget(ctx: *Context, input: Input, steps: []const Step) Error!Outp
         .steps(ctx, steps))
         .toolchains(ctx, &toolchains))
         .build(ctx);
-    return .{
-        .depsets = try ctx.list(root.DepsetDecl, &.{ try target.inputsDepset(ctx, input), .{ .generated = act.outputs } }),
-        .actions = try ctx.list(root.Action, &.{act}),
-        .run_spec = .{
-            .entrypoint = try action.render(ctx, try ctx.concat(Step, &.{ &.{.stop_unless_args}, steps }), .workspace),
-            .pass_through_env = &pass_through_env,
-            .input_depset = 1,
-            .toolchains = &toolchains,
-        },
-        .providers = try ctx.list(root.Provider, &.{try target.defaultInfo(ctx, 1)}),
-    };
+    return target.cachedOutput(ctx, input, act, .{
+        .entrypoint = try action.render(ctx, try ctx.concat(Step, &.{ &.{.stop_unless_args}, steps }), .workspace),
+        .pass_through_env = &pass_through_env,
+        .input_depset = 1,
+        .toolchains = &toolchains,
+    });
 }
 
 const testing = @import("testing.zig");
