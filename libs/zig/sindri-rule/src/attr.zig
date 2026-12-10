@@ -27,7 +27,8 @@ pub fn stringOr(input: Input, key: []const u8, default: []const u8) []const u8 {
 }
 
 pub fn requiredString(ctx: *Context, input: Input, key: []const u8) Error![]const u8 {
-    return string(input, key) orelse ctx.fail("missing required string attribute '{s}'", .{key});
+    if (!has(input, key)) return ctx.fail("missing required string attribute '{s}'", .{key});
+    return string(input, key) orelse ctx.fail("attribute '{s}' must be a string", .{key});
 }
 
 pub const StrictError = error{ Absent, NotAString };
@@ -109,7 +110,25 @@ test "string reads a string or a one-string list, strictString only a string" {
     try std.testing.expectError(error.Absent, strictString(sample, "missing"));
     try std.testing.expectEqualStrings("only", try requiredString(&t.ctx, sample, "single"));
     try std.testing.expectError(error.RuleFailed, requiredString(&t.ctx, sample, "pair"));
-    try std.testing.expectEqualStrings("missing required string attribute 'pair'", t.ctx.message);
+    try std.testing.expectEqualStrings("attribute 'pair' must be a string", t.ctx.message);
+}
+
+test "requiredString tells an absent attribute from one of the wrong type" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const sample = try t.withAttrs(.{}, &.{
+        .{ "num", testing.num("3") },
+        .{ "nul", .null },
+        .{ "flag", .{ .bool = false } },
+    });
+    try std.testing.expectError(error.RuleFailed, requiredString(&t.ctx, sample, "missing"));
+    try std.testing.expectEqualStrings("missing required string attribute 'missing'", t.ctx.message);
+    try std.testing.expectError(error.RuleFailed, requiredString(&t.ctx, sample, "num"));
+    try std.testing.expectEqualStrings("attribute 'num' must be a string", t.ctx.message);
+    try std.testing.expectError(error.RuleFailed, requiredString(&t.ctx, sample, "nul"));
+    try std.testing.expectEqualStrings("attribute 'nul' must be a string", t.ctx.message);
+    try std.testing.expectError(error.RuleFailed, requiredString(&t.ctx, sample, "flag"));
+    try std.testing.expectEqualStrings("attribute 'flag' must be a string", t.ctx.message);
 }
 
 test "stringList accepts a string or a list of strings and names the attribute when it fails" {

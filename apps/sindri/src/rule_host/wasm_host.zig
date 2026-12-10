@@ -285,18 +285,11 @@ pub fn materializeGuestOutput(
         break :blk out;
     };
 
-    var output = ir.parseRuleOutputValue(allocator, parsed.value) catch |err| switch (err) {
+    var failure: ir.ParseFailure = .{};
+    var output = ir.parseRuleOutputValue(allocator, parsed.value, &failure) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidExecConstraint => {
-            diagnostic.report(diag, "rule output sets \"exec\" to something other than \"any\" or \"target\"", .{});
-            return error.InvalidRuleOutput;
-        },
-        error.InvalidOutputPath => {
-            diagnostic.report(diag, "rule output declares an action output that is not a clean relative path", .{});
-            return error.InvalidRuleOutput;
-        },
         else => {
-            diagnostic.report(diag, "rule output has an invalid actions/run_spec/providers/externals shape", .{});
+            diagnostic.report(diag, "rule output {s} {s}", .{ failure.path(), failure.problem });
             return error.InvalidRuleOutput;
         },
     };
@@ -849,6 +842,69 @@ test "materializeGuestOutput rejects invalid references without touching the sto
         try std.testing.expect(std.mem.find(u8, diag.get().?, case.needle) != null);
         try std.testing.expectEqual(@as(usize, 0), depsets.count());
         try std.testing.expect(artifacts.getByPath("x") == null);
+    }
+}
+
+test "materializeGuestOutput names the field of a malformed rule output" {
+    const gpa = std.testing.allocator;
+    var depsets = DepsetStore.init(gpa);
+    defer depsets.deinit();
+    var artifacts = ArtifactRegistry.init(gpa);
+    defer artifacts.deinit();
+
+    const cases = [_]struct { json: []const u8, message: []const u8 }{
+        .{
+            .json =
+            \\{"actions":[{"argv":["a"],"input_depset":0,"outputs":["o"]},
+            \\            {"argv":["b"],"input_depset":0,"outputs":["p"]},
+            \\            {"argv":"c","input_depset":0,"outputs":["q"]}]}
+            ,
+            .message = "rule output actions[2].argv must be a list of strings",
+        },
+        .{
+            .json =
+            \\{"actions":[{"argv":["a"],"outputs":["o"]}]}
+            ,
+            .message = "rule output actions[0].input_depset is missing",
+        },
+        .{
+            .json =
+            \\{"actions":[{"argv":["a"],"input_depset":0,"outputs":["o"],"env":[{"key":"K","value":1}]}]}
+            ,
+            .message = "rule output actions[0].env[0] must be a {\"key\", \"value\"} pair of strings",
+        },
+        .{
+            .json =
+            \\{"actions":[{"argv":["a"],"input_depset":0,"outputs":["ok","../x"]}]}
+            ,
+            .message = "rule output actions[0].outputs[1] is not a clean relative path",
+        },
+        .{
+            .json =
+            \\{"run_spec":{"entrypoint":["sh"],"input_depset":0,"exec":"host"}}
+            ,
+            .message = "rule output run_spec.exec must be \"any\" or \"target\"",
+        },
+        .{
+            .json =
+            \\{"providers":[{"name":"DefaultInfo","fields":[{"key":"a","value":{"type":"string","value":"x"}},
+            \\                                              {"key":"b","value":{"type":"integer","value":"x"}}]}]}
+            ,
+            .message = "rule output providers[0].fields[1].value must hold an integer",
+        },
+        .{
+            .json =
+            \\{"externals":[1]}
+            ,
+            .message = "rule output externals must be a list of strings",
+        },
+    };
+
+    for (cases) |case| {
+        var diag = Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expectError(error.InvalidRuleOutput, materializeGuestOutput(gpa, case.json, &depsets, &artifacts, null, &diag));
+        try std.testing.expectEqualStrings(case.message, diag.get().?);
     }
 }
 

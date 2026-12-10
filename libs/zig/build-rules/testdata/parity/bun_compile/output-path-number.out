@@ -1,1 +1,1 @@
-{"error":"missing required string attribute 'output_path'"}
+{"error":"attribute 'output_path' must be a string"}

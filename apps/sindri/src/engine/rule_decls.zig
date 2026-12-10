@@ -63,13 +63,14 @@ pub const Cache = struct {
             else => return err,
         };
         defer a.free(source);
-        const version = rule_protocol.parse(source) catch |err| switch (err) {
+        const version = rule_protocol.parse(a, source) catch |err| switch (err) {
+            error.OutOfMemory => return err,
             error.MissingDeclaration => {
-                diagnostic.report(diag, "rules at {s} declare no rule protocol: {s}/{s} has no line {s}; this Sindri speaks rule protocol {d}: update the rules pin (or rules_dir) to rules for protocol {d}", .{ shown, shown, file, decl_line, speaks, speaks });
+                diagnostic.report(diag, "rules at {s} declare no rule protocol: {s}/{s} has no top-level {s}; this Sindri speaks rule protocol {d}: update the rules pin (or rules_dir) to rules for protocol {d}", .{ shown, shown, file, decl_line, speaks, speaks });
                 return error.MissingRuleProtocol;
             },
             error.InvalidDeclaration => {
-                diagnostic.report(diag, "{s}/{s} must declare the rule protocol on exactly one line as {s}", .{ shown, file, decl_line });
+                diagnostic.report(diag, "{s}/{s} must declare the rule protocol once, as an integer literal: {s}", .{ shown, file, decl_line });
                 return error.InvalidRuleProtocol;
             },
         };
@@ -114,7 +115,7 @@ pub const Cache = struct {
             .invalid => {
                 diagnostic.report(
                     diag,
-                    "rule '{s}' ({s}/{s}.zig) must declare its providers at the start of a line as a tuple of string literals: `" ++ rule_decl.zig_declaration ++ " = .{{\"DefaultInfo\", ...}};`",
+                    "rule '{s}' ({s}/{s}.zig) must declare its providers once, at the top level, as a list of string literals: `" ++ rule_decl.zig_declaration ++ " = .{{\"DefaultInfo\", ...}};`",
                     .{ rule, self.shownDir(rule), rule },
                 );
                 return error.InvalidRuleDeclaration;
@@ -193,7 +194,7 @@ test "Cache reads each rule source once and reports a missing or malformed decla
     try std.testing.expect(rule_decl.declares(try cache.get(io, "t", "//a:y", &diag), "DefaultInfo"));
     try std.testing.expectEqual(@as(usize, 1), cache.reads);
     try std.testing.expectError(error.InvalidRuleDeclaration, cache.get(io, "bad", "//a:z", &diag));
-    try std.testing.expectEqualStrings("rule 'bad' (rules/bad.zig) must declare its providers at the start of a line as a tuple of string literals: `pub const declared_providers = .{\"DefaultInfo\", ...};`", diag.get().?);
+    try std.testing.expectEqualStrings("rule 'bad' (rules/bad.zig) must declare its providers once, at the top level, as a list of string literals: `pub const declared_providers = .{\"DefaultInfo\", ...};`", diag.get().?);
     try std.testing.expectError(error.UnknownRule, cache.get(io, "nope", "//a:w", &diag));
     try std.testing.expectEqualStrings("no rule 'nope' for target //a:w: rules/nope.zig not found (rules_dir from WORKSPACE.kdl)", diag.get().?);
 }
@@ -285,13 +286,13 @@ test "open fails naming the file when the rules declare no protocol or a malform
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try std.testing.expectError(error.MissingRuleProtocol, openWithProtocol(io, gpa, &tmp, "const std = @import(\"std\");\n", &diag));
-        try std.testing.expectEqualStrings("rules at rules declare no rule protocol: rules/sindri-rule/src/protocol.zig has no line `pub const protocol_version = <integer>;`; this Sindri speaks rule protocol 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
+        try std.testing.expectEqualStrings("rules at rules declare no rule protocol: rules/sindri-rule/src/protocol.zig has no top-level `pub const protocol_version = <integer>;`; this Sindri speaks rule protocol 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
     }
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try std.testing.expectError(error.InvalidRuleProtocol, openWithProtocol(io, gpa, &tmp, "pub const protocol_version = 4\n", &diag));
-        try std.testing.expectEqualStrings("rules/sindri-rule/src/protocol.zig must declare the rule protocol on exactly one line as `pub const protocol_version = <integer>;`", diag.get().?);
+        try std.testing.expectEqualStrings("rules/sindri-rule/src/protocol.zig must declare the rule protocol once, as an integer literal: `pub const protocol_version = <integer>;`", diag.get().?);
     }
 }
 

@@ -1,1 +1,1 @@
-{"error":"missing required string attribute 'mode'"}
+{"error":"attribute 'mode' must be a string"}

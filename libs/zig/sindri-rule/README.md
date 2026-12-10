@@ -18,7 +18,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 }
 ```
 
-- `declared_providers` is a tuple of string literals in one `pub const` declaration starting a line. Sindri reads it from the source text to select targets by provider without compiling the rule; the library compares every result against it, and a rule that declares two built-in behaviours (`TestInfo`, `CheckInfo`, `FixInfo`, `PublishInfo`, `ServeInfo`) does not compile.
+- `declared_providers` is a list of string literals (`.{ ... }`, `&.{ ... }` or a typed array) in one top-level `pub const` declaration. Sindri parses it from the source with `std.zig.Ast` to select targets by provider without compiling the rule; the library compares every result against it, and a rule that declares two built-in behaviours (`TestInfo`, `CheckInfo`, `FixInfo`, `PublishInfo`, `ServeInfo`) does not compile.
 - `rule` gets the decoded input and returns the output. `ctx.fail(fmt, args)` fails the rule with a message, which Sindri reports as `rule '<rule>' failed for <label>: <message>`. Everything a rule allocates comes from `ctx.arena` and lives for one evaluation.
 - A rule imports `std`, `sindri_rule` and, in an overlay, helper modules (`Helper.zig`, starting with an uppercase letter). It never imports another rule.
 - `test` blocks sit in the rule file. `sr.testing.Fixture` gives an arena, attribute builders (`withAttrs`, `str`, `num`, `strs`, `array`), `run`, `expectFailure` and `encode`.
