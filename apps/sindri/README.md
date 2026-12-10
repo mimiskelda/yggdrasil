@@ -211,19 +211,19 @@ A toolchain shipped as several archives lists them as `archive` children of the 
 ```kdl
 toolchain "rust" version="1.100.0" strip_components=2 {
     path "bin"
+    exclude "manifest.in"    // every archive of every platform
     platform os="macos" arch="aarch64" {
         archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-apple-darwin.tar.xz" sha256="..." {
-            exclude "manifest.in"    // globs over entry paths after strip_components
+            exclude "share/doc/**"    // this archive only
         }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-apple-darwin.tar.xz" sha256="..." {
-            exclude "manifest.in"
-        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-apple-darwin.tar.xz" sha256="..."
     }
 }
 ```
 
 - The archives are extracted in order, each with the toolchain's `strip_components`, into one read-only tree.
-- A path that two archives write (or one archive writes twice) is an error naming the archive and the entry, unless an `exclude` glob ([Globs](#globs)) on the archive drops it. Directories may be shared.
+- A path that two archives write (or one archive writes twice) is an error naming the archive and the entry, unless an `exclude` glob ([Globs](#globs)) drops it. Directories may be shared.
+- `exclude` globs match entry paths after `strip_components`. One on an `archive` applies to that archive; one directly under the `toolchain` applies to every archive of every platform, single-archive platforms included, after the archive's own. Each archive's digest includes its resulting globs, so moving an `exclude` from every archive to the toolchain keeps the same key.
 
 ### Requesting a toolchain
 
@@ -524,7 +524,7 @@ An empty selection is an error unless `--allow-empty` is passed. With it, `query
 
 A run step starts as soon as the actions of its target and of every target it depends on (transitively) have finished and every runnable target it depends on has run; it does not wait for the rest of the build. The run order (topological, ties broken by label: dependencies first, then the roots in label order) decides only the order of results and which failure sets the exit code.
 
-Without `-k`, the first failed or timed-out run step, like the first failed action, starts nothing further (no action, no run step); what is already running finishes and prints its output. The exit code is that of the first failed run step in the run order, and a timed-out one fails the run as a timed-out run target does.
+Without `-k`, the first failed or timed-out run step, like the first failed action, starts nothing further (no action, no run step); what is already running finishes and prints its output. The exit code is that of the first failed run step in the run order, and a timed-out one fails the run as a timed-out run target does. When more than one run step was selected, Sindri names the failed one on stderr (`error: run target //pkg:t exited with code 3`). A run step killed by a signal is always named (`error: run target //pkg:t was killed by signal 15`), and Sindri exits with 128 plus the signal number, as a shell does.
 
 #### What runs concurrently
 
@@ -562,7 +562,7 @@ By default the first failed action stops the build, and the first non-zero exit 
   ```
 
 - With `--skip-incompatible`, the summary also counts the [incompatible](#incompatible-actions) actions and run targets and lists them as `build incompatible:` and `run incompatible:`; they do not fail the build.
-- The exit code is non-zero when anything failed: the first failed run target's exit code, else 1.
+- The exit code is non-zero when anything failed: the first failed run target's exit code (128 plus the signal number for one killed by a signal, listed as `(killed by signal N)`), else 1.
 
 ### Graph queries
 
@@ -1088,7 +1088,7 @@ sindri pin rules <source> [--from=<URL template>]
 sindri pin plugin <name> <source> [--from=<URL template>]
 ```
 
-- `pin rules` rewrites `rules { http_archive url=... sha256=... }`; `pin plugin <name>` rewrites the top-level `plugin "<name>"` node, which must already be pinned by `url=` and `sha256=`. A workspace on `rules_dir`, or a plugin built from `wasm=`, fails before anything is downloaded.
+- `pin rules` rewrites `rules { http_archive url=... sha256=... }`; `pin plugin <name>` rewrites the top-level `plugin "<name>"` node, which must already be pinned by `url=` and `sha256=`. A workspace on `rules_dir`, or a plugin built from `wasm=`, fails before anything is downloaded. The values being replaced may be placeholders, so a new block starts as `http_archive url="..." sha256="..."` (or `plugin "<name>" url="..." sha256="..."`) and `sindri pin` fills it in.
 - `<source>` is a URL, either of the file itself or of a checksum file. A checksum file holds one `sha256sum` line, `<sha256>  <file name>`, and the file it names sits beside it (same URL up to the last `/`). A file's URL is checked against its sidecar, `<URL>.sha256`, which must name that file.
 - With `--from`, `<source>` is a version or a digest (letters, digits, `.`, `-`, `_`, `+`) that replaces every `{}` in the template. Sindri knows no host and no release layout; the workspace keeps its templates (in a task runner, for example) and passes them in.
 - Sindri downloads the checksum file and then the file, with the fetcher every pin uses, and checks the file against the published sha256. A missing checksum file (an unknown version), a mismatch, or a plugin that is not a Wasm module, does not compile or breaks the `sindri_plugin` protocol fails and leaves `WORKSPACE.kdl` untouched.

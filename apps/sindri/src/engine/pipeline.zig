@@ -483,7 +483,7 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
     }
 
     try steps.firstError();
-    var book: RunBook = .{ .gpa = gpa, .opts = &opts };
+    var book: RunBook = .{ .gpa = gpa, .opts = &opts, .steps = steps.slots.len };
     defer book.deinit();
     for (steps.slots) |*slot| {
         switch (slot.blocked) {
@@ -539,6 +539,7 @@ fn stepOptions(opts: RunOptions, state: *HermeticState, step: RunStep) RunOption
 const RunBook = struct {
     gpa: Allocator,
     opts: *const RunOptions,
+    steps: usize,
     results: std.ArrayList(RunResult) = .empty,
     first_failure: i32 = 0,
     failed_runs: std.ArrayList(keep_going_mod.RunFailure) = .empty,
@@ -572,7 +573,14 @@ const RunBook = struct {
         }
         if (owned.exit_code != 0) {
             if (self.first_failure == 0) self.first_failure = owned.exit_code;
-            if (!self.opts.keep_going) return true;
+            if (!self.opts.keep_going) {
+                if (owned.exit_code < 0) {
+                    diagnostic.report(self.opts.diagnostic, "run target {s} was killed by signal {d}", .{ label, -owned.exit_code });
+                } else if (self.steps > 1) {
+                    diagnostic.report(self.opts.diagnostic, "run target {s} exited with code {d}", .{ label, owned.exit_code });
+                }
+                return true;
+            }
             try self.failed_runs.append(self.gpa, .{ .label = label, .exit_code = owned.exit_code });
         }
         return false;

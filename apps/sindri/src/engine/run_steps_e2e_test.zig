@@ -229,3 +229,35 @@ test "a fix run step runs while no other run step does" {
     try std.testing.expectEqual(@as(i32, 0), sum.exit_code);
     try std.testing.expectEqual(@as(usize, 4), sum.results.len);
 }
+
+test "a failed run step among several, or one killed by a signal, is named in the diagnostic" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .rule = "check_run", .name = "ok", .script = "exit 0" },
+        .{ .rule = "check_run", .name = "bad", .script = "exit 3" },
+        .{ .rule = "check_run", .name = "sig", .script = "kill -TERM $$" },
+    });
+    defer fx.deinit();
+
+    var several = fx.options(&.{ "//s:ok", "//s:bad" }, 2);
+    several.keep_going = false;
+    var sum = try pipeline.runTarget(fx.io, fx.gpa, several);
+    defer sum.deinit();
+    try std.testing.expectEqual(@as(i32, 3), sum.exit_code);
+    try std.testing.expectEqualStrings("run target //s:bad exited with code 3", fx.diag.get().?);
+
+    fx.diag.clear();
+    var alone = fx.options(&.{"//s:bad"}, 1);
+    alone.keep_going = false;
+    var bad = try pipeline.runTarget(fx.io, fx.gpa, alone);
+    defer bad.deinit();
+    try std.testing.expectEqual(@as(i32, 3), bad.exit_code);
+    try std.testing.expectEqual(null, fx.diag.get());
+
+    var killed = fx.options(&.{"//s:sig"}, 1);
+    killed.keep_going = false;
+    var sig = try pipeline.runTarget(fx.io, fx.gpa, killed);
+    defer sig.deinit();
+    try std.testing.expectEqual(@as(i32, -15), sig.exit_code);
+    try std.testing.expectEqualStrings("run target //s:sig was killed by signal 15", fx.diag.get().?);
+}

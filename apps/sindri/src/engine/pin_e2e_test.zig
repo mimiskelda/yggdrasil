@@ -228,6 +228,68 @@ test "pin rules to a version rewrites only the rules url and sha256, verified ag
     try testing.expectEqualStrings(after, unchanged);
 }
 
+test "pin fills a rules block or a plugin whose url and sha256 are still placeholders" {
+    const gpa = testing.allocator;
+    const archive = try rulesArchive(gpa, wat_fixture.zig_protocol_source, "v2.10.0\n");
+    defer gpa.free(archive);
+    const sha = sha256Hex(archive);
+    const sidecar = try std.fmt.allocPrint(gpa, "{s}  sindri-rules.tar.gz\n", .{&sha});
+    defer gpa.free(sidecar);
+    const module = try wat_fixture.pluginReplyWasm(gpa, "{\"protocol\":1,\"capabilities\":{\"sync\":1}}");
+    defer gpa.free(module);
+    const module_sha = sha256Hex(module);
+    const module_sidecar = try std.fmt.allocPrint(gpa, "{s}  plugin-typescript.wasm\n", .{&module_sha});
+    defer gpa.free(module_sidecar);
+    const routes = [_]Route{
+        .{ .path = "/sindri-rules.tar.gz.sha256", .body = sidecar },
+        .{ .path = "/sindri-rules.tar.gz", .body = archive },
+        .{ .path = "/plugin-typescript.wasm.sha256", .body = module_sidecar },
+        .{ .path = "/plugin-typescript.wasm", .body = module },
+    };
+    var server: Server = undefined;
+    try server.start(&routes);
+    defer server.stop();
+
+    const rules_src = "rules {\n    http_archive url=\"...\" sha256=\"...\"\n}\n";
+    var fx = try Fixture.init(gpa, rules_src);
+    defer fx.deinit(gpa);
+
+    const rules_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/sindri-rules.tar.gz", .{server.port});
+    defer gpa.free(rules_url);
+    var rules: Run = undefined;
+    runPin(gpa, &fx, .rules, rules_url, null, &rules);
+    defer rules.deinit();
+    _ = rules.result catch |err| {
+        std.debug.print("{s}: {s}\n", .{ @errorName(err), rules.diag.get() orelse "" });
+        return err;
+    };
+
+    const rules_after = try fx.workspace(gpa);
+    defer gpa.free(rules_after);
+    const rules_expected = try std.fmt.allocPrint(gpa, "rules {{\n    http_archive url=\"{s}\" sha256=\"{s}\"\n}}\n", .{ rules_url, &sha });
+    defer gpa.free(rules_expected);
+    try testing.expectEqualStrings(rules_expected, rules_after);
+
+    const plugin_src = "plugin \"typescript\" url=\"\" sha256=\"\" {\n    sync { include \"**\"; }\n}\n";
+    var plugin_fx = try Fixture.init(gpa, plugin_src);
+    defer plugin_fx.deinit(gpa);
+    const plugin_url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/plugin-typescript.wasm", .{server.port});
+    defer gpa.free(plugin_url);
+    var plugin: Run = undefined;
+    runPin(gpa, &plugin_fx, .{ .plugin = "typescript" }, plugin_url, null, &plugin);
+    defer plugin.deinit();
+    _ = plugin.result catch |err| {
+        std.debug.print("{s}: {s}\n", .{ @errorName(err), plugin.diag.get() orelse "" });
+        return err;
+    };
+
+    const plugin_after = try plugin_fx.workspace(gpa);
+    defer gpa.free(plugin_after);
+    const plugin_expected = try std.fmt.allocPrint(gpa, "plugin \"typescript\" url=\"{s}\" sha256=\"{s}\" {{\n    sync {{ include \"**\"; }}\n}}\n", .{ plugin_url, &module_sha });
+    defer gpa.free(plugin_expected);
+    try testing.expectEqualStrings(plugin_expected, plugin_after);
+}
+
 test "pin rules to a per-hash digest through the archive's sidecar, warning when this Sindri does not speak the new protocol" {
     const gpa = testing.allocator;
     const archive = try rulesArchive(gpa, "pub const protocol_version = 99;\n", "digest\n");

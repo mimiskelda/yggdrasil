@@ -158,91 +158,40 @@ toolchain "zig" version="0.17.1" strip_components=1 {
 // (`xz_hash`) come from https://static.rust-lang.org/dist/channel-rust-1.100.0.toml.
 toolchain "rust" version="1.100.0" strip_components=2 {
     path "bin"
+    exclude "manifest.in"
     platform os="macos" arch="aarch64" {
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-apple-darwin.tar.xz" sha256="3fcd7f1709f62dda58bf4db2dcfd630a451e750aadaaa551a21cc4a627a37b4c" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-apple-darwin.tar.xz" sha256="7e18265d2d2cda8dec6cac4d0faa3bbafe927b401e5185350abc7d669f9adafb" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-apple-darwin.tar.xz" sha256="9345645b6f56eea28bf8cc2c0f628a61d507a688f91c1bec5ae6bfad216a16c7" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-aarch64-apple-darwin.tar.xz" sha256="dd5f60c6b87c9fae4bfa706d3b20ce648f9e5c595473aa9a4cfb31cec7a7a8fa" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-aarch64-apple-darwin.tar.xz" sha256="fb57f639b5b9bcf1262df1ff81bcfc9e44338fbc729b0d5aad531b96493d6391" {
-            exclude "manifest.in"
-        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-apple-darwin.tar.xz" sha256="3fcd7f1709f62dda58bf4db2dcfd630a451e750aadaaa551a21cc4a627a37b4c"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-apple-darwin.tar.xz" sha256="7e18265d2d2cda8dec6cac4d0faa3bbafe927b401e5185350abc7d669f9adafb"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-apple-darwin.tar.xz" sha256="9345645b6f56eea28bf8cc2c0f628a61d507a688f91c1bec5ae6bfad216a16c7"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-aarch64-apple-darwin.tar.xz" sha256="dd5f60c6b87c9fae4bfa706d3b20ce648f9e5c595473aa9a4cfb31cec7a7a8fa"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-aarch64-apple-darwin.tar.xz" sha256="fb57f639b5b9bcf1262df1ff81bcfc9e44338fbc729b0d5aad531b96493d6391"
     }
     platform os="macos" arch="x86_64" {
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-x86_64-apple-darwin.tar.xz" sha256="d788934c1fdca7f59217bc4de90641b80cc20e4764b449aaa2dda96392378c63" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-x86_64-apple-darwin.tar.xz" sha256="b597b59d15b19469b8ee19d2800217d8946511e4a8d930ff839bf7688b15a7c6" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-apple-darwin.tar.xz" sha256="1cc179e8e58af18b6fcfc095065a75fb6ed9afb9e33dc7fd596551cf755efe9f" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-x86_64-apple-darwin.tar.xz" sha256="9bec2335bf652abbba7de4be250a412cf8f3704edd84b6e8c90a709e33144d3f" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-x86_64-apple-darwin.tar.xz" sha256="872a576dca1854cd01a84f9516cd095e12f8679a00b434ba27cf81ac0ef4bba9" {
-            exclude "manifest.in"
-        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-x86_64-apple-darwin.tar.xz" sha256="d788934c1fdca7f59217bc4de90641b80cc20e4764b449aaa2dda96392378c63"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-x86_64-apple-darwin.tar.xz" sha256="b597b59d15b19469b8ee19d2800217d8946511e4a8d930ff839bf7688b15a7c6"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-apple-darwin.tar.xz" sha256="1cc179e8e58af18b6fcfc095065a75fb6ed9afb9e33dc7fd596551cf755efe9f"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-x86_64-apple-darwin.tar.xz" sha256="9bec2335bf652abbba7de4be250a412cf8f3704edd84b6e8c90a709e33144d3f"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-x86_64-apple-darwin.tar.xz" sha256="872a576dca1854cd01a84f9516cd095e12f8679a00b434ba27cf81ac0ef4bba9"
     }
     platform os="linux" arch="aarch64" {
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="fcbfa5b8a0cb28f0c4edfb6dda6910ee910993db31f05258613f5cd5b851263a" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="d07ee80eb6ba3c5845c554ac88086e1ff5d63f83d99c3c09cb32504cbedd6844" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="f99f80bcd169e8d7de018498d61a544315ead2060fb1e7d515f8ac82c088ef83" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="941f71acaf2a181d66776b3b889b72d64a90cc405b8f6c41a4b5ac8cd99a36b1" {
-            exclude "manifest.in"
-        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="fcbfa5b8a0cb28f0c4edfb6dda6910ee910993db31f05258613f5cd5b851263a"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="d07ee80eb6ba3c5845c554ac88086e1ff5d63f83d99c3c09cb32504cbedd6844"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="f99f80bcd169e8d7de018498d61a544315ead2060fb1e7d515f8ac82c088ef83"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="941f71acaf2a181d66776b3b889b72d64a90cc405b8f6c41a4b5ac8cd99a36b1"
     }
     platform os="linux" arch="x86_64" {
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="f1d0b1dec81dab6f523cd098507763487b0d4bd7fd2c87582f154128719be03b" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="7e29ce07d7c6e92d1826870575ba27d57fff6cb3e754aa57d99099cb88fab35d" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4c9389e4722b16499e5d47d89837ec84a4ef755f105ed2a84c038156064e01ab" {
-            exclude "manifest.in"
-        }
-        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="0d18df3bff6c852ef8243727fed075ecb33dbf93b8ab8c138c2f45e3f270102a" {
-            exclude "manifest.in"
-        }
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustc-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="f1d0b1dec81dab6f523cd098507763487b0d4bd7fd2c87582f154128719be03b"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/cargo-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="7e29ce07d7c6e92d1826870575ba27d57fff6cb3e754aa57d99099cb88fab35d"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4591b6486594ded52ecd6135db95bf9355bbd3ca7a380888b141528bbcf9a5d4"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rust-std-1.100.0-aarch64-unknown-linux-gnu.tar.xz" sha256="c73f62fbe5d837f9807ed9e0076575dd8d3475c79af2b30e3570d328e6713f8f"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/rustfmt-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="4c9389e4722b16499e5d47d89837ec84a4ef755f105ed2a84c038156064e01ab"
+        archive url="https://static.rust-lang.org/dist/2026-11-12/clippy-1.100.0-x86_64-unknown-linux-gnu.tar.xz" sha256="0d18df3bff6c852ef8243727fed075ecb33dbf93b8ab8c138c2f45e3f270102a"
     }
 }
 

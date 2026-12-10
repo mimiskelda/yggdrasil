@@ -282,11 +282,15 @@ pub const Outcome = struct {
     capabilities: ?plugin_mod.Capabilities = null,
 };
 
+const unpinned_url = "https://pin.invalid/placeholder";
+const unpinned_sha256: [64]u8 = @splat('0');
+
 pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Writer, diag: ?*Diagnostic) !Outcome {
     var root = try Io.Dir.openDirAbsolute(io, opts.ws_root, .{});
     defer root.close(io);
     const src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
-    var config = workspace_mod.parseReporting(a, src, diag) catch |err| {
+    const unpinned = try rewrite(a, src, opts.target, unpinned_url, &unpinned_sha256, diag);
+    var config = workspace_mod.parseReporting(a, unpinned.text, diag) catch |err| {
         if (diag) |d| if (d.get() == null) d.set("{s}: {s}", .{ fs_mod.workspace_filename, @errorName(err) });
         return error.InvalidWorkspace;
     };
@@ -297,7 +301,6 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
         overrides = copy;
     }
     config.deinit();
-    _ = try rewrite(a, src, opts.target, "", "", diag);
 
     const url = try sourceUrl(a, opts.source, opts.template, diag);
     const p = try plan(a, url);

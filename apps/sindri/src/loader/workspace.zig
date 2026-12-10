@@ -833,7 +833,7 @@ pub fn isRuleName(name: []const u8) bool {
 }
 
 fn parseToolchain(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!ToolchainSpec {
-    const usage = "`toolchain \"<name>\" version=\"<version>\" [strip_components=<0-16>]` takes `path` and `platform` children";
+    const usage = "`toolchain \"<name>\" version=\"<version>\" [strip_components=<0-16>]` takes `path`, `exclude` and `platform` children";
     if (node.args.len != 1) return reject(diag, "{s}", .{usage});
     const name = node.args[0].asString() orelse return reject(diag, "{s}", .{usage});
     if (!isToolchainName(name)) return reject(diag, "toolchain name \"{f}\" must start with a lowercase letter and use only [a-z0-9_]", .{std.zig.fmtString(name)});
@@ -854,21 +854,26 @@ fn parseToolchain(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) W
     const ver = version orelse return reject(diag, "toolchain \"{s}\" needs a non-empty version=", .{name});
     if (ver.len == 0) return reject(diag, "toolchain \"{s}\" needs a non-empty version=", .{name});
 
+    var shared_excludes: std.ArrayList([]const u8) = .empty;
+    for (node.children) |child| {
+        if (std.mem.eql(u8, child.name, "exclude")) try appendExcludes(a, &shared_excludes, child, diag);
+    }
     var paths: std.ArrayList([]const u8) = .empty;
     var platforms: std.ArrayList(ToolchainPlatform) = .empty;
     for (node.children) |child| {
+        if (std.mem.eql(u8, child.name, "exclude")) continue;
         if (std.mem.eql(u8, child.name, "path")) {
             for (try stringArgs(a, child, diag)) |p| {
                 try requireSafePath(diag, "toolchain", name, "path", p);
                 try paths.append(a, p);
             }
         } else if (std.mem.eql(u8, child.name, "platform")) {
-            const plat = try parseToolchainPlatform(a, name, child, diag);
+            const plat = try parseToolchainPlatform(a, name, child, shared_excludes.items, diag);
             for (platforms.items) |p| {
                 if (std.mem.eql(u8, p.os, plat.os) and std.mem.eql(u8, p.arch, plat.arch)) return reject(diag, "toolchain \"{s}\" declares platform os=\"{s}\" arch=\"{s}\" more than once", .{ name, plat.os, plat.arch });
             }
             try platforms.append(a, plat);
-        } else return reject(diag, "toolchain \"{s}\": unknown node \"{f}\" (expected `path` or `platform`)", .{ name, std.zig.fmtString(child.name) });
+        } else return reject(diag, "toolchain \"{s}\": unknown node \"{f}\" (expected `path`, `exclude` or `platform`)", .{ name, std.zig.fmtString(child.name) });
     }
     if (platforms.items.len == 0) return reject(diag, "toolchain \"{s}\" declares no platform", .{name});
     if (paths.items.len == 0) try paths.append(a, ".");
@@ -882,7 +887,13 @@ fn parseToolchain(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) W
     };
 }
 
-fn parseToolchainPlatform(a: Allocator, toolchain: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!ToolchainPlatform {
+fn appendExcludes(a: Allocator, excludes: *std.ArrayList([]const u8), node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!void {
+    const globs = try stringArgs(a, node, diag);
+    try requireRelativeGlobs(diag, node.name, globs);
+    try excludes.appendSlice(a, globs);
+}
+
+fn parseToolchainPlatform(a: Allocator, toolchain: []const u8, node: kdl.Node, shared_excludes: []const []const u8, diag: ?*diagnostic.Diagnostic) WorkspaceError!ToolchainPlatform {
     const usage = "a toolchain `platform` takes os=, arch= and either url= and sha256= or `archive url=\"<url>\" sha256=\"<64 lowercase hex>\"` children";
     if (node.args.len != 0) return reject(diag, "toolchain \"{s}\": {s}", .{ toolchain, usage });
     var os: ?[]const u8 = null;
@@ -908,7 +919,7 @@ fn parseToolchainPlatform(a: Allocator, toolchain: []const u8, node: kdl.Node, d
     var archives: std.ArrayList(ToolchainArchive) = .empty;
     if (url != null or sha != null) {
         if (node.children.len != 0 or url == null or sha == null) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: {s}", .{ toolchain, os_v, arch_v, usage });
-        try archives.append(a, .{ .url = url.?, .sha256 = sha.? });
+        try archives.append(a, .{ .url = url.?, .sha256 = sha.?, .excludes = try a.dupe([]const u8, shared_excludes) });
     }
     for (node.children) |child| {
         if (!std.mem.eql(u8, child.name, "archive") or child.args.len != 0) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: {s}", .{ toolchain, os_v, arch_v, usage });
@@ -926,10 +937,9 @@ fn parseToolchainPlatform(a: Allocator, toolchain: []const u8, node: kdl.Node, d
         var excludes: std.ArrayList([]const u8) = .empty;
         for (child.children) |ex| {
             if (!std.mem.eql(u8, ex.name, "exclude")) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: unknown node \"{f}\" in an `archive` (expected `exclude`)", .{ toolchain, os_v, arch_v, std.zig.fmtString(ex.name) });
-            const globs = try stringArgs(a, ex, diag);
-            try requireRelativeGlobs(diag, ex.name, globs);
-            try excludes.appendSlice(a, globs);
+            try appendExcludes(a, &excludes, ex, diag);
         }
+        try excludes.appendSlice(a, shared_excludes);
         try archives.append(a, .{
             .url = a_url orelse return reject(diag, "toolchain \"{s}\" platform {s}-{s}: an `archive` needs url= and sha256=", .{ toolchain, os_v, arch_v }),
             .sha256 = a_sha orelse return reject(diag, "toolchain \"{s}\" platform {s}-{s}: an `archive` needs url= and sha256=", .{ toolchain, os_v, arch_v }),
@@ -1132,6 +1142,33 @@ test "parse WORKSPACE.kdl multi-archive toolchain platforms" {
     const mac = rust.platformFor("macos", "aarch64").?;
     try std.testing.expectEqual(@as(usize, 1), mac.archives.len);
     try std.testing.expectEqualStrings("https://example.invalid/one.tar.xz", mac.archives[0].url);
+}
+
+test "a toolchain-level exclude applies to every archive of every platform, after the archive's own" {
+    const gpa = std.testing.allocator;
+    var ws = try parse(gpa,
+        \\toolchain "rust" version="1.100.0" {
+        \\    exclude "manifest.in"
+        \\    platform os="linux" arch="x86_64" {
+        \\        archive url="https://example.invalid/rustc.tar.xz" sha256="0000000000000000000000000000000000000000000000000000000000000001" {
+        \\            exclude "share/**"
+        \\        }
+        \\        archive url="https://example.invalid/cargo.tar.xz" sha256="0000000000000000000000000000000000000000000000000000000000000002"
+        \\    }
+        \\    platform os="macos" arch="aarch64" url="https://example.invalid/one.tar.xz" sha256="0000000000000000000000000000000000000000000000000000000000000003"
+        \\}
+    );
+    defer ws.deinit();
+    const rust = ws.findToolchain("rust").?;
+    const linux = rust.platformFor("linux", "x86_64").?;
+    try std.testing.expectEqual(@as(usize, 2), linux.archives[0].excludes.len);
+    try std.testing.expectEqualStrings("share/**", linux.archives[0].excludes[0]);
+    try std.testing.expectEqualStrings("manifest.in", linux.archives[0].excludes[1]);
+    try std.testing.expectEqual(@as(usize, 1), linux.archives[1].excludes.len);
+    try std.testing.expectEqualStrings("manifest.in", linux.archives[1].excludes[0]);
+    const mac = rust.platformFor("macos", "aarch64").?;
+    try std.testing.expectEqualStrings("manifest.in", mac.archives[0].excludes[0]);
+    try std.testing.expectError(error.InvalidWorkspace, parse(gpa, "toolchain \"a\" version=\"1\" { exclude \"/abs\"; platform os=\"linux\" arch=\"x86_64\" url=\"u\" sha256=\"0000000000000000000000000000000000000000000000000000000000000001\" }"));
 }
 
 test "parse WORKSPACE.kdl timeout block" {
@@ -1760,7 +1797,7 @@ test "parse WORKSPACE.kdl names the fault of every rejected block, not only wher
         .{ .src = "visibility {\n    allow_deps from=\"a\" too=\"b\" \"c\"\n}", .msg = "`allow_deps` takes one from= and to= globs, not too=: `allow_deps from=\"<glob>\" to=\"<glob>\" [\"<glob>\" ...]`" },
         .{ .src = "visibility {\n    deny_deps from=\"a\" to=\"b\"\n}", .msg = "unknown node \"deny_deps\" in `visibility` (expected `allow_deps from=\"<glob>\" to=\"<glob>\" [\"<glob>\" ...]`)" },
         .{ .src = "toolchain \"a\" { " ++ plat ++ " }", .msg = "toolchain \"a\" needs a non-empty version=" },
-        .{ .src = "toolchain \"a\" version=\"1\" { bin \"x\"; " ++ plat ++ " }", .msg = "toolchain \"a\": unknown node \"bin\" (expected `path` or `platform`)" },
+        .{ .src = "toolchain \"a\" version=\"1\" { bin \"x\"; " ++ plat ++ " }", .msg = "toolchain \"a\": unknown node \"bin\" (expected `path`, `exclude` or `platform`)" },
         .{ .src = "toolchain \"a\" version=\"1\" strip_components=-1 { " ++ plat ++ " }", .msg = "toolchain \"a\": strip_components= must be an integer from 0 to 16" },
         .{ .src = "toolchain \"a\" version=\"1\" version=\"2\" { " ++ plat ++ " }", .msg = "toolchain \"a\": version= is set more than once" },
         .{ .src = "toolchain \"a\" version=\"1\" { " ++ plat ++ "; " ++ plat ++ " }", .msg = "toolchain \"a\" declares platform os=\"linux\" arch=\"x86_64\" more than once" },
