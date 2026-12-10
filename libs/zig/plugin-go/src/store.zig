@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const sdk = @import("sindri_plugin");
 const go_sum = @import("go_sum.zig");
 const module_path = @import("module_path.zig");
 
@@ -11,11 +12,7 @@ pub const Lockfile = struct {
     contents: []const u8,
 };
 
-pub const Entry = struct {
-    path: []const u8,
-    sha256: []const u8,
-    executable: bool = false,
-};
+pub const Entry = sdk.store.Entry;
 
 const Request = struct {
     protocol: i64,
@@ -181,7 +178,7 @@ pub fn plan(a: Allocator, modules: []const Module) Allocator.Error!Plan {
 
 pub fn verify(a: Allocator, modules: []const Module, listing: []const Entry, message: *[]const u8) Error![]const []const u8 {
     const sorted = try a.dupe(Entry, listing);
-    std.mem.sort(Entry, sorted, {}, entryLessThan);
+    std.mem.sort(Entry, sorted, {}, sdk.store.entryLessThan);
     const verified = try a.alloc([]const u8, modules.len);
     for (modules, verified) |m, *v| {
         const d = try dest(a, m);
@@ -216,10 +213,6 @@ pub fn verify(a: Allocator, modules: []const Module, listing: []const Entry, mes
     return verified;
 }
 
-fn entryLessThan(_: void, x: Entry, y: Entry) bool {
-    return std.mem.lessThan(u8, x.path, y.path);
-}
-
 fn lowerBound(sorted: []const Entry, key: []const u8) usize {
     var lo: usize = 0;
     var hi: usize = sorted.len;
@@ -239,33 +232,15 @@ fn sha256Hex(a: Allocator, e: Entry, message: *[]const u8) Error![]const u8 {
     return sha;
 }
 
-pub fn hash1(a: Allocator, files: []Entry) Allocator.Error![]const u8 {
-    std.mem.sort(Entry, files, {}, entryLessThan);
-    var sha = std.crypto.hash.sha2.Sha256.init(.{});
-    for (files) |f| {
-        sha.update(f.sha256);
-        sha.update("  ");
-        sha.update(f.path);
-        sha.update("\n");
-    }
-    const digest = sha.finalResult();
-    const encoder = std.base64.standard.Encoder;
-    const out = try a.alloc(u8, 3 + encoder.calcSize(digest.len));
-    @memcpy(out[0..3], "h1:");
-    _ = encoder.encode(out[3..], &digest);
-    return out;
+pub const hash1 = sdk.store.hash1;
+
+fn json(a: Allocator, value: anytype) Allocator.Error![]const u8 {
+    return sdk.reply.jsonOptions(a, value, .{ .emit_null_optional_fields = false });
 }
 
 fn fail(a: Allocator, message: *[]const u8, comptime fmt: []const u8, args: anytype) Error {
     message.* = try std.fmt.allocPrint(a, fmt, args);
     return error.InvalidInput;
-}
-
-fn json(a: Allocator, value: anytype) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    var jws: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
-    jws.write(value) catch return error.OutOfMemory;
-    return out.written();
 }
 
 pub fn failure(a: Allocator, message: []const u8) Allocator.Error![]const u8 {

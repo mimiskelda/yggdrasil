@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const sdk = @import("sindri_plugin");
 pub const go_sum = @import("go_sum.zig");
 pub const go_mod = @import("go_mod.zig");
 pub const go_work = @import("go_work.zig");
@@ -11,22 +12,13 @@ pub const store = @import("store.zig");
 pub const sync = @import("sync.zig");
 pub const affected = @import("affected.zig");
 
-pub const protocol_version = 1;
+pub const protocol_version = sdk.reply.protocol_version;
 
 pub fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
-    const request = std.json.parseFromSliceLeaky(struct { protocol: i64, request: []const u8 }, a, input, .{ .ignore_unknown_fields = true }) catch
-        return reply(a, .{ .protocol = protocol_version, .@"error" = "malformed plugin request" });
-    if (request.protocol != protocol_version) return reply(a, .{ .protocol = protocol_version, .@"error" = "unsupported protocol" });
-    if (!std.mem.eql(u8, request.request, "plugin")) return reply(a, .{ .protocol = protocol_version, .@"error" = "unknown request" });
-    return reply(a, .{ .protocol = protocol_version, .capabilities = .{ .sync = protocol_version, .store = store.protocol_version, .affected = affected.protocol_version } });
+    return sdk.reply.handshake(a, input, .{ .sync = protocol_version, .store = store.protocol_version, .affected = affected.protocol_version });
 }
 
-fn reply(a: Allocator, value: anytype) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    var jws: std.json.Stringify = .{ .writer = &out.writer };
-    jws.write(value) catch return error.OutOfMemory;
-    return out.written();
-}
+const reply = sdk.reply.json;
 
 const ResolveRequest = struct {
     protocol: i64,

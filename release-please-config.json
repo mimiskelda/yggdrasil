@@ -36,6 +36,10 @@
       "release-type": "simple",
       "initial-version": "2.0.0"
     },
+    "libs/zig/sindri-plugin": {
+      "component": "sindri-plugin",
+      "release-type": "simple"
+    },
     "libs/zig/sindri-rule": {
       "component": "sindri-rule",
       "release-type": "simple"

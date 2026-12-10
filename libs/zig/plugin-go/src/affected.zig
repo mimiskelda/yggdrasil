@@ -1,5 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const sdk = @import("sindri_plugin");
+const json = sdk.reply.json;
 const go_mod = @import("go_mod.zig");
 const go_sum = @import("go_sum.zig");
 const go_root = @import("go_root.zig");
@@ -134,13 +136,6 @@ pub fn respond(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
         .targets => |labels| json(a, .{ .protocol = protocol_version, .targets = labels }),
         .read => |r| readReply(a, r, &knowledge),
     };
-}
-
-fn json(a: Allocator, value: anytype) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    var jws: std.json.Stringify = .{ .writer = &out.writer };
-    jws.write(value) catch return error.OutOfMemory;
-    return out.written();
 }
 
 pub fn learn(a: Allocator, k: *Knowledge, pending: Read, reply: StoreReply) Allocator.Error!void {

@@ -10,7 +10,7 @@ zig_binary "sindri" {
 // variables); run them with `-- <args>` and their variables set (README.md,
 // "Tests").
 zig_test "test" {
-    deps ":sindri" "//libs/zig/kdl:package" "//libs/zig/curl:zig-cache" "//libs/zig/curl:c-libs" (keep)"//libs/zig/build-rules:zig-rules" (keep)"//libs/zig/sindri-rule:lib"
+    deps ":sindri" "//libs/zig/kdl:package" "//libs/zig/curl:zig-cache" "//libs/zig/curl:c-libs" (keep)"//libs/zig/build-rules:zig-rules" (keep)"//libs/zig/sindri-rule:lib" (keep)"//libs/zig/sindri-plugin:lib"
     srcs "build.zig" "build.zig.zon"
     toolchain_options "wasmtime-prefix=wasmtime"
 }

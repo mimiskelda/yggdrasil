@@ -149,5 +149,5 @@ test "plugin advertises sync protocol 1 and store protocol 3" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":3}}", try root.plugin(a, "{\"protocol\":1,\"request\":\"plugin\"}"));
-    try testing.expectEqualStrings("{\"error\":\"unsupported protocol\"}", try root.plugin(a, "{\"protocol\":2,\"request\":\"plugin\"}"));
+    try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"unsupported protocol\"}", try root.plugin(a, "{\"protocol\":2,\"request\":\"plugin\"}"));
 }

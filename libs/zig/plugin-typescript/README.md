@@ -96,4 +96,4 @@ This repository builds the plugin from `wasm="//libs/zig/plugin-typescript:wasm"
 - `src/bun_lock.zig`: the `bun.lock` parser, platform matching and Bun's cache folder names.
 - `src/store.zig`: the store protocol.
 - `src/root.zig`: the sync protocol and the capabilities.
-- `src/wasm.zig`: the exports Sindri calls.
+- `src/wasm.zig`: the exports Sindri calls, through [sindri-plugin](../sindri-plugin/README.md).

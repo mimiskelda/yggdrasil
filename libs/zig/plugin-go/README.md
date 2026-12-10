@@ -166,4 +166,4 @@ The fixture targets are the store's end-to-end proof: `testdata/single` (one go.
 - `src/go_root.zig`: Go workspace roots and their lock inputs.
 - `src/semver.zig`: Go's semantic version order.
 - `src/affected.zig`: the affected decision: the module graph, stable modules, import closures and the read rounds.
-- `src/root.zig`: the capabilities; `src/wasm.zig`: the exports Sindri calls.
+- `src/root.zig`: the capabilities; `src/wasm.zig`: the exports Sindri calls, through [sindri-plugin](../sindri-plugin/README.md).
