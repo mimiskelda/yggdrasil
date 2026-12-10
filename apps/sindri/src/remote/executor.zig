@@ -634,14 +634,17 @@ pub const RemoteExecutor = struct {
         return self.client.downloadBlob(allocator, expected_digest);
     }
 
-    pub fn ensureBlobInLocalCas(
+    pub fn ensureBlobsInLocalCas(
         self: *RemoteExecutor,
         io: Io,
         allocator: Allocator,
-        digest: CasDigest,
+        digests: []const CasDigest,
     ) !void {
-        if (self.cas.contains(io, digest)) return;
-        try self.client.downloadIntoCas(io, allocator, self.cas, digest);
+        try self.client.fetchIntoCas(io, allocator, self.cas, digests);
+    }
+
+    pub fn batchable(self: *const RemoteExecutor, digest: CasDigest) bool {
+        return self.client.batchable(digest);
     }
 
     pub fn downloadBlobToFile(

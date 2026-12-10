@@ -28,6 +28,8 @@ const InProcessReapiServer = struct {
     action_cache: std.StringHashMapUnmanaged([]u8) = .empty,
 
     downloaded_hashes: std.ArrayList([]u8) = .empty,
+    batch_read_hashes: std.ArrayList([]u8) = .empty,
+    batch_read_count: usize = 0,
     remote_exec_count: usize = 0,
     ac_hit_count: usize = 0,
     ac_miss_count: usize = 0,
@@ -63,6 +65,8 @@ const InProcessReapiServer = struct {
 
         for (self.downloaded_hashes.items) |h| self.allocator.free(h);
         self.downloaded_hashes.deinit(self.allocator);
+        for (self.batch_read_hashes.items) |h| self.allocator.free(h);
+        self.batch_read_hashes.deinit(self.allocator);
 
         self.work_dir.close(self.io);
         self.allocator.free(self.work_root);
@@ -171,6 +175,25 @@ const InProcessReapiServer = struct {
 
             const rresp = proto.ReadResponse{ .data = data };
             const resp_bytes = try rresp.encode(alloc);
+            defer alloc.free(resp_bytes);
+            return okSingleResponse(alloc, resp_bytes);
+        }
+
+        if (std.mem.eql(u8, method_path, Methods.batch_read_blobs)) {
+            const req = try proto.BatchReadBlobsRequest.decode(alloc, request_frames[0]);
+            defer req.freeDecoded(alloc);
+            self.batch_read_count += 1;
+            const resps = try alloc.alloc(proto.BatchReadBlobsResponse.Response, req.digests.len);
+            defer alloc.free(resps);
+            for (req.digests, resps) |pd, *r| {
+                if (self.blobs.get(pd.hash)) |data| {
+                    try self.batch_read_hashes.append(self.allocator, try self.allocator.dupe(u8, pd.hash));
+                    r.* = .{ .digest = pd, .data = data };
+                } else {
+                    r.* = .{ .digest = pd, .status = .{ .code = @backingInt(grpc.StatusCode.not_found) } };
+                }
+            }
+            const resp_bytes = try (proto.BatchReadBlobsResponse{ .responses = resps }).encode(alloc);
             defer alloc.free(resp_bytes);
             return okSingleResponse(alloc, resp_bytes);
         }
@@ -485,8 +508,10 @@ test "Build Without the Bytes over REAPI v2 + wiped .sindri/ CI cache hit" {
     try std.testing.expectEqual(@as(usize, 3), server.remote_exec_count);
 
     try std.testing.expectEqual(@as(usize, 1), sum1.remote_blobs_downloaded);
-    try std.testing.expectEqual(@as(usize, 1), server.downloaded_hashes.items.len);
-    try std.testing.expectEqualStrings(&c_final_hex, server.downloaded_hashes.items[0]);
+    try std.testing.expectEqual(@as(usize, 0), server.downloaded_hashes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), server.batch_read_count);
+    try std.testing.expectEqual(@as(usize, 1), server.batch_read_hashes.items.len);
+    try std.testing.expectEqualStrings(&c_final_hex, server.batch_read_hashes.items[0]);
 
     {
         var cas_check = try local_cas.LocalCas.init(io, gpa, repo_root);
@@ -547,12 +572,66 @@ test "Build Without the Bytes over REAPI v2 + wiped .sindri/ CI cache hit" {
     defer sum3.deinit();
 
     try std.testing.expectEqual(@as(usize, 3), sum3.remote_blobs_downloaded);
+    try std.testing.expectEqual(@as(usize, 3), server.batch_read_count);
+    try std.testing.expectEqual(@as(usize, 0), server.downloaded_hashes.items.len);
     {
         var cas_check = try local_cas.LocalCas.init(io, gpa, repo_root);
         defer cas_check.deinit(io);
         try std.testing.expect(cas_check.contains(io, a_built_digest));
         try std.testing.expect(cas_check.contains(io, b_built_digest));
         try std.testing.expect(cas_check.contains(io, c_final_digest));
+    }
+}
+
+test "top-level outputs of several roots are downloaded in one BatchReadBlobs call" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer repo_tmp.cleanup();
+    const repo_root = try repo_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(repo_root);
+    try createThreeStepFixture(io, repo_tmp.dir);
+    var rules_compiler: wat_fixture.TemplateCompiler = .{};
+
+    var server_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer server_tmp.cleanup();
+    const server_root = try server_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(server_root);
+    var server = try InProcessReapiServer.init(io, gpa, server_root);
+    defer server.deinit();
+
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+
+    var sum = try pipeline.buildTarget(io, gpa, .{
+        .workspace_root = repo_root,
+        .target_labels = &.{ "//libs/ts/a:lib", "//infra/b:mod", "//apps/c:out" },
+        .config = &cfg,
+        .rule_compiler = rules_compiler.compiler(),
+        .max_jobs = 2,
+        .remote = .{
+            .transport = server.transport(),
+            .instance_name = "main",
+            .download_outputs = .toplevel,
+            .ci_mode = true,
+        },
+    });
+    defer sum.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), sum.remote_blobs_downloaded);
+    try std.testing.expectEqual(@as(usize, 1), server.batch_read_count);
+    try std.testing.expectEqual(@as(usize, 3), server.batch_read_hashes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), server.downloaded_hashes.items.len);
+
+    for ([_][2][]const u8{
+        .{ "sindri-out/libs/ts/a/a.built", "[A:libA]" },
+        .{ "sindri-out/infra/b/b.built", "[A:libA]+[B:infraB]" },
+        .{ "sindri-out/apps/c/c.final", "[A:libA]+[B:infraB]+[C:appC]" },
+    }) |want| {
+        const got = try repo_tmp.dir.readFileAlloc(io, want[0], gpa, .limited(4096));
+        defer gpa.free(got);
+        try std.testing.expectEqualStrings(want[1], got);
     }
 }
 
