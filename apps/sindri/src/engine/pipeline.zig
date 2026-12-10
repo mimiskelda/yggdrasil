@@ -22,6 +22,7 @@ const action_cache = @import("../cas/action_cache.zig");
 const store_dir = @import("../cas/store_dir.zig");
 const depset_mod = @import("../depset/depset.zig");
 const rule_cache = @import("../rule_host/rule_cache.zig");
+const zig_version_mod = @import("../rule_host/zig_version.zig");
 const wasm_host = @import("../rule_host/wasm_host.zig");
 const grpc_mod = @import("../remote/grpc.zig");
 const remote_exec = @import("../remote/executor.zig");
@@ -178,6 +179,7 @@ pub const BuildOptions = struct {
     preloaded_graph: ?*const graph_mod.ResolvedGraph = null,
     max_jobs: ?usize = null,
     zig_bin: []const u8 = "zig",
+    zig_search_path: ?[]const u8 = null,
     rule_compiler: ?rule_cache.RuleCompiler = null,
     diagnostic: ?*Diagnostic = null,
     warn_writer: ?*Io.Writer = null,
@@ -228,6 +230,7 @@ pub const RunOptions = struct {
     host_env: *const std.process.Environ.Map,
     max_jobs: ?usize = null,
     zig_bin: []const u8 = "zig",
+    zig_search_path: ?[]const u8 = null,
     rule_compiler: ?rule_cache.RuleCompiler = null,
     diagnostic: ?*Diagnostic = null,
     warn_writer: ?*Io.Writer = null,
@@ -444,6 +447,7 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         .preloaded_graph = opts.preloaded_graph,
         .max_jobs = opts.max_jobs,
         .zig_bin = opts.zig_bin,
+        .zig_search_path = opts.zig_search_path,
         .rule_compiler = opts.rule_compiler,
         .diagnostic = opts.diagnostic,
         .warn_writer = opts.warn_writer,
@@ -1063,6 +1067,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         .preloaded_graph = opts.preloaded_graph,
         .max_jobs = opts.max_jobs,
         .zig_bin = opts.zig_bin,
+        .zig_search_path = opts.zig_search_path,
         .rule_compiler = opts.rule_compiler,
         .diagnostic = opts.diagnostic,
         .warn_writer = opts.warn_writer,
@@ -1688,6 +1693,7 @@ fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
         .config = opts.config,
         .max_jobs = opts.max_jobs,
         .zig_bin = opts.zig_bin,
+        .zig_search_path = opts.zig_search_path,
         .rule_compiler = opts.rule_compiler,
         .diagnostic = opts.diagnostic,
         .warn_writer = opts.warn_writer,
@@ -1949,7 +1955,7 @@ fn executeHermeticPhaseWith(
     if (maybe_caching) |*c| engine.remote = remoteRules(c);
     engine.zig_bin = opts.zig_bin;
     engine.max_jobs = opts.max_jobs;
-    engine.context_digest = try computeRuleContextDigest(io, gpa, opts, rules_root, rules_dir_abs);
+    engine.context_digest = try computeRuleContextDigest(io, gpa, opts, engine.rules_cache_dir, rules_root, rules_dir_abs);
     var overlay_tree: ?[]u8 = null;
     defer if (overlay_tree) |t| gpa.free(t);
     if (rules_root.overlay) |overlay| {
@@ -2445,13 +2451,14 @@ fn computeRuleContextDigest(
     io: Io,
     gpa: Allocator,
     opts: BuildOptions,
+    version_cache: Io.Dir,
     rules_root: rules_source.Root,
     rules_dir_abs: []const u8,
 ) ![32]u8 {
     const zig_version = if (opts.rule_compiler != null)
         try gpa.dupe(u8, "")
     else
-        try rule_cache.queryZigVersion(io, gpa, opts.zig_bin, opts.diagnostic);
+        try zig_version_mod.get(io, gpa, version_cache, opts.zig_bin, opts.zig_search_path, opts.diagnostic);
     defer gpa.free(zig_version);
     return rule_cache.computeRulesContextDigest(io, gpa, rules_dir_abs, zig_version) catch |err|
         return missingRulesDir(opts.diagnostic, rules_root, rules_dir_abs, err);
@@ -2931,10 +2938,10 @@ test "computeRuleContextDigest asks zig for its version and reports a missing zi
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     const ok: BuildOptions = .{ .workspace_root = root, .target_labels = &.{}, .config = undefined, .zig_bin = fake, .diagnostic = &diag };
-    _ = try computeRuleContextDigest(io, gpa, ok, .{ .dir = "rules", .origin = "test" }, rules_abs);
+    _ = try computeRuleContextDigest(io, gpa, ok, tmp.dir, .{ .dir = "rules", .origin = "test" }, rules_abs);
     var missing = ok;
     missing.zig_bin = "/nonexistent/sindri-test/zig";
-    try std.testing.expectError(error.ZigNotFound, computeRuleContextDigest(io, gpa, missing, .{ .dir = "rules", .origin = "test" }, rules_abs));
+    try std.testing.expectError(error.ZigNotFound, computeRuleContextDigest(io, gpa, missing, tmp.dir, .{ .dir = "rules", .origin = "test" }, rules_abs));
     try std.testing.expectEqualStrings(rule_cache.zig_not_found_message ++ " (tried `/nonexistent/sindri-test/zig`)", diag.get().?);
 }
 

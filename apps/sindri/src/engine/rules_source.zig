@@ -476,3 +476,20 @@ test "an overlay helper module changes the overlay's context digest" {
     try tmp.dir.writeFile(io, .{ .sub_path = "Helper.zig", .data = "pub const x = 2;\n" });
     try std.testing.expect(!std.mem.eql(u8, &before, &try overlayContextDigest(io, gpa, overlay, base)));
 }
+
+test "a helper that only another helper imports changes the overlay's context digest" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "svc.zig", .data = "const a = @import(\"A.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "A.zig", .data = "pub const b = @import(\"B.zig\");\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "B.zig", .data = "pub const x = 1;\n" });
+    const dir_abs = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir_abs);
+    const overlay: Overlay = .{ .dir = "overlay", .dir_abs = dir_abs, .rules = &.{"svc"}, .modules = &.{ "A.zig", "B.zig" }, .overrides = &.{} };
+    const base: [32]u8 = @splat(7);
+    const before = try overlayContextDigest(io, gpa, overlay, base);
+    try tmp.dir.writeFile(io, .{ .sub_path = "B.zig", .data = "pub const x = 2;\n" });
+    try std.testing.expect(!std.mem.eql(u8, &before, &try overlayContextDigest(io, gpa, overlay, base)));
+}

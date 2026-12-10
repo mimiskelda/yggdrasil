@@ -138,6 +138,8 @@ test {
     _ = progress;
     _ = rule_host.wasm_host;
     _ = rule_host.rule_cache;
+    _ = @import("rule_host/rule_imports.zig");
+    _ = @import("rule_host/zig_version.zig");
     _ = rule_host.eval_pack;
     _ = @import("rule_host/e2e_test.zig");
     _ = @import("engine/profile_e2e_test.zig");
