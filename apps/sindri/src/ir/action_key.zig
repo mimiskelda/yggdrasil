@@ -3,7 +3,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const digest_mod = @import("../cas/digest.zig");
 const le_codec = @import("../cas/le_codec.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const ir = @import("ir.zig");
 
 const Digest = digest_mod.Digest;
@@ -29,7 +29,7 @@ pub fn computeActionDigestWithToolchains(
     std.debug.assert(toolchain_digests.len == action.toolchains.len);
     const sorted_env = try sortedView(ir.EnvVar, allocator, action.env, envLessThan);
     defer freeView(ir.EnvVar, allocator, sorted_env, action.env);
-    const sorted_outputs = try sortedView([]const u8, allocator, action.outputs, fs_mod.lessThanStr);
+    const sorted_outputs = try sortedView([]const u8, allocator, action.outputs, path_mod.lessThanStr);
     defer freeView([]const u8, allocator, sorted_outputs, action.outputs);
     const sorted_props = try sortedView(ir.Property, allocator, action.platform_properties, propertyLessThan);
     defer freeView(ir.Property, allocator, sorted_props, action.platform_properties);

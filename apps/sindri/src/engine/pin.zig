@@ -4,7 +4,7 @@ const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
 const workspace_mod = @import("../loader/workspace.zig");
 const validate = @import("../loader/validate.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const rule_protocol = @import("../loader/rule_protocol.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const fetch_mod = @import("../cas/fetch.zig");
@@ -121,14 +121,14 @@ pub const Rewrite = struct {
 
 pub fn rewrite(a: Allocator, src: []const u8, target: Target, url: []const u8, sha256: []const u8, diag: ?*Diagnostic) (Error || Allocator.Error)!Rewrite {
     var doc = kdl.parse(a, src) catch {
-        diagnostic.report(diag, "{s} is not valid KDL", .{fs_mod.workspace_filename});
+        diagnostic.report(diag, "{s} is not valid KDL", .{path_mod.workspace_filename});
         return error.InvalidWorkspace;
     };
     defer doc.deinit();
     const node = findPinNode(doc.nodes, target) orelse {
         switch (target) {
-            .rules => diagnostic.report(diag, "{s} pins no rules archive: add `rules {{ http_archive url=\"...\" sha256=\"...\" }}` in place of rules_dir first", .{fs_mod.workspace_filename}),
-            .plugin => |name| diagnostic.report(diag, "{s} pins no plugin \"{s}\" by url= and sha256=: declare it as `plugin \"{s}\" url=\"...\" sha256=\"...\"` first", .{ fs_mod.workspace_filename, name, name }),
+            .rules => diagnostic.report(diag, "{s} pins no rules archive: add `rules {{ http_archive url=\"...\" sha256=\"...\" }}` in place of rules_dir first", .{path_mod.workspace_filename}),
+            .plugin => |name| diagnostic.report(diag, "{s} pins no plugin \"{s}\" by url= and sha256=: declare it as `plugin \"{s}\" url=\"...\" sha256=\"...\"` first", .{ path_mod.workspace_filename, name, name }),
         }
         return error.NotPinned;
     };
@@ -235,12 +235,12 @@ pub fn protocolOf(a: Allocator, source: ?[]const u8) Allocator.Error!Protocol {
 const max_checksum_bytes = 4096;
 
 fn replaceWorkspace(io: Io, a: Allocator, root: Io.Dir, expected: []const u8, text: []const u8, diag: ?*Diagnostic) !void {
-    const current = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
+    const current = try root.readFileAlloc(io, path_mod.workspace_filename, a, .limited(path_mod.max_kdl_bytes));
     if (!std.mem.eql(u8, current, expected)) {
-        diagnostic.report(diag, "{s} changed while the pin was downloading; it is unchanged, run the command again", .{fs_mod.workspace_filename});
+        diagnostic.report(diag, "{s} changed while the pin was downloading; it is unchanged, run the command again", .{path_mod.workspace_filename});
         return error.WorkspaceChanged;
     }
-    try local_cas.LocalCas.writeFileAtomic(io, root, fs_mod.workspace_filename ++ ".pin", root, fs_mod.workspace_filename, text, .{ .exclusive = true });
+    try local_cas.LocalCas.writeFileAtomic(io, root, path_mod.workspace_filename ++ ".pin", root, path_mod.workspace_filename, text, .{ .exclusive = true });
 }
 
 pub const Options = struct {
@@ -267,10 +267,10 @@ const unpinned_sha256: [64]u8 = @splat('0');
 pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Writer, diag: ?*Diagnostic) !Outcome {
     var root = try Io.Dir.openDirAbsolute(io, opts.ws_root, .{});
     defer root.close(io);
-    const src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
+    const src = try root.readFileAlloc(io, path_mod.workspace_filename, a, .limited(path_mod.max_kdl_bytes));
     const unpinned = try rewrite(a, src, opts.target, unpinned_url, &unpinned_sha256, diag);
     var config = workspace_mod.parseReporting(a, unpinned.text, diag) catch |err| {
-        if (diag) |d| if (d.get() == null) d.set("{s}: {s}", .{ fs_mod.workspace_filename, @errorName(err) });
+        if (diag) |d| if (d.get() == null) d.set("{s}: {s}", .{ path_mod.workspace_filename, @errorName(err) });
         return error.InvalidWorkspace;
     };
     var overrides: []const []const u8 = &.{};
@@ -319,7 +319,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     };
     const actual = std.fmt.bytesToHex(fetched.hash, .lower);
     if (!std.mem.eql(u8, &actual, checksum.sha256)) {
-        diagnostic.report(diag, "{f}: {s} does not match its published checksum (expected {s}, got {s}); {s} is unchanged", .{ opts.target, archive_url, checksum.sha256, &actual, fs_mod.workspace_filename });
+        diagnostic.report(diag, "{f}: {s} does not match its published checksum (expected {s}, got {s}); {s} is unchanged", .{ opts.target, archive_url, checksum.sha256, &actual, path_mod.workspace_filename });
         return error.HashMismatch;
     }
 
@@ -349,7 +349,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
         .plugin => |name| {
             const bytes = try cas.getBytesByHash(io, a, fetched.hash);
             if (!std.mem.startsWith(u8, bytes, "\x00asm")) {
-                diagnostic.report(diag, "{f}: {s} is not a Wasm module; {s} is unchanged", .{ opts.target, archive_url, fs_mod.workspace_filename });
+                diagnostic.report(diag, "{f}: {s} is not a Wasm module; {s} is unchanged", .{ opts.target, archive_url, path_mod.workspace_filename });
                 return error.NotAWasmModule;
             }
             capabilities = try pluginCapabilities(io, a, &cas, fetched, name, diag);
@@ -364,13 +364,13 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     if (capabilities) |caps| try printCapabilities(out, caps);
     if (protocol) |pr| try printProtocol(out, pr, opts.speaks);
     if (changed) {
-        try out.print("{s}: was {s}\n", .{ fs_mod.workspace_filename, edited.old_url });
+        try out.print("{s}: was {s}\n", .{ path_mod.workspace_filename, edited.old_url });
     } else {
-        try out.print("{s}: already pinned, unchanged\n", .{fs_mod.workspace_filename});
+        try out.print("{s}: already pinned, unchanged\n", .{path_mod.workspace_filename});
     }
     if (protocol) |pr| try warnProtocol(warn, pr, opts.speaks);
     if (capabilities) |caps| try warnCapabilities(warn, opts.target, caps);
-    for (lost_overrides) |name| try warn.print("warning: rules_overlay overrides '{s}', but the new rules have no rule '{s}'; loading fails until the override line is removed from {s}\n", .{ name, name, fs_mod.workspace_filename });
+    for (lost_overrides) |name| try warn.print("warning: rules_overlay overrides '{s}', but the new rules have no rule '{s}'; loading fails until the override line is removed from {s}\n", .{ name, name, path_mod.workspace_filename });
     return .{ .url = archive_url, .sha256 = checksum.sha256, .changed = changed, .protocol = protocol, .capabilities = capabilities };
 }
 
@@ -407,7 +407,7 @@ fn pluginCapabilities(io: Io, a: Allocator, cas: *local_cas.LocalCas, digest: fe
     var engine = try rule_cache.RuleEngine.init(io, a, cas, &host);
     defer engine.deinit();
     const module = engine.loadModule(digest, diag) catch |err| {
-        if (diag) |d| d.set("plugin \"{s}\": {s}; {s} is unchanged", .{ name, d.get() orelse @errorName(err), fs_mod.workspace_filename });
+        if (diag) |d| d.set("plugin \"{s}\": {s}; {s} is unchanged", .{ name, d.get() orelse @errorName(err), path_mod.workspace_filename });
         return err;
     };
     return plugin_mod.query(a, &host, module, name, diag);

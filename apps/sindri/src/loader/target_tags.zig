@@ -1,5 +1,5 @@
 const std = @import("std");
-const fs_mod = @import("fs.zig");
+const path_mod = @import("path.zig");
 const Allocator = std.mem.Allocator;
 
 pub const TagError = error{ InvalidTag, UndeclaredTag };
@@ -46,7 +46,7 @@ pub const KeyDecl = struct {
 
     pub fn allows(self: KeyDecl, value: []const u8) bool {
         if (self.values.len == 0) return true;
-        return fs_mod.containsStr(self.values, value);
+        return path_mod.containsStr(self.values, value);
     }
 };
 
@@ -64,7 +64,7 @@ pub const Vocabulary = struct {
     }
 
     pub fn hasPlain(self: *const Vocabulary, name: []const u8) bool {
-        return fs_mod.containsStr(self.plain, name);
+        return path_mod.containsStr(self.plain, name);
     }
 
     pub fn validateTag(self: *const Vocabulary, tag: []const u8) TagError!void {
@@ -120,7 +120,7 @@ pub fn validateTemplate(template: []const u8) TemplateError!void {
         if (seg.len == 0) return error.InvalidTemplate;
         if (placeholderName(seg)) |name| {
             if (!isValidName(name)) return error.InvalidTemplate;
-            if (fs_mod.containsStr(names[0..name_count], name)) return error.InvalidTemplate;
+            if (path_mod.containsStr(names[0..name_count], name)) return error.InvalidTemplate;
             names[name_count] = name;
             name_count += 1;
         } else if (std.mem.findAny(u8, seg, "{}") != null) {
@@ -203,7 +203,7 @@ pub fn resolveTags(
 
     for (all.items) |t| try vocab.validateTag(t);
 
-    std.mem.sort([]const u8, all.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, all.items, {}, path_mod.lessThanStr);
     var write: usize = 0;
     for (all.items) |t| {
         if (write > 0 and std.mem.eql(u8, all.items[write - 1], t)) {

@@ -22,7 +22,7 @@ const UploadTracker = @import("upload_tracker.zig").UploadTracker;
 
 const toolchains_mod = @import("../engine/toolchains.zig");
 const workspace_mod = @import("../loader/workspace.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const execution_platform = @import("../engine/execution_platform.zig");
 
 pub const CasDigest = digest_mod.Digest;
@@ -404,7 +404,7 @@ pub const RemoteExecutor = struct {
 
         const outs_sorted = try allocator.dupe([]const u8, action.outputs);
         defer allocator.free(outs_sorted);
-        std.mem.sort([]const u8, outs_sorted, {}, fs_mod.lessThanStr);
+        std.mem.sort([]const u8, outs_sorted, {}, path_mod.lessThanStr);
 
         const props_sorted = try mergePlatformProperties(allocator, self.platform_properties, action.platform_properties);
         defer allocator.free(props_sorted);
@@ -656,7 +656,7 @@ pub const RemoteExecutor = struct {
         rel_path: []const u8,
         is_executable: bool,
     ) !void {
-        if (!fs_mod.isCleanRelativePath(rel_path)) return error.InvalidOutputPath;
+        if (!path_mod.isCleanRelativePath(rel_path)) return error.InvalidOutputPath;
         const slash = std.mem.findScalarLast(u8, rel_path, '/');
         if (slash) |i| try dest_dir.createDirPath(io, rel_path[0..i]);
 

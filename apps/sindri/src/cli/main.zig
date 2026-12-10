@@ -633,7 +633,7 @@ fn runRulesListing(
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ ctx.workspace_root, sindri.fs.workspace_filename }), a, .limited(sindri.fs.max_kdl_bytes));
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ ctx.workspace_root, sindri.path.workspace_filename }), a, .limited(sindri.path.max_kdl_bytes));
     var ws_config = try sindri.workspace.parseReporting(gpa, ws_source, diag);
     defer ws_config.deinit();
     const root = try ctx.rules.root(io, &ws_config, diag) orelse {
@@ -846,7 +846,7 @@ const RuleBins = struct {
 
 fn printError(io: Io, writer: *Io.Writer, err: anyerror, diag: *const sindri.Diagnostic) !void {
     try writer.writeAll("error: ");
-    try sindri.diagnostic.writeMessage(io, writer, diag.get() orelse @errorName(err));
+    try sindri.failure_report.writeMessage(io, writer, diag.get() orelse @errorName(err));
     try writer.writeByte('\n');
     try writer.flush();
 }
@@ -1540,7 +1540,7 @@ fn reportArgError(gpa: Allocator, w: *Io.Writer, err: anyerror, command: ?[]cons
 fn findWorkspace(io: Io, gpa: Allocator, cwd: ?[]const u8, diag: *sindri.Diagnostic) ![]u8 {
     return sindri.fs.findWorkspaceRoot(io, gpa, cwd orelse ".") catch |err| {
         switch (err) {
-            error.WorkspaceNotFound => diag.set("no {s} in {s} or any directory above it", .{ sindri.fs.workspace_filename, cwd orelse "the current directory" }),
+            error.WorkspaceNotFound => diag.set("no {s} in {s} or any directory above it", .{ sindri.path.workspace_filename, cwd orelse "the current directory" }),
             error.FileNotFound, error.NotDir => if (cwd) |dir| diag.set("--cwd {s}: no such directory", .{dir}),
             else => {},
         }
@@ -1713,7 +1713,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             if (summary.exit_code == 0) break :blk 0;
             if (diag.get()) |msg| {
                 try stderr_writer.writeAll("error: ");
-                try sindri.diagnostic.writeMessage(io, stderr_writer, msg);
+                try sindri.failure_report.writeMessage(io, stderr_writer, msg);
                 try stderr_writer.writeByte('\n');
                 try stderr_writer.flush();
             }
@@ -1729,7 +1729,7 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             defer summary.deinit();
             if (diag.get()) |msg| {
                 try stderr_writer.writeAll("error: ");
-                try sindri.diagnostic.writeMessage(io, stderr_writer, msg);
+                try sindri.failure_report.writeMessage(io, stderr_writer, msg);
                 try stderr_writer.writeByte('\n');
             }
             try sindri.test_report.writeFailureLogs(io, stderr_writer, summary.results, summary.dependency_failures);

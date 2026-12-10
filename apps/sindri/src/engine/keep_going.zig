@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const scheduler = @import("scheduler.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 
 pub const RunFailure = struct {
     label: []const u8,
@@ -64,7 +64,7 @@ pub fn failedTargets(
 
 fn sortedKeys(arena: Allocator, set: *const std.StringArrayHashMapUnmanaged(void)) Allocator.Error![]const []const u8 {
     const keys = try arena.dupe([]const u8, set.keys());
-    std.mem.sort([]const u8, keys, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, keys, {}, path_mod.lessThanStr);
     return keys;
 }
 

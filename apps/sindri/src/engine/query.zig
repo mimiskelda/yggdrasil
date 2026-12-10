@@ -9,7 +9,7 @@ const select_mod = @import("../loader/select.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const tags_mod = @import("../loader/target_tags.zig");
 const pattern_mod = @import("../loader/pattern.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
 const rule_decls = @import("rule_decls.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
@@ -89,7 +89,7 @@ pub fn run(
     if (req.want_edges) needs.graph = true;
 
     if (needs.tag_filters.items.len > 0) {
-        const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(fs_mod.max_kdl_bytes));
+        const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, path_mod.workspace_filename }), a, .limited(path_mod.max_kdl_bytes));
         var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
         defer ws_config.deinit();
         for (needs.tag_filters.items) |raw| {
@@ -197,7 +197,7 @@ pub fn run(
             .attrs = t.attrs,
         });
         if (needs.providers) {
-            const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, fs_mod.workspace_filename }), a, .limited(fs_mod.max_kdl_bytes));
+            const ws_source = try Io.Dir.cwd().readFileAlloc(io, try Io.Dir.path.join(a, &.{ workspace_root, path_mod.workspace_filename }), a, .limited(path_mod.max_kdl_bytes));
             var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
             defer ws_config.deinit();
             var decls = try rule_decls.Cache.openRoot(io, a, workspace_root, try selection.requireRules(io, rules, &ws_config, diag), diag);

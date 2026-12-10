@@ -4,7 +4,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const LocalCas = local_cas.LocalCas;
@@ -222,7 +222,7 @@ pub const SourceCache = struct {
     }
 
     fn ingestFrom(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, rel_path: []const u8, comptime within: bool) !Source {
-        if (within and !fs_mod.isCleanRelativePath(rel_path)) return error.SourceOutsideWorkspace;
+        if (within and !path_mod.isCleanRelativePath(rel_path)) return error.SourceOutsideWorkspace;
         const memo = try self.ingested.getOrPut(self.gpa, rel_path);
         if (memo.found_existing) {
             if (within and !memo.value_ptr.within) {
@@ -246,7 +246,7 @@ pub const SourceCache = struct {
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         defer seen.deinit(self.gpa);
         for (rel_paths) |rel_path| {
-            if (!fs_mod.isCleanRelativePath(rel_path) or self.ingested.contains(rel_path)) continue;
+            if (!path_mod.isCleanRelativePath(rel_path) or self.ingested.contains(rel_path)) continue;
             const gop = try seen.getOrPut(self.gpa, rel_path);
             if (gop.found_existing) continue;
             try pending.append(self.gpa, .{ .path = rel_path });
@@ -382,7 +382,7 @@ pub const SourceCache = struct {
         const n = try ws_dir.realPathFile(io, rel_path, &buf);
         const real = buf[0..n];
         if (root_allowed and std.mem.eql(u8, real, root)) return;
-        if (!fs_mod.isWithinRoot(root, real)) return error.SourceOutsideWorkspace;
+        if (!path_mod.isWithinRoot(root, real)) return error.SourceOutsideWorkspace;
     }
 
     pub fn save(self: *SourceCache, io: Io, ws_dir: Io.Dir) !void {

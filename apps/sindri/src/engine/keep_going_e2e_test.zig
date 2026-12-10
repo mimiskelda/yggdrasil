@@ -3,6 +3,7 @@ const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
+const failure_report = @import("failure_report.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 fn writeWorkspace(io: Io, dir: Io.Dir) !void {
@@ -311,7 +312,7 @@ test "build --keep-going --ci prints each failure's own output for labels that d
     }));
     var printed: Io.Writer.Allocating = .init(gpa);
     defer printed.deinit();
-    try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
+    try failure_report.writeMessage(io, &printed.writer, diag.get().?);
     const msg = printed.written();
 
     const first = std.mem.find(u8, msg, "action //a:b_c#0 failed") orelse return error.TestUnexpectedResult;

@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const workspace_mod = @import("../loader/workspace.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const rule_file = @import("../loader/rule_file.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const store_dir = @import("../cas/store_dir.zig");
@@ -48,12 +48,12 @@ pub const Overlay = struct {
     overrides: []const []const u8,
 
     pub fn has(self: Overlay, rule: []const u8) bool {
-        return fs_mod.containsStr(self.rules, rule);
+        return path_mod.containsStr(self.rules, rule);
     }
 
     pub fn source(self: Overlay, rule: []const u8) ?RuleSource {
         if (!self.has(rule)) return null;
-        return if (fs_mod.containsStr(self.overrides, rule)) .override else .overlay;
+        return if (path_mod.containsStr(self.overrides, rule)) .override else .overlay;
     }
 };
 
@@ -97,24 +97,37 @@ pub const RuleListing = struct {
 
 pub fn listRules(io: Io, a: Allocator, ws_root: []const u8, root: Root) ![]RuleListing {
     const base_abs = try Io.Dir.path.resolve(a, &.{ ws_root, root.dir });
-    const base = try rule_file.listAbs(io, a, base_abs);
+    const base = try ruleNamesIn(io, a, base_abs);
     var names: std.ArrayList([]const u8) = .empty;
     try names.appendSlice(a, base);
-    if (root.overlay) |o| for (o.rules) |r| if (!fs_mod.containsStr(base, r)) try names.append(a, r);
-    std.mem.sort([]const u8, names.items, {}, fs_mod.lessThanStr);
+    if (root.overlay) |o| for (o.rules) |r| if (!path_mod.containsStr(base, r)) try names.append(a, r);
+    std.mem.sort([]const u8, names.items, {}, path_mod.lessThanStr);
     const out = try a.alloc(RuleListing, names.items.len);
     for (out, names.items) |*l, n| l.* = .{ .name = n, .source = root.source(n), .file = try root.ruleFileShown(a, n) };
     return out;
 }
 
+pub fn ruleNames(io: Io, a: Allocator, dir: Io.Dir) ![]const []const u8 {
+    var rules: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file and entry.kind != .sym_link) continue;
+        if (rule_file.split(entry.name)) |name| try rules.append(a, try a.dupe(u8, name));
+    }
+    std.mem.sort([]const u8, rules.items, {}, path_mod.lessThanStr);
+    return rules.items;
+}
+
 pub fn ruleNamesIn(io: Io, a: Allocator, dir_abs: []const u8) ![]const []const u8 {
-    return rule_file.listAbs(io, a, dir_abs);
+    var dir = try Io.Dir.openDirAbsolute(io, dir_abs, .{ .iterate = true });
+    defer dir.close(io);
+    return ruleNames(io, a, dir);
 }
 
 pub fn missingOverrides(io: Io, a: Allocator, base_abs: []const u8, overrides: []const []const u8) ![]const []const u8 {
     const base = try ruleNamesIn(io, a, base_abs);
     var out: std.ArrayList([]const u8) = .empty;
-    for (overrides) |o| if (!fs_mod.containsStr(base, o)) try out.append(a, o);
+    for (overrides) |o| if (!path_mod.containsStr(base, o)) try out.append(a, o);
     return out.items;
 }
 
@@ -177,25 +190,25 @@ pub fn loadOverlay(
         }
         try rules.append(a, try a.dupe(u8, name));
     }
-    std.mem.sort([]const u8, rules.items, {}, fs_mod.lessThanStr);
-    std.mem.sort([]const u8, modules.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, rules.items, {}, path_mod.lessThanStr);
+    std.mem.sort([]const u8, modules.items, {}, path_mod.lessThanStr);
 
     const base_rules = ruleNamesIn(io, a, base_abs) catch |err| {
         diagnostic.report(diag, "rules directory '{s}' ({s}) is not a directory ({s})", .{ base.dir, base.origin, @errorName(err) });
         return error.MissingRulesDir;
     };
     for (rules.items) |r| {
-        if (fs_mod.containsStr(base_rules, r) and !fs_mod.containsStr(spec.overrides, r)) {
+        if (path_mod.containsStr(base_rules, r) and !path_mod.containsStr(spec.overrides, r)) {
             diagnostic.report(diag, "overlay rule '{s}' ({s}/{s}{s}) has the name of a base rule ({s}); add `override \"{s}\"` to the rules_overlay block in WORKSPACE.kdl to replace the base rule, or rename the file", .{ r, spec.dir, r, rule_file.extension, base.origin, r });
             return error.InvalidRulesOverlay;
         }
     }
     for (spec.overrides) |o| {
-        if (!fs_mod.containsStr(rules.items, o)) {
+        if (!path_mod.containsStr(rules.items, o)) {
             diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but {s}/{s}.zig does not exist", .{ o, spec.dir, o });
             return error.InvalidRulesOverlay;
         }
-        if (!fs_mod.containsStr(base_rules, o)) {
+        if (!path_mod.containsStr(base_rules, o)) {
             diagnostic.report(diag, "rules_overlay in WORKSPACE.kdl overrides rule '{s}', but the base rules ({s}) have no rule '{s}'; remove the override line to add {s}/{s}{s} as a new rule", .{ o, base.origin, o, spec.dir, o, rule_file.extension });
             return error.InvalidRulesOverlay;
         }
@@ -247,7 +260,7 @@ pub fn composeOverlayTree(io: Io, gpa: Allocator, store_root: []const u8, base_a
     var files: std.ArrayList([]const u8) = .empty;
     for (overlay.rules) |r| try files.append(a, try rule_file.fileNameOf(a, r));
     try files.appendSlice(a, overlay.modules);
-    std.mem.sort([]const u8, files.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, files.items, {}, path_mod.lessThanStr);
     const contents = try a.alloc([]const u8, files.items.len);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("sindri-rules-overlay-tree-v1\x00");
@@ -492,4 +505,22 @@ test "a helper that only another helper imports changes the overlay's context di
     const before = try overlayContextDigest(io, gpa, overlay, base);
     try tmp.dir.writeFile(io, .{ .sub_path = "B.zig", .data = "pub const x = 2;\n" });
     try std.testing.expect(!std.mem.eql(u8, &before, &try overlayContextDigest(io, gpa, overlay, base)));
+}
+
+test "ruleNames finds the top-level Zig rules sorted by name, skipping directories, dot-files and other files" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.createDirPath(io, "dir.zig");
+    for ([_][]const u8{ "zig_test.zig", "genrule.zig", "sub/nested.zig", ".hidden.zig", ".zig", "README.md", "rule.zig.bak" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const rules = try ruleNames(io, arena.allocator(), tmp.dir);
+    const want = [_][]const u8{ "genrule", "zig_test" };
+    try std.testing.expectEqual(want.len, rules.len);
+    for (want, rules) |w, g| try std.testing.expectEqualStrings(w, g);
+    try std.testing.expect(rule_file.contains(rules, "genrule") and !rule_file.contains(rules, "nested"));
 }

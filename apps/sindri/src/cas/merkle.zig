@@ -3,7 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const le_codec = @import("le_codec.zig");
 
 pub const Digest = digest_mod.Digest;
@@ -143,7 +143,7 @@ fn decodeDirectoryNode(allocator: Allocator, bytes: []const u8) (MerkleError || 
 }
 
 fn isEntryName(name: []const u8) bool {
-    return std.mem.indexOfScalar(u8, name, '/') == null and fs_mod.isCleanRelativePath(name);
+    return std.mem.indexOfScalar(u8, name, '/') == null and path_mod.isCleanRelativePath(name);
 }
 
 pub fn buildTree(allocator: Allocator, entries: []const TreeEntry) MerkleError!BuiltTree {
@@ -242,7 +242,7 @@ fn finalizeDir(
     while (dit.next()) |k| {
         try subdir_names.append(s, k.*);
     }
-    std.mem.sort([]const u8, subdir_names.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, subdir_names.items, {}, path_mod.lessThanStr);
 
     var dirs: std.ArrayList(DirectoryEntry) = .empty;
     for (subdir_names.items) |sub_name| {

@@ -4,7 +4,7 @@ const Allocator = std.mem.Allocator;
 const depset_mod = @import("../depset/depset.zig");
 const digest_mod = @import("../cas/digest.zig");
 const exec_constraint = @import("../loader/exec_constraint.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 
 pub const DepsetId = depset_mod.DepsetId;
 pub const Digest = digest_mod.Digest;
@@ -451,7 +451,7 @@ fn parseActionJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError!
     const argv = try requiredStrings(a, obj, "argv", f);
     const outputs = try requiredStrings(a, obj, "outputs", f);
     for (outputs, 0..) |out_path, i| {
-        if (fs_mod.isCleanRelativePath(out_path)) continue;
+        if (path_mod.isCleanRelativePath(out_path)) continue;
         _ = f.field("outputs");
         _ = f.index(i);
         f.note("is not a clean relative path");

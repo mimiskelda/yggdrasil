@@ -5,7 +5,7 @@ const label_mod = @import("../loader/label.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const select_mod = @import("../loader/select.zig");
 const build_file = @import("../loader/build_file.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const glob_match = @import("../loader/glob_match.zig");
 const graph_mod = @import("graph.zig");
 const ir = @import("../ir/ir.zig");
@@ -296,7 +296,7 @@ pub fn filterPassThroughEnv(
     const vals = host_env.values();
     for (keys, vals) |k, v| {
         if (std.mem.eql(u8, k, rules_source.override_env)) continue;
-        const passes = if (std.mem.eql(u8, k, remote_cache_token_env)) fs_mod.containsStr(pass_through_env, k) else matchesAnyEnvPattern(k, pass_through_env);
+        const passes = if (std.mem.eql(u8, k, remote_cache_token_env)) path_mod.containsStr(pass_through_env, k) else matchesAnyEnvPattern(k, pass_through_env);
         if (passes) try filtered.put(k, v);
     }
     return filtered;
@@ -1386,7 +1386,7 @@ pub fn runOrder(
             if (w.deps.get(label)) |ds| {
                 const sorted = try w.gpa.dupe([]const u8, ds);
                 defer w.gpa.free(sorted);
-                std.mem.sort([]const u8, sorted, {}, fs_mod.lessThanStr);
+                std.mem.sort([]const u8, sorted, {}, path_mod.lessThanStr);
                 for (sorted) |d| try w.visit(d);
             }
             const ro = w.outputs.get(label) orelse return;
@@ -1881,9 +1881,9 @@ fn executeHermeticPhaseWith(
     out: *HermeticState,
 ) !void {
     var handed_over = false;
-    const ws_path = try Io.Dir.path.join(gpa, &.{ opts.workspace_root, fs_mod.workspace_filename });
+    const ws_path = try Io.Dir.path.join(gpa, &.{ opts.workspace_root, path_mod.workspace_filename });
     defer gpa.free(ws_path);
-    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(fs_mod.max_kdl_bytes));
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(path_mod.max_kdl_bytes));
     defer gpa.free(ws_source);
 
     const own_ws = try ToolchainSets.parseWorkspace(gpa, ws_source, opts.diagnostic);
@@ -2111,7 +2111,7 @@ fn executeHermeticPhaseWith(
                     },
                     else => return err,
                 };
-                const is_exec = fs_mod.isExecutableMode(src_file.permissions);
+                const is_exec = path_mod.isExecutableMode(src_file.permissions);
                 src_ids[i] = try ctx.artifacts.registerSource(rel_path, src_file.digest, is_exec);
             }
             const t_ingested = trace_mod.now(ctx.io);
@@ -2458,7 +2458,7 @@ fn targetRunSteps(
         if (std.sort.binarySearch([]const u8, actions, step.label, orderStr) != null) continue;
         try out.append(arena, step.label);
     }
-    std.mem.sort([]const u8, out.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, out.items, {}, path_mod.lessThanStr);
     return out.items;
 }
 
@@ -2475,7 +2475,7 @@ fn ownerTargets(arena: Allocator, nodes: []const scheduler_mod.ScheduledAction, 
     var seen: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (indices) |i| try seen.put(arena, scheduler_mod.actionTarget(nodes[i].id), {});
     const labels = try arena.dupe([]const u8, seen.keys());
-    std.mem.sort([]const u8, labels, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, labels, {}, path_mod.lessThanStr);
     return labels;
 }
 
@@ -2485,7 +2485,7 @@ fn canonicalRootLabels(arena: Allocator, raw_labels: []const []const u8) ![]cons
         const lbl = try label_mod.Label.parseCanonical(raw);
         dst.* = try lbl.formatAlloc(arena);
     }
-    std.mem.sort([]const u8, out, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, out, {}, path_mod.lessThanStr);
     var unique: usize = 0;
     for (out) |l| {
         if (unique > 0 and std.mem.eql(u8, out[unique - 1], l)) continue;
@@ -2582,10 +2582,10 @@ fn withAllRules(
     defer dir.close(io);
     var paths: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (used) |path| try paths.put(a, path, {});
-    for (try rule_file.list(io, a, dir)) |rule| try paths.put(a, try paths_of.abs(a, rule), {});
+    for (try rules_source.ruleNames(io, a, dir)) |rule| try paths.put(a, try paths_of.abs(a, rule), {});
     if (paths_of.overlay) |o| for (o.rules) |rule| try paths.put(a, try paths_of.abs(a, rule), {});
     const sorted = try a.dupe([]const u8, paths.keys());
-    std.mem.sort([]const u8, sorted, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, sorted, {}, path_mod.lessThanStr);
     return sorted;
 }
 

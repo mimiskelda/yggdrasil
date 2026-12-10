@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const affected = @import("affected.zig");
 const glob_match = @import("../loader/glob_match.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const plugin = @import("plugin.zig");
 
 pub const protocol_version = plugin.affected_protocol_version;
@@ -149,7 +149,7 @@ pub fn fileRefs(
     for (out, seen.keys(), seen.values()) |*o, p, k| o.* = .{ .path = p, .kind = k };
     std.mem.sort(FileRef, out, {}, struct {
         fn lessThan(_: void, x: FileRef, y: FileRef) bool {
-            return fs_mod.lessThanStr({}, x.path, y.path);
+            return path_mod.lessThanStr({}, x.path, y.path);
         }
     }.lessThan);
     return out;
@@ -332,7 +332,7 @@ pub fn parseAffectedReply(a: Allocator, json: []const u8, candidates: []const Ca
         error.OutOfMemory => return error.OutOfMemory,
         error.NotStrings => return broke(a, "\"targets\" is not an array of strings", .{}),
     };
-    for (packages) |p| if (!fs_mod.isNormalizedDir(p)) return broke(a, "package \"{s}\" is not a normalized workspace-relative directory", .{p});
+    for (packages) |p| if (!path_mod.isNormalizedDir(p)) return broke(a, "package \"{s}\" is not a normalized workspace-relative directory", .{p});
     for (targets) |t| {
         for (candidates) |c| {
             if (std.mem.eql(u8, c.label, t)) break;
