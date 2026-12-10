@@ -105,25 +105,12 @@ pub fn computeActionDigestWithToolchains(
     toolchain_digests: []const [32]u8,
 ) Allocator.Error!ActionDigest {
     std.debug.assert(toolchain_digests.len == action.toolchains.len);
-    const sorted_env = try allocator.dupe(ir.EnvVar, action.env);
-    defer allocator.free(sorted_env);
-    std.mem.sort(ir.EnvVar, sorted_env, {}, struct {
-        fn lt(_: void, a: ir.EnvVar, b: ir.EnvVar) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.lt);
-
-    const sorted_outputs = try allocator.dupe([]const u8, action.outputs);
-    defer allocator.free(sorted_outputs);
-    std.mem.sort([]const u8, sorted_outputs, {}, fs_mod.lessThanStr);
-
-    const sorted_props = try allocator.dupe(ir.Property, action.platform_properties);
-    defer allocator.free(sorted_props);
-    std.mem.sort(ir.Property, sorted_props, {}, struct {
-        fn lt(_: void, a: ir.Property, b: ir.Property) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.lt);
+    const sorted_env = try sortedView(ir.EnvVar, allocator, action.env, envLessThan);
+    defer freeView(ir.EnvVar, allocator, sorted_env, action.env);
+    const sorted_outputs = try sortedView([]const u8, allocator, action.outputs, fs_mod.lessThanStr);
+    defer freeView([]const u8, allocator, sorted_outputs, action.outputs);
+    const sorted_props = try sortedView(ir.Property, allocator, action.platform_properties, propertyLessThan);
+    defer freeView(ir.Property, allocator, sorted_props, action.platform_properties);
 
     var hasher = Sha256.init(.{});
     var total_bytes: u64 = 0;
@@ -170,6 +157,30 @@ pub fn computeActionDigestWithToolchains(
         .hash = hash,
         .size_bytes = total_bytes,
     };
+}
+
+fn envLessThan(_: void, a: ir.EnvVar, b: ir.EnvVar) bool {
+    return std.mem.order(u8, a.key, b.key) == .lt;
+}
+
+fn propertyLessThan(_: void, a: ir.Property, b: ir.Property) bool {
+    return std.mem.order(u8, a.key, b.key) == .lt;
+}
+
+fn sortedView(
+    comptime T: type,
+    allocator: Allocator,
+    items: []const T,
+    comptime lessThan: fn (void, T, T) bool,
+) Allocator.Error![]const T {
+    if (std.sort.isSorted(T, items, {}, lessThan)) return items;
+    const copy = try allocator.dupe(T, items);
+    std.mem.sort(T, copy, {}, lessThan);
+    return copy;
+}
+
+fn freeView(comptime T: type, allocator: Allocator, view: []const T, items: []const T) void {
+    if (view.ptr != items.ptr) allocator.free(view);
 }
 
 fn hashUpdate(hasher: *Sha256, total: *u64, bytes: []const u8) void {
@@ -429,6 +440,23 @@ test "computeActionDigest is deterministic and sensitive to all fields" {
         .{ .key = "arch", .value = "x86_64" },
     };
     try std.testing.expect(!d1.eql(try computeActionDigest(gpa, diff_prop, root_a)));
+}
+
+test "computeActionDigest allocates only for fields that are not already sorted" {
+    var no_memory = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const sorted: Action = .{
+        .argv = &.{"true"},
+        .env = &.{ .{ .key = "A", .value = "1" }, .{ .key = "Z", .value = "2" } },
+        .input_depset = 0,
+        .outputs = &.{ "a.out", "b.out" },
+        .platform_properties = &.{ .{ .key = "arch", .value = "x86_64" }, .{ .key = "os", .value = "linux" } },
+    };
+    const d = try computeActionDigest(no_memory.allocator(), sorted, Digest.empty);
+
+    var unsorted = sorted;
+    unsorted.env = &.{ .{ .key = "Z", .value = "2" }, .{ .key = "A", .value = "1" } };
+    try std.testing.expectError(error.OutOfMemory, computeActionDigest(no_memory.allocator(), unsorted, Digest.empty));
+    try std.testing.expect(d.eql(try computeActionDigest(std.testing.allocator, unsorted, Digest.empty)));
 }
 
 test "ActionCache put/get round-trips and validates CAS blob presence" {

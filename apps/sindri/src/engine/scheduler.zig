@@ -992,7 +992,7 @@ fn executeOne(
     var built_tree = try merkle.buildTree(allocator, tree_entries);
     defer built_tree.deinit();
 
-    const input_root_digest = try built_tree.storeInto(state.io, state.scheduler.cas);
+    const input_root_digest = built_tree.root_digest;
 
     const opts = state.scheduler.options;
     const tc_names = node.action.toolchains;
@@ -1020,15 +1020,17 @@ fn executeOne(
     };
 
     const local_ok = !opts.skip_local_action_cache and !retry;
-    if (local_ok and opts.local_action_cache_first) {
+    const local_first = opts.local_action_cache_first or state.scheduler.executor.vtable.check_cache == null;
+    if (local_ok and local_first) {
         if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, action_digest)) |cached| {
             return .{ .result = cached, .cache_hit = true, .cache = .local };
         }
     }
+    _ = try built_tree.storeInto(state.io, state.scheduler.cas);
     if (!retry) if (try state.scheduler.executor.checkCache(state.io, allocator, req)) |remote_cached| {
         return .{ .result = remote_cached, .cache_hit = true, .cache = .remote };
     };
-    if (local_ok and !opts.local_action_cache_first) {
+    if (local_ok and !local_first) {
         if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, action_digest)) |cached| {
             return .{ .result = cached, .cache_hit = true, .cache = .local };
         }
@@ -1781,4 +1783,71 @@ test "a warning written while a large action output is replayed lands after the 
     try std.testing.expectEqualStrings(header, text[0..header.len]);
     try std.testing.expectEqualStrings(content, text[header.len..][0..content.len]);
     try std.testing.expectEqualStrings("warning: fallback\n", text[header.len + content.len ..]);
+}
+
+test "an action cache hit leaves the input tree's directory blobs out of the CAS, and an executor checking its own cache sees them" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+
+    var depsets = DepsetStore.init(gpa);
+    defer depsets.deinit();
+    var artifacts = ArtifactRegistry.init(gpa);
+    defer artifacts.deinit();
+    const src = try artifacts.registerSource("pkg/sub/a.txt", try cas.putBytes(io, "A"), false);
+    const ds = try depsets.create(&.{src}, &.{});
+    const action: Action = .{ .argv = &.{"never-run"}, .env = &.{}, .input_depset = ds, .outputs = &.{}, .platform_properties = &.{} };
+
+    var entries: [1]merkle.TreeEntry = undefined;
+    try artifacts.treeEntries(&.{src}, &entries);
+    var tree = try merkle.buildTree(gpa, &entries);
+    defer tree.deinit();
+    var cached = try ActionResult.create(gpa, &.{}, 0, try cas.putBytes(io, ""), Digest.empty);
+    defer cached.deinit();
+    try ac.put(io, try action_cache.computeActionDigest(gpa, action, tree.root_digest), &cached);
+
+    const Probe = struct {
+        cas: *const LocalCas,
+        checks: usize = 0,
+        tree_stored: bool = false,
+
+        fn execute(_: *anyopaque, _: Io, _: Allocator, _: ExecuteRequest) anyerror!ActionResult {
+            return error.ActionFailed;
+        }
+
+        fn checkCache(ptr: *anyopaque, probe_io: Io, _: Allocator, req: ExecuteRequest) anyerror!?ActionResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            self.tree_stored = self.cas.contains(probe_io, req.input_root_digest);
+            return null;
+        }
+
+        const local_vtable: Executor.VTable = .{ .execute = execute };
+        const remote_vtable: Executor.VTable = .{ .execute = execute, .check_cache = checkCache };
+    };
+    const nodes = [_]ScheduledAction{.{ .id = "//pkg:a#0", .action = action, .depends_on = &.{} }};
+
+    var local: Probe = .{ .cas = &cas };
+    var local_sched = Scheduler.init(gpa, &cas, &ac, .{ .ptr = &local, .vtable = &Probe.local_vtable }, .{ .max_jobs = 1 });
+    var local_rep = try local_sched.run(io, &nodes, &depsets, &artifacts);
+    defer local_rep.deinit();
+    try std.testing.expectEqual(@as(usize, 1), local_rep.stats.cache_hits);
+    try std.testing.expect(!cas.contains(io, tree.root_digest));
+
+    var remote: Probe = .{ .cas = &cas };
+    var remote_sched = Scheduler.init(gpa, &cas, &ac, .{ .ptr = &remote, .vtable = &Probe.remote_vtable }, .{ .max_jobs = 1 });
+    var remote_rep = try remote_sched.run(io, &nodes, &depsets, &artifacts);
+    defer remote_rep.deinit();
+    try std.testing.expectEqual(@as(usize, 1), remote_rep.stats.cache_hits);
+    try std.testing.expectEqual(@as(usize, 1), remote.checks);
+    try std.testing.expect(remote.tree_stored);
+    for (tree.blobs) |blob| try std.testing.expect(cas.contains(io, blob.digest));
 }
