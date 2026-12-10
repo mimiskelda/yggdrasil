@@ -1,5 +1,79 @@
 # Changelog
 
+## [7.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v6.0.0...sindri-v7.0.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sindri:** delete every `store` child of a WORKSPACE.kdl `plugin` node and let its owning target define the store (go_workspace, cargo_workspace, bun_workspace, terraform_module or plugin_store); request it as role plus label. Rules may no longer name a store in `toolchains`. Plugins must speak sync 3, store 4 and affected 3 (`sdk.store.onlyLockfile` lost its name parameter); re-pin url=/sha256= plugins. A repin of any plugin is now a global --affected change.
+* **sindri:** replace WORKSPACE.kdl `store "bun_packages"` with a `bun_workspace` target (sync writes it when the root's package.json, bun.lock and bunfig.toml are in the typescript plugin's sync scope), and add `affected "bun.lock" "package.json"` to the typescript plugin to keep the narrowing. Installing Bun targets must reach a bun_workspace through deps. Bun actions' keys change. --output=json drops affected.bun_inputs; an unattributable lock change affects every reader instead of every target. ts_library always returns BunWorkspaceInfo.
+* **rules:** replace the root `filegroup "cargo-workspace"` with `cargo_workspace "cargo-workspace"` (or run `sindri sync`, which now writes it) and remove `store "cargo_crates"` from the `plugin "rust"` node of WORKSPACE.kdl (a store named cargo_crates now conflicts with the role). Cargo actions fail at analysis without exactly one direct dep providing CargoWorkspaceInfo, and request the store under `stores`, not `toolchains`, so their keys change. sr.rust.crate_store is removed and sr.rust.toolchains no longer lists cargo_crates. The plugin-rust sync needs the cargo_workspace rule and reads the root Cargo.lock and rustfmt.toml.
+* **sindri:** remove `store` from go_workspace targets and the Go `store` nodes from WORKSPACE.kdl (a store named go_modules now conflicts with the go_modules role). GoWorkspaceInfo.store carries a label. Go actions request the store under `stores`, so their keys change. plugin-go sync answers carry no attrs. A rule that sets the store output must declare StoreInfo for --affected to learn it.
+* **sindri:** Sindri speaks rule protocol 5 only, so rules pinned for protocol 4 must be updated. Every wasm="//label" plugin is now built before a build, not only the ones that serve a WORKSPACE.kdl store.
+* **sindri:** `store "x" lockfile="a" { lockfile "b" }` must be written `store "x" { lockfile "a" "b" }`.
+* **sindri:** Sindri speaks only sync protocol 2, so Sindri and every sync plugin (plugin-go, plugin-rust, plugin-terraform, plugin-typescript) must be released and pinned together. `sindri sync` needs a rules source (rules_dir, a rules archive or --rules-dir), and no longer writes a default target whose rule the workspace lacks.
+* **sindri:** rule error messages for wrong-typed string attributes change.
+* **build-rules:** zig_fmt_check is a cached action and no longer passes arguments after -- to zig fmt; go_test no longer outputs NAME.log; a go_workspace store or terraform_validate providers name that WORKSPACE.kdl could not declare is rejected by the rule.
+* **sindri:** WORKSPACE.kdl with an unknown toolchain os/arch, an http_archive key other than url/sha256, a repeated one or a malformed sha256 no longer loads.
+* **sindri:** a WORKSPACE.kdl that declares external { git_repo ... } no longer loads; remove the declaration.
+* **sindri:** a top-level WORKSPACE.kdl node Sindri does not read now fails the load, naming the node, its line and the accepted names. A workspace that still carries an obsolete node, such as an old top-level `sync` block, must remove it.
+* **sindri:** Sindri speaks affected protocol 2 only; plugins offering affected protocol 1 fall back. The go_deps and go_deps_check rules are removed from the build rules, and plugin-go no longer creates go-deps targets or reads sindri-go-deps.json.
+* **sindri:** plugins that offer store protocol 2 no longer load.
+
+### Features
+
+* **build-rules:** align go_test, zig_fmt_check and name checks with the other rules ([#151](https://github.com/mimiskelda/yggdrasil/issues/151)) ([15fefb9](https://github.com/mimiskelda/yggdrasil/commit/15fefb936201480ba1543b67424315ba51b1bad0))
+* Go sync, rules and per-package --affected narrowing ([#127](https://github.com/mimiskelda/yggdrasil/issues/127)) ([62e8b90](https://github.com/mimiskelda/yggdrasil/commit/62e8b90f215ded7e4a85722bac90fae23b8d7d97))
+* **rules:** Rust moves to target-defined stores with a cargo_workspace rule ([#178](https://github.com/mimiskelda/yggdrasil/issues/178)) ([8e5e685](https://github.com/mimiskelda/yggdrasil/commit/8e5e685c2f3bfe15c136b5dda1d89ba1ee1d934b))
+* **sindri:** --affected learns target-defined stores, and Go moves to them ([#176](https://github.com/mimiskelda/yggdrasil/issues/176)) ([78eadae](https://github.com/mimiskelda/yggdrasil/commit/78eadaed89e8ddf4d82a99f1093c8e20d1d2e72d))
+* **sindri:** a bun_workspace target defines the Bun package store, and the typescript plugin narrows bun.lock changes ([#179](https://github.com/mimiskelda/yggdrasil/issues/179)) ([3b33a02](https://github.com/mimiskelda/yggdrasil/commit/3b33a02bc7987b49db1ed3b0e120f0c6a94bb9f6))
+* **sindri:** add an affected plugin capability that narrows --affected for claimed files ([#121](https://github.com/mimiskelda/yggdrasil/issues/121)) ([d421bd6](https://github.com/mimiskelda/yggdrasil/commit/d421bd642001fb5769dbe20123837f4707bcdec5))
+* **sindri:** affected plugins read their own store; Go narrows from it without a committed map ([#129](https://github.com/mimiskelda/yggdrasil/issues/129)) ([f5927cb](https://github.com/mimiskelda/yggdrasil/commit/f5927cba9c9677dce854962a3aed72844e52b5b6))
+* **sindri:** reject git_repo externals; share store install paths ([#146](https://github.com/mimiskelda/yggdrasil/issues/146)) ([95f61d0](https://github.com/mimiskelda/yggdrasil/commit/95f61d08dd39be09b6ee9b4c39872ae741b97521))
+* **sindri:** store protocol 3 and a Go module store plugin ([#122](https://github.com/mimiskelda/yggdrasil/issues/122)) ([15bbd64](https://github.com/mimiskelda/yggdrasil/commit/15bbd64f731d00c8ab81e24f456421dbf7b5e4c5))
+* **sindri:** sync plugins declare their rules, and the workspace can skip them ([#172](https://github.com/mimiskelda/yggdrasil/issues/172)) ([9767629](https://github.com/mimiskelda/yggdrasil/commit/9767629e2be9fcf26fe86830c28020a17f416852))
+* **sindri:** targets define plugin stores, requested by role and label (rule protocol 5) ([#175](https://github.com/mimiskelda/yggdrasil/issues/175)) ([323b901](https://github.com/mimiskelda/yggdrasil/commit/323b9018ad13efdb3ca892b0d79a0f36bad80139))
+* **sindri:** WORKSPACE.kdl declares no stores; drop the store name from the sync, store and affected protocols ([#180](https://github.com/mimiskelda/yggdrasil/issues/180)) ([1128d73](https://github.com/mimiskelda/yggdrasil/commit/1128d73e16f9b5191ee3cbd05ecc2a7293cfc01f))
+
+
+### Bug Fixes
+
+* **sindri:** check what a remote cache or executor returns, and keep tokens off cleartext ([#135](https://github.com/mimiskelda/yggdrasil/issues/135)) ([36bf921](https://github.com/mimiskelda/yggdrasil/commit/36bf92191d60c3da21b8d8cdae67b5a9cb6c7960))
+* **sindri:** give every sandbox input its own inode instead of hard-linking CAS blobs ([#133](https://github.com/mimiskelda/yggdrasil/issues/133)) ([4e16307](https://github.com/mimiskelda/yggdrasil/commit/4e16307424ef00082a15875abc97874193064dde))
+* **sindri:** keep target sources and plugin-read files inside the workspace ([#136](https://github.com/mimiskelda/yggdrasil/issues/136)) ([03b74d4](https://github.com/mimiskelda/yggdrasil/commit/03b74d4ac9079059d5a867e1095628b468679cae))
+* **sindri:** key checked-pin cache entries by the archive URL ([#137](https://github.com/mimiskelda/yggdrasil/issues/137)) ([5352dd4](https://github.com/mimiskelda/yggdrasil/commit/5352dd4ff7b453bda1e77b4a79e784af0c406002))
+* **sindri:** locate WORKSPACE.kdl and BUILD.kdl load errors and reject unknown workspace nodes ([#144](https://github.com/mimiskelda/yggdrasil/issues/144)) ([8630895](https://github.com/mimiskelda/yggdrasil/commit/86308959e57ec4838cfaf9a470728c5f4763ce3f))
+* **sindri:** name the offending flag in usage errors and add per-command help ([#147](https://github.com/mimiskelda/yggdrasil/issues/147)) ([4dddf73](https://github.com/mimiskelda/yggdrasil/commit/4dddf736da4b381f2161851f63726f0715d46917))
+* **sindri:** narrow --affected's Zig rule library global input to its sources (HM-195) ([#169](https://github.com/mimiskelda/yggdrasil/issues/169)) ([1a2526f](https://github.com/mimiskelda/yggdrasil/commit/1a2526fef853d34851c7e5272371a4ce56ea7dd4))
+* **sindri:** pass the remote cache token only to run steps that name it ([#134](https://github.com/mimiskelda/yggdrasil/issues/134)) ([0b4b768](https://github.com/mimiskelda/yggdrasil/commit/0b4b76815b206867c7d7522954178213c2069c35))
+* **sindri:** read rule declarations with std.zig.Ast and name malformed fields ([#163](https://github.com/mimiskelda/yggdrasil/issues/163)) ([6a70668](https://github.com/mimiskelda/yggdrasil/commit/6a70668d0f66238cbf933e260852f67af9030eab))
+* **sindri:** reject action outputs that are absolute or leave the output directory ([#139](https://github.com/mimiskelda/yggdrasil/issues/139)) ([2f53d0a](https://github.com/mimiskelda/yggdrasil/commit/2f53d0a919564dc03ba80a24769a464720481a22))
+* **sindri:** reject single-dash words that are not exclusion patterns; read -jN as --jobs ([#132](https://github.com/mimiskelda/yggdrasil/issues/132)) ([74bc1c9](https://github.com/mimiskelda/yggdrasil/commit/74bc1c95349e2c1ac14cf4bc20d6e51203f5d1d3))
+* **sindri:** report sindri_plugin error replies and detect a missing entry by error type ([#157](https://github.com/mimiskelda/yggdrasil/issues/157)) ([37eb2d2](https://github.com/mimiskelda/yggdrasil/commit/37eb2d2cc87527e470bccfb44e6c92a2baa96194))
+* **sindri:** run bwrap actions in their own PID, IPC and UTS namespaces ([#138](https://github.com/mimiskelda/yggdrasil/issues/138)) ([9eeebf1](https://github.com/mimiskelda/yggdrasil/commit/9eeebf1347c03b4316e063bb1f18739b4356bcb3))
+* **sindri:** smooth pin placeholders, toolchain excludes, run failure reports and --affected remote config ([#158](https://github.com/mimiskelda/yggdrasil/issues/158)) ([52d7a9a](https://github.com/mimiskelda/yggdrasil/commit/52d7a9a51961781fa8d4f3d22ad2a2fb45f656b1))
+* **sindri:** stop hash-pinned downloads at a 16 GiB limit ([#171](https://github.com/mimiskelda/yggdrasil/issues/171)) ([12189af](https://github.com/mimiskelda/yggdrasil/commit/12189af1c5bd444466373a40adc86598edea9be2))
+* **sindri:** unpack checked plugin-store archives within a byte, entry and memory budget ([#140](https://github.com/mimiskelda/yggdrasil/issues/140)) ([07e523a](https://github.com/mimiskelda/yggdrasil/commit/07e523a8d2e95973d67fa0e06e5451c47c47c4b3))
+* **sindri:** validate WORKSPACE.kdl blocks alike and name every fault ([#155](https://github.com/mimiskelda/yggdrasil/issues/155)) ([ed89913](https://github.com/mimiskelda/yggdrasil/commit/ed899137025d7351c2f507d4ee41d29391de2591))
+* **sindri:** verify a local blob's hash while uploading it to the remote cache ([#170](https://github.com/mimiskelda/yggdrasil/issues/170)) ([44bf52d](https://github.com/mimiskelda/yggdrasil/commit/44bf52d6d5c0241127c3966394188668a1d9eda8))
+
+
+### Performance Improvements
+
+* **sindri:** build store plugins once when they are the build's only targets ([#141](https://github.com/mimiskelda/yggdrasil/issues/141)) ([a287606](https://github.com/mimiskelda/yggdrasil/commit/a28760673fa8e1e20fb2782c0c4fe09773f4f5aa))
+* **sindri:** download remote outputs in BatchReadBlobs calls ([#162](https://github.com/mimiskelda/yggdrasil/issues/162)) ([799ad19](https://github.com/mimiskelda/yggdrasil/commit/799ad197a12a4b0858ef41c3d450c0a98ca8bd5e))
+* **sindri:** fetch multi-archive toolchains and hash store and toolchain trees in parallel ([#160](https://github.com/mimiskelda/yggdrasil/issues/160)) ([3b152dc](https://github.com/mimiskelda/yggdrasil/commit/3b152dc1d9c31e4ced4e264510cd2fa8ac608300))
+* **sindri:** ingest a build's sources concurrently before analysis ([#159](https://github.com/mimiskelda/yggdrasil/issues/159)) ([a476c8c](https://github.com/mimiskelda/yggdrasil/commit/a476c8ce939f8a3cd88f58f2fb00180505bd4a17))
+* **sindri:** keep unchanged sindri-out outputs instead of rewriting them ([#149](https://github.com/mimiskelda/yggdrasil/issues/149)) ([88c9814](https://github.com/mimiskelda/yggdrasil/commit/88c9814d4b6f7ab4510081e893dd8af79b70724f))
+* **sindri:** key a Zig rule on its source and the library only, and cache zig version ([#148](https://github.com/mimiskelda/yggdrasil/issues/148)) ([8407abf](https://github.com/mimiskelda/yggdrasil/commit/8407abfce784d66368fef24584f997c3f034b223))
+* **sindri:** probe bwrap on the first local action, once per process ([#143](https://github.com/mimiskelda/yggdrasil/issues/143)) ([9a7597e](https://github.com/mimiskelda/yggdrasil/commit/9a7597ebb121fd068c19157e06e16eb47d42377f))
+* **sindri:** store an action's input tree only after a local action cache miss ([#152](https://github.com/mimiskelda/yggdrasil/issues/152)) ([c1dcecc](https://github.com/mimiskelda/yggdrasil/commit/c1dcecc064d0d54f9c69223792adaf7e13c2f1a2))
+
+
+### Code Refactoring
+
+* **sindri:** a store names every lock file in one lockfile child node ([#174](https://github.com/mimiskelda/yggdrasil/issues/174)) ([3415aba](https://github.com/mimiskelda/yggdrasil/commit/3415aba98bce79adfa9a48edc66a7c503ca53f58))
+
 ## [6.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v5.0.0...sindri-v6.0.0) (2026-12-09)
 
 
