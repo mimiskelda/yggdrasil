@@ -24,6 +24,12 @@ const store_consumer_rule =
     "\"stores\":[{\"role\":\x01\"role\":\x02,\"label\":\x01\"store\":\x02}]}]," ++
     "\"run_spec\":null,\"providers\":[{\"name\":\"DefaultInfo\",\"fields\":[{\"key\":\"files\",\"value\":{\"type\":\"depset\",\"value\":1}}]}]}";
 
+const store_runner_rule =
+    "{\"depsets\":[{\"direct\":[],\"generated\":[],\"transitive\":[]}],\"actions\":[]," ++
+    "\"run_spec\":{\"entrypoint\":[\"/bin/sh\",\"-c\",\"cat \\\"$SINDRI_TOOLCHAIN_PKGS/manifest.txt\\\"\"],\"pass_through_env\":[\"PATH\"],\"input_depset\":0," ++
+    "\"stores\":[{\"role\":\x01\"role\":\x02,\"label\":\x01\"store\":\x02}]}," ++
+    "\"providers\":[]}";
+
 const plain_rule = "{\"depsets\":[],\"actions\":[],\"run_spec\":null,\"providers\":[]}";
 
 const plugin_genrule =
@@ -89,6 +95,7 @@ const Fixture = struct {
             .{ "rules/store_owner.zig", store_owner_rule },
             .{ "rules/store_consumer.zig", store_consumer_rule },
             .{ "rules/plain.zig", plain_rule },
+            .{ "rules/store_runner.zig", store_runner_rule },
         }) |rule| {
             const src = try wat_fixture.withMatchingDeclaration(gpa, rule[1]);
             defer gpa.free(src);
@@ -322,4 +329,64 @@ test "a label plugin whose own build requests a target-defined store it serves f
     defer fx.deinit(gpa);
     try fx.expectError(&.{"//pkg:x"}, error.ToolchainUnavailableForPlatform, "rule for //tools:plugin requested store //lock:store as role 'pkgs', but its plugin \"fixture\" is built from //tools:plugin, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path");
     try testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "sindri-out/pkg/out.txt", .{}));
+}
+
+test "a run spec mounts a target-defined store under its role, and rejects a role that names a toolchain" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit(gpa);
+    var fx = try Fixture.init(io, gpa, label_plugin_workspace, reg.lock, consumer_build, plugin_genrule);
+    defer fx.deinit(gpa);
+    try fx.tmp.dir.createDirPath(io, "run");
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "run/BUILD.kdl", .data = "store_runner \"r\" {\n    deps \"//lock:store\"\n    role \"pkgs\"\n    store \"//lock:store\"\n}\n" });
+    var host_env = std.process.Environ.Map.init(gpa);
+    defer host_env.deinit();
+    try host_env.put("PATH", "/usr/bin:/bin");
+    const Run = struct {
+        fx: *Fixture,
+        env: *const std.process.Environ.Map,
+        diag: *pipeline.Diagnostic,
+        stdout: []u8 = &.{},
+
+        fn run(c: *@This()) !void {
+            var cfg = select_mod.BuildConfig.init(testing.allocator, "linux", "x86_64");
+            defer cfg.deinit();
+            var compiler: wat_fixture.TemplateCompiler = .{};
+            var warn: Io.Writer.Allocating = .init(testing.allocator);
+            defer warn.deinit();
+            var summary = try pipeline.runTarget(testing.io, testing.allocator, .{
+                .workspace_root = c.fx.root,
+                .target_labels = &.{"//run:r"},
+                .config = &cfg,
+                .host_env = c.env,
+                .rule_compiler = compiler.compiler(),
+                .diagnostic = c.diag,
+                .warn_writer = &warn.writer,
+                .capture_output = true,
+            });
+            defer summary.deinit();
+            c.stdout = try testing.allocator.dupe(u8, summary.results[0].stdout);
+        }
+    };
+    var diag = pipeline.Diagnostic.init(gpa);
+    defer diag.deinit();
+    var run: Run = .{ .fx = &fx, .env = &host_env, .diag = &diag };
+    const routes = reg.routes();
+    var reg_thread: TestRegistry = .{ .server = reg.server, .io = io, .requests = 2, .routes = &routes };
+    const t = try std.Thread.spawn(.{}, TestRegistry.run, .{&reg_thread});
+    const result = run.run();
+    if (reg_thread.served.load(.monotonic) < 2) {
+        const addr = Io.net.IpAddress.parseIp4("127.0.0.1", reg.server.socket.address.getPort()) catch unreachable;
+        if (addr.connect(io, .{ .mode = .stream })) |sock| sock.close(io) else |_| {}
+    }
+    t.join();
+    try result;
+    defer gpa.free(run.stdout);
+    try testing.expectEqualStrings("alpha\n", run.stdout);
+
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "run/BUILD.kdl", .data = "store_runner \"r\" {\n    deps \"//lock:store\"\n    role \"zig\"\n    store \"//lock:store\"\n}\n" });
+    var rejected: Run = .{ .fx = &fx, .env = &host_env, .diag = &diag };
+    try testing.expectError(error.InvalidStoreRole, rejected.run());
+    try testing.expectEqualStrings("rule for //run:r requested store //lock:store as role 'zig', which is the name of a toolchain or WORKSPACE.kdl store; choose another role", diag.get().?);
 }
