@@ -372,3 +372,37 @@ test "native gRPC: ByteStream refusals, absent blobs and corrupt downloads leave
     try std.testing.expectEqual(@as(usize, 1), client.stats.blobs_uploaded_stream.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), client.stats.blobs_downloaded.load(.monotonic));
 }
+
+test "native gRPC: a local blob changed in place is refused before finish_write and evicted" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const plan = [_]ByteStreamStub.Reply{.store};
+    var seen: [plan.len]ByteStreamStub.Seen = @splat(.{});
+    var h: Harness = undefined;
+    try h.start(gpa, &plan, &seen);
+    defer h.deinit(gpa);
+
+    var client = try CacheClient.init(gpa, h.grpc_client.transport(), .{ .batch_blob_threshold = 16, .bytestream_chunk_size = 8 });
+    defer client.deinit();
+
+    var local: TestCas = undefined;
+    try local.init(gpa);
+    defer local.deinit();
+    const changed = try local.cas.putBytes(io, "a blob above the sixteen byte threshold");
+    {
+        const hex = changed.toHex();
+        var file = try local.cas.blobs_dir.openFile(io, &hex, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, "X", 0);
+    }
+
+    try std.testing.expectError(error.CorruptBlob, client.uploadBlobs(io, gpa, &local.cas, &.{}, &.{changed}));
+    h.join();
+
+    try std.testing.expect(!local.cas.contains(io, changed));
+    try std.testing.expect(!seen[0].finished);
+    try std.testing.expect(seen[0].data_bytes < changed.size_bytes);
+    try std.testing.expect(!h.stub.has_blob);
+    try std.testing.expectEqual(@as(usize, 0), client.stats.blobs_uploaded_stream.load(.monotonic));
+}

@@ -162,6 +162,7 @@ pub const HttpBlobClient = struct {
 
     pub fn put(self: *const HttpBlobClient, io: Io, digest: CasDigest, src: Io.File) BlobError!void {
         var ctx: ReadCtx = .{ .io = io, .file = src, .remaining = digest.size_bytes, .expected_hash = digest.hash };
+        if (digest.size_bytes == 0 and !ctx.verified()) return error.CorruptBlob;
         var req = try self.begin(digest);
         defer req.deinit(self.allocator);
         try req.header("content-type: application/octet-stream");
@@ -365,4 +366,28 @@ test "HttpBlobClient takes a bearer token only over https or to a loopback host"
     }
     var anonymous = try HttpBlobClient.init(gpa, "http://cache.example.com", .{});
     anonymous.deinit();
+}
+
+test "readCallback verifies the hash across a rewind to the start and fails after any other seek" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob = "a blob the read callback streams in two parts";
+    var file = try tmp.dir.createFile(io, "blob", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, blob, 0);
+    const digest = CasDigest.fromBytes(blob);
+
+    var buf: [blob.len]u8 = undefined;
+    var rewound: ReadCtx = .{ .io = io, .file = file, .remaining = digest.size_bytes, .expected_hash = digest.hash };
+    try std.testing.expectEqual(@as(usize, 10), readCallback(&buf, 1, 10, &rewound));
+    try std.testing.expectEqual(@as(c_int, curl.CURL_SEEKFUNC_OK), seekCallback(&rewound, 0, curl.SEEK_SET));
+    try std.testing.expectEqual(@as(usize, blob.len), readCallback(&buf, 1, buf.len, &rewound));
+    try std.testing.expect(!rewound.corrupt);
+
+    var skipped: ReadCtx = .{ .io = io, .file = file, .remaining = digest.size_bytes, .expected_hash = digest.hash };
+    try std.testing.expectEqual(@as(usize, 10), readCallback(&buf, 1, 10, &skipped));
+    try std.testing.expectEqual(@as(c_int, curl.CURL_SEEKFUNC_OK), seekCallback(&skipped, 5, curl.SEEK_SET));
+    try std.testing.expectEqual(@as(usize, curl.CURL_READFUNC_ABORT), readCallback(&buf, 1, buf.len, &skipped));
+    try std.testing.expect(skipped.corrupt);
 }
