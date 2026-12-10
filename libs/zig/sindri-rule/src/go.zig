@@ -93,16 +93,11 @@ pub fn cachedOutput(ctx: *Context, input: Input, a: root.Action) Error!Output {
 }
 
 pub fn cachedOutputWith(ctx: *Context, input: Input, a: root.Action, run_steps: []const Step) Error!Output {
-    return .{
-        .depsets = try ctx.list(root.DepsetDecl, &.{ try target_mod.inputsDepset(ctx, input), .{ .generated = a.outputs } }),
-        .actions = try ctx.list(root.Action, &.{a}),
-        .run_spec = .{
-            .entrypoint = try action.render(ctx, run_steps, .workspace),
-            .pass_through_env = &pass_through_env,
-            .input_depset = 1,
-        },
-        .providers = try ctx.list(Provider, &.{try target_mod.defaultInfo(ctx, 1)}),
-    };
+    return target_mod.cachedOutput(ctx, input, a, .{
+        .entrypoint = try action.render(ctx, run_steps, .workspace),
+        .pass_through_env = &pass_through_env,
+        .input_depset = 1,
+    });
 }
 
 pub fn cachedAction(ctx: *Context, input: Input, ws: Workspace, steps: []const Step) Error!Output {

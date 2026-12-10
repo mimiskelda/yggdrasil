@@ -419,7 +419,7 @@ fn depsEdits(
     for (derived) |d| {
         if (fs_mod.containsStr(present.items, d)) continue;
         added.writer.writeByte(' ') catch return error.OutOfMemory;
-        writeString(&added.writer, shortLabel(dir, d)) catch return error.OutOfMemory;
+        kdl.writeString(&added.writer, shortLabel(dir, d)) catch return error.OutOfMemory;
         try changes.append(a, .{ .kind = .add_dep, .target = label, .detail = d });
     }
     const new_args = added.written();
@@ -664,7 +664,7 @@ fn argsText(a: Allocator, items: []const []const u8) Allocator.Error![]const u8 
     var out: std.Io.Writer.Allocating = .init(a);
     for (items) |s| {
         out.writer.writeByte(' ') catch return error.OutOfMemory;
-        writeString(&out.writer, s) catch return error.OutOfMemory;
+        kdl.writeString(&out.writer, s) catch return error.OutOfMemory;
     }
     return out.written();
 }
@@ -760,7 +760,7 @@ fn writeTarget(w: *std.Io.Writer, dir: []const u8, t: Desired) Allocator.Error!v
 
 fn writeTargetInner(w: *std.Io.Writer, dir: []const u8, t: Desired) std.Io.Writer.Error!void {
     try w.print("{s} ", .{t.rule});
-    try writeString(w, t.name);
+    try kdl.writeString(w, t.name);
     if (t.srcs.len == 0 and t.globs.len == 0 and t.attrs.len == 0 and t.deps.len == 0) {
         try w.writeByte('\n');
         return;
@@ -770,13 +770,13 @@ fn writeTargetInner(w: *std.Io.Writer, dir: []const u8, t: Desired) std.Io.Write
         try w.writeAll("    srcs");
         for (t.srcs) |s| {
             try w.writeByte(' ');
-            try writeString(w, s);
+            try kdl.writeString(w, s);
         }
         if (t.globs.len > 0) {
             try w.writeAll(" {\n        glob");
             for (t.globs) |g| {
                 try w.writeByte(' ');
-                try writeString(w, g);
+                try kdl.writeString(w, g);
             }
             try w.writeAll("\n    }");
         }
@@ -784,32 +784,18 @@ fn writeTargetInner(w: *std.Io.Writer, dir: []const u8, t: Desired) std.Io.Write
     }
     for (t.attrs) |attr| {
         try w.print("    {s} ", .{attr.key});
-        try writeString(w, attr.value);
+        try kdl.writeString(w, attr.value);
         try w.writeByte('\n');
     }
     if (t.deps.len > 0) {
         try w.writeAll("    deps");
         for (t.deps) |d| {
             try w.writeByte(' ');
-            try writeString(w, shortLabel(dir, d));
+            try kdl.writeString(w, shortLabel(dir, d));
         }
         try w.writeByte('\n');
     }
     try w.writeAll("}\n");
-}
-
-fn writeString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    try w.writeByte('"');
-    for (s) |ch| switch (ch) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        0...8, 11...12, 14...31, 127 => try w.print("\\u{{{x}}}", .{ch}),
-        else => try w.writeByte(ch),
-    };
-    try w.writeByte('"');
 }
 
 fn shortLabel(dir: []const u8, canonical: []const u8) []const u8 {

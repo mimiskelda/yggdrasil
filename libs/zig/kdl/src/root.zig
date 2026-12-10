@@ -186,6 +186,20 @@ pub fn locate(source: []const u8, offset: usize) Location {
     };
 }
 
+pub fn writeString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+    try w.writeByte('"');
+    for (s) |c| switch (c) {
+        '"' => try w.writeAll("\\\""),
+        '\\' => try w.writeAll("\\\\"),
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        0...0x08, 0x0B...0x0C, 0x0E...0x1F, 0x7F => try w.print("\\u{{{x}}}", .{c}),
+        else => try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
 pub fn parse(allocator: Allocator, source: []const u8) ParseError!Document {
     return parseReporting(allocator, source, null);
 }
@@ -896,6 +910,21 @@ test "parseReporting points at where a malformed document goes wrong" {
     }
 }
 
+test "writeString quotes any string so that it parses back unchanged" {
+    var all: [128]u8 = undefined;
+    for (&all, 0..) |*b, i| b.* = @intCast(i);
+    const inputs = [_][]const u8{ "", "plain", "say \"hi\" \\ there", "line\nbreak\r\ttab", &all, "caf\u{e9} \u{1f600}" };
+    for (inputs) |input| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try out.writer.writeAll("n ");
+        try writeString(&out.writer, input);
+        var doc = try parse(testing.allocator, out.written());
+        defer doc.deinit();
+        try testing.expectEqualStrings(input, doc.nodes[0].args[0].string);
+    }
+}
+
 test "locate returns the line holding an offset, without its line ending" {
     const src = "first\r\nsecond line\nthird";
     const loc = locate(src, 10);
@@ -1097,7 +1126,7 @@ fn writeNodes(w: *std.Io.Writer, nodes: []const Node, depth: usize) std.Io.Write
     for (nodes) |node| {
         try w.splatByteAll(' ', depth * 4);
         try writeAnnotation(w, node.type_annotation);
-        try writeQuoted(w, node.name);
+        try writeString(w, node.name);
         for (node.typed_args) |arg| {
             try w.writeByte(' ');
             try writeAnnotation(w, arg.type_annotation);
@@ -1105,7 +1134,7 @@ fn writeNodes(w: *std.Io.Writer, nodes: []const Node, depth: usize) std.Io.Write
         }
         for (node.properties) |prop| {
             try w.writeByte(' ');
-            try writeQuoted(w, prop.key);
+            try writeString(w, prop.key);
             try w.writeByte('=');
             try writeAnnotation(w, prop.type_annotation);
             try writeValue(w, prop.value);
@@ -1123,13 +1152,13 @@ fn writeNodes(w: *std.Io.Writer, nodes: []const Node, depth: usize) std.Io.Write
 fn writeAnnotation(w: *std.Io.Writer, annotation: ?[]const u8) std.Io.Writer.Error!void {
     const name = annotation orelse return;
     try w.writeByte('(');
-    try writeQuoted(w, name);
+    try writeString(w, name);
     try w.writeByte(')');
 }
 
 fn writeValue(w: *std.Io.Writer, value: Value) std.Io.Writer.Error!void {
     switch (value) {
-        .string => |s| try writeQuoted(w, s),
+        .string => |s| try writeString(w, s),
         .integer => |n| try w.print("{d}", .{n}),
         .float => |f| if (std.math.isNan(f))
             try w.writeAll("#nan")
@@ -1142,16 +1171,3 @@ fn writeValue(w: *std.Io.Writer, value: Value) std.Io.Writer.Error!void {
     }
 }
 
-fn writeQuoted(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
-    try w.writeByte('"');
-    for (s) |c| switch (c) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        0...0x08, 0x0B...0x0C, 0x0E...0x1F, 0x7F => try w.print("\\u{{{x}}}", .{c}),
-        else => try w.writeByte(c),
-    };
-    try w.writeByte('"');
-}

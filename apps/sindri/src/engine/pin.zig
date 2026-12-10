@@ -3,6 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
 const workspace_mod = @import("../loader/workspace.zig");
+const validate = @import("../loader/validate.zig");
 const fs_mod = @import("../loader/fs.zig");
 const rule_protocol = @import("../loader/rule_protocol.zig");
 const local_cas = @import("../cas/local_cas.zig");
@@ -43,13 +44,13 @@ pub const Error = error{
 
 pub fn sourceUrl(a: Allocator, source: []const u8, template: ?[]const u8, diag: ?*Diagnostic) (Error || Allocator.Error)![]u8 {
     const t = template orelse {
-        if (!isHttpUrl(source)) {
+        if (!validate.isHttpUrl(source)) {
             diagnostic.report(diag, "{s} is not an http(s) URL; pass the URL of the archive or of its checksum file, or a version with --from=<URL template containing {s}>", .{ source, placeholder });
             return error.InvalidSource;
         }
         return a.dupe(u8, source);
     };
-    if (std.mem.find(u8, t, placeholder) == null or !isHttpUrl(t)) {
+    if (std.mem.find(u8, t, placeholder) == null or !validate.isHttpUrl(t)) {
         diagnostic.report(diag, "--from must be an http(s) URL containing {s}, got {s}", .{ placeholder, t });
         return error.InvalidTemplate;
     }
@@ -62,10 +63,6 @@ pub fn sourceUrl(a: Allocator, source: []const u8, template: ?[]const u8, diag: 
         return error.InvalidSource;
     };
     return std.mem.replaceOwned(u8, a, t, placeholder, source);
-}
-
-fn isHttpUrl(s: []const u8) bool {
-    return std.mem.startsWith(u8, s, "https://") or std.mem.startsWith(u8, s, "http://");
 }
 
 fn pathEnd(url: []const u8) usize {
@@ -98,17 +95,12 @@ pub fn parseChecksum(bytes: []const u8) Error!Checksum {
     if (std.mem.findAny(u8, line, "\r\n") != null) return error.InvalidChecksumFile;
     if (line.len < 64 + 3) return error.InvalidChecksumFile;
     const sha256 = line[0..64];
-    if (!isLowerHex(sha256)) return error.InvalidChecksumFile;
+    if (!validate.isLowerHexSha256(sha256)) return error.InvalidChecksumFile;
     if (line[64] != ' ' or (line[65] != ' ' and line[65] != '*')) return error.InvalidChecksumFile;
     const name = line[66..];
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidChecksumFile;
     for (name) |c| if (c <= ' ' or c == '/' or c == '\\' or c == '?' or c == '#' or c == 127) return error.InvalidChecksumFile;
     return .{ .sha256 = sha256, .name = name };
-}
-
-fn isLowerHex(s: []const u8) bool {
-    for (s) |c| if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
-    return true;
 }
 
 pub const Plan = struct {
@@ -162,7 +154,7 @@ pub fn rewrite(a: Allocator, src: []const u8, target: Target, url: []const u8, s
     var pos: usize = 0;
     for (edits) |edit| {
         w.writeAll(src[pos..valueStart(src, edit.span)]) catch return error.OutOfMemory;
-        writeString(w, edit.text) catch return error.OutOfMemory;
+        kdl.writeString(w, edit.text) catch return error.OutOfMemory;
         pos = edit.span.end;
     }
     w.writeAll(src[pos..]) catch return error.OutOfMemory;
@@ -222,20 +214,6 @@ fn skipBlanks(src: []const u8, start: usize, end: usize) usize {
     var i = start;
     while (i < end and (src[i] == ' ' or src[i] == '\t')) i += 1;
     return i;
-}
-
-fn writeString(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
-    try w.writeByte('"');
-    for (s) |ch| switch (ch) {
-        '"' => try w.writeAll("\\\""),
-        '\\' => try w.writeAll("\\\\"),
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        0...8, 11...12, 14...31, 127 => try w.print("\\u{{{x}}}", .{ch}),
-        else => try w.writeByte(ch),
-    };
-    try w.writeByte('"');
 }
 
 pub const Protocol = union(enum) {

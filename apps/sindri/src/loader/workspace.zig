@@ -7,6 +7,7 @@ const timeout_mod = @import("timeout.zig");
 const attempts_mod = @import("attempts.zig");
 const diagnostic = @import("../engine/diagnostic.zig");
 const kdl_report = @import("kdl_report.zig");
+const validate = @import("validate.zig");
 const Allocator = std.mem.Allocator;
 
 pub const rule_scripts_mount = "rule_scripts";
@@ -746,7 +747,7 @@ fn parsePluginModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*dia
     }
     const u = url orelse "";
     const sha = sha256 orelse "";
-    if (u.len == 0 or !isLowerHexSha256(sha)) {
+    if (u.len == 0 or !validate.isLowerHexSha256(sha)) {
         diagnostic.report(diag, "plugin \"{s}\" {s}", .{ name, usage });
         return error.InvalidWorkspace;
     }
@@ -783,7 +784,7 @@ fn parseRulesBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) 
     }
     const u = url orelse "";
     const sha = sha256 orelse "";
-    if (u.len == 0 or !isLowerHexSha256(sha)) {
+    if (u.len == 0 or !validate.isLowerHexSha256(sha)) {
         diagnostic.report(diag, "{s}", .{usage});
         return error.InvalidWorkspace;
     }
@@ -938,7 +939,7 @@ fn parseToolchainPlatform(a: Allocator, toolchain: []const u8, node: kdl.Node, d
     }
     if (archives.items.len == 0) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: {s}", .{ toolchain, os_v, arch_v, usage });
     for (archives.items) |ar| {
-        if (!isLowerHexSha256(ar.sha256)) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: sha256 \"{f}\" is not 64 lowercase hex digits", .{ toolchain, os_v, arch_v, std.zig.fmtString(ar.sha256) });
+        if (!validate.isLowerHexSha256(ar.sha256)) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: sha256 \"{f}\" is not 64 lowercase hex digits", .{ toolchain, os_v, arch_v, std.zig.fmtString(ar.sha256) });
     }
     return .{ .os = os_v, .arch = arch_v, .archives = try archives.toOwnedSlice(a) };
 }
@@ -994,14 +995,6 @@ fn requireExternalName(diag: ?*diagnostic.Diagnostic, kind: []const u8, name: []
     return error.InvalidWorkspace;
 }
 
-fn isLowerHexSha256(s: []const u8) bool {
-    if (s.len != 64) return false;
-    for (s) |c| {
-        if (!(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'))) return false;
-    }
-    return true;
-}
-
 fn parseHttpArchive(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!HttpArchiveSpec {
     if (node.args.len != 1) return reject(diag, "`http_archive \"<name>\"` takes one name, then url= and sha256= as properties or as `url` and `sha256` children", .{});
     const name = node.args[0].asString() orelse return reject(diag, "an `http_archive` name must be a string", .{});
@@ -1017,7 +1010,7 @@ fn parseHttpArchive(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic)
     const u = url orelse return reject(diag, "http_archive \"{s}\" needs a url", .{name});
     if (u.len == 0) return reject(diag, "http_archive \"{s}\" needs a url", .{name});
     const sha = sha256 orelse return reject(diag, "http_archive \"{s}\" needs a sha256", .{name});
-    if (!isLowerHexSha256(sha)) return reject(diag, "http_archive \"{s}\": sha256 \"{f}\" is not 64 lowercase hex digits", .{ name, std.zig.fmtString(sha) });
+    if (!validate.isLowerHexSha256(sha)) return reject(diag, "http_archive \"{s}\": sha256 \"{f}\" is not 64 lowercase hex digits", .{ name, std.zig.fmtString(sha) });
     return .{ .name = try a.dupe(u8, name), .url = try a.dupe(u8, u), .sha256 = try a.dupe(u8, sha) };
 }
 

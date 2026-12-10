@@ -176,6 +176,15 @@ pub fn onTargetIf(ctx: *Context, out: Output, native: bool) Error!Output {
     return if (native) onTarget(ctx, out) else out;
 }
 
+pub fn cachedOutput(ctx: *Context, input: Input, a: root.Action, run_spec: ?root.RunSpec) Error!Output {
+    return .{
+        .depsets = try ctx.list(DepsetDecl, &.{ try inputsDepset(ctx, input), .{ .generated = a.outputs } }),
+        .actions = try ctx.list(root.Action, &.{a}),
+        .run_spec = run_spec,
+        .providers = try ctx.list(Provider, &.{try defaultInfo(ctx, 1)}),
+    };
+}
+
 pub fn sourceGroup(ctx: *Context, input: Input) Error!Output {
     return .{
         .depsets = try ctx.list(DepsetDecl, &.{try inputsDepset(ctx, input)}),
@@ -249,6 +258,21 @@ test "run_target and source_group carry the inputs depset and DefaultInfo" {
         const marked = try case[1](ctx, group);
         try std.testing.expectEqualDeep(@as([]const Provider, &.{ default, .{ .name = case[0] } }), marked.providers);
     }
+}
+
+test "cachedOutput declares the action's outputs as a second depset that DefaultInfo and the run spec read" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    const a: root.Action = .{ .argv = &.{"build"}, .outputs = &.{ "dist/app", "dist/app.map" } };
+    const spec: root.RunSpec = .{ .entrypoint = &.{"run"}, .input_depset = 1 };
+    try std.testing.expectEqualDeep(Output{
+        .depsets = &.{ .{ .direct = &.{ 7, 8 }, .transitive = &.{ 5, 2 } }, .{ .generated = &.{ "dist/app", "dist/app.map" } } },
+        .actions = &.{a},
+        .run_spec = spec,
+        .providers = &.{.{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 1 } }} }},
+    }, try cachedOutput(ctx, sample, a, spec));
+    try std.testing.expectEqual(@as(?root.RunSpec, null), (try cachedOutput(ctx, sample, a, null)).run_spec);
 }
 
 test "paths are qualified with the package unless they already start with it" {

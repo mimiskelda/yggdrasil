@@ -6,6 +6,7 @@ const fetch_mod = @import("../cas/fetch.zig");
 const digest_mod = @import("../cas/digest.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const fs_mod = @import("../loader/fs.zig");
+const validate = @import("../loader/validate.zig");
 const wasm_host = @import("../rule_host/wasm_host.zig");
 const rule_cache = @import("../rule_host/rule_cache.zig");
 const diagnostic = @import("diagnostic.zig");
@@ -120,7 +121,7 @@ pub const Archive = struct {
     fn pin(ar: Archive) ?package_store.Pin {
         if (ar.pinCount() != 1) return null;
         if (ar.sha256) |hex| {
-            if (!isLowerHex64(hex)) return null;
+            if (!validate.isLowerHexSha256(hex)) return null;
             return .{ .sha256 = Digest.parseHexHash(hex) catch return null };
         }
         return .{ .sha512 = parseIntegrity(ar.integrity orelse return null) orelse return null };
@@ -325,10 +326,6 @@ fn requiredString(who: Who, obj: std.json.ObjectMap, what: []const u8, key: []co
     return v.string;
 }
 
-pub fn isHttpUrl(url: []const u8) bool {
-    return std.mem.startsWith(u8, url, "https://") or std.mem.startsWith(u8, url, "http://");
-}
-
 pub fn isSafePath(path: []const u8) bool {
     if (path.len == 0 or path[0] == '/') return false;
     if (std.mem.findAny(u8, path, "\\\x00") != null) return false;
@@ -352,12 +349,6 @@ pub fn parseIntegrity(sri: []const u8) ?[64]u8 {
     return out;
 }
 
-fn isLowerHex64(s: []const u8) bool {
-    if (s.len != 64) return false;
-    for (s) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
-    return true;
-}
-
 pub fn checkPlan(a: Allocator, who: Who, plan: Plan, lockfiles: []const []const u8, diag: ?*Diagnostic) (StoreError || Allocator.Error)!void {
     var total: usize = 0;
     for (plan.files) |f| total += f.contents.len;
@@ -368,7 +359,7 @@ pub fn checkPlan(a: Allocator, who: Who, plan: Plan, lockfiles: []const []const 
     const Kind = enum { dest, file_dest, file };
     var paths: std.StringHashMapUnmanaged(Kind) = .empty;
     for (plan.archives) |ar| {
-        if (!isHttpUrl(ar.url)) {
+        if (!validate.isHttpUrl(ar.url)) {
             who.report(diag, "archive url {s} is not http or https", .{ar.url});
             return error.PluginProtocol;
         }
@@ -530,7 +521,7 @@ const Fill = struct {
                         f.who().report(f.diag, "asked to fetch {d} URLs in round {d}; at most {d} are allowed", .{ urls.len, round, max_urls_per_round });
                         return error.TooManyUrls;
                     }
-                    for (urls) |u| if (!isHttpUrl(u)) {
+                    for (urls) |u| if (!validate.isHttpUrl(u)) {
                         f.who().report(f.diag, "asked to fetch {s}, which is not http or https", .{u});
                         return error.PluginProtocol;
                     };
