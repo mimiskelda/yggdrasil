@@ -16,7 +16,7 @@ ts_library "bun-workspace" {
 // The root Cargo workspace (manifest, lockfile and rustfmt settings) every
 // Rust action reads: Rust targets depend on it (libs/zig/build-rules/README.md,
 // Rust rules).
-ts_library "cargo-workspace" {
+filegroup "cargo-workspace" {
     srcs "Cargo.toml" "Cargo.lock" "rustfmt.toml"
 }
 

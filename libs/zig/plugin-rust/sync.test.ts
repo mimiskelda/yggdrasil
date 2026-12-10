@@ -9,7 +9,7 @@ const wasm = join(root, 'sindri-out/libs/zig/plugin-rust/plugin-rust.wasm');
 const files: Record<string, string> = {
   'WORKSPACE.kdl': 'workspace "t"\nplugin "rust" wasm="plugin-rust.wasm" {\n    sync {\n        include "**"\n    }\n}\n',
   'Cargo.toml': '[workspace]\nresolver = "3"\nmembers = ["crates/*"]\n',
-  'BUILD.kdl': 'ts_library "cargo-workspace" {\n    srcs "Cargo.toml"\n}\nrust_deps "cargo-deps-test" {\n    mode "test"\n}\n',
+  'BUILD.kdl': 'filegroup "cargo-workspace" {\n    srcs "Cargo.toml"\n}\nrust_deps "cargo-deps-test" {\n    mode "test"\n}\n',
   'crates/greeting/Cargo.toml': '[package]\nname = "greeting"\nversion = "0.0.0"\nedition = "2024"\n',
   'crates/greeting/src/lib.rs': '',
   'crates/greet/Cargo.toml': '[package]\nname = "greet"\nversion = "0.0.0"\nedition = "2024"\n\n[dependencies]\ngreeting = { path = "../greeting" }\n',
