@@ -2244,6 +2244,7 @@ test "parseArgs takes sync with no pattern, --check, --exclude, --trace and the 
         defer args.deinit(gpa);
         try std.testing.expectEqual(Command.sync, args.command);
         try std.testing.expect(args.check);
+        try std.testing.expect(!args.strict);
         try std.testing.expectEqual(0, args.patterns.len);
         try std.testing.expectEqualStrings("//libs/old/...", args.excludes[0]);
     }
@@ -2261,6 +2262,13 @@ test "parseArgs takes sync with no pattern, --check, --exclude, --trace and the 
         const argv = [_][]const u8{ "sindri", "sync", flag };
         try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &argv));
     }
+    {
+        var args = try parseArgs(gpa, &.{ "sindri", "sync", "--strict", "--check" });
+        defer args.deinit(gpa);
+        try std.testing.expect(args.strict);
+        try std.testing.expect(args.check);
+    }
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--strict" }));
     const build_check = [_][]const u8{ "sindri", "build", "//a:b", "--check" };
     try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &build_check));
 }

@@ -127,7 +127,7 @@ pub fn effective(
             return error.InvalidSyncConfig;
         }
         const pattern = skip.in orelse whole_scope;
-        if (skip.in == null) try whole.put(a, rule, {});
+        if (std.mem.eql(u8, pattern, whole_scope)) try whole.put(a, rule, {});
         try addSkip(a, &by_rule, rule, pattern);
     };
 
@@ -356,6 +356,7 @@ test "effective skips a rule skipped in config, or an existing-only rule, silent
     const a = arena.allocator();
     const eff = try effective(a, tfSpec(&.{.{ .rules = &.{"terraform_plan"} }}, &.{}), terraform_decl, &.{ "terraform_module", "terraform_apply" }, null);
     try testing.expectEqual(0, eff.warnings.len);
+    try testing.expectEqual(0, (try effective(a, tfSpec(&.{.{ .rules = &.{"terraform_plan"}, .in = "**" }}, &.{}), terraform_decl, &.{ "terraform_module", "terraform_apply" }, null)).warnings.len);
     try testing.expectEqual(2, eff.skips.len);
     try testing.expectEqualStrings("terraform_plan", eff.skips[0].rule);
     try testing.expectEqualStrings("terraform_vendor", eff.skips[1].rule);
