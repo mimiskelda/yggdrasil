@@ -4,5 +4,5 @@ A Go binary of the root Go module (`/go.mod`) that prints a greeting from [`gree
 
 ```sh
 ./sindri run //libs/go/quote-fixture        # build the binary
-./sindri run //libs/go/quote-fixture:test   # its test, offline against the go_modules store
+./sindri run //libs/go/quote-fixture:test   # its test, offline against the module store `//:go-workspace` defines
 ```

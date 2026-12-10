@@ -1,1 +1,0 @@
-{"error":"attribute 'store' must name a WORKSPACE.kdl store (a lowercase letter, then [a-z0-9_]), got 'go-modules'"}

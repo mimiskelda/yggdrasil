@@ -1,4 +1,3 @@
 go_workspace "go-workspace" {
     srcs "go.work" "ids/go.mod" "ids/go.sum" "quote/go.mod" "quote/go.sum" "shared/go.mod"
-    store "go_work_fixture"
 }

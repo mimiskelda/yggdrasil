@@ -55,20 +55,9 @@ pub const File = struct {
     contents: []const u8,
 };
 
-pub const Store = struct {
-    name: []const u8,
-    lockfile: []const u8,
-    lockfiles: ?[]const []const u8 = null,
-};
-
 pub const Dep = union(enum) {
     import: []const u8,
     target: struct { dir: []const u8, name: []const u8 },
-};
-
-pub const Attr = struct {
-    key: []const u8,
-    value: []const u8,
 };
 
 pub const Target = struct {
@@ -80,7 +69,6 @@ pub const Target = struct {
     files: ?[]const []const u8 = null,
     provides: []const []const u8 = &.{},
     deps: []const Dep = &.{},
-    attrs: []const Attr = &.{},
 };
 
 pub const Error = error{InvalidInput} || Allocator.Error;
@@ -95,7 +83,7 @@ pub fn isGoFile(p: []const u8) bool {
     return std.mem.endsWith(u8, base, ".go") and base.len > 3 and base[0] != '.' and base[0] != '_' and !path.ignoredDir(path.dirname(p));
 }
 
-pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: sdk.sync.Skips, message: *[]const u8) Error![]const Target {
+pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message: *[]const u8) Error![]const Target {
     var fm: go_root.FileMap = .empty;
     for (files) |f| {
         if (!path.ignoredDir(path.dirname(f.path))) try fm.put(a, f.path, f.contents);
@@ -202,7 +190,6 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: 
             .name = workspace_target,
             .srcs = r.inputs,
             .files = r.inputs,
-            .attrs = try storeAttrs(a, r, stores, message),
         });
     }
 
@@ -282,42 +269,4 @@ fn fileTarget(a: Allocator, dir: []const u8, rule: []const u8, name: []const u8,
         .files = if (globs.items.len == 0) sorted_srcs else null,
         .deps = deps.items,
     };
-}
-
-fn contains(list: []const []const u8, item: []const u8) bool {
-    for (list) |x| {
-        if (std.mem.eql(u8, x, item)) return true;
-    }
-    return false;
-}
-
-pub fn storeAttrs(a: Allocator, r: go_root.Root, stores: []const Store, message: *[]const u8) Error![]const Attr {
-    var locks: std.ArrayList([]const u8) = .empty;
-    for (r.inputs) |input| {
-        const base = path.basename(input);
-        if (std.mem.eql(u8, base, "go.sum") or std.mem.eql(u8, base, "go.work.sum")) try locks.append(a, try path.join(a, r.dir, input));
-    }
-    var found: ?Store = null;
-    var found_list: []const []const u8 = &.{};
-    for (stores) |s| {
-        const list = s.lockfiles orelse try a.dupe([]const u8, &.{s.lockfile});
-        for (locks.items) |l| {
-            if (!contains(list, l)) continue;
-            if (found) |prev| {
-                message.* = try std.fmt.allocPrint(a, "the Go workspace at {s} is pinned by both store \"{s}\" and store \"{s}\"; list its lock files in one store", .{ go_root.describe(r.dir), prev.name, s.name });
-                return error.InvalidInput;
-            }
-            found = s;
-            found_list = list;
-            break;
-        }
-    }
-    const s = found orelse return &.{};
-    for (locks.items) |l| {
-        if (!contains(found_list, l)) {
-            message.* = try std.fmt.allocPrint(a, "store \"{s}\" must list \"{s}\": the Go workspace at {s} pins modules in it", .{ s.name, l, go_root.describe(r.dir) });
-            return error.InvalidInput;
-        }
-    }
-    return a.dupe(Attr, &.{.{ .key = "store", .value = s.name }});
 }

@@ -28,7 +28,7 @@ genrule "wasm" {
     cmd "R=\"$PWD\"; export ZIG_GLOBAL_CACHE_DIR=\"$R/.zig-global-cache\" ZIG_LOCAL_CACHE_DIR=\"$R/.zig-cache\"; mkdir -p \"$ZIG_GLOBAL_CACHE_DIR\" && tar -xJf libs/zig/curl/zig-cache.tar.xz -C \"$ZIG_GLOBAL_CACHE_DIR\" && (cd libs/zig/plugin-go && zig build -Doptimize=ReleaseSmall --prefix \"$R/.zig-out\") && cp .zig-out/bin/plugin-go.wasm libs/zig/plugin-go/plugin-go.wasm"
 }
 
-// The Go module stores (`:fixture-single-store`, WORKSPACE.kdl `go_fixture_work`)
+// The Go module stores (`:fixture-single-store`, `:fixture-work-store`)
 // end to end: a module importing rsc.io/quote/v3 (and through it rsc.io/sampler
 // and golang.org/x/text) is vetted, tested and run with the pinned `go`
 // toolchain, offline, with the module cache set to the store. The go.work
@@ -52,9 +52,16 @@ run_test "fixture-single-check" {
     entrypoint "/bin/sh" "-c" "cat \"$1\" && grep -q '^Hello, world.$' \"$1\" && grep -q '^golang.org/x/text ' \"$1\"" "--" "libs/zig/plugin-go/fixture-single.txt"
 }
 
+plugin_store "fixture-work-store" {
+    plugin "go"
+    srcs "testdata/work/go.work.sum" "testdata/work/greet/go.sum"
+}
+
 genrule "fixture-work" {
     srcs "testdata/work/go.work" "testdata/work/go.work.sum" "testdata/work/app/go.mod" "testdata/work/app/main.go" "testdata/work/app/main_test.go" "testdata/work/greet/go.mod" "testdata/work/greet/go.sum" "testdata/work/greet/greet.go"
-    toolchains "go" "go_fixture_work"
+    deps ":fixture-work-store"
+    toolchains "go"
+    stores "go_fixture_work=:fixture-work-store"
     outs "fixture-work.txt"
     cmd "set -eu; export GOMODCACHE=\"$SINDRI_TOOLCHAIN_GO_FIXTURE_WORK\" GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOENV=off GOWORK=\"$PWD/libs/zig/plugin-go/testdata/work/go.work\" CGO_ENABLED=0 GOCACHE=\"$PWD/.go-cache\" GOPATH=\"$PWD/.go-path\"; out=\"$PWD/libs/zig/plugin-go/fixture-work.txt\"; cd libs/zig/plugin-go/testdata/work; go vet ./app/... ./greet/...; go test -count=1 ./app/... ./greet/... > \"$out\"; go run ./app >> \"$out\"; go list -m all >> \"$out\""
 }

@@ -1,1 +1,0 @@
-{"label":"//libs/go:go-workspace","package":"libs/go","name":"go-workspace","rule":"go_workspace","srcs":["go.mod"],"src_artifact_ids":[1],"deps":[],"attrs":{"store":true},"externals":{},"depset_files":{}}

@@ -4,7 +4,7 @@ const action = @import("action.zig");
 const attr = @import("attr.zig");
 const cmd_mod = @import("cmd.zig");
 const target_mod = @import("target.zig");
-const toolchain_mod = @import("toolchain.zig");
+const store_mod = @import("store.zig");
 const Context = root.Context;
 const Error = root.Error;
 const Input = root.Input;
@@ -15,6 +15,12 @@ const Step = action.Step;
 const ScriptVar = action.ScriptVar;
 
 pub const toolchain = "go";
+
+pub const store_plugin = "go";
+
+pub const store_role = "go_modules";
+
+pub const lock_file_names = [_][]const u8{ "go.sum", "go.work.sum" };
 
 pub const workspace_provider_name = "GoWorkspaceInfo";
 
@@ -30,10 +36,26 @@ pub fn workspaceProvider(ctx: *Context, ws: Workspace) Error!Provider {
     }) };
 }
 
-pub fn workspaceOfTarget(ctx: *Context, input: Input) Error!Workspace {
-    const store = if (attr.get(input, "store") == null) "" else attr.string(input, "store") orelse return ctx.fail("attribute 'store' must be a string", .{});
-    if (store.len > 0 and !toolchain_mod.isName(store)) return ctx.fail("attribute 'store' must name a WORKSPACE.kdl store (a lowercase letter, then [a-z0-9_]), got '{s}'", .{store});
-    return .{ .dir = input.pkg, .work = root.contains(input.srcs, "go.work"), .store = store };
+pub fn lockFiles(ctx: *Context, input: Input) Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (input.srcs) |src| {
+        const base = std.fs.path.basenamePosix(src);
+        for (lock_file_names) |name| if (std.mem.eql(u8, base, name)) try out.append(ctx.arena, src);
+    }
+    return out.items;
+}
+
+pub fn workspaceOfTarget(ctx: *Context, input: Input) Error!Output {
+    try attr.reject(ctx, input, "store", "attribute 'store' was removed: go_workspace defines its store from its go.sum and go.work.sum srcs");
+    const locks = try lockFiles(ctx, input);
+    const ws: Workspace = .{ .dir = input.pkg, .work = root.contains(input.srcs, "go.work"), .store = if (locks.len == 0) "" else input.label };
+    var out = try target_mod.sourceGroup(ctx, input);
+    out.providers = try ctx.concat(Provider, &.{ out.providers, &.{try workspaceProvider(ctx, ws)} });
+    if (locks.len == 0) {
+        out.providers = try ctx.concat(Provider, &.{ out.providers, &.{try store_mod.provider(ctx, .{ .label = input.label, .plugin = store_plugin })} });
+        return out;
+    }
+    return store_mod.addDefinition(ctx, out, try store_mod.define(ctx, input, store_plugin, locks));
 }
 
 pub fn workspace(ctx: *Context, input: Input) Error!Workspace {
@@ -56,9 +78,9 @@ pub fn packagePattern(ctx: *Context, input: Input, ws: Workspace) Error![]const 
     return ctx.fail("package '{s}' is outside the Go workspace at {s}", .{ input.pkg, try describeRoot(ctx, ws.dir) });
 }
 
-pub fn toolchains(ctx: *Context, ws: Workspace) Error![]const []const u8 {
-    if (ws.store.len == 0) return ctx.list([]const u8, &.{toolchain});
-    return ctx.list([]const u8, &.{ toolchain, ws.store });
+pub fn stores(ctx: *Context, ws: Workspace) Error![]const root.StoreRequest {
+    if (ws.store.len == 0) return &.{};
+    return ctx.list(root.StoreRequest, &.{.{ .role = store_role, .label = ws.store }});
 }
 
 pub fn goCmd(ctx: *Context, ws: Workspace, subcommand: []const u8) Error!Cmd {
@@ -76,7 +98,7 @@ pub fn envSteps(ctx: *Context, ws: Workspace, place: action.Place) Error![]const
     if (ws.store.len == 0) {
         try lines.append(ctx.arena, "export GOMODCACHE=\"$GO_TMP/modcache\"");
     } else {
-        try vars.append(ctx.arena, .{ .name = "GOMODCACHE", .value = .{ .toolchain = ws.store } });
+        try vars.append(ctx.arena, .{ .name = "GOMODCACHE", .value = .{ .toolchain = store_role } });
         try lines.appendSlice(ctx.arena, &.{ "case \"$GOMODCACHE\" in /*) ;; *) GOMODCACHE=\"$PWD/$GOMODCACHE\" ;; esac", "export GOMODCACHE" });
     }
     if (ws.work) {
@@ -112,7 +134,8 @@ pub fn cachedActionCopied(ctx: *Context, input: Input, ws: Workspace, steps: []c
 fn goAction(ctx: *Context, ws: Workspace, steps: []const Step) Error!root.Action {
     var a = try action.Action.init(0).steps(ctx, try envSteps(ctx, ws, .sandbox));
     a = try a.steps(ctx, steps);
-    a = try a.toolchains(ctx, try toolchains(ctx, ws));
+    a = try a.toolchains(ctx, &.{toolchain});
+    a = try a.stores(ctx, try stores(ctx, ws));
     return a.build(ctx);
 }
 
@@ -155,7 +178,7 @@ test "the workspace comes from the one direct dep that provides it" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
-    const ws: Workspace = .{ .dir = "libs/go", .work = true, .store = "go_modules" };
+    const ws: Workspace = .{ .dir = "libs/go", .work = true, .store = "//libs/go:go-workspace" };
     const dep = try workspaceDep(ctx, "//libs/go:go-workspace", ws);
     try std.testing.expectEqualDeep(ws, try workspace(ctx, .{ .deps = &.{ .{ .label = "//x:y" }, dep } }));
     try std.testing.expectError(error.RuleFailed, workspace(ctx, .{ .deps = &.{.{ .label = "//x:y" }} }));
@@ -186,7 +209,7 @@ test "the environment points Go at the store and the go.work, offline" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
-    const with_store = try action.render(ctx, try envSteps(ctx, .{ .dir = "libs/go", .work = true, .store = "go_modules" }, .sandbox), .sandbox);
+    const with_store = try action.render(ctx, try envSteps(ctx, .{ .dir = "libs/go", .work = true, .store = "//libs/go:go-workspace" }, .sandbox), .sandbox);
     try std.testing.expectEqualStrings(
         \\set -eu
         \\export TMPDIR=/tmp HOME="$PWD/.sindri-home" GO_TMP="$PWD/.sindri-go-tmp"
@@ -208,6 +231,19 @@ test "the environment points Go at the store and the go.work, offline" {
         \\export GOMODCACHE="$GO_TMP/modcache"
         \\export GOWORK=off
     , bare[2]);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "go", "go_modules" }), try toolchains(ctx, .{ .dir = "", .work = false, .store = "go_modules" }));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"go"}), try toolchains(ctx, .{ .dir = "", .work = false, .store = "" }));
+}
+
+test "a Go action runs the go toolchain and requests the workspace's store as go_modules" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    const step: Step = .{ .run = try goCmd(ctx, .{ .dir = "", .work = false, .store = "" }, "vet") };
+    const stored = try goAction(ctx, .{ .dir = "", .work = false, .store = "//:go-workspace" }, &.{step});
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"go"}), stored.toolchains);
+    try std.testing.expectEqualDeep(@as([]const root.StoreRequest, &.{.{ .role = "go_modules", .label = "//:go-workspace" }}), stored.stores);
+    try std.testing.expect(std.mem.indexOf(u8, stored.argv[2], "\nGOMODCACHE=\"$SINDRI_TOOLCHAIN_GO_MODULES\"\n") != null);
+    const bare = try goAction(ctx, .{ .dir = "", .work = false, .store = "" }, &.{step});
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"go"}), bare.toolchains);
+    try std.testing.expectEqual(@as(usize, 0), bare.stores.len);
+    try std.testing.expect(std.mem.indexOf(u8, bare.argv[2], "export GOMODCACHE=\"$GO_TMP/modcache\"") != null);
 }

@@ -9,6 +9,7 @@ const Digest = @import("../cas/digest.zig").Digest;
 const fetch_mod = @import("../cas/fetch.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const plugin_store_protocol = @import("plugin_store_protocol.zig");
+const ir = @import("../ir/ir.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
@@ -50,6 +51,11 @@ pub const Capabilities = struct {
 pub const ModuleBuilder = struct {
     ctx: *anyopaque,
     buildFn: *const fn (ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*Diagnostic) anyerror![]const []const u8,
+};
+
+pub const StoreAnalyzer = struct {
+    ctx: *anyopaque,
+    analyzeFn: *const fn (ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*Diagnostic) anyerror![]const ?ir.StoreDef,
 };
 
 pub const PluginError = error{ PluginProtocol, PluginCapabilityMissing, PluginFailed };

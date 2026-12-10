@@ -22,7 +22,6 @@ const ResolveRequest = struct {
     protocol: i64,
     request: []const u8,
     files: []const sync.File = &.{},
-    stores: []const sync.Store = &.{},
     skip: []const sdk.sync.Skip = &.{},
 };
 
@@ -35,7 +34,7 @@ pub fn resolve(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, request.request, "resolve")) return sdk.sync.failure(a, "unknown request");
 
     var message: []const u8 = "";
-    const targets = sync.resolve(a, request.files, request.stores, .{ .list = request.skip }, &message) catch |err| switch (err) {
+    const targets = sync.resolve(a, request.files, .{ .list = request.skip }, &message) catch |err| switch (err) {
         error.InvalidInput => return sdk.sync.failure(a, message),
         error.OutOfMemory => return error.OutOfMemory,
     };
@@ -83,15 +82,6 @@ fn writePackages(jws: *std.json.Stringify, targets: []const sync.Target) std.Io.
                 .target => |target| try jws.write(.{ .dir = target.dir, .name = target.name }),
             };
             try jws.endArray();
-            if (t.attrs.len > 0) {
-                try jws.objectField("attrs");
-                try jws.beginObject();
-                for (t.attrs) |attr| {
-                    try jws.objectField(attr.key);
-                    try jws.write(attr.value);
-                }
-                try jws.endObject();
-            }
             try jws.endObject();
         }
         try jws.endArray();

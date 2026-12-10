@@ -198,6 +198,7 @@ pub const BuildOptions = struct {
     run_steps: bool = false,
     all_rules: bool = false,
     building_store_plugins: bool = false,
+    analysis_only: bool = false,
 };
 
 pub const BuildSummary = struct {
@@ -1812,6 +1813,38 @@ fn onlyStorePluginLabels(targets: []const []const u8, plugin_labels: []const []c
     return true;
 }
 
+pub fn analyzeStores(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions) anyerror![]const ?ir.StoreDef {
+    var cas = try LocalCas.openFor(io, gpa, opts.workspace_root, opts.store_root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.open(io, gpa, cas.store_path);
+    defer ac.deinit(io);
+    var analysis = opts;
+    analysis.analysis_only = true;
+    analysis.building_store_plugins = true;
+    analysis.tests_only = false;
+    analysis.all_rules = false;
+    analysis.remote = .{};
+    analysis.run_steps = false;
+    analysis.build_events = null;
+    analysis.progress = null;
+    analysis.profile = .{};
+    var state = try executeHermeticPhase(io, gpa, analysis, &cas, &ac, null, null);
+    defer state.deinit();
+    const out = try a.alloc(?ir.StoreDef, opts.target_labels.len);
+    for (opts.target_labels, out) |label, *def| {
+        const canonical = try canonicalRootLabels(a, &.{label});
+        const ro = state.rule_outputs.getPtr(canonical[0]) orelse return error.TargetNotFound;
+        def.* = if (ro.store) |sd| .{ .plugin = try a.dupe(u8, sd.plugin), .lockfiles = try dupeStrings(a, sd.lockfiles) } else null;
+    }
+    return out;
+}
+
+fn dupeStrings(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try a.alloc([]const u8, items.len);
+    for (out, items) |*o, i| o.* = try a.dupe(u8, i);
+    return out;
+}
+
 pub fn buildWasmModules(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions) anyerror![]const []const u8 {
     var summary = try buildTarget(io, gpa, opts);
     defer summary.deinit();
@@ -2363,7 +2396,7 @@ fn executeHermeticPhaseWith(
 
     var incompatible_nodes: []const usize = &.{};
     var incompatible: execution_platform.Incompatible = .{};
-    if (!eval_ctx.runs_target) {
+    if (!eval_ctx.runs_target and !opts.analysis_only) {
         incompatible_nodes = try targetActions(a, nodes);
         if (incompatible_nodes.len > 0) incompatible.actions = try ownerTargets(a, nodes, incompatible_nodes);
     }
@@ -2416,6 +2449,7 @@ fn executeHermeticPhaseWith(
 
     for (incompatible.run_steps) |t| try out.incompatible.put(gpa, t, {});
     for (incompatible.actions) |t| try out.incompatible.put(gpa, t, {});
+    if (opts.analysis_only) return;
     const action_count = scheduled_nodes.items.len;
     if (steps) |st| try st.plan(out, &scheduled_nodes, &target_action_indices);
     const all_nodes: []const scheduler_mod.ScheduledAction = scheduled_nodes.items;

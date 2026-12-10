@@ -201,6 +201,31 @@ pub fn resolvePluginStore(
     };
 }
 
+pub fn resolveTargetStore(
+    a: Allocator,
+    label: []const u8,
+    spec: workspace_mod.PluginSpec,
+    pm: PluginModule,
+    lockfiles: []const []const u8,
+    lockfile_sha256s: []const [32]u8,
+    platform: Platform,
+) Allocator.Error!Resolved {
+    const digest = targetStoreDigest(pm.sha256, lockfiles, lockfile_sha256s, platform.os, platform.arch);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return .{
+        .digest = digest,
+        .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
+        .source = .{ .plugin_store = .{
+            .spec = .{ .name = label, .plugin = spec.name, .module = spec.module, .lockfile = lockfiles[0], .lockfiles = lockfiles },
+            .module = pm.module,
+            .lockfile_sha256s = lockfile_sha256s,
+            .module_sha256 = pm.sha256,
+            .os = platform.os,
+            .arch = platform.arch,
+        } },
+    };
+}
+
 pub fn install(io: Io, gpa: Allocator, root_allocator: Allocator, ws_root: []const u8, cas: *local_cas.LocalCas, r: *const Resolved, diag: ?*Diagnostic) ![]const u8 {
     const hex = r.digestHex();
     switch (r.source) {
@@ -490,21 +515,7 @@ pub const Set = struct {
         };
         const lockfiles = try a.alloc([]const u8, def.lockfiles.len);
         for (def.lockfiles, lockfiles) |src, *dst| dst.* = try a.dupe(u8, src);
-        const sums = try a.dupe([32]u8, def.lockfile_sha256s);
-        const digest = targetStoreDigest(pm.sha256, lockfiles, sums, pl.os, pl.arch);
-        const hex = std.fmt.bytesToHex(digest, .lower);
-        entry.resolved = .{
-            .digest = digest,
-            .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
-            .source = .{ .plugin_store = .{
-                .spec = .{ .name = owned_label, .plugin = spec.name, .module = spec.module, .lockfile = lockfiles[0], .lockfiles = lockfiles },
-                .module = pm.module,
-                .lockfile_sha256s = sums,
-                .module_sha256 = pm.sha256,
-                .os = pl.os,
-                .arch = pl.arch,
-            } },
-        };
+        entry.resolved = try resolveTargetStore(a, owned_label, spec, pm, lockfiles, try a.dupe([32]u8, def.lockfile_sha256s), pl);
     }
 
     pub fn targetStore(self: *Set, io: Io, label: []const u8) ?*TargetStore {

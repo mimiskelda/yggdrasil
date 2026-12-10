@@ -22,11 +22,12 @@ fn testInput(t: *testing.Fixture, pkg: []const u8, ws: go.Workspace) !sr.Input {
 test "runs go test uncached by Go in one cached action on the target, writing no log file" {
     var t = testing.Fixture.init();
     defer t.deinit();
-    const out = try t.run(@This(), try testInput(&t, "libs/go/greeting", .{ .dir = "", .work = true, .store = "go_modules" }));
+    const out = try t.run(@This(), try testInput(&t, "libs/go/greeting", .{ .dir = "", .work = true, .store = "//:go-workspace" }));
     try std.testing.expectEqual(@as(usize, 1), out.actions.len);
     const a = out.actions[0];
     try std.testing.expect(std.mem.endsWith(u8, a.argv[2], "\n'go' 'test' '-count=1' './libs/go/greeting'"));
     try std.testing.expectEqual(@as(usize, 0), a.outputs.len);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "go_modules", .label = "//:go-workspace" }}), a.stores);
     try std.testing.expectEqual(sr.Exec.target, a.exec);
     try std.testing.expectEqual(sr.Exec.target, out.run_spec.?.exec);
     try std.testing.expectEqualStrings("TestInfo", out.providers[1].name);
@@ -38,4 +39,5 @@ test "the package at the workspace root is ." {
     const out = try t.run(@This(), try testInput(&t, "libs/go", .{ .dir = "libs/go", .work = false, .store = "" }));
     try std.testing.expect(std.mem.indexOf(u8, out.actions[0].argv[2], "(cd 'libs/go' && 'go' 'test' '-count=1' '.')") != null);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"go"}), out.actions[0].toolchains);
+    try std.testing.expectEqual(@as(usize, 0), out.actions[0].stores.len);
 }
