@@ -131,7 +131,12 @@ export function selectScenarios(names: readonly string[]): Scenario[] {
 }
 
 export function rejectedArgs(scenario: Scenario, runIndex: number, run: { exitCode: number; stderr: string }): boolean {
-  return scenario.skipIfUnsupported === true && runIndex === 0 && run.exitCode === 2 && /^error: (Unknown(Command|Flag)$|unknown (command|flag) `|`[^`]+` is not a flag of `)/m.test(run.stderr);
+  return (
+    scenario.skipIfUnsupported === true &&
+    runIndex === 0 &&
+    run.exitCode === 2 &&
+    /^error: (Unknown(Command|Flag)$|unknown (command|flag) `|`[^`]+` is not a flag of `)/m.test(run.stderr)
+  );
 }
 
 export function editedSource(path: string, run: number): string {

@@ -94,7 +94,7 @@ describe('rejectedArgs', () => {
     assert.equal(rejectedArgs(testSelect, 0, { exitCode: 2, stderr: 'error: UnknownCommand\nUsage:\n  sindri query ...\n' }), true);
   });
 
-  test('skips a scenario whose first run hits a flag or command the binary names as unknown or as another command\'s', () => {
+  test("skips a scenario whose first run hits a flag or command the binary names as unknown or as another command's", () => {
     for (const stderr of [
       'error: unknown flag `--provides`\nrun `sindri help query` for its usage\n',
       'error: unknown command `test`\nrun `sindri help` for usage\n',
