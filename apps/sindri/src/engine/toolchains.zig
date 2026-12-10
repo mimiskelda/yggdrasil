@@ -10,6 +10,7 @@ const digest_mod = @import("../cas/digest.zig");
 const diagnostic = @import("diagnostic.zig");
 const externals = @import("externals.zig");
 const plugin_store = @import("plugin_store.zig");
+const package_store = @import("package_store.zig");
 const source_cache = @import("../cas/source_cache.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
@@ -694,13 +695,30 @@ pub const Set = struct {
     }
 };
 
+const IngestJob = struct {
+    entry: merkle.TreeEntry,
+    err: ?anyerror = null,
+};
+
+const Ingest = struct {
+    io: Io,
+    cas: *local_cas.LocalCas,
+    dir: Io.Dir,
+
+    fn one(in: *const Ingest, job: *IngestJob) !void {
+        const st = try in.dir.statFile(in.io, job.entry.path, .{});
+        job.entry.is_executable = fs_mod.isExecutableMode(st.permissions);
+        job.entry.digest = try in.cas.putFile(in.io, in.dir, job.entry.path);
+    }
+};
+
 fn ingestTree(io: Io, gpa: Allocator, cas: *local_cas.LocalCas, dir: Io.Dir, name: []const u8, diag: ?*Diagnostic) !Digest {
     var walker = try dir.walk(gpa);
     defer walker.deinit();
-    var entries: std.ArrayList(merkle.TreeEntry) = .empty;
+    var jobs: std.ArrayList(IngestJob) = .empty;
     defer {
-        for (entries.items) |e| gpa.free(e.path);
-        entries.deinit(gpa);
+        for (jobs.items) |j| gpa.free(j.entry.path);
+        jobs.deinit(gpa);
     }
     while (try walker.next(io)) |entry| switch (entry.kind) {
         .directory => {},
@@ -708,19 +726,22 @@ fn ingestTree(io: Io, gpa: Allocator, cas: *local_cas.LocalCas, dir: Io.Dir, nam
             if (std.mem.eql(u8, entry.path, externals.marker_name)) continue;
             const path = try gpa.dupe(u8, entry.path);
             errdefer gpa.free(path);
-            const st = try dir.statFile(io, entry.path, .{});
-            try entries.append(gpa, .{
-                .path = path,
-                .digest = try cas.putFile(io, dir, entry.path),
-                .is_executable = fs_mod.isExecutableMode(st.permissions),
-            });
+            try jobs.append(gpa, .{ .entry = .{ .path = path, .digest = undefined } });
         },
         else => {
             diagnostic.report(diag, "toolchain '{s}' contains '{s}', which is not a regular file or directory; remote execution supports neither symlinks nor special files in toolchains yet", .{ name, entry.path });
             return error.ToolchainHasSymlinks;
         },
     };
-    return merkle.buildAndStoreTree(io, gpa, cas, entries.items);
+    const ctx: Ingest = .{ .io = io, .cas = cas, .dir = dir };
+    try package_store.forEachParallel(IngestJob, jobs.items, &ctx, Ingest.one);
+    const entries = try gpa.alloc(merkle.TreeEntry, jobs.items.len);
+    defer gpa.free(entries);
+    for (jobs.items, entries) |j, *e| {
+        if (j.err) |err| return err;
+        e.* = j.entry;
+    }
+    return merkle.buildAndStoreTree(io, gpa, cas, entries);
 }
 
 const testing = std.testing;
@@ -1275,6 +1296,93 @@ test "Set.ensure merges a toolchain platform's archives into one read-only tree 
         });
         defer expected.deinit();
         try testing.expect(tree.eql(expected.root_digest));
+    }
+}
+
+test "Set.ensure downloads every archive of a platform into one tree and names the archive that does not match its pin" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const archive_mod = @import("archive.zig");
+
+    const parts = [_][]const u8{ "rustc", "cargo", "rust-std" };
+    var bodies: [parts.len][]u8 = undefined;
+    var hexes: [parts.len][64]u8 = undefined;
+    for (parts, &bodies, &hexes) |p, *b, *h| {
+        const name = try std.fmt.allocPrint(gpa, "{s}-1/bin/{s}", .{ p, p });
+        defer gpa.free(name);
+        b.* = try archive_mod.buildArchive(gpa, .tar_gz, &.{.{ .name = name, .data = p, .mode = 0o755 }});
+        var d: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(b.*, &d, .{});
+        h.* = std.fmt.bytesToHex(d, .lower);
+    }
+    defer for (bodies) |b| gpa.free(b);
+
+    for ([_]bool{ true, false }) |intact| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        defer externals.deleteTreeForce(io, tmp.dir, ".sindri/" ++ store_dir);
+        const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(root);
+        var cas = try local_cas.LocalCas.init(io, gpa, root);
+        defer cas.deinit(io);
+
+        const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var server = try addr.listen(io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        const port = server.socket.address.getPort();
+        const routes = [_]package_store.TestRegistry.Route{
+            .{ .path = "/rustc.tgz", .body = bodies[0] },
+            .{ .path = "/cargo.tgz", .body = bodies[1] },
+            .{ .path = "/rust-std.tgz", .body = if (intact) bodies[2] else bodies[0] },
+        };
+        var reg: package_store.TestRegistry = .{ .server = server, .io = io, .requests = parts.len, .routes = &routes };
+        const t = try std.Thread.spawn(.{}, package_store.TestRegistry.run, .{&reg});
+
+        const src = try std.fmt.allocPrint(gpa,
+            \\toolchain "rust" version="1" strip_components=1 {{
+            \\    path "bin"
+            \\    platform os="linux" arch="x86_64" {{
+            \\        archive url="http://127.0.0.1:{d}/rustc.tgz" sha256="{s}"
+            \\        archive url="http://127.0.0.1:{d}/cargo.tgz" sha256="{s}"
+            \\        archive url="http://127.0.0.1:{d}/rust-std.tgz" sha256="{s}"
+            \\    }}
+            \\}}
+        , .{ port, &hexes[0], port, &hexes[1], port, &hexes[2] });
+        defer gpa.free(src);
+        var ws = try workspace_mod.parse(gpa, src);
+        defer ws.deinit();
+        var set = try Set.initWithLockfiles(gpa, &ws, .{ .os = "linux", .arch = "x86_64" }, .{});
+        defer set.deinit();
+        set.attach(root, &cas);
+        var diag = Diagnostic.init(gpa);
+        defer diag.deinit();
+
+        const result = set.ensure(io, gpa, &.{"rust"}, &diag);
+        if (reg.served.load(.monotonic) < parts.len) {
+            const wake = try Io.net.IpAddress.parseIp4("127.0.0.1", port);
+            if (wake.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        }
+        t.join();
+
+        if (!intact) {
+            try testing.expectError(error.HashMismatch, result);
+            try testing.expect(std.mem.find(u8, diag.get().?, "/rust-std.tgz") != null);
+            var store = try Io.Dir.openDirAbsolute(io, cas.store_path, .{});
+            defer store.close(io);
+            try testing.expectError(error.FileNotFound, store.statFile(io, set.resolved[0].dir_rel, .{}));
+            continue;
+        }
+        const mounts = try result;
+        defer gpa.free(mounts);
+        var tc_dir = try Io.Dir.openDirAbsolute(io, mounts[0].root_abs, .{});
+        defer tc_dir.close(io);
+        for (parts) |p| {
+            const path = try std.fmt.allocPrint(gpa, "bin/{s}", .{p});
+            defer gpa.free(path);
+            const got = try tc_dir.readFileAlloc(io, path, gpa, .limited(64));
+            defer gpa.free(got);
+            try testing.expectEqualStrings(p, got);
+        }
     }
 }
 

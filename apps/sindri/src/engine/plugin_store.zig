@@ -433,39 +433,63 @@ pub fn checkPlan(a: Allocator, who: Who, plan: Plan, lockfiles: []const []const 
     }
 }
 
+const HashJob = struct {
+    path: []const u8,
+    sha256: [32]u8 = undefined,
+    executable: bool = false,
+    err: ?anyerror = null,
+};
+
 pub fn listStore(io: Io, gpa: Allocator, a: Allocator, dir: Io.Dir) ![]const ListingEntry {
     var walker = try dir.walk(gpa);
     defer walker.deinit();
-    var out: std.ArrayList(ListingEntry) = .empty;
+    var jobs: std.ArrayList(HashJob) = .empty;
+    defer jobs.deinit(gpa);
     while (try walker.next(io)) |e| {
         if (e.kind != .file) continue;
-        var file = try e.dir.openFile(io, e.basename, .{});
-        defer file.close(io);
-        var h = Sha256.init(.{});
-        var chunk: [64 * 1024]u8 = undefined;
-        var off: u64 = 0;
-        while (true) {
-            const n = try file.readPositional(io, &.{&chunk}, off);
-            if (n == 0) break;
-            h.update(chunk[0..n]);
-            off += n;
-        }
-        const st = try file.stat(io);
-        const path = try a.dupe(u8, e.path);
-        if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, path, Io.Dir.path.sep, '/');
-        try out.append(a, .{
-            .path = path,
-            .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(h.finalResult(), .lower)),
-            .executable = fs_mod.isExecutableMode(st.permissions),
-        });
+        try jobs.append(gpa, .{ .path = try a.dupe(u8, e.path) });
     }
-    std.mem.sort(ListingEntry, out.items, {}, struct {
+    const ctx: HashStore = .{ .io = io, .dir = dir };
+    try package_store.forEachParallel(HashJob, jobs.items, &ctx, HashStore.hashOne);
+    for (jobs.items) |j| if (j.err) |err| return err;
+    const out = try a.alloc(ListingEntry, jobs.items.len);
+    for (jobs.items, out) |j, *o| {
+        const path = @constCast(j.path);
+        if (Io.Dir.path.sep != '/') std.mem.replaceScalar(u8, path, Io.Dir.path.sep, '/');
+        o.* = .{
+            .path = path,
+            .sha256 = try a.dupe(u8, &std.fmt.bytesToHex(j.sha256, .lower)),
+            .executable = j.executable,
+        };
+    }
+    std.mem.sort(ListingEntry, out, {}, struct {
         fn lt(_: void, x: ListingEntry, y: ListingEntry) bool {
             return std.mem.lessThan(u8, x.path, y.path);
         }
     }.lt);
-    return out.items;
+    return out;
 }
+
+const HashStore = struct {
+    io: Io,
+    dir: Io.Dir,
+
+    fn hashOne(h: *const HashStore, job: *HashJob) !void {
+        var file = try h.dir.openFile(h.io, job.path, .{});
+        defer file.close(h.io);
+        var sha = Sha256.init(.{});
+        var chunk: [64 * 1024]u8 = undefined;
+        var off: u64 = 0;
+        while (true) {
+            const n = try file.readPositional(h.io, &.{&chunk}, off);
+            if (n == 0) break;
+            sha.update(chunk[0..n]);
+            off += n;
+        }
+        job.sha256 = sha.finalResult();
+        job.executable = fs_mod.isExecutableMode((try file.stat(h.io)).permissions);
+    }
+};
 
 pub fn install(io: Io, gpa: Allocator, ws_root: []const u8, cas: *local_cas.LocalCas, spec: InstallSpec, diag: ?*Diagnostic) !void {
     var tree_read_only = true;

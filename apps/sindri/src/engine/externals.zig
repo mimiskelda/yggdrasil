@@ -8,6 +8,7 @@ const digest_mod = @import("../cas/digest.zig");
 const diagnostic = @import("diagnostic.zig");
 const wasm_host = @import("../rule_host/wasm_host.zig");
 const archive_mod = @import("archive.zig");
+const package_store = @import("package_store.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
 pub const ExternalDir = wasm_host.ExternalDir;
@@ -143,7 +144,19 @@ pub fn installArchive(
         diag: ?*Diagnostic,
 
         fn run(f: *const @This(), io_: Io, tmp_dir: Io.Dir) !void {
-            for (f.sources) |src| try fetchAndExtract(io_, f.gpa, f.cas, f.spec, src, f.sources.len > 1, tmp_dir, f.diag);
+            const jobs = try f.gpa.alloc(FetchJob, f.sources.len);
+            defer f.gpa.free(jobs);
+            for (jobs, f.sources) |*j, src| j.* = .{ .src = src };
+            const ctx: FetchAll = .{ .io = io_, .gpa = f.gpa, .cas = f.cas, .spec = f.spec };
+            try package_store.forEachParallel(FetchJob, jobs, &ctx, FetchAll.one);
+            for (jobs) |j| if (j.err) |err| {
+                if (j.mismatch)
+                    diagnostic.report(f.diag, "{s} '{s}': {s} does not match its pinned sha256", .{ f.spec.what, f.spec.name, j.src.url })
+                else
+                    diagnostic.report(f.diag, "failed to fetch {s} '{s}' from {s}: {s}{f}", .{ f.spec.what, f.spec.name, j.src.url, @errorName(err), j.failure });
+                return err;
+            };
+            for (jobs) |j| try extract(io_, f.gpa, f.cas, f.spec, j.src, j.fetched.?, f.sources.len > 1, tmp_dir, f.diag);
         }
     };
     const fill: Fill = .{ .gpa = gpa, .cas = cas, .spec = spec, .sources = sources, .diag = diag };
@@ -277,28 +290,48 @@ pub fn lockInstall(io: Io, gpa: Allocator, dir: Io.Dir, dest_rel: []const u8) !I
 
 pub const lock_prefix = ".lock-";
 
-fn fetchAndExtract(
+const FetchJob = struct {
+    src: ArchiveSource,
+    fetched: ?fetch_mod.FetchResult = null,
+    failure: fetch_mod.Failure = .{},
+    mismatch: bool = false,
+    err: ?anyerror = null,
+};
+
+const FetchAll = struct {
+    io: Io,
+    gpa: Allocator,
+    cas: *local_cas.LocalCas,
+    spec: InstallSpec,
+
+    fn one(c: *const FetchAll, job: *FetchJob) !void {
+        var fetcher = fetch_mod.Fetcher.init(c.io, c.gpa, c.cas);
+        const fetched = fetcher.fetchHttpArchive(.{ .name = c.spec.name, .url = job.src.url, .sha256 = job.src.sha256 }) catch |err| {
+            job.failure = fetcher.last_failure;
+            return err;
+        };
+        const expected = try digest_mod.Digest.parseHexHash(job.src.sha256);
+        if (!std.mem.eql(u8, &fetched.digest.hash, &expected)) {
+            job.mismatch = true;
+            return error.HashMismatch;
+        }
+        job.fetched = fetched;
+    }
+};
+
+fn extract(
     io: Io,
     gpa: Allocator,
     cas: *local_cas.LocalCas,
     spec: InstallSpec,
     src: ArchiveSource,
+    fetched: fetch_mod.FetchResult,
     merged: bool,
     dest: Io.Dir,
     diag: ?*Diagnostic,
 ) !void {
-    const expected_hash = try digest_mod.Digest.parseHexHash(src.sha256);
+    const expected_hash = fetched.digest.hash;
     const expected_hex = std.fmt.bytesToHex(expected_hash, .lower);
-    var fetcher = fetch_mod.Fetcher.init(io, gpa, cas);
-    const fetched = fetcher.fetchHttpArchive(.{ .name = spec.name, .url = src.url, .sha256 = src.sha256 }) catch |err| {
-        diagnostic.report(diag, "failed to fetch {s} '{s}' from {s}: {s}{f}", .{ spec.what, spec.name, src.url, @errorName(err), fetcher.last_failure });
-        return err;
-    };
-    if (!std.mem.eql(u8, &fetched.digest.hash, &expected_hash)) {
-        diagnostic.report(diag, "{s} '{s}': {s} does not match its pinned sha256", .{ spec.what, spec.name, src.url });
-        return error.HashMismatch;
-    }
-
     var blob = cas.blobs_dir.openFile(io, &expected_hex, .{}) catch |err| {
         diagnostic.report(diag, "{s} '{s}': cannot open the CAS blob of {s}: {s}", .{ spec.what, spec.name, src.url, @errorName(err) });
         return err;
@@ -306,14 +339,15 @@ fn fetchAndExtract(
     defer blob.close(io);
     var read_buf: [64 * 1024]u8 = undefined;
     var blob_reader = blob.reader(io, &read_buf);
-    const actual_hash = try sha256Of(&blob_reader);
-    if (!std.mem.eql(u8, &actual_hash, &expected_hash)) {
-        cas.blobs_dir.deleteFile(io, &expected_hex) catch {};
-        diagnostic.report(diag, "{s} '{s}': cached archive {s} does not match its pinned sha256 (got {s}); removed it from the CAS without extracting, rerun to download it again", .{ spec.what, spec.name, src.url, &std.fmt.bytesToHex(actual_hash, .lower) });
-        return error.HashMismatch;
+    if (fetched.cache_hit) {
+        const actual_hash = try sha256Of(&blob_reader);
+        if (!std.mem.eql(u8, &actual_hash, &expected_hash)) {
+            cas.blobs_dir.deleteFile(io, &expected_hex) catch {};
+            diagnostic.report(diag, "{s} '{s}': cached archive {s} does not match its pinned sha256 (got {s}); removed it from the CAS without extracting, rerun to download it again", .{ spec.what, spec.name, src.url, &std.fmt.bytesToHex(actual_hash, .lower) });
+            return error.HashMismatch;
+        }
+        try blob_reader.seekTo(0);
     }
-
-    try blob_reader.seekTo(0);
     var head: [archive_mod.magic_len]u8 = undefined;
     const head_n = blob_reader.interface.readSliceShort(&head) catch |err| return blob_reader.err orelse err;
     const format = archive_mod.detectFormat(src.url, head[0..head_n]) orelse {
