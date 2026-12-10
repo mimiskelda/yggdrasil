@@ -1,1 +1,1 @@
-{"error":"missing required string attribute 'os'"}
+{"error":"attribute 'os' must be a string"}

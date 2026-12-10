@@ -285,45 +285,101 @@ pub const RuleOutput = struct {
     }
 };
 
+pub const ParseFailure = struct {
+    path_buf: [256]u8 = undefined,
+    path_len: usize = 0,
+    problem: []const u8 = "is invalid",
+    failed: bool = false,
+
+    pub fn path(self: *const ParseFailure) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    fn field(self: *ParseFailure, key: []const u8) usize {
+        const mark = self.path_len;
+        const sep: []const u8 = if (mark == 0) "" else ".";
+        const written = std.fmt.bufPrint(self.path_buf[mark..], "{s}{s}", .{ sep, key }) catch "";
+        self.path_len += written.len;
+        return mark;
+    }
+
+    fn index(self: *ParseFailure, i: usize) usize {
+        const mark = self.path_len;
+        const written = std.fmt.bufPrint(self.path_buf[mark..], "[{d}]", .{i}) catch "";
+        self.path_len += written.len;
+        return mark;
+    }
+
+    fn leave(self: *ParseFailure, mark: usize) void {
+        if (!self.failed) self.path_len = mark;
+    }
+
+    fn note(self: *ParseFailure, problem: []const u8) void {
+        self.failed = true;
+        self.problem = problem;
+    }
+
+    fn fail(self: *ParseFailure, problem: []const u8) error{InvalidRuleOutput} {
+        self.note(problem);
+        return error.InvalidRuleOutput;
+    }
+};
+
 pub fn parseRuleOutputJson(allocator: Allocator, json_bytes: []const u8) IrError!RuleOutput {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
-    return parseRuleOutputValue(allocator, parsed.value);
+    var failure: ParseFailure = .{};
+    return parseRuleOutputValue(allocator, parsed.value, &failure);
 }
 
-pub fn parseRuleOutputValue(allocator: Allocator, value: std.json.Value) IrError!RuleOutput {
+pub fn parseRuleOutputValue(allocator: Allocator, value: std.json.Value, f: *ParseFailure) IrError!RuleOutput {
     const root = switch (value) {
         .object => |o| o,
-        else => return error.InvalidRuleOutput,
+        else => return f.fail("must be an object"),
     };
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
     const a = arena.allocator();
 
-    const actions_arr = if (root.get("actions")) |actions_val| switch (actions_val) {
-        .array => |arr| arr.items,
-        else => return error.InvalidRuleOutput,
-    } else &[_]std.json.Value{};
-    const actions = try a.alloc(Action, actions_arr.len);
-    for (actions_arr, 0..) |act_val, i| {
-        actions[i] = try parseActionJson(a, act_val);
-    }
+    const actions: []Action = if (root.get("actions")) |actions_val| blk: {
+        const m = f.field("actions");
+        defer f.leave(m);
+        const arr = switch (actions_val) {
+            .array => |x| x.items,
+            else => return f.fail("must be a list"),
+        };
+        const out = try a.alloc(Action, arr.len);
+        for (arr, 0..) |act_val, i| {
+            const mi = f.index(i);
+            defer f.leave(mi);
+            out[i] = try parseActionJson(a, act_val, f);
+        }
+        break :blk out;
+    } else &.{};
 
-    const run_spec: ?RunSpec = if (root.get("run_spec")) |rs_val| switch (rs_val) {
-        .null => null,
-        .object => try parseRunSpecJson(a, rs_val),
-        else => return error.InvalidRuleOutput,
+    const run_spec: ?RunSpec = if (root.get("run_spec")) |rs_val| blk: {
+        const m = f.field("run_spec");
+        defer f.leave(m);
+        break :blk switch (rs_val) {
+            .null => null,
+            .object => try parseRunSpecJson(a, rs_val, f),
+            else => return f.fail("must be an object or null"),
+        };
     } else null;
 
     const providers: []Provider = if (root.get("providers")) |p_val| blk: {
+        const m = f.field("providers");
+        defer f.leave(m);
         const arr = switch (p_val) {
             .array => |x| x.items,
-            else => return error.InvalidRuleOutput,
+            else => return f.fail("must be a list"),
         };
         const out = try a.alloc(Provider, arr.len);
         for (arr, 0..) |pv, i| {
-            out[i] = try parseProviderJson(a, pv);
+            const mi = f.index(i);
+            defer f.leave(mi);
+            out[i] = try parseProviderJson(a, pv, f);
         }
         std.mem.sort(Provider, out, {}, Provider.lessThan);
         break :blk out;
@@ -331,7 +387,11 @@ pub fn parseRuleOutputValue(allocator: Allocator, value: std.json.Value) IrError
 
     const externals: []const []const u8 = if (root.get("externals")) |e_val| switch (e_val) {
         .null => &.{},
-        else => try parseStringArray(a, e_val),
+        else => blk: {
+            const m = f.field("externals");
+            defer f.leave(m);
+            break :blk try parseStringArray(a, e_val, f);
+        },
     } else &.{};
 
     return .{
@@ -353,53 +413,89 @@ fn dedupStrings(items: [][]const u8) []const []const u8 {
     return items[0..n];
 }
 
-fn parseActionJson(a: Allocator, val: std.json.Value) IrError!Action {
+fn requiredStrings(a: Allocator, obj: std.json.ObjectMap, key: []const u8, f: *ParseFailure) IrError![]const []const u8 {
+    const m = f.field(key);
+    defer f.leave(m);
+    return parseStringArray(a, obj.get(key) orelse return f.fail("is missing"), f);
+}
+
+fn optionalStrings(a: Allocator, obj: std.json.ObjectMap, key: []const u8, f: *ParseFailure) IrError![]const []const u8 {
+    const v = obj.get(key) orelse return &.{};
+    const m = f.field(key);
+    defer f.leave(m);
+    return parseStringArray(a, v, f);
+}
+
+fn optionalToolchains(a: Allocator, obj: std.json.ObjectMap, f: *ParseFailure) IrError![]const []const u8 {
+    return dedupStrings(@constCast(try optionalStrings(a, obj, "toolchains", f)));
+}
+
+fn requiredU64(obj: std.json.ObjectMap, key: []const u8, f: *ParseFailure) IrError!u64 {
+    const m = f.field(key);
+    defer f.leave(m);
+    return parseU64(obj.get(key) orelse return f.fail("is missing"), f);
+}
+
+fn optionalKeyValues(comptime T: type, a: Allocator, obj: std.json.ObjectMap, key: []const u8, f: *ParseFailure) IrError![]const T {
+    const v = obj.get(key) orelse return &.{};
+    const m = f.field(key);
+    defer f.leave(m);
+    return parseKeyValueArray(T, a, v, f);
+}
+
+fn parseActionJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError!Action {
     const obj = switch (val) {
         .object => |o| o,
-        else => return error.InvalidRuleOutput,
+        else => return f.fail("must be an object"),
     };
-    const argv = try parseStringArray(a, obj.get("argv") orelse return error.InvalidRuleOutput);
-    const outputs = try parseStringArray(a, obj.get("outputs") orelse return error.InvalidRuleOutput);
-    for (outputs) |out_path| if (!fs_mod.isCleanRelativePath(out_path)) return error.InvalidOutputPath;
-    const input_depset = try parseU64(obj.get("input_depset") orelse return error.InvalidRuleOutput);
-
-    const env = if (obj.get("env")) |ev| try parseKeyValueArray(EnvVar, a, ev) else &[_]EnvVar{};
-    const props = if (obj.get("platform_properties")) |pv| try parseKeyValueArray(Property, a, pv) else &[_]Property{};
-    const toolchains = if (obj.get("toolchains")) |tv| dedupStrings(@constCast(try parseStringArray(a, tv))) else &[_][]const u8{};
+    const argv = try requiredStrings(a, obj, "argv", f);
+    const outputs = try requiredStrings(a, obj, "outputs", f);
+    for (outputs, 0..) |out_path, i| {
+        if (fs_mod.isCleanRelativePath(out_path)) continue;
+        _ = f.field("outputs");
+        _ = f.index(i);
+        f.note("is not a clean relative path");
+        return error.InvalidOutputPath;
+    }
+    const input_depset = try requiredU64(obj, "input_depset", f);
 
     return .{
         .argv = argv,
-        .env = env,
+        .env = try optionalKeyValues(EnvVar, a, obj, "env", f),
         .input_depset = input_depset,
         .outputs = outputs,
-        .platform_properties = props,
-        .toolchains = toolchains,
-        .exec = try parseExec(obj.get("exec")),
+        .platform_properties = try optionalKeyValues(Property, a, obj, "platform_properties", f),
+        .toolchains = try optionalToolchains(a, obj, f),
+        .exec = try parseExec(obj, f),
     };
 }
 
-fn parseRunSpecJson(a: Allocator, val: std.json.Value) IrError!RunSpec {
+fn parseRunSpecJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError!RunSpec {
     const obj = switch (val) {
         .object => |o| o,
-        else => return error.InvalidRuleOutput,
+        else => return f.fail("must be an object"),
     };
-    const entrypoint = try parseStringArray(a, obj.get("entrypoint") orelse return error.InvalidRuleOutput);
-    const pass_through_env = if (obj.get("pass_through_env")) |v| try parseStringArray(a, v) else &[_][]const u8{};
-    const input_depset = try parseU64(obj.get("input_depset") orelse return error.InvalidRuleOutput);
-    const toolchains = if (obj.get("toolchains")) |tv| dedupStrings(@constCast(try parseStringArray(a, tv))) else &[_][]const u8{};
+    const entrypoint = try requiredStrings(a, obj, "entrypoint", f);
+    const pass_through_env = try optionalStrings(a, obj, "pass_through_env", f);
+    const input_depset = try requiredU64(obj, "input_depset", f);
     return .{
         .entrypoint = entrypoint,
         .pass_through_env = pass_through_env,
         .input_depset = input_depset,
-        .toolchains = toolchains,
-        .exec = try parseExec(obj.get("exec")),
-        .locks = if (obj.get("locks")) |v| try parseLocks(a, v) else &[_][]const u8{},
+        .toolchains = try optionalToolchains(a, obj, f),
+        .exec = try parseExec(obj, f),
+        .locks = try parseLocks(a, obj, f),
     };
 }
 
-fn parseLocks(a: Allocator, val: std.json.Value) IrError![]const []const u8 {
-    const names = @constCast(try parseStringArray(a, val));
-    for (names) |name| if (name.len == 0) return error.InvalidRuleOutput;
+fn parseLocks(a: Allocator, obj: std.json.ObjectMap, f: *ParseFailure) IrError![]const []const u8 {
+    const names = @constCast(try optionalStrings(a, obj, "locks", f));
+    for (names, 0..) |name, i| {
+        if (name.len > 0) continue;
+        _ = f.field("locks");
+        _ = f.index(i);
+        return f.fail("is an empty lock name");
+    }
     std.mem.sort([]const u8, names, {}, struct {
         fn lt(_: void, l: []const u8, r: []const u8) bool {
             return std.mem.order(u8, l, r) == .lt;
@@ -414,46 +510,44 @@ fn parseLocks(a: Allocator, val: std.json.Value) IrError![]const []const u8 {
     return names[0..n];
 }
 
-fn parseExec(val: ?std.json.Value) IrError!Exec {
-    const v = val orelse return .any;
-    return switch (v) {
-        .string => |s| Exec.parse(s) orelse error.InvalidExecConstraint,
-        else => error.InvalidExecConstraint,
+fn parseExec(obj: std.json.ObjectMap, f: *ParseFailure) IrError!Exec {
+    const v = obj.get("exec") orelse return .any;
+    const parsed: ?Exec = switch (v) {
+        .string => |s| Exec.parse(s),
+        else => null,
+    };
+    return parsed orelse {
+        _ = f.field("exec");
+        f.note("must be \"any\" or \"target\"");
+        return error.InvalidExecConstraint;
     };
 }
 
-fn parseProviderJson(a: Allocator, val: std.json.Value) IrError!Provider {
+fn parseProviderJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError!Provider {
     const obj = switch (val) {
         .object => |o| o,
-        else => return error.InvalidRuleOutput,
+        else => return f.fail("must be an object"),
     };
-    const name_val = obj.get("name") orelse return error.InvalidRuleOutput;
-    const name = switch (name_val) {
-        .string => |s| try a.dupe(u8, s),
-        else => return error.InvalidRuleOutput,
+    const name = blk: {
+        const m = f.field("name");
+        defer f.leave(m);
+        break :blk switch (obj.get("name") orelse return f.fail("is missing")) {
+            .string => |s| try a.dupe(u8, s),
+            else => return f.fail("must be a string"),
+        };
     };
-    const fields_val = obj.get("fields") orelse return error.InvalidRuleOutput;
-    const fields_arr = switch (fields_val) {
+    const mf = f.field("fields");
+    const fields_arr = switch (obj.get("fields") orelse return f.fail("is missing")) {
         .array => |arr| arr.items,
-        else => return error.InvalidRuleOutput,
+        else => return f.fail("must be a list"),
     };
     const fields = try a.alloc(ProviderField, fields_arr.len);
     for (fields_arr, 0..) |fv, i| {
-        const fobj = switch (fv) {
-            .object => |o| o,
-            else => return error.InvalidRuleOutput,
-        };
-        const key_v = fobj.get("key") orelse return error.InvalidRuleOutput;
-        const key = switch (key_v) {
-            .string => |s| try a.dupe(u8, s),
-            else => return error.InvalidRuleOutput,
-        };
-        const val_v = fobj.get("value") orelse return error.InvalidRuleOutput;
-        fields[i] = .{
-            .key = key,
-            .value = try parseProviderValueJson(a, val_v),
-        };
+        const mi = f.index(i);
+        defer f.leave(mi);
+        fields[i] = try parseProviderFieldJson(a, fv, f);
     }
+    f.leave(mf);
     std.mem.sort(ProviderField, fields, {}, ProviderField.lessThan);
     return .{
         .name = name,
@@ -461,78 +555,109 @@ fn parseProviderJson(a: Allocator, val: std.json.Value) IrError!Provider {
     };
 }
 
-fn parseProviderValueJson(a: Allocator, val: std.json.Value) IrError!ProviderValue {
+fn parseProviderFieldJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError!ProviderField {
     const obj = switch (val) {
         .object => |o| o,
-        else => return error.InvalidProviderValue,
+        else => return f.fail("must be an object"),
     };
-    const type_v = obj.get("type") orelse return error.InvalidProviderValue;
-    const type_str = switch (type_v) {
+    const key = blk: {
+        const m = f.field("key");
+        defer f.leave(m);
+        break :blk switch (obj.get("key") orelse return f.fail("is missing")) {
+            .string => |s| try a.dupe(u8, s),
+            else => return f.fail("must be a string"),
+        };
+    };
+    const m = f.field("value");
+    defer f.leave(m);
+    return .{
+        .key = key,
+        .value = try parseProviderValueJson(a, obj.get("value") orelse return f.fail("is missing"), f),
+    };
+}
+
+fn invalidValue(f: *ParseFailure, problem: []const u8) IrError {
+    f.note(problem);
+    return error.InvalidProviderValue;
+}
+
+fn parseProviderValueJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError!ProviderValue {
+    const obj = switch (val) {
+        .object => |o| o,
+        else => return invalidValue(f, "must be an object with a type and a value"),
+    };
+    const type_str = switch (obj.get("type") orelse return invalidValue(f, "has no type")) {
         .string => |s| s,
-        else => return error.InvalidProviderValue,
+        else => return invalidValue(f, "has a type that is not a string"),
     };
-    const inner = obj.get("value") orelse return error.InvalidProviderValue;
+    const inner = obj.get("value") orelse return invalidValue(f, "has no value");
 
     if (std.mem.eql(u8, type_str, "string")) {
         return switch (inner) {
             .string => |s| .{ .string = try a.dupe(u8, s) },
-            else => error.InvalidProviderValue,
+            else => invalidValue(f, "must hold a string"),
         };
     } else if (std.mem.eql(u8, type_str, "integer")) {
         return switch (inner) {
             .integer => |n| .{ .integer = n },
-            else => error.InvalidProviderValue,
+            else => invalidValue(f, "must hold an integer"),
         };
     } else if (std.mem.eql(u8, type_str, "boolean")) {
         return switch (inner) {
             .bool => |b| .{ .boolean = b },
-            else => error.InvalidProviderValue,
+            else => invalidValue(f, "must hold a boolean"),
         };
     } else if (std.mem.eql(u8, type_str, "depset")) {
-        return .{ .depset = try parseU64(inner) };
+        return .{ .depset = parseU64(inner, f) catch return invalidValue(f, "must hold a depset index") };
     } else if (std.mem.eql(u8, type_str, "string_list")) {
-        return .{ .string_list = try parseStringArray(a, inner) };
+        return .{ .string_list = parseStringArray(a, inner, f) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return invalidValue(f, "must hold a list of strings"),
+        } };
     } else {
-        return error.InvalidProviderValue;
+        return invalidValue(f, "has an unknown type");
     }
 }
 
-fn parseStringArray(a: Allocator, val: std.json.Value) IrError![]const []const u8 {
+fn parseStringArray(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError![]const []const u8 {
     const arr = switch (val) {
         .array => |x| x.items,
-        else => return error.InvalidRuleOutput,
+        else => return f.fail("must be a list of strings"),
     };
     const out = try a.alloc([]const u8, arr.len);
     for (arr, 0..) |item, i| {
         out[i] = switch (item) {
             .string => |s| try a.dupe(u8, s),
-            else => return error.InvalidRuleOutput,
+            else => return f.fail("must be a list of strings"),
         };
     }
     return out;
 }
 
-fn parseKeyValueArray(comptime T: type, a: Allocator, val: std.json.Value) IrError![]const T {
+fn parseKeyValueArray(comptime T: type, a: Allocator, val: std.json.Value, f: *ParseFailure) IrError![]const T {
+    const problem = "must be a {\"key\", \"value\"} pair of strings";
     const arr = switch (val) {
         .array => |x| x.items,
-        else => return error.InvalidRuleOutput,
+        else => return f.fail("must be a list of {\"key\", \"value\"} pairs of strings"),
     };
     const out = try a.alloc(T, arr.len);
     for (arr, 0..) |item, i| {
+        const mi = f.index(i);
+        defer f.leave(mi);
         const obj = switch (item) {
             .object => |o| o,
-            else => return error.InvalidRuleOutput,
+            else => return f.fail(problem),
         };
-        const k = obj.get("key") orelse return error.InvalidRuleOutput;
-        const v = obj.get("value") orelse return error.InvalidRuleOutput;
+        const k = obj.get("key") orelse return f.fail(problem);
+        const v = obj.get("value") orelse return f.fail(problem);
         out[i] = .{
             .key = switch (k) {
                 .string => |s| try a.dupe(u8, s),
-                else => return error.InvalidRuleOutput,
+                else => return f.fail(problem),
             },
             .value = switch (v) {
                 .string => |s| try a.dupe(u8, s),
-                else => return error.InvalidRuleOutput,
+                else => return f.fail(problem),
             },
         };
     }
@@ -540,10 +665,10 @@ fn parseKeyValueArray(comptime T: type, a: Allocator, val: std.json.Value) IrErr
     return out;
 }
 
-fn parseU64(val: std.json.Value) IrError!u64 {
+fn parseU64(val: std.json.Value, f: *ParseFailure) IrError!u64 {
     return switch (val) {
-        .integer => |n| if (n < 0) error.InvalidRuleOutput else @intCast(n),
-        else => error.InvalidRuleOutput,
+        .integer => |n| if (n < 0) f.fail("must be a non-negative integer") else @intCast(n),
+        else => f.fail("must be a non-negative integer"),
     };
 }
 

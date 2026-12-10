@@ -1,1 +1,1 @@
-{"error":"missing required string attribute 'asset_name'"}
+{"error":"attribute 'asset_name' must be a string"}

@@ -1,1 +1,1 @@
-{"error":"missing required string attribute 'package_name'"}
+{"error":"attribute 'package_name' must be a string"}

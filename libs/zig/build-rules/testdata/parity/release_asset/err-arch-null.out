@@ -1,1 +1,1 @@
-{"error":"missing required string attribute 'arch'"}
+{"error":"attribute 'arch' must be a string"}

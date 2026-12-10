@@ -1,1 +1,1 @@
-{"error":"missing required string attribute 'scope'"}
+{"error":"attribute 'scope' must be a string"}

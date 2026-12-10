@@ -1,1 +1,1 @@
-{"error":"missing required string attribute 'step'"}
+{"error":"attribute 'step' must be a string"}
