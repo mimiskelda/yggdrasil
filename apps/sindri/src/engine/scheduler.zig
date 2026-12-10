@@ -5,12 +5,14 @@ const digest_mod = @import("../cas/digest.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const merkle = @import("../cas/merkle.zig");
 const action_cache = @import("../cas/action_cache.zig");
+const action_key = @import("../ir/action_key.zig");
 const depset_mod = @import("../depset/depset.zig");
-const ir = @import("ir.zig");
+const ir = @import("../ir/ir.zig");
+const artifact_registry = @import("../ir/artifact_registry.zig");
 const executor_mod = @import("executor.zig");
 const failure_report = @import("failure_report.zig");
 const toolchains_mod = @import("toolchains.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const trace_mod = @import("trace.zig");
 const events = @import("events.zig");
 const progress = @import("progress.zig");
@@ -30,119 +32,8 @@ pub const Action = ir.Action;
 pub const Executor = executor_mod.Executor;
 pub const ExecuteRequest = executor_mod.ExecuteRequest;
 
-pub const ArtifactEntry = struct {
-    exec_path: []const u8,
-    digest: ?Digest = null,
-    is_executable: bool = false,
-};
-
-pub const ArtifactRegistry = struct {
-    gpa: Allocator,
-    arena: std.heap.ArenaAllocator,
-    entries: std.ArrayList(ArtifactEntry),
-    by_path: std.StringHashMapUnmanaged(ArtifactId),
-
-    pub fn init(gpa: Allocator) ArtifactRegistry {
-        return .{
-            .gpa = gpa,
-            .arena = std.heap.ArenaAllocator.init(gpa),
-            .entries = .empty,
-            .by_path = .empty,
-        };
-    }
-
-    pub fn deinit(self: *ArtifactRegistry) void {
-        self.by_path.deinit(self.gpa);
-        self.entries.deinit(self.gpa);
-        self.arena.deinit();
-        self.* = undefined;
-    }
-
-    pub fn registerSource(
-        self: *ArtifactRegistry,
-        exec_path: []const u8,
-        digest: Digest,
-        is_executable: bool,
-    ) Allocator.Error!ArtifactId {
-        if (self.by_path.get(exec_path)) |existing_id| {
-            self.entries.items[@intCast(existing_id)].digest = digest;
-            self.entries.items[@intCast(existing_id)].is_executable = is_executable;
-            return existing_id;
-        }
-        const owned = try self.arena.allocator().dupe(u8, exec_path);
-        const id: ArtifactId = @intCast(self.entries.items.len);
-        try self.entries.append(self.gpa, .{
-            .exec_path = owned,
-            .digest = digest,
-            .is_executable = is_executable,
-        });
-        try self.by_path.put(self.gpa, owned, id);
-        return id;
-    }
-
-    pub fn registerGenerated(self: *ArtifactRegistry, exec_path: []const u8) Allocator.Error!ArtifactId {
-        if (self.by_path.get(exec_path)) |existing_id| return existing_id;
-        const owned = try self.arena.allocator().dupe(u8, exec_path);
-        const id: ArtifactId = @intCast(self.entries.items.len);
-        try self.entries.append(self.gpa, .{
-            .exec_path = owned,
-            .digest = null,
-            .is_executable = false,
-        });
-        try self.by_path.put(self.gpa, owned, id);
-        return id;
-    }
-
-    pub fn get(self: *const ArtifactRegistry, id: ArtifactId) ?ArtifactEntry {
-        if (id >= self.entries.items.len) return null;
-        return self.entries.items[@intCast(id)];
-    }
-
-    pub fn getByPath(self: *const ArtifactRegistry, exec_path: []const u8) ?ArtifactEntry {
-        const id = self.by_path.get(exec_path) orelse return null;
-        return self.entries.items[@intCast(id)];
-    }
-
-    pub fn setDigest(self: *ArtifactRegistry, id: ArtifactId, digest: Digest, is_executable: bool) void {
-        self.entries.items[@intCast(id)].digest = digest;
-        self.entries.items[@intCast(id)].is_executable = is_executable;
-    }
-
-    pub fn setDigestByPath(self: *ArtifactRegistry, exec_path: []const u8, digest: Digest, is_executable: bool) bool {
-        const id = self.by_path.get(exec_path) orelse return false;
-        self.setDigest(id, digest, is_executable);
-        return true;
-    }
-
-    pub fn buildMerkleTreeForDepset(
-        self: *const ArtifactRegistry,
-        allocator: Allocator,
-        depsets: *const DepsetStore,
-        depset_id: DepsetId,
-    ) !merkle.BuiltTree {
-        const artifact_ids = try depsets.flatten(allocator, depset_id);
-        defer allocator.free(artifact_ids);
-        const tree_entries = try allocator.alloc(merkle.TreeEntry, artifact_ids.len);
-        defer allocator.free(tree_entries);
-        try self.treeEntries(artifact_ids, tree_entries);
-        return merkle.buildTree(allocator, tree_entries);
-    }
-
-    pub fn treeEntries(
-        self: *const ArtifactRegistry,
-        artifact_ids: []const ArtifactId,
-        out: []merkle.TreeEntry,
-    ) error{ MissingArtifact, UnresolvedArtifactDigest }!void {
-        for (artifact_ids, out) |aid, *tree_entry| {
-            const entry = self.get(aid) orelse return error.MissingArtifact;
-            tree_entry.* = .{
-                .path = entry.exec_path,
-                .digest = entry.digest orelse return error.UnresolvedArtifactDigest,
-                .is_executable = entry.is_executable,
-            };
-        }
-    }
-};
+pub const ArtifactEntry = artifact_registry.ArtifactEntry;
+pub const ArtifactRegistry = artifact_registry.ArtifactRegistry;
 
 pub const ScheduledAction = struct {
     id: []const u8,
@@ -999,7 +890,7 @@ fn executeOne(
     const tc_set: ?*toolchains_mod.Set = if (tc_names.len > 0) (opts.toolchains orelse return error.UnknownToolchain) else null;
     const tc_digests: []const [32]u8 = if (tc_set) |set| try set.digests(allocator, tc_names) else &.{};
     defer if (tc_set != null) allocator.free(tc_digests);
-    const action_digest = try action_cache.computeActionDigestWithToolchains(allocator, node.action, input_root_digest, tc_digests);
+    const action_digest = try action_key.computeActionDigestWithToolchains(allocator, node.action, input_root_digest, tc_digests);
 
     var mounts: []toolchains_mod.Mount = &.{};
     defer if (mounts.len > 0) allocator.free(mounts);
@@ -1812,7 +1703,7 @@ test "an action cache hit leaves the input tree's directory blobs out of the CAS
     defer tree.deinit();
     var cached = try ActionResult.create(gpa, &.{}, 0, try cas.putBytes(io, ""), Digest.empty);
     defer cached.deinit();
-    try ac.put(io, try action_cache.computeActionDigest(gpa, action, tree.root_digest), &cached);
+    try ac.put(io, try action_key.computeActionDigest(gpa, action, tree.root_digest), &cached);
 
     const Probe = struct {
         cas: *const LocalCas,

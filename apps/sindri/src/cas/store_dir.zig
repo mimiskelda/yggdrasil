@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const read_only_tree = @import("read_only_tree.zig");
 
 pub const env_var = "SINDRI_CACHE_DIR";
 pub const workspace_value = "workspace";
@@ -208,7 +209,7 @@ pub fn gc(io: Io, gpa: Allocator, store: Io.Dir, max_bytes: u64) !GcResult {
         if (total <= max_bytes) break;
         const e = entries[i];
         if (e.area == .toolchains or e.area == .rules) {
-            deleteTreeForce(io, store, e.path);
+            read_only_tree.deleteTreeForce(io, store, e.path);
             if (store.statFile(io, e.path, .{})) |_| continue else |_| {}
             const tree_path = try std.fmt.allocPrint(arena, "{s}.tree", .{e.path});
             store.deleteFile(io, tree_path) catch {};
@@ -253,15 +254,11 @@ fn removeLeftovers(io: Io, gpa: Allocator, store: Io.Dir) !usize {
             if (everything or isLeftover(e.name)) try names.append(arena, try arena.dupe(u8, e.name));
         }
         for (names.items) |name| {
-            deleteTreeForce(io, dir, name);
+            read_only_tree.deleteTreeForce(io, dir, name);
             removed += 1;
         }
     }
     return removed;
-}
-
-fn deleteTreeForce(io: Io, dir: Io.Dir, sub_path: []const u8) void {
-    @import("../engine/externals.zig").deleteTreeForce(io, dir, sub_path);
 }
 
 pub const Total = struct { bytes: u64 = 0, count: usize = 0 };
@@ -409,21 +406,20 @@ test "gc evicts a least recently used read-only rules tree whole and keeps a rec
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    defer deleteTreeForce(io, tmp.dir, "rules");
+    defer read_only_tree.deleteTreeForce(io, tmp.dir, "rules");
     for ([_][]const u8{ "old", "new" }) |name| {
         var buf: [64]u8 = undefined;
         try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&buf, "rules/{s}/sindri-rule", .{name}));
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "rules/{s}/sindri-rule/root.zig", .{name}), .data = "main" });
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "rules/{s}/.extracted", .{name}), .data = name });
-        const externals = @import("../engine/externals.zig");
         var tree_buf: [64]u8 = undefined;
         const tree = try std.fmt.bufPrint(&tree_buf, "rules/{s}", .{name});
         {
             var sub = try tmp.dir.openDir(io, tree, .{ .iterate = true });
             defer sub.close(io);
-            try externals.makeChildrenReadOnly(io, sub);
+            try read_only_tree.makeChildrenReadOnly(io, sub);
         }
-        try externals.seal(io, tmp.dir, tree, try std.fmt.bufPrint(&buf, "{s}/" ++ externals.marker_name, .{tree}));
+        try read_only_tree.seal(io, tmp.dir, tree, try std.fmt.bufPrint(&buf, "{s}/.extracted", .{tree}));
     }
     const earlier: Io.Timestamp = .{ .nanoseconds = 1 };
     const later: Io.Timestamp = .{ .nanoseconds = std.math.maxInt(i64) };

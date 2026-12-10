@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const graph_mod = @import("../engine/graph.zig");
-const ir = @import("../engine/ir.zig");
+const ir = @import("../ir/ir.zig");
 const select_mod = @import("../loader/select.zig");
 const build_file = @import("../loader/build_file.zig");
 const local_cas = @import("../cas/local_cas.zig");
@@ -282,7 +282,7 @@ test "the real genrule.zig compiles with zig and evaluates to its action and Def
     defer engine.deinit();
     engine.zig_bin = zig;
 
-    var diag = @import("../engine/diagnostic.zig").Diagnostic.init(gpa);
+    var diag = @import("../diagnostic/diagnostic.zig").Diagnostic.init(gpa);
     defer diag.deinit();
     const wasm = engine.compileRule(rule_path, &diag) catch |err| switch (err) {
         error.ZigNotFound => return error.SkipZigTest,

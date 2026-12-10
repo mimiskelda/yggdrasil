@@ -5,10 +5,10 @@ const digest_mod = @import("../cas/digest.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const merkle = @import("../cas/merkle.zig");
 const action_cache = @import("../cas/action_cache.zig");
-const ir = @import("../engine/ir.zig");
+const ir = @import("../ir/ir.zig");
 const executor_mod = @import("../engine/executor.zig");
 const events = @import("../engine/events.zig");
-const diagnostic = @import("../engine/diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const proto = @import("proto.zig");
 const grpc = @import("grpc.zig");
 

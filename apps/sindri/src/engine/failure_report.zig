@@ -1,7 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const timeout_mod = @import("../loader/timeout.zig");
 const Stream = @import("captured_stream.zig").Stream;
 

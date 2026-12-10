@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 fn writeWorkspace(io: Io, dir: Io.Dir) !void {

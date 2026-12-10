@@ -402,7 +402,7 @@ test "HttpBlobClient maps refusals and absent blobs to their errors" {
 test "HttpBlobClient reuses the connection an earlier request left open" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const curl_pool = @import("curl_pool.zig");
+    const curl_pool = @import("../http/curl_pool.zig");
 
     const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try listen_addr.listen(io, .{ .reuse_address = true });

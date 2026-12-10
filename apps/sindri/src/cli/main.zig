@@ -861,7 +861,7 @@ fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindr
     const from_env = args.remote_executor == null;
     const cache_endpoint: ?[]const u8 = args.remote_cache orelse if (from_env) nonEmpty(env.get("SINDRI_REMOTE_CACHE")) else null;
     const token = nonEmpty(env.get(sindri.pipeline.remote_cache_token_env));
-    if (cache_endpoint) |endpoint| if (token != null and sindri.remote.curl_pool.isCleartextRemote(endpoint)) {
+    if (cache_endpoint) |endpoint| if (token != null and sindri.curl_pool.isCleartextRemote(endpoint)) {
         diag.set("SINDRI_REMOTE_CACHE_TOKEN is not sent over plain http:// to {s}; use https://, or a loopback host", .{endpoint});
         return error.CleartextBearerToken;
     };

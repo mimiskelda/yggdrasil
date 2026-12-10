@@ -3,7 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const rule_decl = @import("../loader/rule_decl.zig");
 const rule_protocol = @import("../loader/rule_protocol.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const rules_source = @import("rules_source.zig");
 const Diagnostic = diagnostic.Diagnostic;
 

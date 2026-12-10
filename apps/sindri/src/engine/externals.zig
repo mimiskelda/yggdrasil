@@ -5,13 +5,18 @@ const workspace_mod = @import("../loader/workspace.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const fetch_mod = @import("../cas/fetch.zig");
 const digest_mod = @import("../cas/digest.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const wasm_host = @import("../rule_host/wasm_host.zig");
 const archive_mod = @import("archive.zig");
 const package_store = @import("package_store.zig");
+const read_only_tree = @import("../cas/read_only_tree.zig");
+const store_dir = @import("../cas/store_dir.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
 pub const ExternalDir = wasm_host.ExternalDir;
+pub const seal = read_only_tree.seal;
+pub const makeChildrenReadOnly = read_only_tree.makeChildrenReadOnly;
+pub const deleteTreeForce = read_only_tree.deleteTreeForce;
 
 pub const ExternalsError = error{
     UnknownExternal,
@@ -272,17 +277,11 @@ pub fn publish(io: Io, dir: Io.Dir, tmp_rel: []const u8, dest_rel: []const u8, m
     if (read_only) try seal(io, dir, dest_rel, marker_rel);
 }
 
-pub fn seal(io: Io, dir: Io.Dir, dest_rel: []const u8, marker_rel: []const u8) !void {
-    if (!Io.File.Permissions.has_executable_bit) return;
-    try dir.setFilePermissions(io, dest_rel, Io.File.Permissions.fromMode(0o555), .{});
-    try dir.setFilePermissions(io, marker_rel, Io.File.Permissions.fromMode(0o444), .{});
-}
-
 pub fn lockInstall(io: Io, gpa: Allocator, dir: Io.Dir, dest_rel: []const u8) !Io.File {
     const parent = Io.Dir.path.dirname(dest_rel) orelse ".";
     const lock_rel = try std.fmt.allocPrint(gpa, "{s}/" ++ lock_prefix ++ "{s}", .{ parent, Io.Dir.path.basename(dest_rel) });
     defer gpa.free(lock_rel);
-    const file = try @import("../cas/store_dir.zig").openLockFile(io, dir, lock_rel);
+    const file = try store_dir.openLockFile(io, dir, lock_rel);
     errdefer file.close(io);
     try file.lock(io, .exclusive);
     return file;
@@ -366,53 +365,6 @@ fn extract(
             diagnostic.report(diag, "failed to extract {s} '{s}' ({s}): {s}", .{ spec.what, spec.name, format.label(), @errorName(err) });
         return if (err == error.ArchiveEntryExists and merged) err else error.ToolExtractionFailed;
     };
-}
-
-pub fn makeChildrenReadOnly(io: Io, dir: Io.Dir) !void {
-    if (!Io.File.Permissions.has_executable_bit) return;
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| switch (entry.kind) {
-        .directory => {
-            var sub = try dir.openDir(io, entry.name, .{ .iterate = true });
-            defer sub.close(io);
-            try makeChildrenReadOnly(io, sub);
-            try sub.setPermissions(io, Io.File.Permissions.fromMode(0o555));
-        },
-        .file => {
-            const st = try dir.statFile(io, entry.name, .{});
-            const mode: std.posix.mode_t = if (st.permissions.toMode() & 0o111 != 0) 0o555 else 0o444;
-            try dir.setFilePermissions(io, entry.name, Io.File.Permissions.fromMode(mode), .{});
-        },
-        else => {},
-    };
-}
-
-pub fn deleteTreeForce(io: Io, ws_dir: Io.Dir, rel: []const u8) void {
-    ws_dir.deleteTree(io, rel) catch {
-        if (Io.File.Permissions.has_executable_bit)
-            ws_dir.setFilePermissions(io, rel, Io.File.Permissions.fromMode(0o755), .{}) catch {};
-        if (ws_dir.openDir(io, rel, .{ .iterate = true })) |d_val| {
-            var d = d_val;
-            makeWritableRecursive(io, d);
-            d.close(io);
-        } else |_| {}
-        ws_dir.deleteTree(io, rel) catch {};
-    };
-}
-
-fn makeWritableRecursive(io: Io, dir: Io.Dir) void {
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (entry.kind == .directory) {
-            if (Io.File.Permissions.has_executable_bit)
-                dir.setFilePermissions(io, entry.name, Io.File.Permissions.fromMode(0o755), .{}) catch {};
-            if (dir.openDir(io, entry.name, .{ .iterate = true })) |sub_val| {
-                var sub = sub_val;
-                makeWritableRecursive(io, sub);
-                sub.close(io);
-            } else |_| {}
-        }
-    }
 }
 
 fn sha256Of(fr: *Io.File.Reader) ![32]u8 {

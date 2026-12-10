@@ -9,7 +9,7 @@ const glob_match = @import("glob_match.zig");
 const timeout_mod = @import("timeout.zig");
 const attempts_mod = @import("attempts.zig");
 const exec_constraint = @import("exec_constraint.zig");
-const diagnostic = @import("../engine/diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const kdl_report = @import("kdl_report.zig");
 
 pub const Label = label_mod.Label;

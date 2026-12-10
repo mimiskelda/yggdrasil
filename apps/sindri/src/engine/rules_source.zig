@@ -7,7 +7,7 @@ const rule_file = @import("../loader/rule_file.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const store_dir = @import("../cas/store_dir.zig");
 const externals = @import("externals.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
 

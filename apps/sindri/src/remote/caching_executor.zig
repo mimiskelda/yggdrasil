@@ -7,7 +7,7 @@ const action_cache = @import("../cas/action_cache.zig");
 const executor_mod = @import("../engine/executor.zig");
 const toolchains_mod = @import("../engine/toolchains.zig");
 const cache_client = @import("cache_client.zig");
-const curl_pool = @import("curl_pool.zig");
+const curl_pool = @import("../http/curl_pool.zig");
 
 const CasDigest = digest_mod.Digest;
 const LocalCas = local_cas.LocalCas;
