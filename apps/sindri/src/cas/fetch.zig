@@ -28,6 +28,7 @@ pub const Limits = struct {
     connect_timeout_ms: u32 = 10_000,
     low_speed_bytes_per_s: u32 = 1024,
     low_speed_time_s: u32 = 30,
+    max_download_bytes: u64 = 16 << 30,
 };
 
 pub const Failure = struct {
@@ -37,8 +38,9 @@ pub const Failure = struct {
     limits: Limits = .{},
     curl_code: c_int = 0,
     http_status: u16 = 0,
+    max_bytes: u64 = 0,
 
-    pub const Kind = enum { none, connect_timeout, stalled, transport, http_status };
+    pub const Kind = enum { none, connect_timeout, stalled, transport, http_status, too_large };
 
     pub fn isClientError(self: Failure) bool {
         return self.kind == .http_status and self.http_status >= 400 and self.http_status < 500;
@@ -51,6 +53,7 @@ pub const Failure = struct {
             .stalled => try w.print(" (the server stalled: under {d} bytes/s for {d} s after {d} bytes received", .{ self.limits.low_speed_bytes_per_s, self.limits.low_speed_time_s, self.bytes }),
             .transport => try w.print(" (curl {d}: {s}; {d} bytes received", .{ self.curl_code, std.mem.span(curl.curl_easy_strerror(@intCast(self.curl_code))), self.bytes }),
             .http_status => try w.print(" (HTTP {d}", .{self.http_status}),
+            .too_large => try w.print(" (the response passed its {d}-byte limit", .{self.max_bytes}),
         }
         if (self.attempts > 0) try w.print("; {d} attempt{s}", .{ self.attempts, if (self.attempts == 1) "" else "s" });
         try w.writeByte(')');
@@ -124,14 +127,14 @@ pub const Fetcher = struct {
     }
 
     pub fn fetchPinned(self: *Fetcher, url: []const u8, comptime Hash: type, expected: [Hash.digest_length]u8) !Pinned {
-        return self.fetchIntoCas(url, Hash, expected, null);
+        return self.fetchIntoCas(url, Hash, expected, self.limits.max_download_bytes);
     }
 
     pub fn fetchOpen(self: *Fetcher, url: []const u8, max_bytes: u64) !Pinned {
         return self.fetchIntoCas(url, Sha256, null, max_bytes);
     }
 
-    fn fetchIntoCas(self: *Fetcher, url: []const u8, comptime Hash: type, expected: ?[Hash.digest_length]u8, max_bytes: ?u64) !Pinned {
+    fn fetchIntoCas(self: *Fetcher, url: []const u8, comptime Hash: type, expected: ?[Hash.digest_length]u8, max_bytes: u64) !Pinned {
         var tmp_name_buf: [64]u8 = undefined;
         const tmp_name = LocalCas.nextTempName("http", &tmp_name_buf);
         const tmp_file = try self.cas.tmp_dir.createFile(self.io, tmp_name, .{ .truncate = true });
@@ -179,9 +182,9 @@ pub const Fetcher = struct {
         var attempt: usize = 1;
         while (true) : (attempt += 1) {
             const tmp_file = try self.cas.tmp_dir.createFile(self.io, tmp_name, .{ .truncate = true });
-            if (self.download(url, tmp_file, Sha256, null)) |got| return got.digest else |err| {
+            if (self.download(url, tmp_file, Sha256, self.limits.max_download_bytes)) |got| return got.digest else |err| {
                 self.last_failure.attempts = attempt;
-                if (attempt == download_attempts) return err;
+                if (attempt == download_attempts or err == error.ResponseTooLarge) return err;
                 try self.backoff(attempt);
             }
         }
@@ -191,7 +194,7 @@ pub const Fetcher = struct {
         return struct { digest: Digest, pin: [Pin.digest_length]u8 };
     }
 
-    fn download(self: *Fetcher, url: []const u8, file: Io.File, comptime Pin: type, max_bytes: ?u64) !Downloaded(Pin) {
+    fn download(self: *Fetcher, url: []const u8, file: Io.File, comptime Pin: type, max_bytes: u64) !Downloaded(Pin) {
         defer file.close(self.io);
         var write_buf: [64 * 1024]u8 = undefined;
         var file_writer = file.writer(self.io, &write_buf);
@@ -275,7 +278,14 @@ pub const Fetcher = struct {
         if (self.ca_bundle) |path| _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
 
         const rc = curl.curl_easy_perform(easy);
-        if (sink.err) |err| return err;
+        if (sink.err) |err| {
+            if (err == error.ResponseTooLarge) {
+                self.last_failure.kind = .too_large;
+                self.last_failure.bytes = sink.bytes;
+                self.last_failure.max_bytes = opts.max_bytes orelse 0;
+            }
+            return err;
+        }
         self.last_failure.bytes = sink.bytes;
         switch (rc) {
             curl.CURLE_OK => {},
@@ -615,11 +625,11 @@ test "Fetcher reports a stall on a reused connection as a stall, not a connect t
     var fetcher = Fetcher.init(io, gpa, &cas);
     fetcher.limits = .{ .low_speed_bytes_per_s = 1, .low_speed_time_s = 1 };
 
-    const got = try fetcher.download(url, try cas.tmp_dir.createFile(io, "first", .{}), Sha256, null);
+    const got = try fetcher.download(url, try cas.tmp_dir.createFile(io, "first", .{}), Sha256, fetcher.limits.max_download_bytes);
     try std.testing.expect(got.digest.eql(Digest.fromBytes("package-bytes")));
     var read_buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("package-bytes", try cas.tmp_dir.readFile(io, "first", &read_buf));
-    try std.testing.expectError(error.FetchStalled, fetcher.download(url, try cas.tmp_dir.createFile(io, "second", .{}), Sha256, null));
+    try std.testing.expectError(error.FetchStalled, fetcher.download(url, try cas.tmp_dir.createFile(io, "second", .{}), Sha256, fetcher.limits.max_download_bytes));
     try std.testing.expectEqual(Failure.Kind.stalled, fetcher.last_failure.kind);
     curl_pool.shared.drain();
     stub.join();
@@ -710,6 +720,58 @@ test "Fetcher fetchOpen stops a download over its byte limit and keeps nothing, 
     try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
 
     const got = try fetcher.fetchOpen(url, payload.len);
+    got.file.close(io);
+    try std.testing.expect(got.digest.eql(Digest.fromBytes(payload)));
+    try std.testing.expectEqual(@as(usize, 1), try cas.blobCount(io));
+}
+
+test "Fetcher stops a hash-pinned download over its byte limit without retrying it and keeps nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const payload = try gpa.alloc(u8, 300 * 1024 + 7);
+    defer gpa.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 2654435761);
+    var pin256: [32]u8 = undefined;
+    Sha256.hash(payload, &pin256, .{});
+    const pin_hex = std.fmt.bytesToHex(pin256, .lower);
+
+    const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    var http_fixture: LocalHttpFixture = .{ .server = server, .payload = payload, .request_count = .init(0), .io = io };
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/toolchain.tar.xz", .{server.socket.address.getPort()});
+    defer gpa.free(url);
+
+    var ws_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer ws_tmp.cleanup();
+    const ws_root = try ws_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws_root);
+    var cas = try LocalCas.init(io, gpa, ws_root);
+    defer cas.deinit(io);
+    var fetcher = Fetcher.init(io, gpa, &cas);
+    fetcher.retry_delay = .fromMilliseconds(1);
+    fetcher.limits.max_download_bytes = payload.len - 1;
+
+    const t = try std.Thread.spawn(.{}, LocalHttpFixture.serveMany, .{ &http_fixture, 3 });
+    defer t.join();
+
+    try std.testing.expectError(error.ResponseTooLarge, fetcher.fetchHttpArchive(.{ .name = "zig_toolchain", .url = url, .sha256 = &pin_hex }));
+    try std.testing.expectEqual(@as(usize, 1), http_fixture.request_count.load(.monotonic));
+    try std.testing.expectEqual(Failure.Kind.too_large, fetcher.last_failure.kind);
+    var msg_buf: [256]u8 = undefined;
+    const msg = try std.fmt.bufPrint(&msg_buf, "{f}", .{fetcher.last_failure});
+    var want_buf: [64]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, " (the response passed its {d}-byte limit", .{payload.len - 1});
+    try std.testing.expect(std.mem.startsWith(u8, msg, want));
+    try std.testing.expectEqual(@as(usize, 0), try cas.blobCount(io));
+    try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
+
+    try std.testing.expectError(error.ResponseTooLarge, fetcher.fetchPinned(url, Sha256, pin256));
+    try std.testing.expectEqual(@as(usize, 0), try cas.blobCount(io));
+    try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
+
+    fetcher.limits.max_download_bytes = payload.len;
+    const got = try fetcher.fetchPinned(url, Sha256, pin256);
     got.file.close(io);
     try std.testing.expect(got.digest.eql(Digest.fromBytes(payload)));
     try std.testing.expectEqual(@as(usize, 1), try cas.blobCount(io));
