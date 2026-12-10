@@ -226,28 +226,92 @@ pub const SourceCache = struct {
         const memo = try self.ingested.getOrPut(self.gpa, rel_path);
         if (memo.found_existing) {
             if (within and !memo.value_ptr.within) {
-                _ = try self.containedStat(io, ws_dir, rel_path);
+                _ = try self.containedStat(io, ws_dir, rel_path, null);
                 memo.value_ptr.within = true;
             }
             return memo.value_ptr.source;
         }
         errdefer self.ingested.removeByPtr(memo.key_ptr);
 
-        const stat_result = if (within) self.containedStat(io, ws_dir, rel_path) else ws_dir.statFile(io, rel_path, .{});
-        const st = stat_result catch |err| {
+        const probed = self.probe(io, cas, ws_dir, rel_path, within, null) catch |err| {
             if (err == error.FileNotFound and self.entries.remove(rel_path)) self.dirty = true;
             return err;
         };
-        const key = StatKey.fromStat(st);
+        return self.record(memo.key_ptr, memo.value_ptr, rel_path, probed, within);
+    }
 
+    pub fn prefetchWithin(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, rel_paths: []const []const u8, jobs: usize) Allocator.Error!void {
+        var pending: std.ArrayList(Pending) = .empty;
+        defer pending.deinit(self.gpa);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(self.gpa);
+        for (rel_paths) |rel_path| {
+            if (!fs_mod.isCleanRelativePath(rel_path) or self.ingested.contains(rel_path)) continue;
+            const gop = try seen.getOrPut(self.gpa, rel_path);
+            if (gop.found_existing) continue;
+            try pending.append(self.gpa, .{ .path = rel_path });
+        }
+        if (pending.items.len == 0) return;
+        _ = self.workspaceReal(io, ws_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+
+        var lock: Io.Mutex = .init;
+        var next: std.atomic.Value(usize) = .init(0);
+        {
+            var group: Io.Group = .init;
+            defer group.cancel(io);
+            for (1..@max(1, @min(jobs, pending.items.len))) |_| {
+                group.concurrent(io, probeWorker, .{ self, io, cas, ws_dir, pending.items, &next, &lock }) catch break;
+            }
+            probeWorker(self, io, cas, ws_dir, pending.items, &next, &lock);
+            group.await(io) catch {};
+        }
+
+        for (pending.items) |p| {
+            const probed = p.probed orelse continue;
+            const memo = try self.ingested.getOrPut(self.gpa, p.path);
+            if (memo.found_existing) continue;
+            errdefer self.ingested.removeByPtr(memo.key_ptr);
+            _ = try self.record(memo.key_ptr, memo.value_ptr, p.path, probed, true);
+        }
+    }
+
+    const Pending = struct {
+        path: []const u8,
+        probed: ?Probed = null,
+    };
+
+    const Probed = struct {
+        stat: Io.File.Stat,
+        digest: Digest,
+        hashed: bool,
+    };
+
+    fn probeWorker(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, pending: []Pending, next: *std.atomic.Value(usize), lock: *Io.Mutex) void {
+        while (true) {
+            const i = next.fetchAdd(1, .monotonic);
+            if (i >= pending.len) return;
+            pending[i].probed = self.probe(io, cas, ws_dir, pending[i].path, true, lock) catch null;
+        }
+    }
+
+    fn probe(self: *SourceCache, io: Io, cas: *LocalCas, ws_dir: Io.Dir, rel_path: []const u8, comptime within: bool, lock: ?*Io.Mutex) !Probed {
+        const st = if (within) try self.containedStat(io, ws_dir, rel_path, lock) else try ws_dir.statFile(io, rel_path, .{});
+        if (self.entries.get(rel_path)) |e| {
+            if (entryUsable(e, StatKey.fromStat(st), self.now_ns) and cas.contains(io, e.digest))
+                return .{ .stat = st, .digest = e.digest, .hashed = false };
+        }
+        return .{ .stat = st, .digest = try cas.putFile(io, ws_dir, rel_path), .hashed = true };
+    }
+
+    fn record(self: *SourceCache, memo_key: *[]const u8, memo_value: *Ingested, rel_path: []const u8, probed: Probed, within: bool) Allocator.Error!Source {
+        if (probed.hashed) self.files_hashed += 1;
+        const key = StatKey.fromStat(probed.stat);
+        const digest = probed.digest;
         const slot = self.entries.getEntry(rel_path);
         const usable = if (slot) |e| entryUsable(e.value_ptr.*, key, self.now_ns) else false;
-        const digest = if (usable and cas.contains(io, slot.?.value_ptr.digest))
-            slot.?.value_ptr.digest
-        else blk: {
-            self.files_hashed += 1;
-            break :blk try cas.putFile(io, ws_dir, rel_path);
-        };
 
         const fresh: Entry = .{ .stat = key, .digest = digest, .recorded_ns = self.now_ns };
         const storable = isTrustworthy(key, self.now_ns) and digest.size_bytes == key.size;
@@ -270,30 +334,50 @@ pub const SourceCache = struct {
             break :owned k;
         };
 
-        const source: Source = .{ .digest = digest, .permissions = st.permissions };
-        memo.key_ptr.* = path_owned;
-        memo.value_ptr.* = .{ .source = source, .within = within };
+        const source: Source = .{ .digest = digest, .permissions = probed.stat.permissions };
+        memo_key.* = path_owned;
+        memo_value.* = .{ .source = source, .within = within };
         return source;
     }
 
-    fn containedStat(self: *SourceCache, io: Io, ws_dir: Io.Dir, rel_path: []const u8) !Io.File.Stat {
+    fn containedStat(self: *SourceCache, io: Io, ws_dir: Io.Dir, rel_path: []const u8, lock: ?*Io.Mutex) !Io.File.Stat {
         const own = try ws_dir.statFile(io, rel_path, .{ .follow_symlinks = false });
         const parent = Io.Dir.path.dirnamePosix(rel_path) orelse "";
-        if (parent.len > 0 and !self.contained_dirs.contains(parent)) {
+        if (parent.len > 0 and !self.isContainedDir(io, parent, lock)) {
             try self.requireInside(io, ws_dir, parent, true);
-            try self.contained_dirs.put(self.gpa, try self.arena.allocator().dupe(u8, parent), {});
+            try self.markContainedDir(io, parent, lock);
         }
         if (own.kind != .sym_link) return own;
         try self.requireInside(io, ws_dir, rel_path, false);
         return ws_dir.statFile(io, rel_path, .{});
     }
 
-    fn requireInside(self: *SourceCache, io: Io, ws_dir: Io.Dir, rel_path: []const u8, root_allowed: bool) !void {
-        const root = self.ws_real orelse root: {
-            const r = try ws_dir.realPathFileAlloc(io, ".", self.arena.allocator());
-            self.ws_real = r;
-            break :root r;
+    fn isContainedDir(self: *SourceCache, io: Io, dir: []const u8, lock: ?*Io.Mutex) bool {
+        if (lock) |l| l.lockUncancelable(io);
+        defer if (lock) |l| l.unlock(io);
+        return self.contained_dirs.contains(dir);
+    }
+
+    fn markContainedDir(self: *SourceCache, io: Io, dir: []const u8, lock: ?*Io.Mutex) Allocator.Error!void {
+        if (lock) |l| l.lockUncancelable(io);
+        defer if (lock) |l| l.unlock(io);
+        const gop = try self.contained_dirs.getOrPut(self.gpa, dir);
+        if (gop.found_existing) return;
+        gop.key_ptr.* = self.arena.allocator().dupe(u8, dir) catch |err| {
+            self.contained_dirs.removeByPtr(gop.key_ptr);
+            return err;
         };
+    }
+
+    fn workspaceReal(self: *SourceCache, io: Io, ws_dir: Io.Dir) ![]const u8 {
+        if (self.ws_real) |r| return r;
+        const r = try ws_dir.realPathFileAlloc(io, ".", self.arena.allocator());
+        self.ws_real = r;
+        return r;
+    }
+
+    fn requireInside(self: *SourceCache, io: Io, ws_dir: Io.Dir, rel_path: []const u8, root_allowed: bool) !void {
+        const root = try self.workspaceReal(io, ws_dir);
         var buf: [Io.Dir.max_path_bytes]u8 = undefined;
         const n = try ws_dir.realPathFile(io, rel_path, &buf);
         const real = buf[0..n];
@@ -737,4 +821,60 @@ test "ingestWithin refuses a source that resolves outside the workspace and keep
     const unchecked = try cache.ingest(io, &fx.cas, ws, "pkg/relative-leak.txt");
     try testing.expect(unchecked.digest.eql(Digest.fromBytes("host secret")));
     try testing.expectError(error.SourceOutsideWorkspace, cache.ingestWithin(io, &fx.cas, ws, "pkg/relative-leak.txt"));
+}
+
+test "prefetchWithin ingests each distinct source once across workers, so ingestWithin reads none again" {
+    const io = testing.io;
+    var fx = try IngestFixture.init("unused");
+    defer fx.deinit();
+    try fx.tmp.dir.createDirPath(io, "ws/a/b");
+    var ws = try fx.tmp.dir.openDir(io, "ws", .{});
+    defer ws.close(io);
+
+    var paths: [48][]const u8 = undefined;
+    var bufs: [48][32]u8 = undefined;
+    for (&paths, &bufs, 0..) |*p, *buf, i| {
+        p.* = try std.fmt.bufPrint(buf, "{s}/f{d}.txt", .{ if (i % 2 == 0) "a" else "a/b", i });
+        try ws.writeFile(io, .{ .sub_path = p.*, .data = p.* });
+    }
+    var cache = SourceCache.initEmpty(testing.allocator, 0);
+    defer cache.deinit();
+
+    try cache.prefetchWithin(io, &fx.cas, ws, &(paths ++ paths), 4);
+    try testing.expectEqual(paths.len, cache.files_hashed);
+    for (paths) |p| try testing.expect(fx.cas.contains(io, Digest.fromBytes(p)));
+
+    try fx.tmp.dir.deleteTree(io, "ws/a");
+    for (paths) |p| {
+        const got = try cache.ingestWithin(io, &fx.cas, ws, p);
+        try testing.expect(got.digest.eql(Digest.fromBytes(p)));
+    }
+    try testing.expectEqual(paths.len, cache.files_hashed);
+}
+
+test "prefetchWithin leaves missing and escaping sources to ingestWithin, without reading outside the workspace" {
+    const io = testing.io;
+    var fx = try IngestFixture.init("host secret");
+    defer fx.deinit();
+    try fx.tmp.dir.createDirPath(io, "ws/pkg");
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "ws/pkg/real.txt", .data = "inside" });
+    var ws = try fx.tmp.dir.openDir(io, "ws", .{});
+    defer ws.close(io);
+    try ws.symLink(io, "../../src.txt", "pkg/leak.txt", .{});
+    try ws.symLink(io, "../..", "pkg/host", .{ .is_directory = true });
+
+    var cache = SourceCache.initEmpty(testing.allocator, 0);
+    defer cache.deinit();
+    try cache.prefetchWithin(io, &fx.cas, ws, &.{ "pkg/leak.txt", "pkg/host/src.txt", "../src.txt", "pkg/missing.txt", "pkg/real.txt" }, 4);
+
+    try testing.expect(!fx.cas.contains(io, Digest.fromBytes("host secret")));
+    try testing.expectEqual(@as(usize, 1), cache.files_hashed);
+    try testing.expectError(error.SourceOutsideWorkspace, cache.ingestWithin(io, &fx.cas, ws, "pkg/leak.txt"));
+    try testing.expectError(error.SourceOutsideWorkspace, cache.ingestWithin(io, &fx.cas, ws, "pkg/host/src.txt"));
+    try testing.expectError(error.FileNotFound, cache.ingestWithin(io, &fx.cas, ws, "pkg/missing.txt"));
+
+    try ws.writeFile(io, .{ .sub_path = "pkg/missing.txt", .data = "late" });
+    const late = try cache.ingestWithin(io, &fx.cas, ws, "pkg/missing.txt");
+    try testing.expect(late.digest.eql(Digest.fromBytes("late")));
+    try testing.expectEqual(@as(usize, 2), cache.files_hashed);
 }

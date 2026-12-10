@@ -1679,6 +1679,25 @@ const ToolchainSets = struct {
     }
 };
 
+fn sourcePath(a: Allocator, package: []const u8, src: []const u8) Allocator.Error![]u8 {
+    return if (package.len == 0) a.dupe(u8, src) else std.fmt.allocPrint(a, "{s}/{s}", .{ package, src });
+}
+
+fn reachableSourcePaths(a: Allocator, target_map: *const std.StringHashMapUnmanaged(*const Target), roots: []const []const u8) Allocator.Error![]const []const u8 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var stack: std.ArrayList([]const u8) = .empty;
+    var paths: std.ArrayList([]const u8) = .empty;
+    try stack.appendSlice(a, roots);
+    while (stack.pop()) |label| {
+        const gop = try seen.getOrPut(a, label);
+        if (gop.found_existing) continue;
+        const target = target_map.get(label) orelse continue;
+        for (target.srcs) |src| try paths.append(a, try sourcePath(a, target.package, src));
+        try stack.appendSlice(a, target.deps);
+    }
+    return paths.items;
+}
+
 fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, ws: *const workspace_mod.WorkspaceConfig) ![]const ?[]const u8 {
     if (opts.building_store_plugins) return &.{};
     var labels: std.ArrayList([]const u8) = .empty;
@@ -2047,10 +2066,7 @@ fn executeHermeticPhaseWith(
             const src_ids = try ctx.gpa.alloc(ArtifactId, target.srcs.len);
             defer ctx.gpa.free(src_ids);
             for (target.srcs, 0..) |src, i| {
-                const rel_path = if (target.package.len == 0)
-                    try ctx.gpa.dupe(u8, src)
-                else
-                    try std.fmt.allocPrint(ctx.gpa, "{s}/{s}", .{ target.package, src });
+                const rel_path = try sourcePath(ctx.gpa, target.package, src);
                 defer ctx.gpa.free(rel_path);
 
                 const src_file = ctx.sources.ingestWithin(ctx.io, ctx.cas, ctx.ws_dir, rel_path) catch |err| switch (err) {
@@ -2213,6 +2229,14 @@ fn executeHermeticPhaseWith(
         const t_done = trace_mod.now(io);
         if (opts.trace) |t| t.span("rule_compile_all", .phase, t_compile, t_done, .{});
         prof.rule_compile += t_done - t_prefetch;
+    }
+    {
+        const t_prefetch = trace_mod.now(io);
+        const src_paths = try reachableSourcePaths(a, &target_map, built_roots);
+        try sources.prefetchWithin(io, cas, ws_dir, src_paths, opts.max_jobs orelse (std.Thread.getCpuCount() catch 4));
+        const t_done = trace_mod.now(io);
+        prof.ingest_srcs += t_done - t_prefetch;
+        if (opts.trace) |t| t.span("ingest_srcs_all", .phase, t_prefetch, t_done, .{});
     }
     for (built_roots) |label| try eval_ctx.evalTarget(label);
     const nodes: []const scheduler_mod.ScheduledAction = scheduled_nodes.items;
