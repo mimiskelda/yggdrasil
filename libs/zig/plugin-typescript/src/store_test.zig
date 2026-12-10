@@ -42,7 +42,7 @@ const lock_file =
 const Lockfile = struct { path: []const u8, contents: []const u8 };
 
 const Call = struct {
-    protocol: i64 = 3,
+    protocol: i64 = 4,
     request: []const u8 = "store",
     lock: []const u8 = lock_file,
     lockfiles: ?[]const Lockfile = null,
@@ -57,7 +57,6 @@ fn send(a: std.mem.Allocator, c: Call) ![]const u8 {
     try jws.write(.{
         .protocol = c.protocol,
         .request = c.request,
-        .store = "//:bun-workspace",
         .lockfiles = c.lockfiles orelse &[_]Lockfile{.{ .path = "bun.lock", .contents = c.lock }},
         .platform = .{ .os = c.os, .arch = c.arch },
         .round = c.round,
@@ -76,7 +75,7 @@ fn expectError(c: Call, expected: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const parsed = try std.json.parseFromSliceLeaky(struct { protocol: i64, @"error": []const u8 }, a, try send(a, c), .{});
-    try testing.expectEqual(3, parsed.protocol);
+    try testing.expectEqual(4, parsed.protocol);
     try testing.expectEqualStrings(expected, parsed.@"error");
 }
 
@@ -87,7 +86,7 @@ fn archive(comptime url: []const u8, comptime sri: []const u8, comptime dest: []
 fn storeReply(comptime archives: []const []const u8) []const u8 {
     comptime var list: []const u8 = "";
     inline for (archives, 0..) |a, i| list = list ++ (if (i == 0) "" else ",") ++ a;
-    return "{\"protocol\":3,\"store\":{\"archives\":[" ++ list ++ "],\"files\":[],\"check\":false,\"read_only\":false}}";
+    return "{\"protocol\":4,\"store\":{\"archives\":[" ++ list ++ "],\"files\":[],\"check\":false,\"read_only\":false}}";
 }
 
 const esbuild_darwin = archive("https://registry.npmjs.org/@esbuild/darwin-arm64/-/darwin-arm64-0.25.0.tgz", hello_sri, "@esbuild/darwin-arm64@0.25.0@@@1");
@@ -128,26 +127,26 @@ test "store refuses a platform npm has no name for" {
 test "store refuses anything but exactly one lock file, naming those it was given" {
     try expectError(
         .{ .lockfiles = &.{ .{ .path = "bun.lock", .contents = lock_file }, .{ .path = "apps/web/bun.lock", .contents = lock_file } } },
-        "store \"//:bun-workspace\" takes exactly one lock file and was given 2: bun.lock, apps/web/bun.lock",
+        "a store of this plugin takes exactly one lock file and was given 2: bun.lock, apps/web/bun.lock",
     );
-    try expectError(.{ .lockfiles = &.{} }, "store \"//:bun-workspace\" takes exactly one lock file and was given 0");
+    try expectError(.{ .lockfiles = &.{} }, "a store of this plugin takes exactly one lock file and was given 0");
 }
 
 test "store refuses another protocol, request or round" {
-    try expectError(.{ .protocol = 2 }, "unsupported store protocol 2");
+    try expectError(.{ .protocol = 3 }, "unsupported store protocol 3");
     try expectError(.{ .request = "check" }, "unknown store request \"check\"");
     try expectError(.{ .round = 1 }, "unexpected store round 1: a bun.lock store takes 1 round");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const parsed = try std.json.parseFromSliceLeaky(struct { protocol: i64, @"error": []const u8 }, a, try store.respond(a, "{\"protocol\":3}"), .{});
+    const parsed = try std.json.parseFromSliceLeaky(struct { protocol: i64, @"error": []const u8 }, a, try store.respond(a, "{\"protocol\":4}"), .{});
     try testing.expectEqualStrings("malformed store request: MissingField", parsed.@"error");
 }
 
-test "plugin advertises sync protocol 2, store protocol 3 and affected protocol 2" {
+test "plugin advertises sync protocol 3, store protocol 4 and affected protocol 3" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3,\"affected\":2}}", try root.plugin(a, "{\"protocol\":1,\"request\":\"plugin\"}"));
+    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":3,\"store\":4,\"affected\":3}}", try root.plugin(a, "{\"protocol\":1,\"request\":\"plugin\"}"));
     try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"unsupported protocol\"}", try root.plugin(a, "{\"protocol\":2,\"request\":\"plugin\"}"));
 }

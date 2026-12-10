@@ -740,9 +740,9 @@ test "declare lists terraform_module as required and every companion as a defaul
         options: []const std.json.Value,
     };
     const got = try std.json.parseFromSliceLeaky(Declared, a, try root.respond(a,
-        \\{"protocol":2,"request":"declare","stores":[]}
+        \\{"protocol":3,"request":"declare"}
     ), .{});
-    try testing.expectEqual(2, got.protocol);
+    try testing.expectEqual(3, got.protocol);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "**/BUILD.kdl", "**/.terraform.lock.hcl", "**/modules.json", "**/*.tf", "**/*.tofu", "**/*.tf.json", "**/*.tofu.json" }), got.files);
     try testing.expectEqual(0, got.options.len);
     var lines: std.ArrayList([]const u8) = .empty;
@@ -762,19 +762,19 @@ test "declare lists terraform_module as required and every companion as a defaul
     }), lines.items);
 }
 
-test "respond: the resolve request, with skips, ignoring a stores field" {
+test "respond: the resolve request, with skips" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_destroy","name":"destroy","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}
+        \\{"protocol":3,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_destroy","name":"destroy","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}
     , try root.respond(a,
-        \\{"protocol":2,"request":"resolve","files":[{"path":"a/main.tf","contents":"module \"b\" {\n source = \"../b\"\n}\n"},{"path":"b/main.tf","contents":""}],"stores":[],"skip":[],"options":{}}
+        \\{"protocol":3,"request":"resolve","files":[{"path":"a/main.tf","contents":"module \"b\" {\n source = \"../b\"\n}\n"},{"path":"b/main.tf","contents":""}],"skip":[],"options":{}}
     ));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[".terraform.lock.hcl"],"globs":["*.tf"],"files":[".terraform.lock.hcl","main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_destroy","name":"destroy","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]}]}
+        \\{"protocol":3,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[".terraform.lock.hcl"],"globs":["*.tf"],"files":[".terraform.lock.hcl","main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_destroy","name":"destroy","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]}]}
     , try root.respond(a,
-        \\{"protocol":2,"request":"resolve","files":[{"path":"a/.terraform.lock.hcl","contents":""},{"path":"a/main.tf","contents":"resource \"aws_vpc\" \"v\" {}\n"}],"stores":[{"name":"tf_other","lockfile":"b/.terraform.lock.hcl"}],"skip":[{"rule":"terraform_apply","in":["**"]},{"rule":"terraform_fmt_check","in":["a"]}],"options":{}}
+        \\{"protocol":3,"request":"resolve","files":[{"path":"a/.terraform.lock.hcl","contents":""},{"path":"a/main.tf","contents":"resource \"aws_vpc\" \"v\" {}\n"}],"skip":[{"rule":"terraform_apply","in":["**"]},{"rule":"terraform_fmt_check","in":["a"]}],"options":{}}
     ));
 }
 
@@ -783,12 +783,12 @@ test "respond refuses another sync protocol, the protocol 1 files request and an
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"error":"unsupported sync protocol 1"}
+        \\{"protocol":3,"error":"unsupported sync protocol 1"}
     , try root.respond(a, "{\"protocol\":1,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"error":"unknown request"}
-    , try root.respond(a, "{\"protocol\":2,\"request\":\"files\"}"));
+        \\{"protocol":3,"error":"unknown request"}
+    , try root.respond(a, "{\"protocol\":3,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"error":"malformed request"}
+        \\{"protocol":3,"error":"malformed request"}
     , try root.respond(a, "{\"request\":\"declare\"}"));
 }

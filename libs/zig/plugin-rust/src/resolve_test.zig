@@ -411,7 +411,7 @@ test "respond: the declare request lists the file globs and every rule sync can 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"files":["**/Cargo.toml","**/BUILD.kdl","**/*.rs","Cargo.lock","rustfmt.toml"],"rules":[
+        \\{"protocol":3,"files":["**/Cargo.toml","**/BUILD.kdl","**/*.rs","Cargo.lock","rustfmt.toml"],"rules":[
     ++
         \\{"rule":"cargo_workspace","kind":"required","name":"cargo-workspace","when":"the root Cargo workspace (its Cargo.toml, Cargo.lock and rustfmt.toml)"},
     ++
@@ -428,7 +428,7 @@ test "respond: the declare request lists the file globs and every rule sync can 
         \\{"rule":"cargo_lockfile","kind":"default","name":"cargo-lock","when":"the root Cargo workspace, or each cargo_lockfile target the root BUILD.kdl declares"},
     ++
         \\{"rule":"rust_deps","kind":"existing","when":"each rust_deps target the root BUILD.kdl declares"}],"options":[]}
-    , try root.respond(arena.allocator(), "{\"protocol\":2,\"request\":\"declare\",\"stores\":[]}"));
+    , try root.respond(arena.allocator(), "{\"protocol\":3,\"request\":\"declare\"}"));
 }
 
 test "respond: a resolve round trip, and errors carry the protocol" {
@@ -436,17 +436,17 @@ test "respond: a resolve round trip, and errors carry the protocol" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"","targets":[{"rule":"cargo_workspace","name":"cargo-workspace","srcs":["Cargo.toml"],"globs":[],"files":["Cargo.toml"],"provides":[],"deps":[]},{"rule":"cargo_lockfile","name":"cargo-lock","srcs":["a/Cargo.toml"],"globs":["a/src/**/*.rs"],"files":["a/Cargo.toml","a/src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"}]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_test","name":"test","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_clippy","name":"clippy","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
+        \\{"protocol":3,"packages":[{"dir":"","targets":[{"rule":"cargo_workspace","name":"cargo-workspace","srcs":["Cargo.toml"],"globs":[],"files":["Cargo.toml"],"provides":[],"deps":[]},{"rule":"cargo_lockfile","name":"cargo-lock","srcs":["a/Cargo.toml"],"globs":["a/src/**/*.rs"],"files":["a/Cargo.toml","a/src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"}]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_test","name":"test","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_clippy","name":"clippy","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
     , try root.respond(a,
-        \\{"protocol":2,"request":"resolve","stores":[],"skip":[],"options":{},"files":[
+        \\{"protocol":3,"request":"resolve","skip":[],"options":{},"files":[
         \\{"path":"Cargo.toml","contents":"[workspace]\nmembers = [\"a\"]\n"},
         \\{"path":"a/Cargo.toml","contents":"[package]\nname = \"a\"\n"},
         \\{"path":"a/src/lib.rs","contents":""}]}
     ));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"error":"a/Cargo.toml: not valid TOML"}
+        \\{"protocol":3,"error":"a/Cargo.toml: not valid TOML"}
     , try root.respond(a,
-        \\{"protocol":2,"request":"resolve","stores":[],"skip":[],"options":{},"files":[
+        \\{"protocol":3,"request":"resolve","skip":[],"options":{},"files":[
         \\{"path":"Cargo.toml","contents":"[workspace]\nmembers = [\"a\"]\n"},
         \\{"path":"a/Cargo.toml","contents":"name ="}]}
     ));
@@ -457,13 +457,13 @@ test "respond: sync protocol 1, the old files request and malformed JSON are ref
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"error":"unsupported sync protocol 1"}
+        \\{"protocol":3,"error":"unsupported sync protocol 1"}
     , try root.respond(a, "{\"protocol\":1,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"error":"unknown request"}
-    , try root.respond(a, "{\"protocol\":2,\"request\":\"files\"}"));
+        \\{"protocol":3,"error":"unknown request"}
+    , try root.respond(a, "{\"protocol\":3,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"error":"malformed request"}
+        \\{"protocol":3,"error":"malformed request"}
     , try root.respond(a, "{"));
 }
 
@@ -471,9 +471,9 @@ test "respond: the skip list reaches the reply" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"","targets":[{"rule":"cargo_workspace","name":"cargo-workspace","srcs":["Cargo.toml"],"globs":[],"files":["Cargo.toml"],"provides":[],"deps":[]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
+        \\{"protocol":3,"packages":[{"dir":"","targets":[{"rule":"cargo_workspace","name":"cargo-workspace","srcs":["Cargo.toml"],"globs":[],"files":["Cargo.toml"],"provides":[],"deps":[]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
     , try root.respond(arena.allocator(),
-        \\{"protocol":2,"request":"resolve","stores":[],"options":{},"files":[
+        \\{"protocol":3,"request":"resolve","options":{},"files":[
         \\{"path":"Cargo.toml","contents":"[workspace]\nmembers = [\"a\"]\n"},
         \\{"path":"a/Cargo.toml","contents":"[package]\nname = \"a\"\n"},
         \\{"path":"a/src/lib.rs","contents":""}],

@@ -185,7 +185,7 @@ fn writeFilesRequest(jws: *std.json.Stringify, changed: []const affected.Changed
 }
 
 pub const StoreDecl = struct {
-    name: []const u8,
+    label: []const u8,
     lockfiles: []const []const u8,
 };
 
@@ -195,7 +195,7 @@ pub const StoreFile = struct {
 };
 
 pub const StoreAnswer = struct {
-    name: []const u8,
+    label: []const u8,
     files: []const StoreFile,
     missing: []const []const u8,
 };
@@ -344,7 +344,7 @@ fn parseRead(a: Allocator, json: []const u8, read: std.json.Value, stores: []con
     const store = read.object.get("store") orelse return broke(a, "\"read\" has no \"store\"", .{});
     if (store != .string) return broke(a, "\"read\".\"store\" is not a string", .{});
     for (stores) |sd| {
-        if (std.mem.eql(u8, sd.name, store.string)) break;
+        if (std.mem.eql(u8, sd.label, store.string)) break;
     } else return broke(a, "store \"{s}\" is not one of the stores it was sent", .{store.string});
     const paths_v = read.object.get("paths") orelse return broke(a, "\"read\" has no \"paths\"", .{});
     const paths = strings(a, paths_v) catch |err| switch (err) {
@@ -438,7 +438,7 @@ test "the requests carry the changed files, base and head contents by kind, the 
     const a = arena.allocator();
     const changed = [_]affected.ChangedFile{.{ .path = "go.sum", .kind = .modified }};
     try testing.expectEqualStrings(
-        "{\"protocol\":2,\"request\":\"files\",\"changed\":[{\"path\":\"go.sum\",\"kind\":\"modified\"}]}",
+        "{\"protocol\":3,\"request\":\"files\",\"changed\":[{\"path\":\"go.sum\",\"kind\":\"modified\"}]}",
         try filesRequestJson(a, &changed),
     );
     const files = [_]File{
@@ -447,38 +447,38 @@ test "the requests carry the changed files, base and head contents by kind, the 
         .{ .path = "go.sum", .kind = .modified, .base = "x v1", .head = "x v2" },
     };
     const candidates = [_]Candidate{.{ .label = "//a:test", .package = "a", .rule = "go_test", .srcs = &.{"a_test.go"}, .reads = &.{"go.sum"} }};
-    const stores = [_]StoreDecl{.{ .name = "go_modules", .lockfiles = &.{ "go.sum", "a/go.sum" } }};
+    const stores = [_]StoreDecl{.{ .label = "//:go-workspace", .lockfiles = &.{ "go.sum", "a/go.sum" } }};
     const body = "\"changed\":[{\"path\":\"go.sum\",\"kind\":\"modified\"}]," ++
         "\"files\":[{\"path\":\"a/old.go\",\"kind\":\"deleted\",\"base\":\"package a\"},{\"path\":\"go.mod\",\"kind\":\"unchanged\",\"head\":\"module m\"},{\"path\":\"go.sum\",\"kind\":\"modified\",\"base\":\"x v1\",\"head\":\"x v2\"}]," ++
-        "\"stores\":[{\"name\":\"go_modules\",\"lockfiles\":[\"go.sum\",\"a/go.sum\"]}]," ++
+        "\"stores\":[{\"label\":\"//:go-workspace\",\"lockfiles\":[\"go.sum\",\"a/go.sum\"]}]," ++
         "\"targets\":[{\"label\":\"//a:test\",\"package\":\"a\",\"rule\":\"go_test\",\"srcs\":[\"a_test.go\"],\"reads\":[\"go.sum\"]}]";
     try testing.expectEqualStrings(
-        "{\"protocol\":2,\"request\":\"affected\",\"round\":0," ++ body ++ "}",
+        "{\"protocol\":3,\"request\":\"affected\",\"round\":0," ++ body ++ "}",
         try affectedRequestJson(a, .{ .changed = &changed, .files = &files, .stores = &stores, .candidates = &candidates }),
     );
-    const store: StoreAnswer = .{ .name = "go_modules", .files = &.{.{ .path = "m@v1/go.mod", .contents = "module m" }}, .missing = &.{"n@v2/*.go"} };
+    const store: StoreAnswer = .{ .label = "//:go-workspace", .files = &.{.{ .path = "m@v1/go.mod", .contents = "module m" }}, .missing = &.{"n@v2/*.go"} };
     try testing.expectEqualStrings(
-        "{\"protocol\":2,\"request\":\"affected\",\"round\":3," ++ body ++
-            ",\"state\":{\"seen\":[1.50]},\"store\":{\"name\":\"go_modules\",\"files\":[{\"path\":\"m@v1/go.mod\",\"contents\":\"module m\"}],\"missing\":[\"n@v2/*.go\"]}}",
+        "{\"protocol\":3,\"request\":\"affected\",\"round\":3," ++ body ++
+            ",\"state\":{\"seen\":[1.50]},\"store\":{\"label\":\"//:go-workspace\",\"files\":[{\"path\":\"m@v1/go.mod\",\"contents\":\"module m\"}],\"missing\":[\"n@v2/*.go\"]}}",
         try affectedRequestJson(a, .{ .changed = &changed, .files = &files, .stores = &stores, .candidates = &candidates, .round = 3, .state = "{\"seen\":[1.50]}", .store = store }),
     );
-    try testing.expect(std.mem.endsWith(u8, try affectedRequestJson(a, .{ .changed = &changed, .files = &.{}, .candidates = &.{}, .round = 1, .store = store }), ",\"state\":null,\"store\":{\"name\":\"go_modules\",\"files\":[{\"path\":\"m@v1/go.mod\",\"contents\":\"module m\"}],\"missing\":[\"n@v2/*.go\"]}}"));
+    try testing.expect(std.mem.endsWith(u8, try affectedRequestJson(a, .{ .changed = &changed, .files = &.{}, .candidates = &.{}, .round = 1, .store = store }), ",\"state\":null,\"store\":{\"label\":\"//:go-workspace\",\"files\":[{\"path\":\"m@v1/go.mod\",\"contents\":\"module m\"}],\"missing\":[\"n@v2/*.go\"]}}"));
 }
 
 test "parseFilesReply reads globs, and turns global, error and broken replies into a fallback" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const ok = try parseFilesReply(a, "{\"protocol\":2,\"files\":[\"**/go.mod\",\"apps/**/*.go\"]}");
+    const ok = try parseFilesReply(a, "{\"protocol\":3,\"files\":[\"**/go.mod\",\"apps/**/*.go\"]}");
     try testing.expectEqualStrings("apps/**/*.go", ok.files[1]);
-    try testing.expectEqual(@as(usize, 0), (try parseFilesReply(a, "{\"protocol\":2,\"files\":[]}")).files.len);
-    try expectFallback("go.work changed", try parseFilesReply(a, "{\"protocol\":2,\"global\":\"go.work changed\"}"));
-    try expectFallback("the plugin failed: cannot parse go.sum", try parseFilesReply(a, "{\"protocol\":2,\"error\":\"cannot parse go.sum\"}"));
+    try testing.expectEqual(@as(usize, 0), (try parseFilesReply(a, "{\"protocol\":3,\"files\":[]}")).files.len);
+    try expectFallback("go.work changed", try parseFilesReply(a, "{\"protocol\":3,\"global\":\"go.work changed\"}"));
+    try expectFallback("the plugin failed: cannot parse go.sum", try parseFilesReply(a, "{\"protocol\":3,\"error\":\"cannot parse go.sum\"}"));
     try expectFallback("not valid JSON", try parseFilesReply(a, "{"));
-    try expectFallback("broke the affected protocol 2: the reply protocol is not 2", try parseFilesReply(a, "{\"protocol\":1,\"files\":[]}"));
-    try expectFallback("none of", try parseFilesReply(a, "{\"protocol\":2}"));
-    try expectFallback("not workspace-relative", try parseFilesReply(a, "{\"protocol\":2,\"files\":[\"/etc/**\"]}"));
-    try expectFallback("array of strings", try parseFilesReply(a, "{\"protocol\":2,\"files\":[1]}"));
+    try expectFallback("broke the affected protocol 3: the reply protocol is not 3", try parseFilesReply(a, "{\"protocol\":1,\"files\":[]}"));
+    try expectFallback("none of", try parseFilesReply(a, "{\"protocol\":3}"));
+    try expectFallback("not workspace-relative", try parseFilesReply(a, "{\"protocol\":3,\"files\":[\"/etc/**\"]}"));
+    try expectFallback("array of strings", try parseFilesReply(a, "{\"protocol\":3,\"files\":[1]}"));
 }
 
 test "parseAffectedReply accepts packages and candidate labels and refuses anything else" {
@@ -486,49 +486,49 @@ test "parseAffectedReply accepts packages and candidate labels and refuses anyth
     defer arena.deinit();
     const a = arena.allocator();
     const candidates = [_]Candidate{.{ .label = "//:go-mod", .package = "", .rule = "go_mod", .srcs = &.{"go.mod"}, .reads = &.{"go.mod"} }};
-    const ok = try parseAffectedReply(a, "{\"protocol\":2,\"packages\":[\"\",\"apps/a\"],\"targets\":[\"//:go-mod\"]}", &candidates, &.{});
+    const ok = try parseAffectedReply(a, "{\"protocol\":3,\"packages\":[\"\",\"apps/a\"],\"targets\":[\"//:go-mod\"]}", &candidates, &.{});
     try testing.expectEqualStrings("apps/a", ok.narrowed.packages[1]);
     try testing.expectEqualStrings("//:go-mod", ok.narrowed.targets[0]);
-    const none = try parseAffectedReply(a, "{\"protocol\":2}", &candidates, &.{});
+    const none = try parseAffectedReply(a, "{\"protocol\":3}", &candidates, &.{});
     try testing.expectEqual(@as(usize, 0), none.narrowed.packages.len + none.narrowed.targets.len);
-    try expectFallback("go.work changed", try parseAffectedReply(a, "{\"protocol\":2,\"global\":\"go.work changed\"}", &candidates, &.{}));
-    try expectFallback("\"//other:x\" is not one of the targets", try parseAffectedReply(a, "{\"protocol\":2,\"targets\":[\"//other:x\"]}", &candidates, &.{}));
+    try expectFallback("go.work changed", try parseAffectedReply(a, "{\"protocol\":3,\"global\":\"go.work changed\"}", &candidates, &.{}));
+    try expectFallback("\"//other:x\" is not one of the targets", try parseAffectedReply(a, "{\"protocol\":3,\"targets\":[\"//other:x\"]}", &candidates, &.{}));
     for ([_][]const u8{ "apps/../x", "/apps", "apps/", "apps//a" }) |bad| {
-        const json = try std.fmt.allocPrint(a, "{{\"protocol\":2,\"packages\":[\"{s}\"]}}", .{bad});
+        const json = try std.fmt.allocPrint(a, "{{\"protocol\":3,\"packages\":[\"{s}\"]}}", .{bad});
         try expectFallback("is not a normalized", try parseAffectedReply(a, json, &candidates, &.{}));
     }
-    try expectFallback("\"packages\" is not an array", try parseAffectedReply(a, "{\"protocol\":2,\"packages\":\"apps\"}", &candidates, &.{}));
-    try expectFallback("the reply protocol is not 2", try parseAffectedReply(a, "{\"protocol\":1,\"packages\":[]}", &candidates, &.{}));
+    try expectFallback("\"packages\" is not an array", try parseAffectedReply(a, "{\"protocol\":3,\"packages\":\"apps\"}", &candidates, &.{}));
+    try expectFallback("the reply protocol is not 3", try parseAffectedReply(a, "{\"protocol\":1,\"packages\":[]}", &candidates, &.{}));
 }
 
 test "parseAffectedReply reads a store read with its state verbatim, and refuses an unknown store or a malformed pattern" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const stores = [_]StoreDecl{.{ .name = "go_modules", .lockfiles = &.{"go.sum"} }};
-    const read = (try parseAffectedReply(a, "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[\"m@v1/go.mod\",\"m@v1/sub/*.go\",\"top.txt\",\"m@v1/[ab]?.go\"]},\"state\":{\"n\": 1.50, \"big\": 123456789012345678901234567890, \"s\":[\"x\"]}}", &.{}, &stores)).read;
-    try testing.expectEqualStrings("go_modules", read.store);
+    const stores = [_]StoreDecl{.{ .label = "//:go-workspace", .lockfiles = &.{"go.sum"} }};
+    const read = (try parseAffectedReply(a, "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[\"m@v1/go.mod\",\"m@v1/sub/*.go\",\"top.txt\",\"m@v1/[ab]?.go\"]},\"state\":{\"n\": 1.50, \"big\": 123456789012345678901234567890, \"s\":[\"x\"]}}", &.{}, &stores)).read;
+    try testing.expectEqualStrings("//:go-workspace", read.store);
     try testing.expectEqual(@as(usize, 4), read.paths.len);
     try testing.expectEqualStrings("{\"n\":1.50,\"big\":123456789012345678901234567890,\"s\":[\"x\"]}", read.state);
-    try testing.expectEqualStrings("null", (try parseAffectedReply(a, "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[]}}", &.{}, &stores)).read.state);
+    try testing.expectEqualStrings("null", (try parseAffectedReply(a, "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[]}}", &.{}, &stores)).read.state);
 
     const cases = [_]struct { json: []const u8, why: []const u8 }{
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"other\",\"paths\":[\"a\"]}}", .why = "store \"other\" is not one of the stores it was sent" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[\"m/**/*.go\"]}}", .why = "read pattern \"m/**/*.go\" uses **" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[\"m/../x\"]}}", .why = "read pattern \"m/../x\" has an empty" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[\"/etc/passwd\"]}}", .why = "read pattern \"/etc/passwd\" is absolute" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[\"*/go.mod\"]}}", .why = "has a wildcard outside its last segment" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[\"\"]}}", .why = "read pattern \"\" is empty" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[\"a\\\\b\"]}}", .why = "contains '\\' or NUL" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":\"a\"}}", .why = "\"read\".\"paths\" is not an array of strings" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"paths\":[]}}", .why = "\"read\" has no \"store\"" },
-        .{ .json = "{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[]},\"packages\":[]}", .why = "both \"read\" and" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"other\",\"paths\":[\"a\"]}}", .why = "store \"other\" is not one of the stores it was sent" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[\"m/**/*.go\"]}}", .why = "read pattern \"m/**/*.go\" uses **" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[\"m/../x\"]}}", .why = "read pattern \"m/../x\" has an empty" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[\"/etc/passwd\"]}}", .why = "read pattern \"/etc/passwd\" is absolute" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[\"*/go.mod\"]}}", .why = "has a wildcard outside its last segment" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[\"\"]}}", .why = "read pattern \"\" is empty" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[\"a\\\\b\"]}}", .why = "contains '\\' or NUL" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":\"a\"}}", .why = "\"read\".\"paths\" is not an array of strings" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"paths\":[]}}", .why = "\"read\" has no \"store\"" },
+        .{ .json = "{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[]},\"packages\":[]}", .why = "both \"read\" and" },
     };
     for (cases) |c| try expectFallback(c.why, try parseAffectedReply(a, c.json, &.{}, &stores));
-    try expectFallback("broke the affected protocol 2", try parseAffectedReply(a, cases[0].json, &.{}, &stores));
+    try expectFallback("broke the affected protocol 3", try parseAffectedReply(a, cases[0].json, &.{}, &stores));
 
     var wide: std.Io.Writer.Allocating = .init(a);
-    try wide.writer.writeAll("{\"protocol\":2,\"read\":{\"store\":\"go_modules\",\"paths\":[");
+    try wide.writer.writeAll("{\"protocol\":3,\"read\":{\"store\":\"//:go-workspace\",\"paths\":[");
     for (0..max_read_patterns + 1) |i| try wide.writer.print("{s}\"p{d}\"", .{ if (i == 0) "" else ",", i });
     try wide.writer.writeAll("]}}");
     try expectFallback("asked to read 4097 store patterns at once; at most 4096 are allowed", try parseAffectedReply(a, wide.written(), &.{}, &stores));

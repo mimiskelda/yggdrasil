@@ -5,19 +5,19 @@ const Lockfile = struct { path: []const u8, contents: []const u8 = "" };
 
 test "onlyLockfile returns the single lock file" {
     var message: []const u8 = "";
-    const got = try store.onlyLockfile(Lockfile, std.testing.allocator, "s", &.{.{ .path = "Cargo.lock" }}, &message);
+    const got = try store.onlyLockfile(Lockfile, std.testing.allocator, &.{.{ .path = "Cargo.lock" }}, &message);
     try std.testing.expectEqualStrings("Cargo.lock", got.path);
 }
 
-test "onlyLockfile names the store and every lock file it was given" {
+test "onlyLockfile names every lock file it was given" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var message: []const u8 = "";
-    try std.testing.expectError(error.InvalidInput, store.onlyLockfile(Lockfile, a, "npm", &.{}, &message));
-    try std.testing.expectEqualStrings("store \"npm\" takes exactly one lock file and was given 0", message);
-    try std.testing.expectError(error.InvalidInput, store.onlyLockfile(Lockfile, a, "npm", &.{ .{ .path = "a/bun.lock" }, .{ .path = "b/bun.lock" } }, &message));
-    try std.testing.expectEqualStrings("store \"npm\" takes exactly one lock file and was given 2: a/bun.lock, b/bun.lock", message);
+    try std.testing.expectError(error.InvalidInput, store.onlyLockfile(Lockfile, a, &.{}, &message));
+    try std.testing.expectEqualStrings("a store of this plugin takes exactly one lock file and was given 0", message);
+    try std.testing.expectError(error.InvalidInput, store.onlyLockfile(Lockfile, a, &.{ .{ .path = "a/bun.lock" }, .{ .path = "b/bun.lock" } }, &message));
+    try std.testing.expectEqualStrings("a store of this plugin takes exactly one lock file and was given 2: a/bun.lock, b/bun.lock", message);
 }
 
 test "hash1 is Go's dirhash over the files sorted by path" {

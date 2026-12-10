@@ -5,7 +5,7 @@ const json = sdk.reply.json;
 const lock = @import("lock.zig");
 const Provider = lock.Provider;
 
-pub const protocol_version = 3;
+pub const protocol_version = 4;
 const max_urls = 64;
 
 pub const Response = struct {
@@ -29,7 +29,6 @@ const Platform = struct {
 const Request = struct {
     protocol: i64,
     request: []const u8,
-    store: []const u8 = "",
     lockfiles: []const Lockfile,
     platform: Platform,
     round: i64 = 0,
@@ -132,7 +131,7 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         message.* = try std.fmt.allocPrint(a, "unsupported platform: Terraform providers are not built for arch \"{s}\"", .{request.platform.arch});
         return error.InvalidInput;
     };
-    const lockfile = try sdk.store.onlyLockfile(Lockfile, a, request.store, request.lockfiles, message);
+    const lockfile = try sdk.store.onlyLockfile(Lockfile, a, request.lockfiles, message);
     const providers = try lock.parse(a, lockfile.path, lockfile.contents, message);
     const cx: Context = .{
         .a = a,

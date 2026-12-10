@@ -291,14 +291,14 @@ test "parseDeclareResponse reads the file globs, the rules and the options" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const decl = try parseDeclareResponse(a, "tf", "{\"protocol\":2,\"files\":[\"**/*.tf\"],\"rules\":[{\"rule\":\"terraform_module\",\"kind\":\"required\",\"when\":\"w\"},{\"rule\":\"terraform_apply\",\"kind\":\"default\",\"name\":\"apply\",\"when\":\"w\"},{\"rule\":\"*\",\"kind\":\"existing\",\"when\":\"w\"}],\"options\":[{\"name\":\"mode\",\"type\":\"strings\",\"about\":\"a\"}]}", null);
+    const decl = try parseDeclareResponse(a, "tf", "{\"protocol\":3,\"files\":[\"**/*.tf\"],\"rules\":[{\"rule\":\"terraform_module\",\"kind\":\"required\",\"when\":\"w\"},{\"rule\":\"terraform_apply\",\"kind\":\"default\",\"name\":\"apply\",\"when\":\"w\"},{\"rule\":\"*\",\"kind\":\"existing\",\"when\":\"w\"}],\"options\":[{\"name\":\"mode\",\"type\":\"strings\",\"about\":\"a\"}]}", null);
     try testing.expectEqualStrings("**/*.tf", decl.files[0]);
     try testing.expectEqual(Kind.default, decl.find("terraform_apply").?.kind);
     try testing.expectEqualStrings("apply", decl.find("terraform_apply").?.name.?);
     try testing.expect(decl.find("terraform_module").?.name == null);
     try testing.expect(decl.coversAny());
     try testing.expectEqual(OptionType.strings, decl.options[0].type);
-    try testing.expectEqual(0, (try parseDeclareResponse(a, "tf", "{\"protocol\":2,\"files\":[],\"rules\":[]}", null)).options.len);
+    try testing.expectEqual(0, (try parseDeclareResponse(a, "tf", "{\"protocol\":3,\"files\":[],\"rules\":[]}", null)).options.len);
 }
 
 test "parseDeclareResponse rejects a malformed declaration, naming the plugin" {
@@ -309,25 +309,25 @@ test "parseDeclareResponse rejects a malformed declaration, naming the plugin" {
     defer diag.deinit();
     const r = "\"when\":\"w\"";
     const cases = [_]struct { json: []const u8, msg: []const u8 }{
-        .{ .json = "{\"protocol\":1,\"files\":[],\"rules\":[]}", .msg = "response protocol is not 2" },
-        .{ .json = "{\"protocol\":2,\"rules\":[]}", .msg = "\"files\" is missing" },
-        .{ .json = "{\"protocol\":2,\"files\":[\"/abs/**\"],\"rules\":[]}", .msg = "file glob \"/abs/**\" is not workspace-relative" },
-        .{ .json = "{\"protocol\":2,\"files\":[]}", .msg = "\"rules\" is missing" },
-        .{ .json = "{\"protocol\":2,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"maybe\"," ++ r ++ "}]}", .msg = "rule \"a\" has kind \"maybe\" (expected \"required\", \"default\" or \"existing\")" },
-        .{ .json = "{\"protocol\":2,\"files\":[],\"rules\":[{\"rule\":\"a b\",\"kind\":\"default\"," ++ r ++ "}]}", .msg = "rule \"a b\" is not a bare KDL identifier" },
-        .{ .json = "{\"protocol\":2,\"files\":[],\"rules\":[{\"rule\":\"*\",\"kind\":\"default\"," ++ r ++ "}]}", .msg = "rule \"*\" must have kind \"existing\"" },
-        .{ .json = "{\"protocol\":2,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"default\"," ++ r ++ "},{\"rule\":\"a\",\"kind\":\"existing\"," ++ r ++ "}]}", .msg = "rule \"a\" is declared twice" },
-        .{ .json = "{\"protocol\":2,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"default\",\"name\":\"x:y\"," ++ r ++ "}]}", .msg = "rule \"a\" has default name \"x:y\", which is not a valid target name" },
-        .{ .json = "{\"protocol\":2,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"default\"}]}", .msg = "rule \"when\" is missing" },
-        .{ .json = "{\"protocol\":2,\"files\":[],\"rules\":[],\"options\":[{\"name\":\"o\",\"type\":\"int\",\"about\":\"a\"}]}", .msg = "option \"o\" has type \"int\" (expected \"string\", \"strings\" or \"bool\")" },
-        .{ .json = "{\"protocol\":2,\"files\":[],\"rules\":[],\"options\":[{\"name\":\"o\",\"type\":\"bool\",\"about\":\"a\"},{\"name\":\"o\",\"type\":\"bool\",\"about\":\"a\"}]}", .msg = "option \"o\" is declared twice" },
+        .{ .json = "{\"protocol\":1,\"files\":[],\"rules\":[]}", .msg = "response protocol is not 3" },
+        .{ .json = "{\"protocol\":3,\"rules\":[]}", .msg = "\"files\" is missing" },
+        .{ .json = "{\"protocol\":3,\"files\":[\"/abs/**\"],\"rules\":[]}", .msg = "file glob \"/abs/**\" is not workspace-relative" },
+        .{ .json = "{\"protocol\":3,\"files\":[]}", .msg = "\"rules\" is missing" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"maybe\"," ++ r ++ "}]}", .msg = "rule \"a\" has kind \"maybe\" (expected \"required\", \"default\" or \"existing\")" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"a b\",\"kind\":\"default\"," ++ r ++ "}]}", .msg = "rule \"a b\" is not a bare KDL identifier" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"*\",\"kind\":\"default\"," ++ r ++ "}]}", .msg = "rule \"*\" must have kind \"existing\"" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"default\"," ++ r ++ "},{\"rule\":\"a\",\"kind\":\"existing\"," ++ r ++ "}]}", .msg = "rule \"a\" is declared twice" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"default\",\"name\":\"x:y\"," ++ r ++ "}]}", .msg = "rule \"a\" has default name \"x:y\", which is not a valid target name" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"default\"}]}", .msg = "rule \"when\" is missing" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[],\"options\":[{\"name\":\"o\",\"type\":\"int\",\"about\":\"a\"}]}", .msg = "option \"o\" has type \"int\" (expected \"string\", \"strings\" or \"bool\")" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[],\"options\":[{\"name\":\"o\",\"type\":\"bool\",\"about\":\"a\"},{\"name\":\"o\",\"type\":\"bool\",\"about\":\"a\"}]}", .msg = "option \"o\" is declared twice" },
     };
     for (cases) |case| {
         try testing.expectError(error.InvalidResolverOutput, parseDeclareResponse(a, "tf", case.json, &diag));
-        const want = try std.fmt.allocPrint(a, "resolver \"tf\" broke protocol 2: {s}", .{case.msg});
+        const want = try std.fmt.allocPrint(a, "resolver \"tf\" broke protocol 3: {s}", .{case.msg});
         try testing.expectEqualStrings(want, diag.get().?);
     }
-    try testing.expectError(error.ResolverFailed, parseDeclareResponse(a, "tf", "{\"protocol\":2,\"error\":\"no\"}", &diag));
+    try testing.expectError(error.ResolverFailed, parseDeclareResponse(a, "tf", "{\"protocol\":3,\"error\":\"no\"}", &diag));
 }
 
 test "effective merges config skips by rule, and skips a missing default rule everywhere with one warning" {

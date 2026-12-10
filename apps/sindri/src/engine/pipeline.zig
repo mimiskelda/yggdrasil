@@ -197,7 +197,7 @@ pub const BuildOptions = struct {
     skip_incompatible: bool = false,
     run_steps: bool = false,
     all_rules: bool = false,
-    building_store_plugins: bool = false,
+    building_label_plugins: bool = false,
     analysis_only: bool = false,
 };
 
@@ -1620,7 +1620,7 @@ const ToolchainSets = struct {
         ws_root: []const u8,
         cas: *LocalCas,
         own: *workspace_mod.WorkspaceConfig,
-        store_plugin_paths: StorePluginPaths,
+        plugin_paths: PluginPaths,
         is_remote: bool,
         remote_platform: ?toolchains_mod.Platform,
         target: toolchains_mod.Platform,
@@ -1632,11 +1632,10 @@ const ToolchainSets = struct {
         else
             .local;
         const execution = try execution_platform.select(own.arena.allocator(), executor, target, diag);
-        const plugin_module_paths = store_plugin_paths.stores;
         const plugins = try gpa.alloc(?toolchains_mod.PluginModule, own.plugins.len);
         defer gpa.free(plugins);
         for (own.plugins, plugins, 0..) |p, *dst, i| {
-            const built: ?[]const u8 = if (i < store_plugin_paths.plugins.len) store_plugin_paths.plugins[i] else null;
+            const built: ?[]const u8 = if (i < plugin_paths.plugins.len) plugin_paths.plugins[i] else null;
             const file_path: ?[]const u8 = switch (p.module) {
                 .path => |path| path,
                 .label => built,
@@ -1649,43 +1648,18 @@ const ToolchainSets = struct {
             };
             dst.* = .{ .module = if (p.module == .label) .{ .path = built.? } else p.module, .sha256 = sha };
         }
-        const store_locks = try gpa.alloc([]const ?[32]u8, own.plugin_stores.len);
-        @memset(store_locks, &.{});
-        defer {
-            for (store_locks) |l| gpa.free(l);
-            gpa.free(store_locks);
-        }
-        const store_modules = try gpa.alloc(?[32]u8, own.plugin_stores.len);
-        defer gpa.free(store_modules);
-        for (own.plugin_stores, store_locks, store_modules, 0..) |ps, *l, *m, i| {
-            const sums = try gpa.alloc(?[32]u8, ps.lockfiles.len);
-            for (ps.lockfiles, sums) |path, *sum| sum.* = lockfileSha256(io, gpa, ws_root, path);
-            l.* = sums;
-            const module_path: ?[]const u8 = switch (ps.module) {
-                .path => |path| path,
-                .label => if (i < plugin_module_paths.len) plugin_module_paths[i] else null,
-                .http => null,
-            };
-            m.* = if (module_path) |path| lockfileSha256(io, gpa, ws_root, path) else null;
-        }
-        const lockfiles: toolchains_mod.Lockfiles = .{
-            .plugin_stores = store_locks,
-            .plugin_modules = store_modules,
-            .plugin_module_paths = plugin_module_paths,
-            .plugins = plugins,
-        };
         const rs = try gpa.create(toolchains_mod.RuleScripts);
         errdefer gpa.destroy(rs);
         rs.* = .{};
         const host = try gpa.create(toolchains_mod.Set);
         errdefer gpa.destroy(host);
-        host.* = try toolchains_mod.Set.initWithLockfiles(gpa, own, toolchains_mod.Platform.host, lockfiles);
+        host.* = try toolchains_mod.Set.init(gpa, own, toolchains_mod.Platform.host, plugins);
         errdefer host.deinit();
         var remote: ?*toolchains_mod.Set = null;
         if (is_remote) {
             const r = try gpa.create(toolchains_mod.Set);
             errdefer gpa.destroy(r);
-            r.* = try toolchains_mod.Set.initWithLockfiles(gpa, own, execution.platform(), lockfiles);
+            r.* = try toolchains_mod.Set.init(gpa, own, execution.platform(), plugins);
             remote = r;
         }
         host.attach(ws_root, cas);
@@ -1750,13 +1724,12 @@ fn reachableSourcePaths(a: Allocator, target_map: *const std.StringHashMapUnmana
     return paths.items;
 }
 
-const StorePluginPaths = struct {
+const PluginPaths = struct {
     plugins: []const ?[]const u8 = &.{},
-    stores: []const ?[]const u8 = &.{},
 };
 
-fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, ws: *const workspace_mod.WorkspaceConfig) !StorePluginPaths {
-    if (opts.building_store_plugins) return .{};
+fn buildLabelPlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, ws: *const workspace_mod.WorkspaceConfig) !PluginPaths {
+    if (opts.building_label_plugins) return .{};
     var labels: std.ArrayList([]const u8) = .empty;
     for (ws.plugins) |p| {
         if (p.module != .label) continue;
@@ -1765,7 +1738,7 @@ fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
         } else try labels.append(a, p.module.label);
     }
     if (labels.items.len == 0) return .{};
-    if (!opts.all_rules and onlyStorePluginLabels(opts.target_labels, labels.items)) return .{};
+    if (!opts.all_rules and onlyPluginLabels(opts.target_labels, labels.items)) return .{};
     var remote = opts.remote;
     if (remote.download_outputs == .minimal) remote.download_outputs = .toplevel;
     const built = try buildWasmModules(io, gpa, a, .{
@@ -1783,7 +1756,7 @@ fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
         .action_output = opts.action_output,
         .remote = remote,
         .trace = opts.trace,
-        .building_store_plugins = true,
+        .building_label_plugins = true,
     });
     const builtPath = struct {
         fn of(ls: []const []const u8, bs: []const []const u8, module: workspace_mod.PluginModule) ?[]const u8 {
@@ -1796,12 +1769,10 @@ fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
     }.of;
     const plugins = try a.alloc(?[]const u8, ws.plugins.len);
     for (ws.plugins, plugins) |p, *path| path.* = builtPath(labels.items, built, p.module);
-    const stores = try a.alloc(?[]const u8, ws.plugin_stores.len);
-    for (ws.plugin_stores, stores) |ps, *path| path.* = builtPath(labels.items, built, ps.module);
-    return .{ .plugins = plugins, .stores = stores };
+    return .{ .plugins = plugins };
 }
 
-fn onlyStorePluginLabels(targets: []const []const u8, plugin_labels: []const []const u8) bool {
+fn onlyPluginLabels(targets: []const []const u8, plugin_labels: []const []const u8) bool {
     if (targets.len == 0) return false;
     for (targets) |t| {
         const target = label_mod.Label.parseCanonical(t) catch return false;
@@ -1820,7 +1791,7 @@ pub fn analyzeStores(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions) a
     defer ac.deinit(io);
     var analysis = opts;
     analysis.analysis_only = true;
-    analysis.building_store_plugins = true;
+    analysis.building_label_plugins = true;
     analysis.tests_only = false;
     analysis.all_rules = false;
     analysis.remote = .{};
@@ -1950,9 +1921,9 @@ fn executeHermeticPhaseWith(
     defer gpa.free(ws_source);
 
     const own_ws = try ToolchainSets.parseWorkspace(gpa, ws_source, opts.diagnostic);
-    var store_plugins_arena = std.heap.ArenaAllocator.init(gpa);
-    defer store_plugins_arena.deinit();
-    const store_plugin_paths = buildStorePlugins(io, gpa, store_plugins_arena.allocator(), opts, own_ws) catch |err| {
+    var label_plugins_arena = std.heap.ArenaAllocator.init(gpa);
+    defer label_plugins_arena.deinit();
+    const plugin_paths = buildLabelPlugins(io, gpa, label_plugins_arena.allocator(), opts, own_ws) catch |err| {
         ToolchainSets.destroyWorkspace(gpa, own_ws);
         return err;
     };
@@ -1962,7 +1933,7 @@ fn executeHermeticPhaseWith(
         opts.workspace_root,
         cas,
         own_ws,
-        store_plugin_paths,
+        plugin_paths,
         remote_ptr != null,
         opts.remote.platform,
         .{ .os = opts.config.os, .arch = opts.config.arch },
@@ -3118,11 +3089,11 @@ test "computeRuleContextDigest asks zig for its version and reports a missing zi
     try std.testing.expectEqualStrings(rule_cache.zig_not_found_message ++ " (tried `/nonexistent/sindri-test/zig`)", diag.get().?);
 }
 
-test "onlyStorePluginLabels holds only when every target is one of the store plugins' labels" {
+test "onlyPluginLabels holds only when every target is one of the plugins' labels" {
     const plugins = [_][]const u8{ "//tools/go:wasm", "//tools/rust" };
-    try std.testing.expect(onlyStorePluginLabels(&.{"//tools/go:wasm"}, &plugins));
-    try std.testing.expect(onlyStorePluginLabels(&.{ "//tools/rust:rust", "//tools/go:wasm" }, &plugins));
-    try std.testing.expect(!onlyStorePluginLabels(&.{ "//tools/go:wasm", "//app:bin" }, &plugins));
-    try std.testing.expect(!onlyStorePluginLabels(&.{"//tools/..."}, &plugins));
-    try std.testing.expect(!onlyStorePluginLabels(&.{}, &plugins));
+    try std.testing.expect(onlyPluginLabels(&.{"//tools/go:wasm"}, &plugins));
+    try std.testing.expect(onlyPluginLabels(&.{ "//tools/rust:rust", "//tools/go:wasm" }, &plugins));
+    try std.testing.expect(!onlyPluginLabels(&.{ "//tools/go:wasm", "//app:bin" }, &plugins));
+    try std.testing.expect(!onlyPluginLabels(&.{"//tools/..."}, &plugins));
+    try std.testing.expect(!onlyPluginLabels(&.{}, &plugins));
 }

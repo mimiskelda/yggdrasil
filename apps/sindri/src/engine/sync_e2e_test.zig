@@ -344,48 +344,8 @@ test "sync fails without a plugin with a sync capability, and builds every plugi
     try ws.expectFile("libs/a/BUILD.kdl", a_synced);
 }
 
-test "the resolve request lists the stores of the resolver's own plugin" {
-    var ws = try Workspace.init(&.{
-        .{ "libs/a/a.fixture", "" },
-        .{ "apps/x/x.fixture", "" },
-        .{ "tools/t/t.fixture", "" },
-    });
-    defer ws.deinit();
-    var out: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer out.deinit();
-    var diag = sync_runner.Diagnostic.init(testing.allocator);
-    defer diag.deinit();
-
-    try write(ws.tmp.dir, "WORKSPACE.kdl",
-        \\rules_dir "rules"
-        \\plugin "fixture" wasm="resolvers/fixture.wasm" {
-        \\    sync { include "libs/**"; }
-        \\    store "s_live" {
-        \\        lockfile "libs/a/a.lock"
-        \\    }
-        \\    store "s_dns" {
-        \\        lockfile "libs/dns/a.lock" "libs/dns/b.lock" "libs/dns/c.lock"
-        \\    }
-        \\}
-        \\plugin "other" wasm="resolvers/fixture.wasm" {
-        \\    sync { include "apps/**"; }
-        \\    store "s_other" {
-        \\        lockfile "apps/x/x.lock"
-        \\    }
-        \\}
-        \\plugin "plain" wasm="resolvers/fixture.wasm" {
-        \\    sync { include "tools/**"; }
-        \\}
-        \\
-    );
-    _ = try ws.sync(.{}, &out.writer, &diag);
-    try ws.expectFile("libs/a/BUILD.kdl", "fixture_lib \"a\" {\n    srcs \"a.fixture\" \"store:s_live:libs/a/a.lock:libs/a/a.lock\" \"store:s_dns:libs/dns/a.lock:libs/dns/a.lock+libs/dns/b.lock+libs/dns/c.lock\"\n}\n");
-    try ws.expectFile("apps/x/BUILD.kdl", "fixture_lib \"x\" {\n    srcs \"x.fixture\" \"store:s_other:apps/x/x.lock:apps/x/x.lock\"\n}\n");
-    try ws.expectFile("tools/t/BUILD.kdl", "fixture_lib \"t\" {\n    srcs \"t.fixture\"\n}\n");
-}
-
 test "a created target gets the resolver's attrs, and sync leaves them alone afterwards" {
-    var ws = try Workspace.init(&.{.{ "libs/a/a.fixture", "attr providers tf_live\nattr mode strict\n" }});
+    var ws = try Workspace.init(&.{.{ "libs/a/a.fixture", "attr edition 2024\nattr mode strict\n" }});
     defer ws.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
@@ -393,9 +353,9 @@ test "a created target gets the resolver's attrs, and sync leaves them alone aft
     defer diag.deinit();
 
     _ = try ws.sync(.{}, &out.writer, &diag);
-    try ws.expectFile("libs/a/BUILD.kdl", "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n    providers \"tf_live\"\n    mode \"strict\"\n}\n");
+    try ws.expectFile("libs/a/BUILD.kdl", "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n    edition \"2024\"\n    mode \"strict\"\n}\n");
 
-    const edited = "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n    providers \"other\"\n}\n";
+    const edited = "fixture_lib \"a\" {\n    srcs \"a.fixture\"\n    edition \"other\"\n}\n";
     try write(ws.tmp.dir, "libs/a/BUILD.kdl", edited);
     out.clearRetainingCapacity();
     try testing.expectEqual(0, (try ws.sync(.{}, &out.writer, &diag)).files);
@@ -413,8 +373,8 @@ test "a plugin whose sindri_plugin offers no sync or another sync protocol fails
     try testing.expectEqual(2, (try ws.sync(.{ .check = true }, &out.writer, &diag)).files);
 
     const cases = [_]struct { reply: []const u8, msg: []const u8 }{
-        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"store\":1}}", .msg = "plugin \"fixture\" has no `sync` capability, which this Sindri needs at protocol 2" },
-        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":1}}", .msg = "plugin \"fixture\" offers `sync` protocol 1, but this Sindri speaks sync protocol 2; update the plugin" },
+        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"store\":1}}", .msg = "plugin \"fixture\" has no `sync` capability, which this Sindri needs at protocol 3" },
+        .{ .reply = "{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":1}}", .msg = "plugin \"fixture\" offers `sync` protocol 1, but this Sindri speaks sync protocol 3; update the plugin" },
     };
     for (cases) |case| {
         const module = try wat_fixture.pluginReplyWasm(testing.allocator, case.reply);

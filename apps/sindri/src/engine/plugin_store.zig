@@ -48,7 +48,7 @@ pub const parseIntegrity = plugin_store_protocol.parseIntegrity;
 pub const checkPlan = plugin_store_protocol.checkPlan;
 
 pub const InstallSpec = struct {
-    name: []const u8,
+    label: []const u8,
     plugin: []const u8,
     module: workspace_mod.PluginModule,
     module_sha256: [32]u8,
@@ -138,7 +138,7 @@ pub fn install(io: Io, gpa: Allocator, ws_root: []const u8, cas: *local_cas.Loca
     const ctx: Fill = .{ .io = io, .gpa = gpa, .cas = cas, .spec = spec, .diag = diag, .tree_read_only = &tree_read_only };
     try package_store.install(io, gpa, ws_root, cas.store_path, .{
         .what = "store",
-        .name = spec.name,
+        .name = spec.label,
         .dest_rel = spec.dest_rel,
         .marker = spec.marker,
         .read_only = true,
@@ -155,7 +155,7 @@ const Fill = struct {
     tree_read_only: *bool,
 
     fn who(f: *const Fill) Who {
-        return .{ .store = f.spec.name, .plugin = f.spec.plugin };
+        return .{ .store = f.spec.label, .plugin = f.spec.plugin };
     }
 
     fn run(f: *const Fill, ws_dir: Io.Dir, store: Io.Dir) !void {
@@ -166,7 +166,7 @@ const Fill = struct {
         const texts = try a.alloc(LockfileText, spec.lockfiles.len);
         const locks = try a.alloc([]const u8, spec.lockfiles.len);
         for (spec.lockfiles, texts, locks) |lf, *text, *lock| {
-            lock.* = try package_store.readLockfile(f.io, a, ws_dir, "store", spec.name, lf.path, lf.sha256, f.diag);
+            lock.* = try package_store.readLockfile(f.io, a, ws_dir, "store", spec.label, lf.path, lf.sha256, f.diag);
             if (!std.unicode.utf8ValidateSlice(lock.*)) {
                 f.who().report(f.diag, "lock file {s} is not UTF-8 text", .{lf.path});
                 return error.LockfileNotUtf8;
@@ -182,7 +182,7 @@ const Fill = struct {
         const caps = try plugin.query(a, &host, module, spec.plugin, f.diag);
         try plugin.require(caps, spec.plugin, .store, protocol_version, f.diag);
 
-        const req: Request = .{ .store = spec.name, .lockfiles = texts, .os = spec.os, .arch = spec.arch };
+        const req: Request = .{ .lockfiles = texts, .os = spec.os, .arch = spec.arch };
         var round: u32 = 0;
         var responses: []const Response = &.{};
         const plan = while (true) : (round += 1) {
@@ -497,7 +497,7 @@ const Workspace = struct {
         errdefer ws.deinit(gpa);
         try ws.tmp.dir.writeFile(testing.io, .{ .sub_path = "plugin.wasm", .data = module });
         return .{ .ws = ws, .spec = .{
-            .name = "pkgs",
+            .label = "pkgs",
             .plugin = "fixture",
             .module = .{ .path = "plugin.wasm" },
             .module_sha256 = sha256Of(module),
@@ -715,7 +715,7 @@ test "install refuses a module without the store capability, a module changed si
         var w = try Workspace.init(gpa, "base http://127.0.0.1:1\n", sync_fixture.wasm);
         defer w.deinit();
         try testing.expectError(error.PluginCapabilityMissing, w.installStore(&diag));
-        try testing.expectEqualStrings("plugin \"fixture\" has no `store` capability, which this Sindri needs at protocol 3", diag.get().?);
+        try testing.expectEqualStrings("plugin \"fixture\" has no `store` capability, which this Sindri needs at protocol 4", diag.get().?);
     }
     {
         var w = try Workspace.init(gpa, "base http://127.0.0.1:1\n", store_fixture.wasm);
@@ -929,7 +929,7 @@ test "install refuses a plugin that offers store protocol 1, naming both protoco
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
     try testing.expectError(error.PluginCapabilityMissing, w.installStore(&diag));
-    try testing.expectEqualStrings("plugin \"fixture\" offers `store` protocol 1, but this Sindri speaks store protocol 3; update the plugin", diag.get().?);
+    try testing.expectEqualStrings("plugin \"fixture\" offers `store` protocol 1, but this Sindri speaks store protocol 4; update the plugin", diag.get().?);
     try testing.expect(!w.published());
 }
 
@@ -977,7 +977,7 @@ test "install refuses a checked pin no lock file holds and a checked archive wit
     const Case = struct { mode: []const u8, err: anyerror, msg: []const u8 };
     const unpinned = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): the plugin returned archive {s}/alpha.zip with checked mus-ahpla:1h, which the lock file does not pin; refusing to download it", .{reg.base});
     defer gpa.free(unpinned);
-    const unchecked = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): broke store protocol 3: archive {s}/alpha.zip is pinned by \"checked\", which needs \"check\": true", .{reg.base});
+    const unchecked = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): broke store protocol 4: archive {s}/alpha.zip is pinned by \"checked\", which needs \"check\": true", .{reg.base});
     defer gpa.free(unchecked);
     for ([_]Case{
         .{ .mode = "unpinned-hash", .err = error.HashNotInLockfile, .msg = unpinned },
@@ -1183,7 +1183,7 @@ test "install refuses a file inside a file archive's dest, and strip_components 
     var reg = try Registry.init(gpa);
     defer reg.deinit();
     const Case = struct { mode: []const u8, err: anyerror, msg: []const u8 };
-    const broke = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): broke store protocol 3: archive {s}/delta.bin has format \"file\", which needs strip_components 0 and normalize false", .{reg.base});
+    const broke = try std.fmt.allocPrint(gpa, "store \"pkgs\" (plugin \"fixture\"): broke store protocol 4: archive {s}/delta.bin has format \"file\", which needs strip_components 0 and normalize false", .{reg.base});
     defer gpa.free(broke);
     for ([_]Case{
         .{ .mode = "file-inside", .err = error.StorePathConflict, .msg = "store \"pkgs\" (plugin \"fixture\"): \"files/delta/x\" lies inside archive dest \"files/delta\"" },

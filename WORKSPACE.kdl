@@ -7,10 +7,10 @@ rules_dir "libs/zig/build-rules"
 // mise.toml, rules_dir's .zig rules, sindri-rule/ and scripts/ and
 // WORKSPACE.kdl are global, so changing a toolchain pin below marks every target affected.
 // The Zig rule library is global through its real path (rules_dir reaches it by a symlink).
-// The root package.json and bun.lock (the typescript plugin's `bun_packages`
-// store) are not listed: a change to them affects only the Bun targets of the
-// packages whose resolved dependencies changed
-// (docs/decisions/0031-sindri-affected-bun-lockfile.md).
+// The root package.json and bun.lock are not listed: the typescript plugin's
+// `affected` narrows a change to them to the Bun targets of the packages whose
+// resolved dependencies changed
+// (docs/decisions/2026-12-10-bun-workspace-defines-the-package-store.md).
 affected {
     global_inputs "sindri" "apps/sindri/build.zig" "apps/sindri/build.zig.zon" "apps/sindri/BUILD.kdl" "apps/sindri/prebuilt.json" "apps/sindri/wasmtime.version" "apps/sindri/src/**/*.zig" "apps/sindri/src/**/*.ndjson" "libs/zig/kdl/build.zig" "libs/zig/kdl/build.zig.zon" "libs/zig/kdl/src/**/*.zig" "libs/zig/curl/build.zig" "libs/zig/curl/build.zig.zon" "libs/zig/curl/src/**/*.zig" "libs/zig/sindri-rule/src/**/*.zig" "libs/zig/sindri-rule/src/**/*.go" "libs/zig/sindri-rule/src/**/go.mod"
 }

@@ -466,7 +466,7 @@ fn narrowToAffected(
             const paths = try a.alloc([]const u8, files.len);
             for (paths, files) |*p, cf| p.* = try a.dupe(u8, cf.path);
             var input: PluginInput = .{ .plugin = try a.dupe(u8, spec.name), .files = paths };
-            const ctx: PluginCall = .{ .io = io, .gpa = gpa, .s = s, .workspace_root = workspace_root, .merge_base = merge_base, .plugins = plugins, .plugin_stores = ws_config.plugin_stores, .runtime = &runtime, .input = &input };
+            const ctx: PluginCall = .{ .io = io, .gpa = gpa, .s = s, .workspace_root = workspace_root, .merge_base = merge_base, .plugins = plugins, .runtime = &runtime, .input = &input };
             switch (try runAffectedPlugin(ctx, spec, files, changed, index_targets)) {
                 .fallback => |why| input.fallback = try a.dupe(u8, why),
                 .narrowed => |n| {
@@ -558,7 +558,6 @@ const PluginCall = struct {
     workspace_root: []const u8,
     merge_base: []const u8,
     plugins: AffectedPlugins,
-    plugin_stores: []const workspace_mod.PluginStoreSpec,
     runtime: *?*PluginRuntime,
     input: *PluginInput,
 };
@@ -589,15 +588,6 @@ fn runAffectedPlugin(
     };
 }
 
-fn pluginStoreDecls(s: Allocator, stores: []const workspace_mod.PluginStoreSpec, plugin_name: []const u8, defined: []const affected_plugin.StoreDecl) ![]const affected_plugin.StoreDecl {
-    var out: std.ArrayList(affected_plugin.StoreDecl) = .empty;
-    for (stores) |ps| {
-        if (std.mem.eql(u8, ps.plugin, plugin_name)) try out.append(s, .{ .name = ps.name, .lockfiles = ps.lockfiles });
-    }
-    try out.appendSlice(s, defined);
-    return out.items;
-}
-
 fn targetDefinedStores(
     ctx: PluginCall,
     spec: workspace_mod.AffectedPluginSpec,
@@ -617,7 +607,7 @@ fn targetDefinedStores(
     var out: std.ArrayList(affected_plugin.StoreDecl) = .empty;
     for (labels.items, defs) |label, def| {
         const d = def orelse continue;
-        if (std.mem.eql(u8, d.plugin, spec.name)) try out.append(s, .{ .name = label, .lockfiles = d.lockfiles });
+        if (std.mem.eql(u8, d.plugin, spec.name)) try out.append(s, .{ .label = label, .lockfiles = d.lockfiles });
     }
     return out.items;
 }
@@ -692,8 +682,7 @@ fn runAffectedPluginInner(
         const t = targets[r.target];
         c.* = .{ .label = t.label, .package = t.package, .rule = t.rule, .srcs = t.srcs, .reads = r.reads };
     }
-    const defined = try targetDefinedStores(ctx, spec, targets, readers, diag);
-    const stores = try pluginStoreDecls(s, ctx.plugin_stores, spec.name, defined);
+    const stores = try targetDefinedStores(ctx, spec, targets, readers, diag);
     var req: affected_plugin.AffectedRequest = .{ .changed = claimed, .files = files, .stores = stores, .candidates = candidates };
     var prev = std.heap.ArenaAllocator.init(ctx.gpa);
     defer prev.deinit();
@@ -713,7 +702,7 @@ fn runAffectedPluginInner(
                     return error.TooManyReadRounds;
                 }
                 ctx.input.rounds += 1;
-                const store_root = try ensurePluginStore(ctx, rt, spec, module_path, r.store, defined, diag);
+                const store_root = try ensurePluginStore(ctx, rt, spec, module_path, r.store, stores, diag);
                 req.store = try readStore(ctx.io, c, store_root, r.store, r.paths, &rt.budget, ctx.input, diag);
                 req.state = r.state;
                 req.round += 1;
@@ -730,24 +719,21 @@ fn ensurePluginStore(
     rt: *PluginRuntime,
     spec: workspace_mod.AffectedPluginSpec,
     module_path: ?[]const u8,
-    name: []const u8,
-    defined: []const affected_plugin.StoreDecl,
+    label: []const u8,
+    stores: []const affected_plugin.StoreDecl,
     diag: *Diagnostic,
 ) ![]const u8 {
-    if (rt.store_roots.get(name)) |root| return root;
+    if (rt.store_roots.get(label)) |root| return root;
     const s = ctx.s;
-    const ws_store: ?workspace_mod.PluginStoreSpec = for (ctx.plugin_stores) |ps| {
-        if (std.mem.eql(u8, ps.name, name) and std.mem.eql(u8, ps.plugin, spec.name)) break ps;
-    } else null;
-    const lockfiles = if (ws_store) |ps| ps.lockfiles else for (defined) |d| {
-        if (std.mem.eql(u8, d.name, name)) break d.lockfiles;
+    const lockfiles = for (stores) |d| {
+        if (std.mem.eql(u8, d.label, label)) break d.lockfiles;
     } else unreachable;
     var ws_dir = try Io.Dir.openDirAbsolute(ctx.io, ctx.workspace_root, .{});
     defer ws_dir.close(ctx.io);
     const sums = try s.alloc([32]u8, lockfiles.len);
     for (lockfiles, sums) |path, *sum| {
         sum.* = sha256File(ctx.io, s, ws_dir, path) catch |err| {
-            diag.set("cannot read lock file {s} of store \"{s}\" ({s})", .{ path, name, @errorName(err) });
+            diag.set("cannot read lock file {s} of store {s} ({s})", .{ path, label, @errorName(err) });
             return err;
         };
     }
@@ -764,12 +750,9 @@ fn ensurePluginStore(
         return error.PluginModuleUnsupported;
     };
     const host = toolchains_mod.Platform.host;
-    const resolved = if (ws_store) |ps|
-        try toolchains_mod.resolvePluginStore(s, ps, module, module_sha256, sums, host.os, host.arch)
-    else
-        try toolchains_mod.resolveTargetStore(s, name, .{ .name = spec.name, .module = spec.module }, .{ .module = module, .sha256 = module_sha256 }, lockfiles, sums, host);
+    const resolved = try toolchains_mod.resolveTargetStore(s, label, .{ .name = spec.name, .module = spec.module }, .{ .module = module, .sha256 = module_sha256 }, lockfiles, sums, host);
     const root = try toolchains_mod.install(ctx.io, ctx.gpa, s, ctx.workspace_root, &rt.cas, &resolved, diag);
-    try rt.store_roots.put(s, try s.dupe(u8, name), root);
+    try rt.store_roots.put(s, try s.dupe(u8, label), root);
     return root;
 }
 
@@ -831,7 +814,7 @@ fn readStore(
     const files = try a.alloc(affected_plugin.StoreFile, found.count());
     for (files, found.keys(), found.values()) |*f, path, contents| f.* = .{ .path = path, .contents = contents };
     affected_plugin.sortStoreFiles(files);
-    return .{ .name = name, .files = files, .missing = missing.items };
+    return .{ .label = name, .files = files, .missing = missing.items };
 }
 
 fn addMissing(a: Allocator, missing: *std.ArrayList([]const u8), seen: *std.StringHashMapUnmanaged(void), pattern: []const u8) !void {
@@ -880,7 +863,7 @@ const StoreReader = struct {
             return error.StoreReadTooLarge;
         }
         if (!std.unicode.utf8ValidateSlice(bytes)) {
-            r.diag.set("store file {s} of store \"{s}\" is not UTF-8 text", .{ path, r.store });
+            r.diag.set("store file {s} of store {s} is not UTF-8 text", .{ path, r.store });
             return error.InvalidSourceFile;
         }
         r.budget.files += 1;
@@ -1764,7 +1747,7 @@ test "--affected fails loudly when the base ref does not exist" {
     try std.testing.expectError(error.GitFailed, fx.run("", .{ .patterns = &.{"//stacks/..."}, .affected = .{ .base_ref = "origin/does-not-exist" } }));
 }
 
-test "--affected: an unclaimed bun.lock or package.json is an ordinary input that affects every target reading it, even beside a WORKSPACE.kdl store" {
+test "--affected: an unclaimed bun.lock or package.json is an ordinary input that affects every target reading it, even when its plugin is declared" {
     var fx = try Fixture.create();
     defer fx.deinit();
     const lock =
@@ -1782,7 +1765,7 @@ test "--affected: an unclaimed bun.lock or package.json is an ordinary input tha
         \\
     ;
     const files = [_][2][]const u8{
-        .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\" {\n    store \"bun_packages\" { lockfile \"bun.lock\" }\n}\n" },
+        .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\"\n" },
         .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
         .{
             "BUILD.kdl",
@@ -2153,7 +2136,7 @@ test "--affected: a plugin narrows a deleted claimed file that a target reads th
 fn storePluginFixture(module: []const u8) !Fixture {
     var fx = try Fixture.create();
     errdefer fx.deinit();
-    const ws = try std.fmt.allocPrint(std.testing.allocator, "workspace \"t\"\nrules_dir \"rules\"\nplugin \"deps\" wasm=\"{s}\" {{\n    store \"deps_store\" {{ lockfile \"store.lock\" }}\n    affected \"store.lock\"\n}}\n", .{module});
+    const ws = try std.fmt.allocPrint(std.testing.allocator, "workspace \"t\"\nrules_dir \"rules\"\nplugin \"deps\" wasm=\"{s}\" {{\n    affected \"store.lock\"\n}}\n", .{module});
     defer std.testing.allocator.free(ws);
     const files = [_][2][]const u8{
         .{ "WORKSPACE.kdl", ws },
@@ -2161,7 +2144,8 @@ fn storePluginFixture(module: []const u8) !Fixture {
         .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
         .{ "rules/lib.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
         .{ "rules/zig_test.zig", "pub const declared_providers = .{\"DefaultInfo\"};\n" },
-        .{ "BUILD.kdl", "lib \"lock\" {\n    srcs \"store.lock\"\n}\n" },
+        .{ "rules/store_def.zig", "pub const declared_providers = .{\"DefaultInfo\", \"StoreInfo\"};\n" },
+        .{ "BUILD.kdl", "store_def \"lock\" {\n    srcs \"store.lock\"\n}\n" },
         .{ "store.lock", "app1 1 lib1\nlib1 1 core\ncore 1\nother 1\n" },
         .{ "apps/a/BUILD.kdl", "lib \"test\" {\n    deps \"//:lock\"\n}\n" },
         .{ "apps/a/uses.txt", "app1\n" },
@@ -2177,7 +2161,19 @@ fn storePluginFixture(module: []const u8) !Fixture {
     return fx;
 }
 
-const store_req: Request = .{ .patterns = &.{ "//:lock", "//apps/...", "//libs/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
+const LockAnalyzer = struct {
+    var ctx: u8 = 0;
+
+    fn analyze(_: *anyopaque, a: Allocator, labels: []const []const u8, _: ?*Diagnostic) anyerror![]const ?StoreDef {
+        const out = try a.alloc(?StoreDef, labels.len);
+        for (labels, out) |label, *def| def.* = if (std.mem.eql(u8, label, "//:lock")) .{ .plugin = "deps", .lockfiles = &.{"store.lock"} } else null;
+        return out;
+    }
+
+    const analyzer: StoreAnalyzer = .{ .ctx = &ctx, .analyzeFn = analyze };
+};
+
+const store_req: Request = .{ .patterns = &.{ "//:lock", "//apps/...", "//libs/..." }, .affected = .{ .base_ref = "HEAD", .plugins = .{ .store_analyzer = LockAnalyzer.analyzer } }, .allow_empty = true };
 const store_readers = [_][]const u8{ "//:lock", "//apps/a:test", "//apps/b:test" };
 
 const store_dir_rel = ".sindri/" ++ toolchains_mod.store_dir;
@@ -2188,7 +2184,7 @@ fn fixtureStoreHex(lock: []const u8) [64]u8 {
     var lock_sha: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(lock, &lock_sha, .{});
     const host = toolchains_mod.Platform.host;
-    return std.fmt.bytesToHex(toolchains_mod.pluginStoreDigest(module, "deps_store", lock_sha, host.os, host.arch), .lower);
+    return std.fmt.bytesToHex(toolchains_mod.targetStoreDigest(module, &.{"store.lock"}, &.{lock_sha}, host.os, host.arch), .lower);
 }
 
 fn storePath(a: Allocator, lock: []const u8, rel: []const u8) ![]const u8 {
@@ -2287,14 +2283,14 @@ test "--affected: a read of an unknown store or a malformed pattern breaks the p
 
     const cases = [_]struct { lock: []const u8, why: []const u8 }{
         .{ .lock = "echo other a@1/deps.txt\n", .why = "store \"other\" is not one of the stores it was sent" },
-        .{ .lock = "echo deps_store a@1/**/deps.txt\n", .why = "read pattern \"a@1/**/deps.txt\" uses **" },
-        .{ .lock = "echo deps_store a@1/../x\n", .why = "has an empty, \".\" or \"..\" segment" },
-        .{ .lock = "echo deps_store /etc/passwd\n", .why = "read pattern \"/etc/passwd\" is absolute" },
-        .{ .lock = "echo deps_store */deps.txt\n", .why = "has a wildcard outside its last segment" },
+        .{ .lock = "echo //:lock a@1/**/deps.txt\n", .why = "read pattern \"a@1/**/deps.txt\" uses **" },
+        .{ .lock = "echo //:lock a@1/../x\n", .why = "has an empty, \".\" or \"..\" segment" },
+        .{ .lock = "echo //:lock /etc/passwd\n", .why = "read pattern \"/etc/passwd\" is absolute" },
+        .{ .lock = "echo //:lock */deps.txt\n", .why = "has a wildcard outside its last segment" },
     };
     for (cases) |c| {
         try fx.write("store.lock", c.lock);
-        try expectStoreFallback(&fx, "broke the affected protocol 2");
+        try expectStoreFallback(&fx, "broke the affected protocol 3");
         try expectStoreFallback(&fx, c.why);
     }
     try std.testing.expect(!exists(&fx, store_dir_rel));
@@ -2310,7 +2306,7 @@ test "--affected: a store already on disk is read as it is, one file per path, w
     defer arena.deinit();
     const a = arena.allocator();
 
-    const lock = "echo deps_store a@1/*.txt a@1/deps.txt b@1/deps.txt a@1/sub a@1/link.txt zz/*.txt a@1/*.none top.txt .extracted\n";
+    const lock = "echo //:lock a@1/*.txt a@1/deps.txt b@1/deps.txt a@1/sub a@1/link.txt zz/*.txt a@1/*.none top.txt .extracted\n";
     try fx.tmp.dir.createDirPath(io, try storePath(a, lock, "a@1/sub"));
     try fx.write(try storePath(a, lock, "a@1/deps.txt"), "x\n");
     try fx.write(try storePath(a, lock, "a@1/extra.txt"), "y\n");
@@ -2325,7 +2321,7 @@ test "--affected: a store already on disk is read as it is, one file per path, w
     try expectStrings(&store_readers, sel.labels);
     const pi = sel.affected.?.plugin_inputs[0];
     try std.testing.expectEqualStrings(
-        "the plugin failed: {\"name\":\"deps_store\",\"files\":[{\"path\":\"a@1/deps.txt\",\"contents\":\"x\\n\"},{\"path\":\"a@1/extra.txt\",\"contents\":\"y\\n\"},{\"path\":\"top.txt\",\"contents\":\"t\\n\"}]," ++
+        "the plugin failed: {\"label\":\"//:lock\",\"files\":[{\"path\":\"a@1/deps.txt\",\"contents\":\"x\\n\"},{\"path\":\"a@1/extra.txt\",\"contents\":\"y\\n\"},{\"path\":\"top.txt\",\"contents\":\"t\\n\"}]," ++
             "\"missing\":[\"b@1/deps.txt\",\"a@1/sub\",\"a@1/link.txt\",\"zz/*.txt\",\".extracted\"]}",
         pi.fallback.?,
     );
@@ -2342,12 +2338,12 @@ test "--affected: a store file that is not UTF-8 falls back, naming the file" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const lock = "echo deps_store a@1/*.bin\n";
+    const lock = "echo //:lock a@1/*.bin\n";
     try fx.tmp.dir.createDirPath(std.testing.io, try storePath(a, lock, "a@1"));
     try fx.write(try storePath(a, lock, "a@1/blob.bin"), "\xff\xfe");
     try fx.write(try storePath(a, lock, externals.marker_name), &fixtureStoreHex(lock));
     try fx.write("store.lock", lock);
-    try expectStoreFallback(&fx, "store file a@1/blob.bin of store \"deps_store\" is not UTF-8 text");
+    try expectStoreFallback(&fx, "store file a@1/blob.bin of store //:lock is not UTF-8 text");
 }
 
 test "--affected neither builds a plugin nor creates its store unless a file it claims changed, and keys the store on the built module" {
@@ -2368,7 +2364,7 @@ test "--affected neither builds a plugin nor creates its store unless a file it 
     };
     var builder: Builder = .{};
     var req = store_req;
-    req.affected = .{ .base_ref = "HEAD", .plugins = .{ .module_builder = .{ .ctx = &builder, .buildFn = Builder.build } } };
+    req.affected = .{ .base_ref = "HEAD", .plugins = .{ .module_builder = .{ .ctx = &builder, .buildFn = Builder.build }, .store_analyzer = LockAnalyzer.analyzer } };
 
     try fx.write("libs/zig/k/k.zig", "test { _ = 1; }\n");
     try fx.write("apps/a/uses.txt", "other\n");
@@ -2500,7 +2496,7 @@ test "--affected: a changed lock file of a target-defined store is narrowed thro
     try fx.write("store.lock", "echo //:lock top.txt\n");
     var echoed = try fx.run("", analyzer.request());
     defer echoed.deinit();
-    try std.testing.expectEqualStrings("the plugin failed: {\"name\":\"//:lock\",\"files\":[],\"missing\":[\"top.txt\"]}", echoed.affected.?.plugin_inputs[0].fallback.?);
+    try std.testing.expectEqualStrings("the plugin failed: {\"label\":\"//:lock\",\"files\":[],\"missing\":[\"top.txt\"]}", echoed.affected.?.plugin_inputs[0].fallback.?);
 }
 
 test "--affected analyses only the store-defining targets that read a changed claimed file, also when that file is not a lock file" {

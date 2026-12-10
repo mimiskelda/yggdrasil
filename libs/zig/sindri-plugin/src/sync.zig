@@ -3,7 +3,7 @@ const Allocator = std.mem.Allocator;
 const glob = @import("glob.zig");
 const reply = @import("reply.zig");
 
-pub const protocol_version = 2;
+pub const protocol_version = 3;
 
 pub const Kind = enum { required, default, existing };
 

@@ -7,7 +7,7 @@ const diagnostic = @import("../diagnostic/diagnostic.zig");
 const Diagnostic = diagnostic.Diagnostic;
 const Digest = digest_mod.Digest;
 
-pub const protocol_version = 3;
+pub const protocol_version = 4;
 pub const marker_name = ".extracted";
 pub const max_fetch_rounds = 4;
 pub const max_urls_per_round = 64;
@@ -137,7 +137,6 @@ pub const LockfileText = struct { path: []const u8, contents: []const u8 };
 const PlatformJson = struct { os: []const u8, arch: []const u8 };
 
 pub const Request = struct {
-    store: []const u8,
     lockfiles: []const LockfileText,
     os: []const u8,
     arch: []const u8,
@@ -146,7 +145,6 @@ pub const Request = struct {
         return std.json.Stringify.valueAlloc(a, .{
             .protocol = protocol_version,
             .request = "store",
-            .store = r.store,
             .lockfiles = r.lockfiles,
             .platform = PlatformJson{ .os = r.os, .arch = r.arch },
             .round = round,
@@ -158,7 +156,6 @@ pub const Request = struct {
         return std.json.Stringify.valueAlloc(a, .{
             .protocol = protocol_version,
             .request = "check",
-            .store = r.store,
             .lockfiles = r.lockfiles,
             .platform = PlatformJson{ .os = r.os, .arch = r.arch },
             .round = round,
@@ -484,19 +481,19 @@ test "parseReply reads each reply kind and names what breaks the protocol" {
     const who: Who = .{ .store = "s", .plugin = "p" };
     const sri = "sha512-" ++ @as([86]u8, @splat('A')) ++ "==";
 
-    const fetch = try parseReply(a, who, "{\"protocol\":3,\"fetch\":[\"https://a\",\"http://b\"]}", null);
+    const fetch = try parseReply(a, who, "{\"protocol\":4,\"fetch\":[\"https://a\",\"http://b\"]}", null);
     try testing.expectEqualStrings("http://b", fetch.fetch[1]);
-    try testing.expectEqualStrings("down", (try parseReply(a, who, "{\"protocol\":3,\"error\":\"down\"}", null)).failed);
-    try testing.expectEqual(@as(usize, 0), (try parseReply(a, who, "{\"protocol\":3,\"ok\":true}", null)).ok.len);
-    const verified = (try parseReply(a, who, "{\"protocol\":3,\"ok\":true,\"verified\":[\"a/b\",\"c\"]}", null)).ok;
+    try testing.expectEqualStrings("down", (try parseReply(a, who, "{\"protocol\":4,\"error\":\"down\"}", null)).failed);
+    try testing.expectEqual(@as(usize, 0), (try parseReply(a, who, "{\"protocol\":4,\"ok\":true}", null)).ok.len);
+    const verified = (try parseReply(a, who, "{\"protocol\":4,\"ok\":true,\"verified\":[\"a/b\",\"c\"]}", null)).ok;
     try testing.expectEqual(@as(usize, 2), verified.len);
     try testing.expectEqualStrings("c", verified[1]);
-    const checked = (try parseReply(a, who, "{\"protocol\":3,\"store\":{\"archives\":[{\"url\":\"https://x/m.mod\",\"checked\":\"h1:x\",\"format\":\"file\",\"dest\":\"m.mod\"}],\"check\":true}}", null)).store;
+    const checked = (try parseReply(a, who, "{\"protocol\":4,\"store\":{\"archives\":[{\"url\":\"https://x/m.mod\",\"checked\":\"h1:x\",\"format\":\"file\",\"dest\":\"m.mod\"}],\"check\":true}}", null)).store;
     try testing.expectEqual(Format.file, checked.archives[0].format);
     try testing.expectEqualStrings("h1:x", checked.archives[0].checked.?);
     try testing.expect(checked.archives[0].sha256 == null and checked.archives[0].integrity == null);
     const store = (try parseReply(a, who,
-        \\{"protocol":3,"store":{"archives":[{"url":"https://x/a.tgz","sha256":"aa","format":"tar_gz","strip_components":2,"dest":"a"},
+        \\{"protocol":4,"store":{"archives":[{"url":"https://x/a.tgz","sha256":"aa","format":"tar_gz","strip_components":2,"dest":"a"},
         \\ {"url":"https://x/b.tgz","integrity":"
     ++ sri ++
         \\","format":"tar_gz","dest":"b","normalize":true}],
@@ -513,7 +510,7 @@ test "parseReply reads each reply kind and names what breaks the protocol" {
     try testing.expect(store.files[0].executable);
     try testing.expect(store.check);
     try testing.expect(!store.read_only);
-    const bare = (try parseReply(a, who, "{\"protocol\":3,\"store\":{}}", null)).store;
+    const bare = (try parseReply(a, who, "{\"protocol\":4,\"store\":{}}", null)).store;
     try testing.expectEqual(@as(usize, 0), bare.archives.len);
     try testing.expect(!bare.check);
     try testing.expect(bare.read_only);
@@ -522,20 +519,20 @@ test "parseReply reads each reply kind and names what breaks the protocol" {
     defer diag.deinit();
     const archive_with = struct {
         fn of(comptime fields: []const u8) []const u8 {
-            return "{\"protocol\":3,\"store\":{\"archives\":[{\"url\":\"u\",\"format\":\"zip\",\"dest\":\"d\"" ++ fields ++ "}]}}";
+            return "{\"protocol\":4,\"store\":{\"archives\":[{\"url\":\"u\",\"format\":\"zip\",\"dest\":\"d\"" ++ fields ++ "}]}}";
         }
     }.of;
     const Case = struct { json: []const u8, msg: []const u8 };
     for ([_]Case{
         .{ .json = "nope", .msg = "the reply is not JSON" },
         .{ .json = "[]", .msg = "the reply is not a JSON object" },
-        .{ .json = "{\"protocol\":1,\"ok\":true}", .msg = "the reply's protocol is not 3" },
-        .{ .json = "{\"protocol\":3}", .msg = "the reply has none of \"fetch\", \"store\", \"ok\" or \"error\"" },
-        .{ .json = "{\"protocol\":3,\"ok\":false}", .msg = "\"ok\" is not true" },
-        .{ .json = "{\"protocol\":3,\"fetch\":[1]}", .msg = "a \"fetch\" entry is not a string" },
-        .{ .json = "{\"protocol\":3,\"fetch\":[],\"store\":{}}", .msg = "the reply has more than one of \"fetch\", \"store\", \"ok\" and \"error\"" },
-        .{ .json = "{\"protocol\":3,\"ok\":true,\"error\":\"x\"}", .msg = "the reply has more than one of \"fetch\", \"store\", \"ok\" and \"error\"" },
-        .{ .json = "{\"protocol\":3,\"store\":{\"archives\":[{\"url\":\"u\",\"sha256\":\"s\",\"format\":\"rar\",\"dest\":\"d\"}]}}", .msg = "archive format \"rar\" is not zip, tar, tar_gz, tar_xz, tar_zst or file" },
+        .{ .json = "{\"protocol\":1,\"ok\":true}", .msg = "the reply's protocol is not 4" },
+        .{ .json = "{\"protocol\":4}", .msg = "the reply has none of \"fetch\", \"store\", \"ok\" or \"error\"" },
+        .{ .json = "{\"protocol\":4,\"ok\":false}", .msg = "\"ok\" is not true" },
+        .{ .json = "{\"protocol\":4,\"fetch\":[1]}", .msg = "a \"fetch\" entry is not a string" },
+        .{ .json = "{\"protocol\":4,\"fetch\":[],\"store\":{}}", .msg = "the reply has more than one of \"fetch\", \"store\", \"ok\" and \"error\"" },
+        .{ .json = "{\"protocol\":4,\"ok\":true,\"error\":\"x\"}", .msg = "the reply has more than one of \"fetch\", \"store\", \"ok\" and \"error\"" },
+        .{ .json = "{\"protocol\":4,\"store\":{\"archives\":[{\"url\":\"u\",\"sha256\":\"s\",\"format\":\"rar\",\"dest\":\"d\"}]}}", .msg = "archive format \"rar\" is not zip, tar, tar_gz, tar_xz, tar_zst or file" },
         .{ .json = archive_with(",\"sha256\":\"s\",\"strip_components\":17"), .msg = "an archive's \"strip_components\" is not an integer from 0 to 16" },
         .{ .json = archive_with(""), .msg = "an archive has none of \"sha256\", \"integrity\" and \"checked\"; it needs exactly one" },
         .{ .json = archive_with(",\"sha256\":\"s\",\"integrity\":\"" ++ sri ++ "\""), .msg = "an archive has more than one of \"sha256\", \"integrity\" and \"checked\"; it needs exactly one" },
@@ -546,16 +543,16 @@ test "parseReply reads each reply kind and names what breaks the protocol" {
         .{ .json = archive_with(",\"checked\":\"\""), .msg = "an archive's \"checked\" is empty" },
         .{ .json = archive_with(",\"checked\":[]"), .msg = "an archive's \"checked\" is not a string" },
         .{ .json = archive_with(",\"sha256\":\"s\",\"checked\":\"h1:x\""), .msg = "an archive has more than one of \"sha256\", \"integrity\" and \"checked\"; it needs exactly one" },
-        .{ .json = "{\"protocol\":3,\"ok\":true,\"verified\":\"a\"}", .msg = "\"verified\" is not an array" },
-        .{ .json = "{\"protocol\":3,\"ok\":true,\"verified\":[1]}", .msg = "a \"verified\" entry is not a string" },
+        .{ .json = "{\"protocol\":4,\"ok\":true,\"verified\":\"a\"}", .msg = "\"verified\" is not an array" },
+        .{ .json = "{\"protocol\":4,\"ok\":true,\"verified\":[1]}", .msg = "a \"verified\" entry is not a string" },
         .{ .json = archive_with(",\"sha256\":\"s\",\"normalize\":\"yes\""), .msg = "an archive's \"normalize\" is not a boolean" },
-        .{ .json = "{\"protocol\":3,\"store\":{\"read_only\":0}}", .msg = "the store's \"read_only\" is not a boolean" },
-        .{ .json = "{\"protocol\":3,\"store\":{\"check\":null}}", .msg = "the store's \"check\" is not a boolean" },
-        .{ .json = "{\"protocol\":3,\"store\":{\"files\":[{\"path\":\"p\",\"contents\":\"\",\"executable\":1}]}}", .msg = "a file's \"executable\" is not a boolean" },
-        .{ .json = "{\"protocol\":3,\"store\":{\"files\":[{\"path\":\"p\"}]}}", .msg = "a file has no \"contents\"" },
+        .{ .json = "{\"protocol\":4,\"store\":{\"read_only\":0}}", .msg = "the store's \"read_only\" is not a boolean" },
+        .{ .json = "{\"protocol\":4,\"store\":{\"check\":null}}", .msg = "the store's \"check\" is not a boolean" },
+        .{ .json = "{\"protocol\":4,\"store\":{\"files\":[{\"path\":\"p\",\"contents\":\"\",\"executable\":1}]}}", .msg = "a file's \"executable\" is not a boolean" },
+        .{ .json = "{\"protocol\":4,\"store\":{\"files\":[{\"path\":\"p\"}]}}", .msg = "a file has no \"contents\"" },
     }) |c| {
         try testing.expectError(error.PluginProtocol, parseReply(a, who, c.json, &diag));
-        const prefix = "store \"s\" (plugin \"p\"): broke store protocol 3: ";
+        const prefix = "store \"s\" (plugin \"p\"): broke store protocol 4: ";
         const got = diag.get().?;
         try testing.expect(std.mem.startsWith(u8, got, prefix));
         try testing.expectEqualStrings(c.msg, got[prefix.len..]);
@@ -566,14 +563,14 @@ test "store and check requests carry every lock file in order, the platform, the
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const req: Request = .{ .store = "tf", .lockfiles = &.{ .{ .path = "infra/.terraform.lock.hcl", .contents = "provider \"x\" {}\n" }, .{ .path = "infra/b.lock", .contents = "b" } }, .os = "linux", .arch = "aarch64" };
+    const req: Request = .{ .lockfiles = &.{ .{ .path = "infra/.terraform.lock.hcl", .contents = "provider \"x\" {}\n" }, .{ .path = "infra/b.lock", .contents = "b" } }, .os = "linux", .arch = "aarch64" };
     try testing.expectEqualStrings(
-        \\{"protocol":3,"request":"store","store":"tf","lockfiles":[{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},{"path":"infra/b.lock","contents":"b"}],"platform":{"os":"linux","arch":"aarch64"},"round":0,"responses":[]}
+        \\{"protocol":4,"request":"store","lockfiles":[{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},{"path":"infra/b.lock","contents":"b"}],"platform":{"os":"linux","arch":"aarch64"},"round":0,"responses":[]}
     , try req.storeJson(a, 0, &.{}));
     try testing.expectEqualStrings(
-        \\{"protocol":3,"request":"store","store":"tf","lockfiles":[{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},{"path":"infra/b.lock","contents":"b"}],"platform":{"os":"linux","arch":"aarch64"},"round":1,"responses":[{"url":"https://r/i","status":404,"body":"gone"}]}
+        \\{"protocol":4,"request":"store","lockfiles":[{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},{"path":"infra/b.lock","contents":"b"}],"platform":{"os":"linux","arch":"aarch64"},"round":1,"responses":[{"url":"https://r/i","status":404,"body":"gone"}]}
     , try req.storeJson(a, 1, &.{.{ .url = "https://r/i", .status = 404, .body = "gone" }}));
     try testing.expectEqualStrings(
-        \\{"protocol":3,"request":"check","store":"tf","lockfiles":[{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},{"path":"infra/b.lock","contents":"b"}],"platform":{"os":"linux","arch":"aarch64"},"round":2,"listing":[{"path":"a/b","sha256":"00","executable":true}]}
+        \\{"protocol":4,"request":"check","lockfiles":[{"path":"infra/.terraform.lock.hcl","contents":"provider \"x\" {}\n"},{"path":"infra/b.lock","contents":"b"}],"platform":{"os":"linux","arch":"aarch64"},"round":2,"listing":[{"path":"a/b","sha256":"00","executable":true}]}
     , try req.checkJson(a, 2, &.{.{ .path = "a/b", .sha256 = "00", .executable = true }}));
 }

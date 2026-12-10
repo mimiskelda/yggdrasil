@@ -14,7 +14,7 @@ fn pack(out: []const u8) i64 {
 }
 
 export fn sindri_plugin(_: i32, _: i32) i64 {
-    return pack("{\"protocol\":1,\"capabilities\":{\"sync\":2}}");
+    return pack("{\"protocol\":1,\"capabilities\":{\"sync\":3}}");
 }
 
 export fn sindri_resolve(ptr: i32, len: i32) i64 {
@@ -31,7 +31,7 @@ fn respond(input: []const u8) ![]const u8 {
     try jws.beginObject();
     if (std.mem.eql(u8, kind, "declare")) {
         try jws.objectField("protocol");
-        try jws.write(2);
+        try jws.write(3);
         try jws.objectField("files");
         try jws.write(&[_][]const u8{"**/*.fixture"});
         try jws.objectField("rules");
@@ -49,7 +49,7 @@ fn respond(input: []const u8) ![]const u8 {
     const skips = request.object.get("skip").?.array.items;
     const suffix = if (request.object.get("options").?.object.get("suffix")) |v| v.string else "-test";
     try jws.objectField("protocol");
-    try jws.write(2);
+    try jws.write(3);
     try jws.objectField("packages");
     try jws.beginArray();
     for (request.object.get("files").?.array.items) |file| {
@@ -91,14 +91,6 @@ fn respond(input: []const u8) ![]const u8 {
         try jws.objectField("srcs");
         try jws.beginArray();
         try jws.write(base);
-        if (request.object.get("stores")) |stores| for (stores.array.items) |store| {
-            var lockfiles: std.ArrayList(u8) = .empty;
-            for (store.object.get("lockfiles").?.array.items, 0..) |lockfile, i| {
-                if (i > 0) try lockfiles.append(gpa, '+');
-                try lockfiles.appendSlice(gpa, lockfile.string);
-            }
-            try jws.write(try std.fmt.allocPrint(gpa, "store:{s}:{s}:{s}", .{ store.object.get("name").?.string, store.object.get("lockfile").?.string, lockfiles.items }));
-        };
         try jws.endArray();
         try jws.objectField("provides");
         try jws.write(provides.items);

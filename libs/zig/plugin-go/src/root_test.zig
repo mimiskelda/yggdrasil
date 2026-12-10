@@ -8,8 +8,8 @@ fn call(input: []const u8, expected: []const u8) !void {
     try testing.expectEqualStrings(expected, try root.plugin(arena.allocator(), input));
 }
 
-test "plugin request answers sync 2, store 3 and affected 2" {
-    try call("{\"protocol\":1,\"request\":\"plugin\"}", "{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3,\"affected\":2}}");
+test "plugin request answers sync 3, store 4 and affected 3" {
+    try call("{\"protocol\":1,\"request\":\"plugin\"}", "{\"protocol\":1,\"capabilities\":{\"sync\":3,\"store\":4,\"affected\":3}}");
 }
 
 test "plugin request rejects another protocol, another request and malformed JSON" {

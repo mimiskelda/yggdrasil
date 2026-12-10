@@ -29,7 +29,7 @@ test "declare answers with the protocol, the file globs, the rules and the optio
         .options = &.{.{ .name = "mode", .type = .string, .about = "how" }},
     });
     try std.testing.expectEqualStrings(
-        "{\"protocol\":2,\"files\":[\"**/*.tf\"],\"rules\":[{\"rule\":\"terraform_module\",\"kind\":\"required\",\"when\":\"every module\"},{\"rule\":\"terraform_apply\",\"kind\":\"default\",\"name\":\"apply\",\"when\":\"a root module\"}],\"options\":[{\"name\":\"mode\",\"type\":\"string\",\"about\":\"how\"}]}",
+        "{\"protocol\":3,\"files\":[\"**/*.tf\"],\"rules\":[{\"rule\":\"terraform_module\",\"kind\":\"required\",\"when\":\"every module\"},{\"rule\":\"terraform_apply\",\"kind\":\"default\",\"name\":\"apply\",\"when\":\"a root module\"}],\"options\":[{\"name\":\"mode\",\"type\":\"string\",\"about\":\"how\"}]}",
         got,
     );
 }

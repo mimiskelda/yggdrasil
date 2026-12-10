@@ -61,29 +61,6 @@ fn hashStr(h: *Sha256, s: []const u8) void {
     h.update(s);
 }
 
-pub fn pluginStoreDigest(module_sha256: [32]u8, store_name: []const u8, lockfile_sha256: [32]u8, os: []const u8, arch: []const u8) [32]u8 {
-    var h = Sha256.init(.{});
-    h.update(plugin_store_key_domain);
-    const parts = [_][]const u8{ &module_sha256, store_name, &lockfile_sha256, os, arch };
-    for (parts) |p| hashStr(&h, p);
-    return h.finalResult();
-}
-
-const plugin_store_key_domain = "sindri-plugin-store-v1\x00";
-const plugin_store_lockfiles_domain = "sindri-plugin-store-lockfiles-v1\x00";
-
-pub fn lockfilesDigest(paths: []const []const u8, sha256s: []const [32]u8) [32]u8 {
-    std.debug.assert(paths.len == sha256s.len and paths.len > 0);
-    if (paths.len == 1) return sha256s[0];
-    var h = Sha256.init(.{});
-    h.update(plugin_store_lockfiles_domain);
-    for (paths, sha256s) |path, *sum| {
-        hashStr(&h, path);
-        hashStr(&h, sum);
-    }
-    return h.finalResult();
-}
-
 const target_store_key_domain = "sindri-target-store-v1\x00";
 
 pub fn targetStoreDigest(module_sha256: [32]u8, lockfile_paths: []const []const u8, lockfile_sha256s: []const [32]u8, os: []const u8, arch: []const u8) [32]u8 {
@@ -221,7 +198,6 @@ test "a target-defined store keys on the module, every lock file path and sha256
         targetStoreDigest(module_a, &.{"go.work.sum"}, &.{sum_a}, "linux", "x86_64"),
         targetStoreDigest(module_a, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_b }, "macos", "x86_64"),
         targetStoreDigest(module_a, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_b }, "linux", "aarch64"),
-        pluginStoreDigest(module_a, "go_modules", sum_a, "linux", "x86_64"),
     };
     for (variants, 0..) |x, i| for (variants[0..i]) |y| try testing.expect(!std.mem.eql(u8, &x, &y));
     try testing.expectEqualSlices(u8, &base, &targetStoreDigest(module_a, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_b }, "linux", "x86_64"));

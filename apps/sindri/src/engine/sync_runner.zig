@@ -128,7 +128,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     clock.begin(.build_plugins, null);
     const module_paths = try modulePaths(a, ws.sync_resolvers, opts.module_builder, diag);
     clock.end();
-    const Prepared = struct { module: *wasm_host.Module, decl: sync_rules.Declaration, eff: sync_rules.Effective, stores: []const sync.StoreInfo };
+    const Prepared = struct { module: *wasm_host.Module, decl: sync_rules.Declaration, eff: sync_rules.Effective };
     const prepared = try a.alloc(Prepared, ws.sync_resolvers.len);
     var warnings: usize = 0;
     for (ws.sync_resolvers, module_paths, prepared) |r, module_path, *p| {
@@ -137,12 +137,11 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         const module = try plugin.loadModule(io, a, root, &cas, &engine, .{ .plugin = r.name }, source, diag);
         const caps = try plugin.query(a, &host, module, r.name, diag);
         try plugin.require(caps, r.name, .sync, sync.protocol_version, diag);
-        const stores = try ownStores(a, ws.plugin_stores, r.name);
         clock.next(.resolve, r.name);
-        const declare_json = try callResolver(a, &host, module, r.name, try sync.declareRequestJson(a, stores), diag);
+        const declare_json = try callResolver(a, &host, module, r.name, try sync.declareRequestJson(a), diag);
         const decl = try sync_rules.parseDeclareResponse(a, r.name, declare_json, diag);
         clock.end();
-        p.* = .{ .module = module, .decl = decl, .eff = undefined, .stores = stores };
+        p.* = .{ .module = module, .decl = decl, .eff = undefined };
     }
     const workspace_rules = try ruleNames(io, a, opts, &ws, diag);
     for (ws.sync_resolvers, prepared) |r, *p| {
@@ -175,7 +174,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         }
         counters.source_files += inputs.items.len;
         clock.next(.resolve, r.name);
-        const request = try sync.resolveRequestJson(a, .{ .files = inputs.items, .stores = p.stores, .skips = p.eff.skips, .options = p.eff.options });
+        const request = try sync.resolveRequestJson(a, .{ .files = inputs.items, .skips = p.eff.skips, .options = p.eff.options });
         const out_json = try callResolver(a, &host, p.module, r.name, request, diag);
         const targets = try sync.parseResolveResponse(a, r.name, out_json, scope, diag);
         try sync_rules.verify(a, r.name, p.decl, p.eff.skips, targets, diag);
@@ -245,14 +244,6 @@ fn ruleNames(io: Io, a: Allocator, opts: Options, ws: *const workspace_mod.Works
     const names = try a.alloc([]const u8, listing.len);
     for (listing, names) |l, *n| n.* = l.name;
     return names;
-}
-
-fn ownStores(a: Allocator, specs: []const workspace_mod.PluginStoreSpec, plugin_name: []const u8) ![]const sync.StoreInfo {
-    var out: std.ArrayList(sync.StoreInfo) = .empty;
-    for (specs) |s| {
-        if (std.mem.eql(u8, s.plugin, plugin_name)) try out.append(a, .{ .name = s.name, .lockfile = s.lockfile, .lockfiles = s.lockfiles });
-    }
-    return out.items;
 }
 
 fn selects(includes: []const pattern_mod.Pattern, excludes: []const pattern_mod.Pattern, dir: []const u8, name: []const u8) bool {

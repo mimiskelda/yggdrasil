@@ -4,7 +4,7 @@ const sdk = @import("sindri_plugin");
 const json = sdk.reply.json;
 const bun_lock = @import("bun_lock.zig");
 
-pub const protocol_version = 3;
+pub const protocol_version = 4;
 
 const Lockfile = struct {
     path: []const u8,
@@ -19,7 +19,6 @@ const Platform = struct {
 const Request = struct {
     protocol: i64,
     request: []const u8,
-    store: []const u8 = "",
     lockfiles: []const Lockfile,
     platform: Platform,
     round: i64 = 0,
@@ -57,7 +56,7 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
     const cpu = bun_lock.npmCpu(request.platform.arch) orelse
         return fail(a, message, "unsupported platform: no npm name for arch \"{s}\" (os \"{s}\")", .{ request.platform.arch, request.platform.os });
 
-    const lockfile = try sdk.store.onlyLockfile(Lockfile, a, request.store, request.lockfiles, message);
+    const lockfile = try sdk.store.onlyLockfile(Lockfile, a, request.lockfiles, message);
     const path = lockfile.path;
     var parse_message: []const u8 = "";
     const packages = bun_lock.parse(a, lockfile.contents, bun_lock.default_registry, &parse_message) catch |err| switch (err) {

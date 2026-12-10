@@ -8,7 +8,7 @@ export fn sindri_alloc(len: i32) i32 {
 }
 
 export fn sindri_plugin(_: i32, _: i32) i64 {
-    return pack("{\"protocol\":1,\"capabilities\":{\"store\":3}}");
+    return pack("{\"protocol\":1,\"capabilities\":{\"store\":4}}");
 }
 
 export fn sindri_store(ptr: i32, len: i32) i64 {
@@ -26,7 +26,7 @@ fn failure(comptime fmt: []const u8, args: anytype) []const u8 {
     return std.json.Stringify.valueAlloc(gpa, .{ .protocol = protocol, .@"error" = msg }, .{}) catch unreachable;
 }
 
-const protocol = 3;
+const protocol = 4;
 
 const Kind = enum { hashed, checked, file, checked_file };
 
@@ -117,8 +117,8 @@ fn respond(input: []const u8) ![]const u8 {
     }
 
     if (lock.is("error")) return failure("registry is down", .{});
-    if (lock.is("endless")) return "{\"protocol\":3,\"fetch\":[]}";
-    if (lock.is("file-url")) return "{\"protocol\":3,\"fetch\":[\"file:///etc/passwd\"]}";
+    if (lock.is("endless")) return "{\"protocol\":4,\"fetch\":[]}";
+    if (lock.is("file-url")) return "{\"protocol\":4,\"fetch\":[\"file:///etc/passwd\"]}";
     const round = request.get("round").?.integer;
     if (lock.is("too-many-urls")) {
         var urls: std.ArrayList([]const u8) = .empty;
