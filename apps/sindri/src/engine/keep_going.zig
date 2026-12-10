@@ -1,7 +1,9 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const scheduler = @import("scheduler.zig");
+const schedule_graph = @import("schedule_graph.zig");
+const events = @import("events.zig");
+const ir = @import("../ir/ir.zig");
 const path_mod = @import("../loader/path.zig");
 
 pub const RunFailure = struct {
@@ -33,14 +35,14 @@ pub const Targets = struct {
 
 pub fn failedTargets(
     arena: Allocator,
-    nodes: []const scheduler.ScheduledAction,
-    outcomes: []const scheduler.Outcome,
+    nodes: []const schedule_graph.ScheduledAction,
+    outcomes: []const events.Outcome,
 ) Allocator.Error!Targets {
     var failed: std.StringArrayHashMapUnmanaged(void) = .empty;
     var skipped: std.StringArrayHashMapUnmanaged(void) = .empty;
     var incompatible: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (nodes, outcomes) |node, outcome| {
-        const target = scheduler.actionTarget(node.id);
+        const target = events.actionTarget(node.id);
         switch (outcome) {
             .succeeded, .cached => {},
             .failed, .timed_out => {
@@ -106,8 +108,8 @@ fn plural(n: usize, one: []const u8, many: []const u8) []const u8 {
 test "failedTargets lists a target once, as failed when any of its actions failed" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const dummy: scheduler.Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
-    const nodes = [_]scheduler.ScheduledAction{
+    const dummy: ir.Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
+    const nodes = [_]schedule_graph.ScheduledAction{
         .{ .id = "//z:t#0", .action = dummy, .depends_on = &.{} },
         .{ .id = "//z:t#1", .action = dummy, .depends_on = &.{} },
         .{ .id = "//a:t#0", .action = dummy, .depends_on = &.{} },
@@ -150,8 +152,8 @@ test "writeSummary counts failures and skips and lists each target" {
 test "failedTargets lists a target as incompatible only when none of its actions failed or was skipped" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const dummy: scheduler.Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
-    const nodes = [_]scheduler.ScheduledAction{
+    const dummy: ir.Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
+    const nodes = [_]schedule_graph.ScheduledAction{
         .{ .id = "//n:t#0", .action = dummy, .depends_on = &.{} },
         .{ .id = "//m:t#0", .action = dummy, .depends_on = &.{} },
         .{ .id = "//m:t#1", .action = dummy, .depends_on = &.{} },

@@ -5,13 +5,33 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const source_cache = @import("../cas/source_cache.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
-const rule_cache = @import("rule_cache.zig");
 
 const StatKey = source_cache.StatKey;
 const Diagnostic = diagnostic.Diagnostic;
 
 const header = "sindri-zig-version v1\n";
 const file_prefix = "zig-version-";
+
+pub const zig_not_found_message = "zig not found; install the mise-pinned zig or set SINDRI_ZIG";
+
+pub fn queryZigVersion(io: Io, allocator: Allocator, zig_bin: []const u8, diag: ?*Diagnostic) ![]u8 {
+    const res = std.process.run(allocator, io, .{
+        .argv = &.{ zig_bin, "version" },
+    }) catch |err| switch (err) {
+        error.FileNotFound => {
+            diagnostic.report(diag, "{s} (tried `{s}`)", .{ zig_not_found_message, zig_bin });
+            return error.ZigNotFound;
+        },
+        else => return err,
+    };
+    defer allocator.free(res.stderr);
+    errdefer allocator.free(res.stdout);
+    if (!res.term.success()) {
+        diagnostic.report(diag, "`{s} version` failed: {s}", .{ zig_bin, std.mem.trim(u8, res.stderr, " \t\r\n") });
+        return error.ZigCompileFailed;
+    }
+    return res.stdout;
+}
 
 pub const Entry = struct {
     stat: StatKey,
@@ -110,14 +130,14 @@ fn getAt(io: Io, gpa: Allocator, cache_dir: Io.Dir, zig_bin: []const u8, path_en
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const found = try searchPath(io, a, zig_bin, path_env) orelse
-        return rule_cache.queryZigVersion(io, gpa, zig_bin, diag);
+        return queryZigVersion(io, gpa, zig_bin, diag);
     const binary = try identify(io, a, found) orelse
-        return rule_cache.queryZigVersion(io, gpa, found, diag);
+        return queryZigVersion(io, gpa, found, diag);
     const name = cacheFileName(binary.real_path);
     if (cache_dir.readFileAlloc(io, &name, a, .limited(4096))) |bytes| {
         if (decode(bytes)) |entry| if (usable(entry, binary.stat, now_ns)) return gpa.dupe(u8, entry.version);
     } else |_| {}
-    const version = try rule_cache.queryZigVersion(io, gpa, found, diag);
+    const version = try queryZigVersion(io, gpa, found, diag);
     errdefer gpa.free(version);
     if (source_cache.isTrustworthy(binary.stat, now_ns)) store(io, a, cache_dir, &name, .{ .stat = binary.stat, .recorded_ns = now_ns, .version = version }) catch {};
     return version;

@@ -6,6 +6,7 @@ const digest_mod = @import("../cas/digest.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
 const externals = @import("externals.zig");
 const fetch_mod = @import("../cas/fetch.zig");
+const plugin_store_protocol = @import("plugin_store_protocol.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
 const Digest = digest_mod.Digest;
@@ -130,10 +131,7 @@ pub fn openVerified(io: Io, cas: *local_cas.LocalCas, d: Digest, comptime Hash: 
     return file;
 }
 
-pub const Pin = union(enum) {
-    sha256: [32]u8,
-    sha512: [64]u8,
-};
+pub const Pin = plugin_store_protocol.Pin;
 
 pub const pins_dir = "cache/pins";
 

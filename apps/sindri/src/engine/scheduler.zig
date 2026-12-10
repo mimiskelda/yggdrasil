@@ -15,6 +15,7 @@ const toolchains_mod = @import("toolchains.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
 const trace_mod = @import("trace.zig");
 const events = @import("events.zig");
+const schedule_graph = @import("schedule_graph.zig");
 const progress = @import("progress.zig");
 const process_group = @import("process_group.zig");
 const Stream = @import("captured_stream.zig").Stream;
@@ -35,18 +36,12 @@ pub const ExecuteRequest = executor_mod.ExecuteRequest;
 pub const ArtifactEntry = artifact_registry.ArtifactEntry;
 pub const ArtifactRegistry = artifact_registry.ArtifactRegistry;
 
-pub const ScheduledAction = struct {
-    id: []const u8,
-    action: Action,
-    depends_on: []const usize,
-    timeout_s: ?u64 = null,
-    attempts: u32 = 1,
-    step: bool = false,
-    locks: []const []const u8 = &.{},
-    alone: bool = false,
-};
-
-pub const no_action: Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
+pub const ScheduledAction = schedule_graph.ScheduledAction;
+pub const no_action = schedule_graph.no_action;
+pub const FailedAttempt = schedule_graph.FailedAttempt;
+pub const Graph = schedule_graph.Graph;
+const ReadyQueue = schedule_graph.ReadyQueue;
+const Locks = schedule_graph.Locks;
 
 pub const StepVerdict = enum { ok, failed, halt };
 
@@ -71,10 +66,6 @@ pub const StepContext = struct {
 pub const StepHook = struct {
     ptr: *anyopaque,
     runFn: *const fn (ptr: *anyopaque, node: usize, slot: usize, ctx: StepContext) StepVerdict,
-};
-
-pub const FailedAttempt = struct {
-    log_path: ?[]const u8,
 };
 
 pub const ScheduleStats = struct {
@@ -123,145 +114,6 @@ pub const SchedulerOptions = struct {
     child_progress: ?*progress.Tree = null,
     incompatible: []const usize = &.{},
     steps: ?StepHook = null,
-};
-
-const ReadyQueue = struct {
-    items: []usize,
-    head: usize = 0,
-    tail: usize = 0,
-
-    fn len(self: *const ReadyQueue) usize {
-        return self.tail - self.head;
-    }
-
-    fn push(self: *ReadyQueue, idx: usize) void {
-        self.items[self.tail] = idx;
-        self.tail += 1;
-    }
-
-    fn pop(self: *ReadyQueue) usize {
-        const idx = self.items[self.head];
-        self.head += 1;
-        return idx;
-    }
-
-    fn take(self: *ReadyQueue, at: usize) usize {
-        const idx = self.items[at];
-        var k = at;
-        while (k > self.head) : (k -= 1) self.items[k] = self.items[k - 1];
-        self.head += 1;
-        return idx;
-    }
-};
-
-const Locks = struct {
-    flat: []usize,
-    ids: [][]const usize,
-    held: []bool,
-
-    fn init(allocator: Allocator, nodes: []const ScheduledAction) !Locks {
-        var names: std.StringHashMapUnmanaged(usize) = .empty;
-        defer names.deinit(allocator);
-        var total: usize = 0;
-        for (nodes) |node| total += node.locks.len;
-        const flat = try allocator.alloc(usize, total);
-        errdefer allocator.free(flat);
-        const ids = try allocator.alloc([]const usize, nodes.len);
-        errdefer allocator.free(ids);
-        var at: usize = 0;
-        for (nodes, ids) |node, *dst| {
-            for (node.locks, flat[at..][0..node.locks.len]) |name, *id| {
-                const gop = try names.getOrPut(allocator, name);
-                if (!gop.found_existing) gop.value_ptr.* = names.count() - 1;
-                id.* = gop.value_ptr.*;
-            }
-            dst.* = flat[at..][0..node.locks.len];
-            at += node.locks.len;
-        }
-        const held = try allocator.alloc(bool, names.count());
-        @memset(held, false);
-        return .{ .flat = flat, .ids = ids, .held = held };
-    }
-
-    fn deinit(self: *Locks, allocator: Allocator) void {
-        allocator.free(self.held);
-        allocator.free(self.ids);
-        allocator.free(self.flat);
-    }
-
-    fn free(self: *const Locks, idx: usize) bool {
-        for (self.ids[idx]) |id| if (self.held[id]) return false;
-        return true;
-    }
-
-    fn set(self: *Locks, idx: usize, value: bool) void {
-        for (self.ids[idx]) |id| self.held[id] = value;
-    }
-};
-
-pub const Graph = struct {
-    offsets: []usize,
-    edges: []usize,
-    in_degree: []usize,
-
-    pub fn init(allocator: Allocator, nodes: []const ScheduledAction) !Graph {
-        const n = nodes.len;
-        const in_degree = try allocator.alloc(usize, n);
-        errdefer allocator.free(in_degree);
-        @memset(in_degree, 0);
-        const offsets = try allocator.alloc(usize, n + 1);
-        errdefer allocator.free(offsets);
-        @memset(offsets, 0);
-
-        for (nodes, 0..) |node, idx| {
-            for (node.depends_on) |dep| {
-                if (dep >= n or dep == idx) return error.InvalidDependencyIndex;
-                in_degree[idx] += 1;
-                offsets[dep + 1] += 1;
-            }
-        }
-        for (1..n + 1) |i| offsets[i] += offsets[i - 1];
-
-        const edges = try allocator.alloc(usize, offsets[n]);
-        for (nodes, 0..) |node, idx| {
-            for (node.depends_on) |dep| {
-                edges[offsets[dep]] = idx;
-                offsets[dep] += 1;
-            }
-        }
-        var i = n;
-        while (i > 0) : (i -= 1) offsets[i] = offsets[i - 1];
-        offsets[0] = 0;
-
-        return .{ .offsets = offsets, .edges = edges, .in_degree = in_degree };
-    }
-
-    pub fn deinit(self: *Graph, allocator: Allocator) void {
-        allocator.free(self.offsets);
-        allocator.free(self.edges);
-        allocator.free(self.in_degree);
-    }
-
-    pub fn dependents(self: *const Graph, idx: usize) []const usize {
-        return self.edges[self.offsets[idx]..self.offsets[idx + 1]];
-    }
-
-    pub fn checkAcyclic(self: *const Graph, allocator: Allocator) !void {
-        const in_degree = try allocator.dupe(usize, self.in_degree);
-        defer allocator.free(in_degree);
-        var queue: ReadyQueue = .{ .items = try allocator.alloc(usize, in_degree.len) };
-        defer allocator.free(queue.items);
-        for (in_degree, 0..) |deg, idx| {
-            if (deg == 0) queue.push(idx);
-        }
-        while (queue.len() > 0) {
-            for (self.dependents(queue.pop())) |child| {
-                in_degree[child] -= 1;
-                if (in_degree[child] == 0) queue.push(child);
-            }
-        }
-        if (queue.tail != in_degree.len) return error.ActionCycle;
-    }
 };
 
 pub const Scheduler = struct {
@@ -478,15 +330,7 @@ const SharedState = struct {
     stats: ScheduleStats,
 
     fn takeReady(self: *SharedState) ?usize {
-        if (self.in_flight >= self.max_jobs or self.alone) return null;
-        var at = self.ready.head;
-        while (at < self.ready.tail) : (at += 1) {
-            const idx = self.ready.items[at];
-            if (self.nodes[idx].alone and self.in_flight > 0) continue;
-            if (!self.locks.free(idx)) continue;
-            return self.ready.take(at);
-        }
-        return null;
+        return schedule_graph.takeReady(&self.ready, self.nodes, self.locks, self.in_flight, self.max_jobs, self.alone);
     }
 
     fn release(self: *SharedState, idx: usize, t_end: i96) void {
@@ -1329,48 +1173,6 @@ test "incompatible actions and their dependents end incompatible without running
     defer rep2.deinit();
     try std.testing.expectEqualSlices(Outcome, &.{ .cached, .incompatible, .incompatible }, rep2.outcomes);
     try std.testing.expect(rep2.results[1] == null);
-}
-
-test "the scheduler graph lists each action's dependents in action order and rejects cycles and invalid indexes" {
-    const gpa = std.testing.allocator;
-    const dummy: Action = .{
-        .argv = &.{"/bin/true"},
-        .env = &.{},
-        .input_depset = 0,
-        .outputs = &.{},
-        .platform_properties = &.{},
-    };
-    const dag = [_]ScheduledAction{
-        .{ .id = "a", .action = dummy, .depends_on = &.{} },
-        .{ .id = "b", .action = dummy, .depends_on = &.{} },
-        .{ .id = "c", .action = dummy, .depends_on = &.{ 1, 0 } },
-        .{ .id = "d", .action = dummy, .depends_on = &.{} },
-        .{ .id = "e", .action = dummy, .depends_on = &.{ 0, 2 } },
-        .{ .id = "f", .action = dummy, .depends_on = &.{0} },
-    };
-    var graph = try Graph.init(gpa, &dag);
-    defer graph.deinit(gpa);
-    try graph.checkAcyclic(gpa);
-    try std.testing.expectEqualSlices(usize, &.{ 2, 4, 5 }, graph.dependents(0));
-    try std.testing.expectEqualSlices(usize, &.{2}, graph.dependents(1));
-    try std.testing.expectEqualSlices(usize, &.{4}, graph.dependents(2));
-    try std.testing.expectEqualSlices(usize, &.{}, graph.dependents(3));
-    try std.testing.expectEqualSlices(usize, &.{}, graph.dependents(5));
-    try std.testing.expectEqualSlices(usize, &.{ 0, 0, 2, 0, 2, 1 }, graph.in_degree);
-
-    const cyclic = [_]ScheduledAction{
-        .{ .id = "a", .action = dummy, .depends_on = &.{} },
-        .{ .id = "b", .action = dummy, .depends_on = &.{ 0, 2 } },
-        .{ .id = "c", .action = dummy, .depends_on = &.{1} },
-    };
-    var cyclic_graph = try Graph.init(gpa, &cyclic);
-    defer cyclic_graph.deinit(gpa);
-    try std.testing.expectError(error.ActionCycle, cyclic_graph.checkAcyclic(gpa));
-
-    const self_loop = [_]ScheduledAction{.{ .id = "a", .action = dummy, .depends_on = &.{0} }};
-    try std.testing.expectError(error.InvalidDependencyIndex, Graph.init(gpa, &self_loop));
-    const out_of_range = [_]ScheduledAction{.{ .id = "a", .action = dummy, .depends_on = &.{1} }};
-    try std.testing.expectError(error.InvalidDependencyIndex, Graph.init(gpa, &out_of_range));
 }
 
 test "writeActionOutput labels the block, ends each stream with a newline and skips empty ones" {
