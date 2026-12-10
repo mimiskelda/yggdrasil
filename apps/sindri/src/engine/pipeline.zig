@@ -426,8 +426,9 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
     const materialized_outputs = try materialized.toOwnedSlice(a);
     var incompatible_roots: std.ArrayList([]const u8) = .empty;
     if (state.incompatible.count() > 0) {
-        var blocked: RunBlocked = .{ .gpa = gpa, .state = &state };
-        defer blocked.deinit();
+        var memo: BlockedMemo = .empty;
+        defer memo.deinit(gpa);
+        var blocked: RunBlocked = .{ .gpa = gpa, .state = &state, .live = null, .memo = &memo };
         for (root_labels) |label| {
             if (try blocked.depsBad(label) == .incompatible) try incompatible_roots.append(a, label);
         }
@@ -487,7 +488,6 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         .run_steps = true,
     }, &cas, &ac, remote_ptr, backend.cachePtr(), &steps, &state);
     defer state.deinit();
-    steps.finish();
 
     const root_labels = try gpa.alloc([]u8, state.root_labels.len);
     var labels_done: usize = 0;
@@ -652,12 +652,12 @@ const Steps = struct {
     order: []RunStep = &.{},
     slots: []StepSlot = &.{},
     first: usize = 0,
-    blocked: RunBlocked,
+    blocked: BlockedMemo = .empty,
     mutex: Io.Mutex = .init,
     tests: ?*TestRun = null,
 
     fn init(io: Io, gpa: Allocator, opts: *const RunOptions, mode: StepMode, cas: *LocalCas, remote_ptr: ?*remote_exec.RemoteExecutor) Steps {
-        return .{ .io = io, .gpa = gpa, .opts = opts, .mode = mode, .cas = cas, .remote_ptr = remote_ptr, .blocked = .{ .gpa = gpa, .state = undefined } };
+        return .{ .io = io, .gpa = gpa, .opts = opts, .mode = mode, .cas = cas, .remote_ptr = remote_ptr };
     }
 
     fn deinit(self: *Steps) void {
@@ -667,11 +667,16 @@ const Steps = struct {
         } else |_| {};
         self.gpa.free(self.slots);
         self.gpa.free(self.order);
-        self.blocked.deinit();
+        self.blocked.deinit(self.gpa);
     }
 
-    fn finish(self: *Steps) void {
-        self.blocked.live = null;
+    fn blockedView(self: *Steps, live: ?[]const scheduler_mod.Outcome) RunBlocked {
+        return .{ .gpa = self.gpa, .state = self.state, .live = live, .memo = &self.blocked };
+    }
+
+    fn blockedAfterRun(self: *Steps, label: []const u8) Allocator.Error!test_report.Blocked {
+        var view = self.blockedView(null);
+        return view.depsBad(label);
     }
 
     fn firstError(self: *const Steps) !void {
@@ -693,7 +698,6 @@ const Steps = struct {
     ) !void {
         const gpa = self.gpa;
         self.state = state;
-        self.blocked.state = state;
         if (self.mode == .run) try checkRunnable(gpa, state, self.opts.diagnostic);
         if (self.tests) |tr| try tr.prepare(gpa, state.root_labels);
         self.order = try runOrder(gpa, state.root_labels, &state.target_deps, &state.rule_outputs);
@@ -805,16 +809,16 @@ const Steps = struct {
     fn blockedBy(self: *Steps, label: []const u8, ctx: scheduler_mod.StepContext) Allocator.Error!test_report.Blocked {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        self.blocked.live = ctx.outcomes();
-        const b = try self.blocked.depsBad(label);
-        if (b != .no) try self.blocked.bad.put(self.gpa, label, b);
+        var view = self.blockedView(ctx.outcomes());
+        const b = try view.depsBad(label);
+        if (b != .no) try self.blocked.put(self.gpa, label, b);
         return b;
     }
 
     fn markDone(self: *Steps, label: []const u8, ok: bool) Allocator.Error!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        try self.blocked.bad.put(self.gpa, label, if (ok) .no else .failed);
+        try self.blocked.put(self.gpa, label, if (ok) .no else .failed);
     }
 
     fn runStep(self: *Steps, slot: *StepSlot, slot_no: usize, ctx: scheduler_mod.StepContext) !bool {
@@ -994,15 +998,13 @@ fn checkRunnable(gpa: Allocator, state: *const HermeticState, diag: ?*Diagnostic
     return error.NotRunnableTarget;
 }
 
+const BlockedMemo = std.StringHashMapUnmanaged(test_report.Blocked);
+
 const RunBlocked = struct {
     gpa: Allocator,
     state: *const HermeticState,
-    live: ?[]const scheduler_mod.Outcome = null,
-    bad: std.StringHashMapUnmanaged(test_report.Blocked) = .empty,
-
-    fn deinit(self: *RunBlocked) void {
-        self.bad.deinit(self.gpa);
-    }
+    live: ?[]const scheduler_mod.Outcome,
+    memo: *BlockedMemo,
 
     fn own(self: *const RunBlocked, label: []const u8) test_report.Blocked {
         const outcomes = self.live orelse {
@@ -1031,9 +1033,9 @@ const RunBlocked = struct {
     }
 
     fn isBad(self: *RunBlocked, label: []const u8) Allocator.Error!test_report.Blocked {
-        if (self.bad.get(label)) |b| return b;
+        if (self.memo.get(label)) |b| return b;
         const b = try self.depsBad(label);
-        try self.bad.put(self.gpa, label, b);
+        try self.memo.put(self.gpa, label, b);
         return b;
     }
 };
@@ -1117,7 +1119,6 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         .action_output = opts.action_output,
     }, &cas, &ac, remote_ptr, backend.cachePtr(), &steps, &state);
     defer state.deinit();
-    steps.finish();
     try steps.firstError();
 
     var dependency_failures: std.ArrayList(test_report.Result) = .empty;
@@ -1131,7 +1132,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         if (decided.contains(label)) continue;
         const own = state.build_states.get(label) orelse test_report.BuildState{};
         r.failed_attempts = try dupeAttempts(a, own.failed_attempts);
-        if (own.status(try steps.blocked.depsBad(label))) |st| {
+        if (own.status(try steps.blockedAfterRun(label))) |st| {
             r.status = st;
         } else if (own.failed_attempts.len > 0) {
             r.status = .flaky;
@@ -1315,8 +1316,9 @@ pub fn behaviourOfOutput(out: *const ir.RuleOutput) ?rule_decl.Behaviour {
 
 fn stepsToRun(gpa: Allocator, state: *const HermeticState, order: []const RunStep) ![]const RunStep {
     if (state.incompatible.count() == 0) return order;
-    var blocked: RunBlocked = .{ .gpa = gpa, .state = state };
-    defer blocked.deinit();
+    var memo: BlockedMemo = .empty;
+    defer memo.deinit(gpa);
+    var blocked: RunBlocked = .{ .gpa = gpa, .state = state, .live = null, .memo = &memo };
     var out: std.ArrayList(RunStep) = .empty;
     errdefer out.deinit(gpa);
     for (order) |step| if (try blocked.depsBad(step.label) != .incompatible) try out.append(gpa, step);
@@ -1615,6 +1617,7 @@ const ToolchainSets = struct {
         io: Io,
         gpa: Allocator,
         ws_root: []const u8,
+        cas: *LocalCas,
         own: *workspace_mod.WorkspaceConfig,
         plugin_module_paths: []const ?[]const u8,
         is_remote: bool,
@@ -1666,8 +1669,12 @@ const ToolchainSets = struct {
             r.* = try toolchains_mod.Set.initWithLockfiles(gpa, own, execution.platform(), lockfiles);
             remote = r;
         }
+        host.attach(ws_root, cas);
         host.attachRuleScripts(rs);
-        if (remote) |r| r.attachRuleScripts(rs);
+        if (remote) |r| {
+            r.attach(ws_root, cas);
+            r.attachRuleScripts(rs);
+        }
         return .{ .gpa = gpa, .ws_config = own, .host = host, .remote = remote, .rule_scripts = rs, .execution = execution };
     }
 
@@ -1685,11 +1692,6 @@ const ToolchainSets = struct {
         var h: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &h, .{});
         return h;
-    }
-
-    fn attach(self: *ToolchainSets, ws_root: []const u8, cas: *LocalCas) void {
-        self.host.attach(ws_root, cas);
-        if (self.remote) |r| r.attach(ws_root, cas);
     }
 
     fn exec(self: *const ToolchainSets) *toolchains_mod.Set {
@@ -1897,6 +1899,7 @@ fn executeHermeticPhaseWith(
         io,
         gpa,
         opts.workspace_root,
+        cas,
         own_ws,
         plugin_module_paths,
         remote_ptr != null,
@@ -1905,7 +1908,6 @@ fn executeHermeticPhaseWith(
         opts.diagnostic,
     );
     errdefer if (!handed_over) toolchains.deinit();
-    toolchains.attach(opts.workspace_root, cas);
     if (remote_ptr) |r| try r.setPlatformProperties(if (toolchains.execution.chosen) |c| c.properties else &.{});
     const ws_config: *const workspace_mod.WorkspaceConfig = toolchains.ws_config;
 
@@ -1995,7 +1997,7 @@ fn executeHermeticPhaseWith(
     var maybe_caching: ?caching_exec.CachingExecutor = null;
     if (remote_ptr == null) {
         if (cache) |client| {
-            maybe_caching = .init(client, undefined, cas, ac, .{
+            maybe_caching = .init(client, cas, ac, .{
                 .upload = opts.remote.cache.upload,
                 .platform = opts.remote.cache.platform orelse .host,
                 .max_upload_blob_bytes = maxUploadBlobBytes(opts.remote.cache),
@@ -2347,6 +2349,7 @@ fn executeHermeticPhaseWith(
 
     var maybe_sb: ?executor_mod.SandboxExecutor = null;
     defer if (maybe_sb) |*sb| sb.deinit(io);
+    var layered: ?caching_exec.Layered = null;
 
     const exec_iface: executor_mod.Executor = if (remote_ptr) |re|
         re.executor()
@@ -2358,8 +2361,8 @@ fn executeHermeticPhaseWith(
             return error.SandboxUnavailable;
         };
         if (maybe_caching) |*c| {
-            c.inner = maybe_sb.?.executor();
-            break :blk c.executor();
+            layered = c.over(maybe_sb.?.executor());
+            break :blk layered.?.executor();
         }
         break :blk maybe_sb.?.executor();
     };

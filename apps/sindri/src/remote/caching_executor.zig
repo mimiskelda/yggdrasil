@@ -72,7 +72,6 @@ pub const Stats = struct {
 
 pub const CachingExecutor = struct {
     client: *CacheClient,
-    inner: Executor,
     cas: *LocalCas,
     action_cache: *ActionCache,
     platform: Platform,
@@ -92,10 +91,9 @@ pub const CachingExecutor = struct {
     find_missing_window: CallWindow = .{ .max_calls = find_missing_calls_per_window, .period_ns = find_missing_window_ns },
     stats: Stats = .{},
 
-    pub fn init(client: *CacheClient, inner: Executor, cas: *LocalCas, ac: *ActionCache, config: Config) CachingExecutor {
+    pub fn init(client: *CacheClient, cas: *LocalCas, ac: *ActionCache, config: Config) CachingExecutor {
         return .{
             .client = client,
-            .inner = inner,
             .cas = cas,
             .action_cache = ac,
             .platform = config.platform,
@@ -106,24 +104,8 @@ pub const CachingExecutor = struct {
         };
     }
 
-    pub fn executor(self: *CachingExecutor) Executor {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .execute = executeVtable,
-                .check_cache = checkCacheVtable,
-            },
-        };
-    }
-
-    fn executeVtable(ptr: *anyopaque, io: Io, allocator: Allocator, req: ExecuteRequest) anyerror!ActionResult {
-        const self: *CachingExecutor = @ptrCast(@alignCast(ptr));
-        return self.execute(io, allocator, req);
-    }
-
-    fn checkCacheVtable(ptr: *anyopaque, io: Io, allocator: Allocator, req: ExecuteRequest) anyerror!?ActionResult {
-        const self: *CachingExecutor = @ptrCast(@alignCast(ptr));
-        return self.checkCache(io, allocator, req);
+    pub fn over(self: *CachingExecutor, inner: Executor) Layered {
+        return .{ .cache = self, .inner = inner };
     }
 
     pub fn checkCache(self: *CachingExecutor, io: Io, allocator: Allocator, req: ExecuteRequest) !?ActionResult {
@@ -220,12 +202,6 @@ pub const CachingExecutor = struct {
         };
         defer result.arena.deinit();
         _ = self.uploadUnder(io, allocator, key, &result);
-    }
-
-    pub fn execute(self: *CachingExecutor, io: Io, allocator: Allocator, req: ExecuteRequest) !ActionResult {
-        const result = try self.inner.execute(io, allocator, req);
-        if (result.exit_code == 0 and self.uploading(io)) self.upload(io, allocator, req.action_digest, &result);
-        return result;
     }
 
     fn uploading(self: *const CachingExecutor, io: Io) bool {
@@ -340,6 +316,37 @@ pub const CachingExecutor = struct {
         var buf: [4096]u8 = undefined;
         if (std.fmt.bufPrint(&buf, fmt, args)) |line| w.writeAll(line) catch {} else |_| w.print(fmt, args) catch {};
         w.flush() catch {};
+    }
+};
+
+pub const Layered = struct {
+    cache: *CachingExecutor,
+    inner: Executor,
+
+    pub fn executor(self: *Layered) Executor {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .execute = executeVtable,
+                .check_cache = checkCacheVtable,
+            },
+        };
+    }
+
+    fn executeVtable(ptr: *anyopaque, io: Io, allocator: Allocator, req: ExecuteRequest) anyerror!ActionResult {
+        const self: *Layered = @ptrCast(@alignCast(ptr));
+        return self.execute(io, allocator, req);
+    }
+
+    fn checkCacheVtable(ptr: *anyopaque, io: Io, allocator: Allocator, req: ExecuteRequest) anyerror!?ActionResult {
+        const self: *Layered = @ptrCast(@alignCast(ptr));
+        return self.cache.checkCache(io, allocator, req);
+    }
+
+    pub fn execute(self: *Layered, io: Io, allocator: Allocator, req: ExecuteRequest) !ActionResult {
+        const result = try self.inner.execute(io, allocator, req);
+        if (result.exit_code == 0 and self.cache.uploading(io)) self.cache.upload(io, allocator, req.action_digest, &result);
+        return result;
     }
 };
 
