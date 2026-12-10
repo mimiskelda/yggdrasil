@@ -1,0 +1,1 @@
+{"label":"//:cargo-workspace","package":"","name":"cargo-workspace","rule":"cargo_workspace","srcs":["Cargo.toml","rustfmt.toml"],"src_artifact_ids":[1,3],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

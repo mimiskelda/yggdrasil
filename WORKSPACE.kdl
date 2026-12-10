@@ -40,24 +40,18 @@ plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
         lockfile "bun.lock"
     }
 }
-// The root Cargo workspace's member crates and the root `cargo_lockfile`
-// (libs/zig/plugin-rust/README.md). `**` covers the root package; the crate-store
-// fixture under apps/sindri/testdata is a Cargo project outside the workspace.
-// `store "cargo_crates"` is every crates.io crate Cargo.lock pins, as a
-// read-only Cargo directory source: Sindri fetches each crate the plugin names
-// (checked against the lockfile checksum) and unpacks it, so Rust actions that
-// request it build with `cargo --offline` and no network. The Rust rules request
-// `cargo_crates`; `sindri_cargo_fixture` serves Sindri's own test crate.
+// The root Cargo workspace's member crates, the root `cargo_lockfile` and the
+// root `cargo_workspace` (libs/zig/plugin-rust/README.md). `**` covers the root
+// package; the crate-store fixture under apps/sindri/testdata is a Cargo
+// project outside the workspace. Each `cargo_workspace` target defines the
+// plugin's store of every crates.io crate its Cargo.lock pins, as a read-only
+// Cargo directory source: Sindri fetches each crate the plugin names (checked
+// against the lockfile checksum) and unpacks it, so Rust actions that mount it
+// as `cargo_crates` build with `cargo --offline` and no network.
 plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
     sync {
         include "**"
         exclude "apps/sindri/testdata/**"
-    }
-    store "cargo_crates" {
-        lockfile "Cargo.lock"
-    }
-    store "sindri_cargo_fixture" {
-        lockfile "apps/sindri/testdata/cargo-crates/Cargo.lock"
     }
 }
 

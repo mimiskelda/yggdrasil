@@ -5,8 +5,9 @@ const toml = @import("toml.zig");
 const sdk = @import("sindri_plugin");
 const glob = sdk.glob;
 
-pub const file_globs = [_][]const u8{ "**/Cargo.toml", "**/BUILD.kdl", "**/*.rs" };
+pub const file_globs = [_][]const u8{ "**/Cargo.toml", "**/BUILD.kdl", "**/*.rs", "Cargo.lock", "rustfmt.toml" };
 
+pub const workspace_rule = "cargo_workspace";
 pub const workspace_target = "cargo-workspace";
 pub const runtime_target = "zig-cc-runtime";
 pub const deps_test_target = "cargo-deps-test";
@@ -29,6 +30,7 @@ const crate_rules = [_][]const u8{ library_rule, static_library_rule, binary_rul
 const test_rules = [_][]const u8{ test_rule, clippy_rule };
 
 const declared_rules = [_]sdk.sync.Rule{
+    .{ .rule = workspace_rule, .kind = .required, .name = workspace_target, .when = "the root Cargo workspace (its Cargo.toml, Cargo.lock and rustfmt.toml)" },
     .{ .rule = library_rule, .kind = .required, .when = "every crate with a library, named after the crate" },
     .{ .rule = static_library_rule, .kind = .default, .when = "every crate whose [lib] crate-type is staticlib, named after the crate" },
     .{ .rule = binary_rule, .kind = .default, .when = "every binary of a crate" },
@@ -83,9 +85,15 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
     var builds: std.StringHashMapUnmanaged([]const u8) = .empty;
     var root: ?*toml.Table = null;
     var root_build: ?[]const u8 = null;
+    var has_lock = false;
+    var has_rustfmt = false;
     for (files) |f| {
         const name = basename(f.path);
-        if (std.mem.eql(u8, name, "Cargo.toml")) {
+        if (std.mem.eql(u8, f.path, "Cargo.lock")) {
+            has_lock = true;
+        } else if (std.mem.eql(u8, f.path, "rustfmt.toml")) {
+            has_rustfmt = true;
+        } else if (std.mem.eql(u8, name, "Cargo.toml")) {
             try manifests.put(a, dirname(f.path), {});
             if (f.path.len == name.len) root = try parseManifest(a, f, message);
         } else if (std.mem.eql(u8, name, "BUILD.kdl")) {
@@ -129,6 +137,20 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
     const prebuilt = if (root_build) |source| try targetsOf(a, "BUILD.kdl", source, &.{deps_rule}, message) else &.{};
 
     var out: std.ArrayList(Package) = .empty;
+    var workspace_srcs: std.ArrayList([]const u8) = .empty;
+    try workspace_srcs.append(a, "Cargo.toml");
+    if (has_lock) try workspace_srcs.append(a, "Cargo.lock");
+    if (has_rustfmt) try workspace_srcs.append(a, "rustfmt.toml");
+    try out.append(a, .{
+        .dir = "",
+        .rule = workspace_rule,
+        .name = workspace_target,
+        .srcs = workspace_srcs.items,
+        .globs = &.{},
+        .files = workspace_srcs.items,
+        .provides = &.{},
+        .deps = &.{},
+    });
     for (crates.items) |crate| try crateTargets(a, &out, crate, builds.get(crate.dir), prebuilt, message);
 
     var lock_srcs: std.ArrayList([]const u8) = .empty;

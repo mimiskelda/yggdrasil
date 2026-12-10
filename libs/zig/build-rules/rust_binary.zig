@@ -53,7 +53,7 @@ fn buildSteps(ctx: *sr.Context, b: Build) sr.Error![]const Step {
 const testing = sr.testing;
 
 fn binInput(t: *testing.Fixture, attrs: []const struct { []const u8, sr.Value }) !sr.Input {
-    return t.withAttrs(.{ .pkg = "libs/rust/greet", .name = "greet", .srcs = &.{"Cargo.toml"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{try rust.runtimeDep(&t.ctx)}) }, attrs);
+    return t.withAttrs(.{ .pkg = "libs/rust/greet", .name = "greet", .srcs = &.{"Cargo.toml"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{ try rust.workspaceDep(&t.ctx, "//:cargo-workspace", 3), try rust.runtimeDep(&t.ctx) }) }, attrs);
 }
 
 fn expectBuilds(t: *testing.Fixture, input: sr.Input, cargo_target: rust.CargoTarget, b: Build) !void {
@@ -109,7 +109,8 @@ test "copies the binary to the workspace and runs natively built binaries on the
     defer t.deinit();
     const ctx = &t.ctx;
     const out = try t.run(@This(), try binInput(&t, &.{}));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "cargo_crates", "zig" }), out.actions[0].toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "zig" }), out.actions[0].toolchains);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "cargo_crates", .label = "//:cargo-workspace" }}), out.actions[0].stores);
     try std.testing.expectEqualDeep(try sr.action.render(ctx, &.{.{ .copy_to_workspace = &.{"dist/libs/rust/greet/greet"} }}, .workspace), out.run_spec.?.entrypoint);
     const cases = [_]struct { triple: ?[]const u8, exec: sr.Exec }{
         .{ .triple = null, .exec = .target },

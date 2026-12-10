@@ -146,13 +146,20 @@ github_release_asset "release-upload" {
     deps ":release-asset"
 }
 
-// The Cargo crate store (WORKSPACE.kdl `sindri_cargo_fixture`) end to end: a
-// crate with crates.io dependencies, including the serde_derive proc macro,
-// builds and runs with the pinned `rust` toolchain, `cargo --offline`, an
-// empty CARGO_HOME and `zig cc` as the linker.
+// The Cargo crate store end to end, from a second Cargo workspace: a crate
+// with crates.io dependencies, including the serde_derive proc macro, builds
+// and runs with the pinned `rust` toolchain, `cargo --offline`, an empty
+// CARGO_HOME and `zig cc` as the linker, against the store its own
+// `cargo_workspace` defines.
+cargo_workspace "cargo-crates-workspace" {
+    srcs "testdata/cargo-crates/Cargo.toml" "testdata/cargo-crates/Cargo.lock"
+}
+
 genrule "cargo-crates-fixture" {
-    srcs "testdata/cargo-crates/Cargo.toml" "testdata/cargo-crates/Cargo.lock" "testdata/cargo-crates/src/main.rs"
-    toolchains "rust" "zig" "sindri_cargo_fixture"
+    srcs "testdata/cargo-crates/src/main.rs"
+    deps ":cargo-crates-workspace"
+    toolchains "rust" "zig"
+    stores "sindri_cargo_fixture=:cargo-crates-workspace"
     outs "cargo-crates-fixture.txt"
     cmd "set -eu; export CARGO_HOME=\"$PWD/.cargo-home\" CARGO_TARGET_DIR=\"$PWD/.cargo-target\" CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 ZIG_GLOBAL_CACHE_DIR=\"$PWD/.zig-cache\" ZIG_LOCAL_CACHE_DIR=\"$PWD/.zig-cache\"; printf '#!/bin/sh\\nfor a; do shift; [ \"$a\" = -Wl,--fix-cortex-a53-843419 ] || set -- \"$@\" \"$a\"; done\\nexec zig cc \"$@\"\\n' > cc.sh; chmod +x cc.sh; host=$(rustc -vV | sed -n 's/^host: //p'); cargo build --release --offline --locked --manifest-path apps/sindri/testdata/cargo-crates/Cargo.toml --config \"source.crates-io.replace-with=\\\"sindri\\\"\" --config \"source.sindri.directory=\\\"$SINDRI_TOOLCHAIN_SINDRI_CARGO_FIXTURE\\\"\" --config \"target.$host.linker=\\\"$PWD/cc.sh\\\"\"; \"$CARGO_TARGET_DIR/release/cargo-crates-fixture\" > apps/sindri/cargo-crates-fixture.txt"
 }

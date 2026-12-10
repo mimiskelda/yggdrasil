@@ -295,20 +295,16 @@ The Bun rules request it as `.toolchains = &.{ "bun", "bun_packages" }` and inst
 
 ## Cargo crates
 
-The crates.io crates `Cargo.lock` pins come from a store of the rust plugin, not from Sindri itself ([libs/zig/plugin-rust/README.md](../../libs/zig/plugin-rust/README.md#the-cargo_crates-store), [decision](../../docs/decisions/2026-12-07-cargo-crates-from-the-rust-plugin.md)):
+The crates.io crates `Cargo.lock` pins come from a store of the rust plugin, not from Sindri itself. A `cargo_workspace` target defines it from its `Cargo.lock` ([Target-defined stores](../../libs/zig/build-rules/README.md#target-defined-stores)); `WORKSPACE.kdl` has only the plugin node ([libs/zig/plugin-rust/README.md](../../libs/zig/plugin-rust/README.md#the-crate-store), [decision](../../docs/decisions/2026-12-07-cargo-crates-from-the-rust-plugin.md)):
 
 ```kdl
-plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
-    store "cargo_crates" {
-        lockfile "Cargo.lock"
-    }
-    store "sindri_cargo_fixture" {
-        lockfile "apps/sindri/testdata/cargo-crates/Cargo.lock"
-    }
+// BUILD.kdl
+cargo_workspace "cargo-workspace" {
+    srcs "Cargo.toml" "Cargo.lock" "rustfmt.toml"
 }
 ```
 
-The Rust rules request `cargo_crates` with their toolchains (`rust`, `cargo_crates`, `zig`) ([`libs/zig/build-rules`](../../libs/zig/build-rules/README.md#rust)), and `//apps/sindri:cargo-crates-check` builds a test crate with serde's derive macro offline from `sindri_cargo_fixture`. The store is a read-only Cargo directory source at `$SINDRI_TOOLCHAIN_CARGO_CRATES`, so Cargo builds from it with no network and an empty `CARGO_HOME` ([Store capability](#store-capability)):
+The Rust rules request it as the role `cargo_crates` (`{"role":"cargo_crates","label":"//:cargo-workspace"}`) beside their toolchains `rust` and `zig` ([`libs/zig/build-rules`](../../libs/zig/build-rules/README.md#rust)), and `//apps/sindri:cargo-crates-check` builds a test crate with serde's derive macro offline from the store of a second Cargo workspace, `//apps/sindri:cargo-crates-workspace`, mounted as `sindri_cargo_fixture`. The store is a read-only Cargo directory source at `$SINDRI_TOOLCHAIN_CARGO_CRATES`, so Cargo builds from it with no network and an empty `CARGO_HOME` ([Store capability](#store-capability)):
 
 ```sh
 cargo build --offline \

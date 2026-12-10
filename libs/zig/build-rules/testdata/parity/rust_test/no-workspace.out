@@ -1,0 +1,1 @@
+{"error":"no dep provides CargoWorkspaceInfo: add //:cargo-workspace to this target's deps"}

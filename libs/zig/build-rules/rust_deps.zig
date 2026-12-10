@@ -19,6 +19,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     var a = try sr.action.Action.init(0).steps(ctx, try rust.prelude(ctx, .host, runtime));
     a = try a.steps(ctx, try rust.depsSteps(ctx, mode, triples, manifests, archive));
     a = try a.toolchains(ctx, &rust.toolchains);
+    a = try a.stores(ctx, try rust.stores(ctx, input));
     const action = try a.build(ctx);
     return .{
         .depsets = try ctx.list(sr.DepsetDecl, &.{ try sr.target.inputsDepset(ctx, input), .{ .generated = action.outputs } }),
@@ -62,7 +63,7 @@ fn targetOf(ctx: *sr.Context, name: []const u8) sr.Error!rust.CargoTarget {
 const testing = sr.testing;
 
 fn depsInput(t: *testing.Fixture, attrs: []const struct { []const u8, sr.Value }) !sr.Input {
-    return t.withAttrs(.{ .name = "cargo-deps-release", .srcs = &.{ "libs/rust/a/Cargo.toml", "libs/rust/b/Cargo.toml" }, .src_artifact_ids = &.{ 4, 5 }, .deps = try t.ctx.list(sr.Dep, &.{try rust.runtimeDep(&t.ctx)}) }, attrs);
+    return t.withAttrs(.{ .name = "cargo-deps-release", .srcs = &.{ "libs/rust/a/Cargo.toml", "libs/rust/b/Cargo.toml" }, .src_artifact_ids = &.{ 4, 5 }, .deps = try t.ctx.list(sr.Dep, &.{ try rust.workspaceDep(&t.ctx, "//:cargo-workspace", 3), try rust.runtimeDep(&t.ctx) }) }, attrs);
 }
 
 test "builds the dependencies of the manifests for each target into one archive" {
@@ -79,7 +80,8 @@ test "builds the dependencies of the manifests for each target into one archive"
     });
     try std.testing.expectEqualDeep(try sr.action.render(ctx, steps, .sandbox), a.argv);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"cargo-deps-release.tar.xz"}), a.outputs);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "cargo_crates", "zig" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "zig" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "cargo_crates", .label = "//:cargo-workspace" }}), a.stores);
     const info = out.providers[1];
     try std.testing.expectEqualDeep(try rust.depsProvider(ctx, .{ .archive = "cargo-deps-release.tar.xz", .mode = .{ .build = "release" } }), info);
     const consumer: sr.Input = .{ .deps = &.{.{ .label = "//:cargo-deps-release", .providers = &.{ try sr.target.defaultInfo(ctx, 1), info } }} };
