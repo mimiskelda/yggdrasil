@@ -10,6 +10,7 @@ const wasm_host = @import("../rule_host/wasm_host.zig");
 const archive_mod = @import("archive.zig");
 const package_store = @import("package_store.zig");
 const read_only_tree = @import("../cas/read_only_tree.zig");
+const plugin_store_protocol = @import("plugin_store_protocol.zig");
 const store_dir = @import("../cas/store_dir.zig");
 
 const Diagnostic = diagnostic.Diagnostic;
@@ -116,7 +117,7 @@ pub const InstallSpec = struct {
     read_only: bool = false,
 };
 
-pub const marker_name = ".extracted";
+pub const marker_name = plugin_store_protocol.marker_name;
 
 pub fn installArchive(
     io: Io,

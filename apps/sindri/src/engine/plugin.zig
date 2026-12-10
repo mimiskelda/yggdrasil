@@ -8,6 +8,7 @@ const LocalCas = @import("../cas/local_cas.zig").LocalCas;
 const Digest = @import("../cas/digest.zig").Digest;
 const fetch_mod = @import("../cas/fetch.zig");
 const workspace_mod = @import("../loader/workspace.zig");
+const plugin_store_protocol = @import("plugin_store_protocol.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 
@@ -15,7 +16,7 @@ pub const protocol_version = 1;
 pub const entry = "sindri_plugin";
 pub const max_capability_version = 0xFFFF;
 pub const sync_protocol_version = 1;
-pub const store_protocol_version = 3;
+pub const store_protocol_version = plugin_store_protocol.protocol_version;
 pub const affected_protocol_version = 2;
 
 pub const Capability = enum {

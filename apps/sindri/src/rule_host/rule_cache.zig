@@ -11,6 +11,8 @@ const wasm_host = @import("wasm_host.zig");
 const eval_pack = @import("eval_pack.zig");
 const rule_imports = @import("rule_imports.zig");
 const rule_file = @import("../loader/rule_file.zig");
+const rule_keys = @import("rule_keys.zig");
+const zig_version_mod = @import("zig_version.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const LocalCas = local_cas.LocalCas;
@@ -54,60 +56,19 @@ pub const RemoteRules = struct {
     storeFn: *const fn (ctx: *anyopaque, io: Io, allocator: Allocator, key: Digest, wasm: Digest) void,
 };
 
-pub const remote_rule_output = "rule.wasm";
-
-pub fn remoteRuleKey(compile_key: [32]u8) Digest {
-    const hex = std.fmt.bytesToHex(compile_key, .lower);
-    return Digest.fromBytes("sindri-rule-wasm\x00v1\x00" ++ hex);
-}
+pub const remote_rule_output = rule_keys.remote_rule_output;
+pub const remoteRuleKey = rule_keys.remoteRuleKey;
 
 pub const max_concurrent_remote_fetches = 16;
 
-pub const zig_not_found_message = "zig not found; install the mise-pinned zig or set SINDRI_ZIG";
+pub const zig_not_found_message = zig_version_mod.zig_not_found_message;
 
 pub const zig_cache_subdir = "zig-rules";
 
-fn updateLenPrefixed(hasher: *Sha256, bytes: []const u8) void {
-    var len_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &len_buf, @intCast(bytes.len), .little);
-    hasher.update(&len_buf);
-    hasher.update(bytes);
-}
-
-pub fn computeCompileCacheKey(rule_source: []const u8, context_digest: [32]u8) [32]u8 {
-    var hasher = Sha256.init(.{});
-    hasher.update(rule_source);
-    hasher.update(&context_digest);
-    var out: [32]u8 = undefined;
-    hasher.final(&out);
-    return out;
-}
-
-pub fn computeEvalCacheKey(rule_wasm_digest: Digest, input_json: []const u8) [32]u8 {
-    var hasher = Sha256.init(.{});
-    hasher.update("sindri-eval-v3");
-    hasher.update(&rule_wasm_digest.hash);
-    var size_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &size_buf, rule_wasm_digest.size_bytes, .little);
-    hasher.update(&size_buf);
-    hasher.update(input_json);
-    var out: [32]u8 = undefined;
-    hasher.final(&out);
-    return out;
-}
-
-pub fn computeModuleCacheKey(wasm_digest: Digest, tag: []const u8) [32]u8 {
-    var hasher = Sha256.init(.{});
-    hasher.update("sindri-module-v1");
-    hasher.update(&wasm_digest.hash);
-    var size_buf: [8]u8 = undefined;
-    std.mem.writeInt(u64, &size_buf, wasm_digest.size_bytes, .little);
-    hasher.update(&size_buf);
-    updateLenPrefixed(&hasher, tag);
-    var out: [32]u8 = undefined;
-    hasher.final(&out);
-    return out;
-}
+const updateLenPrefixed = rule_keys.updateLenPrefixed;
+pub const computeCompileCacheKey = rule_keys.computeCompileCacheKey;
+pub const computeEvalCacheKey = rule_keys.computeEvalCacheKey;
+pub const computeModuleCacheKey = rule_keys.computeModuleCacheKey;
 
 fn appendLibraryAssets(io: Io, a: Allocator, src_dir: Io.Dir, name: []const u8, paths: *std.ArrayList([]u8)) !void {
     var asset_dir = try src_dir.openDir(io, name, .{ .iterate = true });
@@ -175,24 +136,7 @@ pub fn computeRulesContextDigest(
     return out;
 }
 
-pub fn queryZigVersion(io: Io, allocator: Allocator, zig_bin: []const u8, diag: ?*Diagnostic) ![]u8 {
-    const res = std.process.run(allocator, io, .{
-        .argv = &.{ zig_bin, "version" },
-    }) catch |err| switch (err) {
-        error.FileNotFound => {
-            diagnostic.report(diag, "{s} (tried `{s}`)", .{ zig_not_found_message, zig_bin });
-            return error.ZigNotFound;
-        },
-        else => return err,
-    };
-    defer allocator.free(res.stderr);
-    errdefer allocator.free(res.stdout);
-    if (!res.term.success()) {
-        diagnostic.report(diag, "`{s} version` failed: {s}", .{ zig_bin, std.mem.trim(u8, res.stderr, " \t\r\n") });
-        return error.ZigCompileFailed;
-    }
-    return res.stdout;
-}
+pub const queryZigVersion = zig_version_mod.queryZigVersion;
 
 pub const RuleEngine = struct {
     io: Io,

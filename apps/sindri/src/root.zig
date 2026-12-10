@@ -96,6 +96,10 @@ test {
     _ = rule_protocol;
     _ = rule_file;
     _ = execution_platform;
+    _ = @import("engine/toolchain_key.zig");
+    _ = @import("engine/schedule_graph.zig");
+    _ = @import("engine/plugin_store_protocol.zig");
+    _ = @import("rule_host/rule_keys.zig");
     _ = rule_decls;
     _ = graph;
     _ = cas.digest;

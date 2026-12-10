@@ -1,7 +1,9 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
-const scheduler = @import("scheduler.zig");
+const schedule_graph = @import("schedule_graph.zig");
+const events = @import("events.zig");
+const ir = @import("../ir/ir.zig");
 const Stream = @import("captured_stream.zig").Stream;
 
 pub const Status = enum {
@@ -97,20 +99,20 @@ pub const BuildState = struct {
 
 pub fn buildStates(
     arena: Allocator,
-    nodes: []const scheduler.ScheduledAction,
-    outcomes: []const scheduler.Outcome,
-    failed_attempts: []const []const scheduler.FailedAttempt,
+    nodes: []const schedule_graph.ScheduledAction,
+    outcomes: []const events.Outcome,
+    failed_attempts: []const []const schedule_graph.FailedAttempt,
 ) Allocator.Error!std.StringHashMapUnmanaged(BuildState) {
     var states: std.StringHashMapUnmanaged(BuildState) = .empty;
     for (nodes, outcomes, failed_attempts) |node, outcome, tries| {
-        const gop = try states.getOrPut(arena, scheduler.actionTarget(node.id));
+        const gop = try states.getOrPut(arena, events.actionTarget(node.id));
         if (!gop.found_existing) gop.value_ptr.* = .{};
         try addAction(arena, gop.value_ptr, outcome, tries);
     }
     return states;
 }
 
-pub fn addAction(arena: Allocator, s: *BuildState, outcome: scheduler.Outcome, tries: []const scheduler.FailedAttempt) Allocator.Error!void {
+pub fn addAction(arena: Allocator, s: *BuildState, outcome: events.Outcome, tries: []const schedule_graph.FailedAttempt) Allocator.Error!void {
     s.actions += 1;
     switch (outcome) {
         .succeeded => {},
@@ -329,8 +331,8 @@ test "writeFailureLogs prints failed and timed-out run steps, silent ones includ
 test "buildStates and status: a failure beats a timeout, which beats a skip, which beats incompatible; all hits are cached" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const dummy: scheduler.Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
-    const nodes = [_]scheduler.ScheduledAction{
+    const dummy: ir.Action = .{ .argv = &.{}, .env = &.{}, .input_depset = 0, .outputs = &.{}, .platform_properties = &.{} };
+    const nodes = [_]schedule_graph.ScheduledAction{
         .{ .id = "//a:t#0", .action = dummy, .depends_on = &.{} },
         .{ .id = "//a:t#1", .action = dummy, .depends_on = &.{} },
         .{ .id = "//b:t#0", .action = dummy, .depends_on = &.{} },
@@ -342,7 +344,7 @@ test "buildStates and status: a failure beats a timeout, which beats a skip, whi
         .{ .id = "//f:t#0", .action = dummy, .depends_on = &.{} },
         .{ .id = "//f:t#1", .action = dummy, .depends_on = &.{} },
     };
-    const retried = [_]scheduler.FailedAttempt{.{ .log_path = "/ws/.sindri/logs/d+t=0.attempt-1.log" }};
+    const retried = [_]schedule_graph.FailedAttempt{.{ .log_path = "/ws/.sindri/logs/d+t=0.attempt-1.log" }};
     const states = try buildStates(
         arena.allocator(),
         &nodes,
