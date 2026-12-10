@@ -1,0 +1,1 @@
+{"error":"attribute 'stores': //pkg:lock-store is not in this target's deps; add it to deps"}

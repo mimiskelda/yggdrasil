@@ -478,12 +478,12 @@ test "rules declaring another protocol fail the build before any rule is read, n
     const io = std.testing.io;
     var fx = try Fixture.init(io, gpa, "workspace \"w\"\nrules_dir \"rules\"\n", "genrule \"x\" {\n    srcs\n}\n");
     defer fx.deinit(gpa);
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 5;\n" });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/sindri-rule/src/protocol.zig", .data = "pub const protocol_version = 6;\n" });
 
     var diag = pipeline.Diagnostic.init(gpa);
     defer diag.deinit();
     try fx.expectBuildError(io, gpa, "//pkg:x", error.UnsupportedRuleProtocol, &diag);
-    try std.testing.expectEqualStrings("rules at rules speak rule protocol 5; this Sindri speaks 4: update Sindri, or pin rules for protocol 4", diag.get().?);
+    try std.testing.expectEqualStrings("rules at rules speak rule protocol 6; this Sindri speaks 5: update Sindri, or pin rules for protocol 5", diag.get().?);
 }
 
 test "rules without a protocol declaration fail the build, naming the file" {

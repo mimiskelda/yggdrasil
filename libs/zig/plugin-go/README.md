@@ -187,7 +187,7 @@ With it, `go build`, `go test`, `go vet`, `go run`, `go list -m all`, `go mod gr
 ./sindri test //libs/zig/plugin-go:fixture-single-check //libs/zig/plugin-go:fixture-work-check
 ```
 
-The fixture targets are the store's end-to-end proof: `testdata/single` (one go.mod) and `testdata/work` (a go.work whose `golang.org/x/text` pin is only in go.work.sum) import `rsc.io/quote/v3`, and their genrules run `go vet`, `go test`, `go run` and `go list -m all` with the pinned `go` toolchain against the `go_fixture_single` and `go_fixture_work` stores (`WORKSPACE.kdl`), with exactly the environment above. The repository's own Go code ([`libs/go`](../../go)) is the sync and affected proof in place: the root module and the `libs/go/work-fixture` go.work.
+The fixture targets are the store's end-to-end proof: `testdata/single` (one go.mod) and `testdata/work` (a go.work whose `golang.org/x/text` pin is only in go.work.sum) import `rsc.io/quote/v3`, and their genrules run `go vet`, `go test`, `go run` and `go list -m all` with the pinned `go` toolchain against their stores, with exactly the environment above: `go_fixture_single` is defined by the `plugin_store` target `:fixture-single-store` and requested by the genrule through its deps under that role ([decision](../../../docs/decisions/2026-12-10-target-defined-plugin-stores.md)), and `go_fixture_work` is a `WORKSPACE.kdl` store. The repository's own Go code ([`libs/go`](../../go)) is the sync and affected proof in place: the root module and the `libs/go/work-fixture` go.work.
 
 - `src/go_sum.zig`: the `go.sum` / `go.work.sum` parser.
 - `src/go_mod.zig`, `src/go_work.zig`: the `go.mod` and `go.work` parsers and their directive fingerprints.

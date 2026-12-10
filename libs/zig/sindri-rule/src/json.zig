@@ -244,6 +244,7 @@ fn writeOutput(w: *Stringify, out: protocol.Output) Stringify.Error!void {
         try writeKeyValues(w, a.platform_properties);
         try w.objectField("toolchains");
         try w.write(a.toolchains);
+        try writeStores(w, a.stores);
         try writeExec(w, a.exec);
         try w.endObject();
     }
@@ -259,6 +260,7 @@ fn writeOutput(w: *Stringify, out: protocol.Output) Stringify.Error!void {
         try w.write(r.input_depset);
         try w.objectField("toolchains");
         try w.write(r.toolchains);
+        try writeStores(w, r.stores);
         try writeExec(w, r.exec);
         if (r.locks.len > 0) {
             try w.objectField("locks");
@@ -295,7 +297,31 @@ fn writeOutput(w: *Stringify, out: protocol.Output) Stringify.Error!void {
     try w.endArray();
     try w.objectField("externals");
     try w.write(out.externals);
+    if (out.store) |s| {
+        try w.objectField("store");
+        try w.beginObject();
+        try w.objectField("plugin");
+        try w.write(s.plugin);
+        try w.objectField("lockfiles");
+        try w.write(s.lockfiles);
+        try w.endObject();
+    }
     try w.endObject();
+}
+
+fn writeStores(w: *Stringify, stores: []const protocol.StoreRequest) Stringify.Error!void {
+    if (stores.len == 0) return;
+    try w.objectField("stores");
+    try w.beginArray();
+    for (stores) |s| {
+        try w.beginObject();
+        try w.objectField("role");
+        try w.write(s.role);
+        try w.objectField("label");
+        try w.write(s.label);
+        try w.endObject();
+    }
+    try w.endArray();
 }
 
 fn writeKeyValues(w: *Stringify, items: []const protocol.KeyValue) Stringify.Error!void {
@@ -423,4 +449,23 @@ test "the encoder writes the protocol's field order, omits exec for any and esca
     const err = try encodeError(gpa, "bad \"x\"\n");
     defer gpa.free(err);
     try std.testing.expectEqualStrings("{\"error\":\"bad \\\"x\\\"\\n\"}", err);
+}
+
+test "the encoder writes store requests and a store definition only when there are some" {
+    const gpa = std.testing.allocator;
+    const stores: []const protocol.StoreRequest = &.{ .{ .role = "go_modules", .label = "//libs/go:store" }, .{ .role = "b", .label = "//:b" } };
+    const json = try encodeOutput(gpa, .{
+        .actions = &.{.{ .argv = &.{"go"}, .toolchains = &.{"go"}, .stores = stores, .exec = .target }},
+        .run_spec = .{ .entrypoint = &.{"go"}, .stores = stores[1..], .locks = &.{"w"} },
+        .store = .{ .plugin = "go", .lockfiles = &.{ "libs/go/go.mod", "libs/go/go.sum" } },
+    });
+    defer gpa.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"depsets\":[]," ++
+            "\"actions\":[{\"argv\":[\"go\"],\"env\":[],\"input_depset\":0,\"outputs\":[],\"platform_properties\":[],\"toolchains\":[\"go\"],\"stores\":[{\"role\":\"go_modules\",\"label\":\"//libs/go:store\"},{\"role\":\"b\",\"label\":\"//:b\"}],\"exec\":\"target\"}]," ++
+            "\"run_spec\":{\"entrypoint\":[\"go\"],\"pass_through_env\":[],\"input_depset\":0,\"toolchains\":[],\"stores\":[{\"role\":\"b\",\"label\":\"//:b\"}],\"locks\":[\"w\"]}," ++
+            "\"providers\":[],\"externals\":[]," ++
+            "\"store\":{\"plugin\":\"go\",\"lockfiles\":[\"libs/go/go.mod\",\"libs/go/go.sum\"]}}",
+        json,
+    );
 }

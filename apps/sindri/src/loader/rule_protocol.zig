@@ -8,7 +8,7 @@ pub const source_path = rule_file.zig_library_dir ++ "/src/protocol.zig";
 
 pub const declaration_line = "`pub const " ++ declaration ++ " = <integer>;`";
 
-pub const supported: u32 = 4;
+pub const supported: u32 = 5;
 
 pub const ParseError = zig_decl.Error;
 

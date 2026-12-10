@@ -1,0 +1,1 @@
+{"label":"//:cargo-store","package":"","name":"cargo-store","rule":"plugin_store","srcs":["Cargo.lock"],"src_artifact_ids":[9],"deps":[],"attrs":{},"externals":{},"depset_files":{}}

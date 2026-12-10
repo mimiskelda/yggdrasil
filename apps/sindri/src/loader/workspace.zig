@@ -104,6 +104,11 @@ pub const PluginStoreSpec = struct {
     lockfiles: []const []const u8,
 };
 
+pub const PluginSpec = struct {
+    name: []const u8,
+    module: PluginModule,
+};
+
 pub const AffectedPluginSpec = struct {
     name: []const u8,
     module: PluginModule,
@@ -127,6 +132,7 @@ pub const WorkspaceConfig = struct {
     sync_resolvers: []const SyncResolverSpec = &.{},
     plugin_stores: []const PluginStoreSpec = &.{},
     affected_plugins: []const AffectedPluginSpec = &.{},
+    plugins: []const PluginSpec = &.{},
     execution_platforms: []const ExecutionPlatform = &.{},
 
     pub fn deinit(self: *WorkspaceConfig) void {
@@ -137,6 +143,13 @@ pub const WorkspaceConfig = struct {
     pub fn findToolchain(self: *const WorkspaceConfig, tc_name: []const u8) ?ToolchainSpec {
         for (self.toolchains) |tc| {
             if (std.mem.eql(u8, tc.name, tc_name)) return tc;
+        }
+        return null;
+    }
+
+    pub fn findPlugin(self: *const WorkspaceConfig, plugin_name: []const u8) ?PluginSpec {
+        for (self.plugins) |p| {
+            if (std.mem.eql(u8, p.name, plugin_name)) return p;
         }
         return null;
     }
@@ -239,6 +252,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
     var plugin_stores: std.ArrayList(PluginStoreSpec) = .empty;
     var affected_plugins: std.ArrayList(AffectedPluginSpec) = .empty;
     var plugin_names: std.ArrayList([]const u8) = .empty;
+    var plugins: std.ArrayList(PluginSpec) = .empty;
     var execution_platforms: ?[]const ExecutionPlatform = null;
 
     for (doc.nodes) |node| {
@@ -268,7 +282,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             try once(diag, vocab != null, "tags");
             vocab = try parseTagsBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "plugin")) {
-            try parsePlugin(a, node, &plugin_names, &sync_resolvers, &plugin_stores, &affected_plugins, diag);
+            try plugins.append(a, try parsePlugin(a, node, &plugin_names, &sync_resolvers, &plugin_stores, &affected_plugins, diag));
         } else if (std.mem.eql(u8, node.name, "affected")) {
             try once(diag, global_inputs != null, "affected");
             global_inputs = try parseAffectedBlock(a, node, diag);
@@ -351,6 +365,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         .sync_resolvers = try sync_resolvers.toOwnedSlice(a),
         .plugin_stores = try plugin_stores.toOwnedSlice(a),
         .affected_plugins = try affected_plugins.toOwnedSlice(a),
+        .plugins = try plugins.toOwnedSlice(a),
         .execution_platforms = execution_platforms orelse &.{},
     };
 }
@@ -619,7 +634,7 @@ fn parsePlugin(
     stores: *std.ArrayList(PluginStoreSpec),
     affected: *std.ArrayList(AffectedPluginSpec),
     diag: ?*diagnostic.Diagnostic,
-) WorkspaceError!void {
+) WorkspaceError!PluginSpec {
     const name_usage = "`plugin \"<name>\"` takes one non-empty string name";
     if (node.args.len != 1) return reject(diag, "{s}", .{name_usage});
     const raw_name = node.args[0].asString() orelse return reject(diag, "{s}", .{name_usage});
@@ -687,6 +702,7 @@ fn parsePlugin(
             return error.InvalidWorkspace;
         }
     }
+    return .{ .name = name, .module = module };
 }
 
 fn parseSyncSkip(a: Allocator, plugin: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!SyncSkip {
@@ -1656,6 +1672,10 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
     try std.testing.expectEqual(@as(usize, 1), live.lockfiles.len);
     try std.testing.expectEqualStrings("https://example.com/plugin-terraform.wasm", live.module.http.url);
     try std.testing.expect(ws.findPluginStore("terraform") == null);
+    try std.testing.expectEqual(5, ws.plugins.len);
+    try std.testing.expectEqualStrings("unused.wasm", ws.findPlugin("unused").?.module.path);
+    try std.testing.expectEqualStrings("//libs/zig/plugin-ts:wasm", ws.findPlugin("typescript").?.module.label);
+    try std.testing.expect(ws.findPlugin("tf_live") == null);
 
     const invalid = [_][]const u8{
         "plugin \"a\" wasm=\"a.wasm\" {\n    sync\n}",

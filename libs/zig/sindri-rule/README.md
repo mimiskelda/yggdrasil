@@ -25,10 +25,11 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 
 ## Modules
 
-- `protocol`: the input and output types (`Input`, `Output`, `Action`, `RunSpec`, `DepsetDecl`, `Provider`, `ProviderValue`, ...), `protocol_version`, and the built-in behaviours. `Input`'s defaults are an empty target, so a test builds its input as `.{ .pkg = "pkg", .srcs = ... }`.
+- `protocol`: the input and output types (`Input`, `Output`, `Action`, `RunSpec`, `StoreRequest`, `StoreDef`, `DepsetDecl`, `Provider`, `ProviderValue`, ...), `protocol_version`, and the built-in behaviours. `Input`'s defaults are an empty target, so a test builds its input as `.{ .pkg = "pkg", .srcs = ... }`.
 - `json`: the input decoder (`std.json` with numbers kept as text, the first of a repeated attribute) and the output encoder, which writes the fields in the order and with the escaping Sindri's host uses.
 - `attr`: reads BUILD.kdl attributes (`get`, `string`, `strictString`, `stringList`, `optionalStringList`, `requiredString`, `stringOr`, `boolOr`, `reject`, `checkMoved`, `alwaysChecks`).
 - `target`: target inputs and outputs (`depFiles`, `depProviders`, `providerField`, `srcExecPaths`, `qualify`, `workspacePath`, `inputExecPaths`, `inputsDepset`, `externalPath`, `defaultInfo`, `runTarget`, `sourceGroup`, the behaviour and marker providers, `onTarget`, `runOnTarget`).
+- `store`: target-defined plugin stores: the `StoreInfo` provider (`provider`, `decode`), `define(ctx, input, plugin, lockfiles)` (the `Output.store` definition, lock files among the target's srcs as workspace paths, and the provider) with `addDefinition`, and `requests(ctx, input, key)` (`role=label` entries checked against the deps' `StoreInfo`), which `Action.stores` and `target.RunTarget.stores` take.
 - `cmd`, `action`, `exec`, `toolchain`: typed commands, action steps rendered to an argv, the `ExecutableInfo` provider, and the shared toolchain run targets.
 - `rust`: the Rust and Cargo family's helpers: Cargo targets, the cached Cargo action and its prelude, the `RustDepsInfo`, `ZigCcRuntimeInfo` and `RustStaticLibInfo` providers.
 - `bun`: the Bun family's helpers (`runTarget`, `cachedTarget`, `cachedOrRun`, `scriptOrEntryTarget`, `scriptTarget`, `typeCheck`, `workspaceCheck`, `commandsOf`, ...).

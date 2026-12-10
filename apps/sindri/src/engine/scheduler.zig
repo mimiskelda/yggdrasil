@@ -731,8 +731,9 @@ fn executeOne(
 
     const opts = state.scheduler.options;
     const tc_names = node.action.toolchains;
-    const tc_set: ?*toolchains_mod.Set = if (tc_names.len > 0) (opts.toolchains orelse return error.UnknownToolchain) else null;
-    const tc_digests: []const [32]u8 = if (tc_set) |set| try set.digests(allocator, tc_names) else &.{};
+    const tc_stores = node.action.stores;
+    const tc_set: ?*toolchains_mod.Set = if (tc_names.len + tc_stores.len > 0) (opts.toolchains orelse return error.UnknownToolchain) else null;
+    const tc_digests: []const [32]u8 = if (tc_set) |set| try set.mountDigests(state.io, allocator, tc_names, tc_stores) else &.{};
     defer if (tc_set != null) allocator.free(tc_digests);
     const action_digest = try action_key.computeActionDigestWithToolchains(allocator, node.action, input_root_digest, tc_digests);
 
@@ -740,7 +741,7 @@ fn executeOne(
     defer if (mounts.len > 0) allocator.free(mounts);
     const executor_needs_trees = state.scheduler.executor.vtable.check_cache != null and !opts.local_action_cache_first;
     if (tc_set) |set| if (executor_needs_trees) {
-        mounts = try set.ensure(state.io, allocator, tc_names, diag);
+        mounts = try set.ensureMounts(state.io, allocator, tc_names, tc_stores, diag);
     };
     var req = ExecuteRequest{
         .action = node.action,
@@ -772,7 +773,7 @@ fn executeOne(
     }
 
     if (tc_set) |set| if (mounts.len == 0) {
-        mounts = try set.ensure(state.io, allocator, tc_names, diag);
+        mounts = try set.ensureMounts(state.io, allocator, tc_names, tc_stores, diag);
         req.toolchains = mounts;
     };
     if (opts.child_progress) |tree| req.progress = tree.childPipe(slot);

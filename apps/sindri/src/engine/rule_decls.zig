@@ -251,10 +251,10 @@ test "open accepts rules that declare a protocol this Sindri speaks" {
     defer tmp.cleanup();
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    var cache = try openWithProtocol(io, gpa, &tmp, "const std = @import(\"std\");\n\npub const protocol_version = 4;\n", &diag);
+    var cache = try openWithProtocol(io, gpa, &tmp, "const std = @import(\"std\");\n\npub const protocol_version = 5;\n", &diag);
     defer cache.deinit();
     try std.testing.expect(diag.get() == null);
-    try std.testing.expectEqual(@as(?u32, 4), cache.protocol);
+    try std.testing.expectEqual(@as(?u32, 5), cache.protocol);
     try std.testing.expectEqual(@as(usize, 0), cache.reads);
 }
 
@@ -265,10 +265,10 @@ test "open rejects rules that declare another protocol, naming both versions and
     defer tmp.cleanup();
     var diag = Diagnostic.init(gpa);
     defer diag.deinit();
-    try std.testing.expectError(error.UnsupportedRuleProtocol, openWithProtocol(io, gpa, &tmp, "pub const protocol_version = 5;\n", &diag));
-    try std.testing.expectEqualStrings("rules at rules speak rule protocol 5; this Sindri speaks 4: update Sindri, or pin rules for protocol 4", diag.get().?);
+    try std.testing.expectError(error.UnsupportedRuleProtocol, openWithProtocol(io, gpa, &tmp, "pub const protocol_version = 6;\n", &diag));
+    try std.testing.expectEqualStrings("rules at rules speak rule protocol 6; this Sindri speaks 5: update Sindri, or pin rules for protocol 5", diag.get().?);
     try std.testing.expectError(error.UnsupportedRuleProtocol, openWithProtocol(io, gpa, &tmp, "pub const protocol_version = 3;\n", &diag));
-    try std.testing.expectEqualStrings("rules at rules speak rule protocol 3; this Sindri speaks 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
+    try std.testing.expectEqualStrings("rules at rules speak rule protocol 3; this Sindri speaks 5: update the rules pin (or rules_dir) to rules for protocol 5", diag.get().?);
 }
 
 test "open fails naming the file when the rules declare no protocol or a malformed one" {
@@ -280,13 +280,13 @@ test "open fails naming the file when the rules declare no protocol or a malform
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try std.testing.expectError(error.MissingRuleProtocol, openWithProtocol(io, gpa, &tmp, null, &diag));
-        try std.testing.expectEqualStrings("rules at rules declare no rule protocol: rules/sindri-rule/src/protocol.zig not found; this Sindri speaks rule protocol 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
+        try std.testing.expectEqualStrings("rules at rules declare no rule protocol: rules/sindri-rule/src/protocol.zig not found; this Sindri speaks rule protocol 5: update the rules pin (or rules_dir) to rules for protocol 5", diag.get().?);
     }
     {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         try std.testing.expectError(error.MissingRuleProtocol, openWithProtocol(io, gpa, &tmp, "const std = @import(\"std\");\n", &diag));
-        try std.testing.expectEqualStrings("rules at rules declare no rule protocol: rules/sindri-rule/src/protocol.zig has no top-level `pub const protocol_version = <integer>;`; this Sindri speaks rule protocol 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
+        try std.testing.expectEqualStrings("rules at rules declare no rule protocol: rules/sindri-rule/src/protocol.zig has no top-level `pub const protocol_version = <integer>;`; this Sindri speaks rule protocol 5: update the rules pin (or rules_dir) to rules for protocol 5", diag.get().?);
     }
     {
         var tmp = std.testing.tmpDir(.{});

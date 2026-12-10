@@ -156,7 +156,7 @@ pub const SandboxExecutor = struct {
             if (!path_mod.isCleanRelativePath(out_path)) return error.InvalidOutputPath;
             if (isBelowMountDir(out_path)) return error.InvalidOutputPath;
         }
-        std.debug.assert(req.toolchains.len == req.action.toolchains.len);
+        std.debug.assert(req.toolchains.len == req.action.toolchains.len + req.action.stores.len);
         const choice = try self.probe.get(io, self.sandbox_parent_abs);
 
         var name_buf: [64]u8 = undefined;

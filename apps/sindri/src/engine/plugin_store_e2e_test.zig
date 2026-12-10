@@ -236,7 +236,7 @@ test "a label plugin whose own build needs its store fails, naming the store, th
     try testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "sindri-out/pkg/out.txt", .{}));
 }
 
-test "a label plugin that serves no store is not built by a build" {
+test "a label plugin is built before a build even when no WORKSPACE.kdl store names it, since a target may define one" {
     const gpa = testing.allocator;
     const io = testing.io;
     var fx = try Fixture.init(io, gpa,
@@ -253,7 +253,9 @@ test "a label plugin that serves no store is not built by a build" {
     defer diag.deinit();
     try testing.expectError(error.UnknownToolchain, fx.build(&diag));
     try testing.expectEqualStrings("rule for //pkg:x requested unknown toolchain 'pkgs' (not declared in WORKSPACE.kdl)", diag.get().?);
-    try testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "sindri-out/tools/plugin.wasm", .{}));
+    const built = try fx.tmp.dir.readFileAlloc(io, "sindri-out/tools/plugin.wasm", gpa, .limited(1 << 20));
+    defer gpa.free(built);
+    try testing.expectEqualSlices(u8, store_fixture.wasm, built);
 }
 
 test "a build of only store-serving label plugins builds them once, in the build itself" {

@@ -146,13 +146,14 @@ pub const RunTarget = struct {
     pass_through_env: []const []const u8 = &.{},
     externals: []const []const u8 = &.{},
     toolchains: []const []const u8 = &.{},
+    stores: []const root.StoreRequest = &.{},
     locks: []const []const u8 = &.{},
 };
 
 pub fn runTarget(ctx: *Context, input: Input, spec: RunTarget) Error!Output {
     return .{
         .depsets = try ctx.list(DepsetDecl, &.{try inputsDepset(ctx, input)}),
-        .run_spec = .{ .entrypoint = spec.entrypoint, .pass_through_env = spec.pass_through_env, .toolchains = spec.toolchains, .locks = spec.locks },
+        .run_spec = .{ .entrypoint = spec.entrypoint, .pass_through_env = spec.pass_through_env, .toolchains = spec.toolchains, .stores = spec.stores, .locks = spec.locks },
         .providers = try ctx.list(Provider, &.{try defaultInfo(ctx, 0)}),
         .externals = spec.externals,
     };
@@ -247,6 +248,8 @@ test "run_target and source_group carry the inputs depset and DefaultInfo" {
         .providers = &.{default},
         .externals = &.{"tool"},
     }, try runTarget(ctx, sample, .{ .entrypoint = &.{"x"}, .pass_through_env = &.{"PATH"}, .externals = &.{"tool"}, .toolchains = &.{"bun"} }));
+    const stored = try runTarget(ctx, sample, .{ .entrypoint = &.{"x"}, .stores = &.{.{ .role = "go_modules", .label = "//libs/go:store" }} });
+    try std.testing.expectEqualDeep(@as([]const root.StoreRequest, &.{.{ .role = "go_modules", .label = "//libs/go:store" }}), stored.run_spec.?.stores);
     const group = try sourceGroup(ctx, sample);
     for ([_]struct { []const u8, *const fn (*Context, Output) Error!Output }{
         .{ "TestInfo", asTest },

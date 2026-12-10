@@ -83,9 +83,6 @@ plugin "go" wasm="//libs/zig/plugin-go:wasm" {
     store "go_work_fixture" {
         lockfile "libs/go/work-fixture/quote/go.sum" "libs/go/work-fixture/ids/go.sum"
     }
-    store "go_fixture_single" {
-        lockfile "libs/zig/plugin-go/testdata/single/go.sum"
-    }
     store "go_fixture_work" {
         lockfile "libs/zig/plugin-go/testdata/work/go.work.sum" "libs/zig/plugin-go/testdata/work/greet/go.sum"
     }

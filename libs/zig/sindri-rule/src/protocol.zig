@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const protocol_version = 4;
+pub const protocol_version = 5;
 
 pub const ProviderValue = union(enum) {
     string: []const u8,
@@ -45,6 +45,10 @@ pub const DepsetDecl = struct {
 
 pub const Exec = enum { any, target };
 
+pub const StoreRequest = struct { role: []const u8, label: []const u8 };
+
+pub const StoreDef = struct { plugin: []const u8, lockfiles: []const []const u8 };
+
 pub const Action = struct {
     argv: []const []const u8,
     env: []const EnvVar = &.{},
@@ -52,6 +56,7 @@ pub const Action = struct {
     outputs: []const []const u8 = &.{},
     platform_properties: []const EnvVar = &.{},
     toolchains: []const []const u8 = &.{},
+    stores: []const StoreRequest = &.{},
     exec: Exec = .any,
 };
 
@@ -60,6 +65,7 @@ pub const RunSpec = struct {
     pass_through_env: []const []const u8 = &.{},
     input_depset: u64 = 0,
     toolchains: []const []const u8 = &.{},
+    stores: []const StoreRequest = &.{},
     exec: Exec = .any,
     locks: []const []const u8 = &.{},
 };
@@ -70,6 +76,7 @@ pub const Output = struct {
     run_spec: ?RunSpec = null,
     providers: []const Provider = &.{},
     externals: []const []const u8 = &.{},
+    store: ?StoreDef = null,
 };
 
 pub const behaviours = [_][]const u8{ "TestInfo", "CheckInfo", "FixInfo", "PublishInfo", "ServeInfo" };

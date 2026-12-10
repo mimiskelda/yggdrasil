@@ -22,6 +22,8 @@ pub const ToolchainError = error{
     ToolchainUnavailableForPlatform,
     ToolchainHasSymlinks,
     RuleScriptsMissing,
+    InvalidStoreRole,
+    UnknownStore,
 };
 
 pub const mount_dir = toolchain_key.mount_dir;
@@ -30,6 +32,7 @@ pub const store_dir = toolchain_key.store_dir;
 pub const Platform = toolchain_key.Platform;
 pub const keyDigest = toolchain_key.keyDigest;
 pub const pluginStoreDigest = toolchain_key.pluginStoreDigest;
+pub const targetStoreDigest = toolchain_key.targetStoreDigest;
 pub const lockfilesDigest = toolchain_key.lockfilesDigest;
 pub const pluginModuleSha256 = toolchain_key.pluginModuleSha256;
 pub const ruleScriptsDigest = toolchain_key.ruleScriptsDigest;
@@ -114,6 +117,27 @@ pub const Lockfiles = struct {
     plugin_stores: []const []const ?[32]u8 = &.{},
     plugin_modules: []const ?[32]u8 = &.{},
     plugin_module_paths: []const ?[]const u8 = &.{},
+    plugins: []const ?PluginModule = &.{},
+};
+
+pub const PluginModule = struct {
+    module: workspace_mod.PluginModule,
+    sha256: [32]u8,
+};
+
+pub const StoreDefinition = struct {
+    plugin: []const u8,
+    lockfiles: []const []const u8,
+    lockfile_sha256s: []const [32]u8,
+};
+
+pub const TargetStore = struct {
+    label: []const u8,
+    resolved: ?Resolved,
+    unavailable: []const u8 = "",
+    root: ?[]const u8 = null,
+    tree: ?Digest = null,
+    lock: Io.Mutex = .init,
 };
 
 pub const PluginStoreResolved = struct {
@@ -222,6 +246,7 @@ pub fn install(io: Io, gpa: Allocator, root_allocator: Allocator, ws_root: []con
 
 pub const MountSource = union(enum) {
     resolved: usize,
+    target_store: *TargetStore,
     rule_scripts,
 };
 
@@ -236,6 +261,7 @@ pub const Mount = struct {
     pub fn treeDigest(self: Mount, io: Io, diag: ?*Diagnostic) !Digest {
         return switch (self.source) {
             .resolved => |i| self.set.treeDigest(io, i, diag),
+            .target_store => |t| self.set.slotTree(io, .{ .resolved = &t.resolved.?, .root = &t.root, .tree = &t.tree, .lock = &t.lock }, diag),
             .rule_scripts => self.set.ruleScriptsTree(),
         };
     }
@@ -362,6 +388,9 @@ pub const Set = struct {
     locks: []Io.Mutex,
     plugin_module_paths: []const ?[]const u8 = &.{},
     unreadable_lockfiles: []const ?[]const u8 = &.{},
+    plugins: []const ?PluginModule = &.{},
+    target_stores: std.StringHashMapUnmanaged(*TargetStore) = .empty,
+    target_stores_lock: Io.Mutex = .init,
 
     pub fn initWithLockfiles(gpa: Allocator, ws_config: *const workspace_mod.WorkspaceConfig, platform_in: ?Platform, lockfiles: Lockfiles) !Set {
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -407,6 +436,11 @@ pub const Set = struct {
         @memset(locks, .init);
         const module_paths = try a.alloc(?[]const u8, lockfiles.plugin_module_paths.len);
         for (lockfiles.plugin_module_paths, module_paths) |src, *dst| dst.* = if (src) |path| try a.dupe(u8, path) else null;
+        const plugins = try a.alloc(?PluginModule, lockfiles.plugins.len);
+        for (lockfiles.plugins, plugins) |src, *dst| dst.* = if (src) |pm| .{ .module = switch (pm.module) {
+            .path => |path| .{ .path = try a.dupe(u8, path) },
+            else => pm.module,
+        }, .sha256 = pm.sha256 } else null;
         return .{
             .gpa = gpa,
             .arena = arena,
@@ -418,7 +452,93 @@ pub const Set = struct {
             .locks = locks,
             .plugin_module_paths = module_paths,
             .unreadable_lockfiles = unreadable,
+            .plugins = plugins,
         };
+    }
+
+    pub fn registerStore(self: *Set, io: Io, label: []const u8, def: StoreDefinition, diag: ?*Diagnostic) !void {
+        std.debug.assert(def.lockfiles.len == def.lockfile_sha256s.len and def.lockfiles.len > 0);
+        const index = for (self.ws_config.plugins, 0..) |p, i| {
+            if (std.mem.eql(u8, p.name, def.plugin)) break i;
+        } else {
+            diagnostic.report(diag, "{s} defines a store served by plugin \"{s}\", which WORKSPACE.kdl does not declare", .{ label, def.plugin });
+            return error.UnknownStorePlugin;
+        };
+        try self.target_stores_lock.lock(io);
+        defer self.target_stores_lock.unlock(io);
+        const a = self.arena.allocator();
+        const gop = try self.target_stores.getOrPut(a, label);
+        if (gop.found_existing) return;
+        errdefer _ = self.target_stores.remove(label);
+        const owned_label = try a.dupe(u8, label);
+        gop.key_ptr.* = owned_label;
+        const entry = try a.create(TargetStore);
+        entry.* = .{ .label = owned_label, .resolved = null };
+        gop.value_ptr.* = entry;
+        const spec = self.ws_config.plugins[index];
+        const pl = self.platform orelse {
+            entry.unavailable = "the remote executor offers no execution platform; declare one in a WORKSPACE.kdl execution block or pass --remote-platform=<os>-<arch>";
+            return;
+        };
+        const pm = (if (index < self.plugins.len) self.plugins[index] else null) orelse {
+            entry.unavailable = switch (spec.module) {
+                .label => |l| try std.fmt.allocPrint(a, "its plugin \"{s}\" is built from {s}, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path", .{ spec.name, l }),
+                .path => |path| try std.fmt.allocPrint(a, "its plugin module {s} cannot be read", .{path}),
+                .http => |pin| try std.fmt.allocPrint(a, "its plugin \"{s}\" has an invalid sha256 {s}", .{ spec.name, pin.sha256 }),
+            };
+            return;
+        };
+        const lockfiles = try a.alloc([]const u8, def.lockfiles.len);
+        for (def.lockfiles, lockfiles) |src, *dst| dst.* = try a.dupe(u8, src);
+        const sums = try a.dupe([32]u8, def.lockfile_sha256s);
+        const digest = targetStoreDigest(pm.sha256, lockfiles, sums, pl.os, pl.arch);
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        entry.resolved = .{
+            .digest = digest,
+            .dir_rel = try std.fmt.allocPrint(a, store_dir ++ "/{s}", .{&hex}),
+            .source = .{ .plugin_store = .{
+                .spec = .{ .name = owned_label, .plugin = spec.name, .module = spec.module, .lockfile = lockfiles[0], .lockfiles = lockfiles },
+                .module = pm.module,
+                .lockfile_sha256s = sums,
+                .module_sha256 = pm.sha256,
+                .os = pl.os,
+                .arch = pl.arch,
+            } },
+        };
+    }
+
+    pub fn targetStore(self: *Set, io: Io, label: []const u8) ?*TargetStore {
+        self.target_stores_lock.lockUncancelable(io);
+        defer self.target_stores_lock.unlock(io);
+        return self.target_stores.get(label);
+    }
+
+    pub fn checkStores(self: *Set, io: Io, stores: []const ir.StoreRequest, toolchain_names: []const []const u8, requested_by: []const u8, diag: ?*Diagnostic) ToolchainError!void {
+        for (stores, 0..) |req, i| {
+            if (!workspace_mod.isToolchainName(req.role)) {
+                diagnostic.report(diag, "rule for {s} requested store {s} as role '{s}', but a role is a lowercase letter, then lowercase letters, digits and '_'", .{ requested_by, req.label, req.role });
+                return error.InvalidStoreRole;
+            }
+            for (stores[0..i]) |prev| if (std.mem.eql(u8, prev.role, req.role)) {
+                diagnostic.report(diag, "rule for {s} requested stores {s} and {s} both as role '{s}'; give each store of an action its own role", .{ requested_by, prev.label, req.label, req.role });
+                return error.InvalidStoreRole;
+            };
+            const taken = std.mem.eql(u8, req.role, rule_scripts) or self.ws_config.findToolchain(req.role) != null or self.ws_config.findPluginStore(req.role) != null or for (toolchain_names) |n| {
+                if (std.mem.eql(u8, n, req.role)) break true;
+            } else false;
+            if (taken) {
+                diagnostic.report(diag, "rule for {s} requested store {s} as role '{s}', which is the name of a toolchain or WORKSPACE.kdl store; choose another role", .{ requested_by, req.label, req.role });
+                return error.InvalidStoreRole;
+            }
+            const entry = self.targetStore(io, req.label) orelse {
+                diagnostic.report(diag, "rule for {s} requested store {s} as role '{s}', but {s} defines no store", .{ requested_by, req.label, req.role, req.label });
+                return error.UnknownStore;
+            };
+            if (entry.resolved == null) {
+                diagnostic.report(diag, "rule for {s} requested store {s} as role '{s}', but {s}", .{ requested_by, req.label, req.role, entry.unavailable });
+                return error.ToolchainUnavailableForPlatform;
+            }
+        }
     }
 
     fn builtModulePath(paths: []const ?[]const u8, i: usize) ?[]const u8 {
@@ -515,23 +635,35 @@ pub const Set = struct {
         return rs.tree orelse error.RuleScriptsUnresolved;
     }
 
-    pub fn digests(self: *const Set, gpa: Allocator, names: []const []const u8) ![]const [32]u8 {
-        const out = try gpa.alloc([32]u8, names.len);
+    pub fn digests(self: *Set, gpa: Allocator, names: []const []const u8) ![]const [32]u8 {
+        return self.mountDigests(null, gpa, names, &.{});
+    }
+
+    pub fn mountDigests(self: *Set, io: ?Io, gpa: Allocator, names: []const []const u8, stores: []const ir.StoreRequest) ![]const [32]u8 {
+        const out = try gpa.alloc([32]u8, names.len + stores.len);
         errdefer gpa.free(out);
-        for (names, out) |name, *d| {
+        for (names, out[0..names.len]) |name, *d| {
             if (std.mem.eql(u8, name, rule_scripts)) {
                 d.* = ruleScriptsDigest(try self.ruleScriptsTree());
                 continue;
             }
             d.* = self.resolved[self.indexOf(name) orelse return error.UnknownToolchain].digest;
         }
+        for (stores, out[names.len..]) |req, *d| {
+            const entry = self.targetStore(io.?, req.label) orelse return error.UnknownStore;
+            d.* = (entry.resolved orelse return error.ToolchainUnavailableForPlatform).digest;
+        }
         return out;
     }
 
     pub fn ensure(self: *Set, io: Io, gpa: Allocator, names: []const []const u8, diag: ?*Diagnostic) ![]Mount {
-        const out = try gpa.alloc(Mount, names.len);
+        return self.ensureMounts(io, gpa, names, &.{}, diag);
+    }
+
+    pub fn ensureMounts(self: *Set, io: Io, gpa: Allocator, names: []const []const u8, stores: []const ir.StoreRequest, diag: ?*Diagnostic) ![]Mount {
+        const out = try gpa.alloc(Mount, names.len + stores.len);
         errdefer gpa.free(out);
-        for (names, out) |name, *m| {
+        for (names, out[0..names.len]) |name, *m| {
             if (std.mem.eql(u8, name, rule_scripts)) {
                 m.* = .{
                     .name = rule_scripts,
@@ -553,26 +685,57 @@ pub const Set = struct {
                 .source = .{ .resolved = i },
             };
         }
+        for (stores, out[names.len..]) |req, *m| {
+            const entry = self.targetStore(io, req.label) orelse return error.UnknownStore;
+            const r = &(entry.resolved orelse return error.ToolchainUnavailableForPlatform);
+            m.* = .{
+                .name = req.role,
+                .digest = r.digest,
+                .paths = &.{},
+                .root_abs = try self.slotRoot(io, .{ .resolved = r, .root = &entry.root, .tree = &entry.tree, .lock = &entry.lock }, diag),
+                .set = self,
+                .source = .{ .target_store = entry },
+            };
+        }
         return out;
     }
 
+    const Slot = struct {
+        resolved: *const Resolved,
+        root: *?[]const u8,
+        tree: *?Digest,
+        lock: *Io.Mutex,
+    };
+
+    fn slotOf(self: *Set, i: usize) Slot {
+        return .{ .resolved = &self.resolved[i], .root = &self.roots[i], .tree = &self.trees[i], .lock = &self.locks[i] };
+    }
+
     fn ensureOne(self: *Set, io: Io, i: usize, diag: ?*Diagnostic) ![]const u8 {
-        try self.locks[i].lock(io);
-        defer self.locks[i].unlock(io);
-        if (self.roots[i]) |root| return root;
+        return self.slotRoot(io, self.slotOf(i), diag);
+    }
+
+    fn slotRoot(self: *Set, io: Io, slot: Slot, diag: ?*Diagnostic) ![]const u8 {
+        try slot.lock.lock(io);
+        defer slot.lock.unlock(io);
+        if (slot.root.*) |root| return root;
         const cas = self.cas orelse return error.ToolchainStoreNotAttached;
-        const root = try install(io, self.gpa, self.arena.allocator(), self.ws_root, cas, &self.resolved[i], diag);
-        self.roots[i] = root;
+        const root = try install(io, self.gpa, self.arena.allocator(), self.ws_root, cas, slot.resolved, diag);
+        slot.root.* = root;
         return root;
     }
 
     pub fn treeDigest(self: *Set, io: Io, i: usize, diag: ?*Diagnostic) !Digest {
-        _ = try self.ensureOne(io, i, diag);
-        try self.locks[i].lock(io);
-        defer self.locks[i].unlock(io);
-        if (self.trees[i]) |t| return t;
+        return self.slotTree(io, self.slotOf(i), diag);
+    }
+
+    fn slotTree(self: *Set, io: Io, slot: Slot, diag: ?*Diagnostic) !Digest {
+        _ = try self.slotRoot(io, slot, diag);
+        try slot.lock.lock(io);
+        defer slot.lock.unlock(io);
+        if (slot.tree.*) |t| return t;
         const cas = self.cas.?;
-        const r = &self.resolved[i];
+        const r = slot.resolved;
         var store = try Io.Dir.openDirAbsolute(io, cas.store_path, .{});
         defer store.close(io);
         const cache_rel = try std.fmt.allocPrint(self.gpa, "{s}.tree", .{r.dir_rel});
@@ -582,7 +745,7 @@ pub const Set = struct {
             defer self.gpa.free(cached);
             if (Digest.parseLine(cached)) |d| {
                 if (cas.contains(io, d)) {
-                    self.trees[i] = d;
+                    slot.tree.* = d;
                     return d;
                 }
             }
@@ -594,7 +757,7 @@ pub const Set = struct {
         var line_buf: [Digest.line_max_len]u8 = undefined;
         const line = d.formatLine(&line_buf);
         local_cas.LocalCas.writeFileAtomic(io, cas.tmp_dir, "tree", store, cache_rel, line, .{}) catch {};
-        self.trees[i] = d;
+        slot.tree.* = d;
         return d;
     }
 };
@@ -1384,4 +1547,62 @@ test "rule_scripts without a rules root, without scripts/, or with a symlink in 
     try fx.ws_dir.symLink(io, "gen.sh", "rules/scripts/link.sh", .{});
     try testing.expectError(error.ToolchainHasSymlinks, fx.mount(io, gpa, "rules", Platform.host, &diag));
     try testing.expect(std.mem.find(u8, diag.get().?, "link.sh") != null);
+}
+
+test "a target-defined store is keyed when registered, once per label, and a request names what makes it unusable" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const src = "plugin \"go\" wasm=\"go.wasm\"\nplugin \"local\" wasm=\"local.wasm\"\nplugin \"built\" wasm=\"//tools:plugin\"\n" ++
+        "plugin \"legacy\" wasm=\"go.wasm\" {\n    store \"legacy_modules\" { lockfile \"go.sum\" }\n}\n";
+    var ws = try workspace_mod.parse(gpa, src);
+    defer ws.deinit();
+    const module: [32]u8 = @splat(3);
+    const sum: [32]u8 = @splat(1);
+    const changed: [32]u8 = @splat(2);
+    const linux: Platform = .{ .os = "linux", .arch = "x86_64" };
+    const plugins: []const ?PluginModule = &.{ .{ .module = .{ .path = "go.wasm" }, .sha256 = module }, null, null, .{ .module = .{ .path = "go.wasm" }, .sha256 = module } };
+    var set = try Set.initWithLockfiles(gpa, &ws, linux, .{ .plugins = plugins });
+    defer set.deinit();
+    const def: StoreDefinition = .{ .plugin = "go", .lockfiles = &.{"app/go.sum"}, .lockfile_sha256s = &.{sum} };
+    try set.registerStore(io, "//app:go-workspace", def, null);
+    try set.registerStore(io, "//app:go-workspace", .{ .plugin = "go", .lockfiles = &.{"app/go.sum"}, .lockfile_sha256s = &.{changed} }, null);
+    try set.registerStore(io, "//other:store", def, null);
+    try set.registerStore(io, "//local:store", .{ .plugin = "local", .lockfiles = &.{"local/go.sum"}, .lockfile_sha256s = &.{sum} }, null);
+    try set.registerStore(io, "//built:store", .{ .plugin = "built", .lockfiles = &.{"built/go.sum"}, .lockfile_sha256s = &.{sum} }, null);
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.UnknownStorePlugin, set.registerStore(io, "//x:y", .{ .plugin = "nope", .lockfiles = &.{"go.sum"}, .lockfile_sha256s = &.{sum} }, &diag));
+    try testing.expectEqualStrings("//x:y defines a store served by plugin \"nope\", which WORKSPACE.kdl does not declare", diag.get().?);
+
+    const store = set.targetStore(io, "//app:go-workspace").?;
+    try testing.expectEqualSlices(u8, &targetStoreDigest(module, &.{"app/go.sum"}, &.{sum}, "linux", "x86_64"), &store.resolved.?.digest);
+    try testing.expectEqualSlices(u8, &store.resolved.?.digest, &set.targetStore(io, "//other:store").?.resolved.?.digest);
+    try testing.expectEqualStrings("go.wasm", store.resolved.?.source.plugin_store.module.path);
+
+    const requests: []const ir.StoreRequest = &.{ .{ .role = "go_modules", .label = "//app:go-workspace" }, .{ .role = "other_modules", .label = "//other:store" } };
+    try set.checkStores(io, requests, &.{"go"}, "//a:b", &diag);
+    const digests = try set.mountDigests(io, gpa, &.{}, requests);
+    defer gpa.free(digests);
+    try testing.expectEqualSlices(u8, &store.resolved.?.digest, &digests[0]);
+
+    const Case = struct { stores: []const ir.StoreRequest, toolchains: []const []const u8 = &.{}, err: anyerror, message: []const u8 };
+    const cases = [_]Case{
+        .{ .stores = &.{ .{ .role = "mods", .label = "//app:go-workspace" }, .{ .role = "mods", .label = "//other:store" } }, .err = error.InvalidStoreRole, .message = "rule for //a:b requested stores //app:go-workspace and //other:store both as role 'mods'; give each store of an action its own role" },
+        .{ .stores = &.{.{ .role = "go", .label = "//app:go-workspace" }}, .toolchains = &.{"go"}, .err = error.InvalidStoreRole, .message = "rule for //a:b requested store //app:go-workspace as role 'go', which is the name of a toolchain or WORKSPACE.kdl store; choose another role" },
+        .{ .stores = &.{.{ .role = "legacy_modules", .label = "//app:go-workspace" }}, .err = error.InvalidStoreRole, .message = "rule for //a:b requested store //app:go-workspace as role 'legacy_modules', which is the name of a toolchain or WORKSPACE.kdl store; choose another role" },
+        .{ .stores = &.{.{ .role = "rule_scripts", .label = "//app:go-workspace" }}, .err = error.InvalidStoreRole, .message = "rule for //a:b requested store //app:go-workspace as role 'rule_scripts', which is the name of a toolchain or WORKSPACE.kdl store; choose another role" },
+        .{ .stores = &.{.{ .role = "mods", .label = "//nowhere:store" }}, .err = error.UnknownStore, .message = "rule for //a:b requested store //nowhere:store as role 'mods', but //nowhere:store defines no store" },
+        .{ .stores = &.{.{ .role = "mods", .label = "//local:store" }}, .err = error.ToolchainUnavailableForPlatform, .message = "rule for //a:b requested store //local:store as role 'mods', but its plugin module local.wasm cannot be read" },
+        .{ .stores = &.{.{ .role = "mods", .label = "//built:store" }}, .err = error.ToolchainUnavailableForPlatform, .message = "rule for //a:b requested store //built:store as role 'mods', but its plugin \"built\" is built from //tools:plugin, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path" },
+    };
+    for (cases) |c| {
+        try testing.expectError(c.err, set.checkStores(io, c.stores, c.toolchains, "//a:b", &diag));
+        try testing.expectEqualStrings(c.message, diag.get().?);
+    }
+
+    var remote = try Set.initWithLockfiles(gpa, &ws, null, .{ .plugins = plugins });
+    defer remote.deinit();
+    try remote.registerStore(io, "//app:go-workspace", def, null);
+    try testing.expectError(error.ToolchainUnavailableForPlatform, remote.checkStores(io, requests[0..1], &.{}, "//a:b", &diag));
+    try testing.expect(std.mem.find(u8, diag.get().?, "--remote-platform") != null);
 }

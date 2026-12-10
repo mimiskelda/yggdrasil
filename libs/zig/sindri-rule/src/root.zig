@@ -17,6 +17,7 @@ pub const npm = @import("npm.zig");
 pub const release = @import("release.zig");
 pub const terraform = @import("terraform.zig");
 pub const go = @import("go.zig");
+pub const store = @import("store.zig");
 
 pub const protocol_version = protocol.protocol_version;
 pub const Input = protocol.Input;
@@ -33,6 +34,8 @@ pub const KeyValue = protocol.KeyValue;
 pub const EnvVar = protocol.EnvVar;
 pub const DepsetFiles = protocol.DepsetFiles;
 pub const Exec = protocol.Exec;
+pub const StoreRequest = protocol.StoreRequest;
+pub const StoreDef = protocol.StoreDef;
 pub const Value = std.json.Value;
 
 pub const Error = error{ RuleFailed, OutOfMemory };
