@@ -315,12 +315,9 @@ pub const SandboxExecutor = struct {
 
     fn warnFallbackOnce(self: *SandboxExecutor, msg: []const u8) void {
         if (self.warned_fallback.swap(true, .acq_rel)) return;
-        if (self.warn_writer) |w| {
-            w.writeAll(msg) catch {};
-            w.flush() catch {};
-        } else {
-            std.log.warn("{s}", .{std.mem.trimEnd(u8, msg, "\n")});
-        }
+        const w = self.warn_writer orelse return;
+        w.writeAll(msg) catch {};
+        w.flush() catch {};
     }
 };
 

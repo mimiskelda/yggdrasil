@@ -120,9 +120,6 @@ fn putWorkspaceFile(io: Io, a: Allocator, ws_dir: Io.Dir, cas: *LocalCas, who: W
 
 fn fetchPinned(io: Io, a: Allocator, cas: *LocalCas, who: Who, pin: workspace_mod.RulesArchive, diag: ?*Diagnostic) !Digest {
     var fetcher = fetch_mod.Fetcher.init(io, a, cas);
-    var fetch_log: Io.Writer.Allocating = .init(a);
-    defer fetch_log.deinit();
-    fetcher.diag_writer = &fetch_log.writer;
     const fetched = fetcher.fetchHttpArchive(.{ .name = who.plugin, .url = pin.url, .sha256 = pin.sha256 }) catch |err| {
         if (err == error.HashMismatch) if (fetcher.mismatch_actual) |actual| {
             who.report(diag, "{s} does not match its pinned sha256 (expected {s}, got {s}); the module was not used or cached", .{ pin.url, pin.sha256, &std.fmt.bytesToHex(actual, .lower) });

@@ -1190,6 +1190,7 @@ test "Set.ensure downloads every archive of a platform into one tree and names t
         if (!intact) {
             try testing.expectError(error.HashMismatch, result);
             try testing.expect(std.mem.find(u8, diag.get().?, "/rust-std.tgz") != null);
+            try testing.expect(std.mem.find(u8, diag.get().?, &hexes[0]) != null);
             var store = try Io.Dir.openDirAbsolute(io, cas.store_path, .{});
             defer store.close(io);
             try testing.expectError(error.FileNotFound, store.statFile(io, set.resolved[0].dir_rel, .{}));
