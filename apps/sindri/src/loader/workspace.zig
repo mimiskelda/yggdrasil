@@ -5,7 +5,7 @@ const glob_match = @import("glob_match.zig");
 const tags_mod = @import("target_tags.zig");
 const timeout_mod = @import("timeout.zig");
 const attempts_mod = @import("attempts.zig");
-const diagnostic = @import("../engine/diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const kdl_report = @import("kdl_report.zig");
 const Allocator = std.mem.Allocator;
 

@@ -4,7 +4,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const source_cache = @import("../cas/source_cache.zig");
 const local_cas = @import("../cas/local_cas.zig");
-const diagnostic = @import("../engine/diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const rule_cache = @import("rule_cache.zig");
 
 const StatKey = source_cache.StatKey;

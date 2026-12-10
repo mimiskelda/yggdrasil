@@ -3,7 +3,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const local_cas = @import("../cas/local_cas.zig");
 const digest_mod = @import("../cas/digest.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const externals = @import("externals.zig");
 const fetch_mod = @import("../cas/fetch.zig");
 

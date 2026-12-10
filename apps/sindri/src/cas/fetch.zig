@@ -6,7 +6,7 @@ const digest_mod = @import("digest.zig");
 const local_cas = @import("local_cas.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const curl = @import("curl").c;
-const curl_pool = @import("../remote/curl_pool.zig");
+const curl_pool = @import("../http/curl_pool.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const LocalCas = local_cas.LocalCas;

@@ -1,7 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const kdl = @import("kdl");
-const diagnostic = @import("../engine/diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const Allocator = std.mem.Allocator;
 
 pub fn parse(allocator: Allocator, path: []const u8, source: []const u8, diag: ?*diagnostic.Diagnostic) kdl.ParseError!kdl.Document {

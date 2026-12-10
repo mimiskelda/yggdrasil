@@ -3,8 +3,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const workspace_mod = @import("../loader/workspace.zig");
 const toolchains_mod = @import("toolchains.zig");
-const diagnostic = @import("diagnostic.zig");
-const ir = @import("ir.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
+const ir = @import("../ir/ir.zig");
 const Diagnostic = diagnostic.Diagnostic;
 
 pub const Platform = toolchains_mod.Platform;

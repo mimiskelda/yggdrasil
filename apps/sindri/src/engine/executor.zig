@@ -6,15 +6,17 @@ const digest_mod = @import("../cas/digest.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const merkle = @import("../cas/merkle.zig");
 const action_cache = @import("../cas/action_cache.zig");
+const action_key = @import("../ir/action_key.zig");
+const read_only_tree = @import("../cas/read_only_tree.zig");
 const fs_mod = @import("../loader/fs.zig");
-const ir = @import("ir.zig");
+const ir = @import("../ir/ir.zig");
 const failure_report = @import("failure_report.zig");
 const toolchains_mod = @import("toolchains.zig");
 const process_group = @import("process_group.zig");
 const captured_stream = @import("captured_stream.zig");
 const events = @import("events.zig");
 const progress = @import("progress.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const ActionDigest = action_cache.ActionDigest;
@@ -463,7 +465,7 @@ fn copyBlob(io: Io, cas: *const LocalCas, digest: Digest, dest_dir: Io.Dir, rel_
 }
 
 pub fn cleanupSandboxDir(io: Io, parent_dir: Io.Dir, sandbox_name: []const u8) void {
-    @import("externals.zig").deleteTreeForce(io, parent_dir, sandbox_name);
+    read_only_tree.deleteTreeForce(io, parent_dir, sandbox_name);
 }
 
 const CheckedOutput = struct {
@@ -876,7 +878,7 @@ test "SandboxExecutor warns once, with the reason, when it runs actions without 
         };
         var res = try sb.executor().execute(io, gpa, .{
             .action = action,
-            .action_digest = try action_cache.computeActionDigest(gpa, action, input_root),
+            .action_digest = try action_key.computeActionDigest(gpa, action, input_root),
             .input_root_digest = input_root,
         });
         res.deinit();
@@ -934,7 +936,7 @@ test "SandboxExecutor probes bwrap on its first action, once for every executor 
     for ([_]*SandboxExecutor{ &outer, &nested, &outer }) |sb| {
         var res = try sb.executor().execute(io, gpa, .{
             .action = action,
-            .action_digest = try action_cache.computeActionDigest(gpa, action, input_root),
+            .action_digest = try action_key.computeActionDigest(gpa, action, input_root),
             .input_root_digest = input_root,
         });
         res.deinit();
@@ -1005,7 +1007,7 @@ test "SandboxExecutor runs actions under bwrap on Linux when bwrap can create a 
     defer failure.deinit();
     var res = sb.executor().execute(io, gpa, .{
         .action = action,
-        .action_digest = try action_cache.computeActionDigest(gpa, action, input_root),
+        .action_digest = try action_key.computeActionDigest(gpa, action, input_root),
         .input_root_digest = input_root,
         .failure = &failure,
     }) catch |err| {
@@ -1063,7 +1065,7 @@ test "SandboxExecutor materializes read-only inputs, isolates env, ingests outpu
         .outputs = &.{"out/result.txt"},
         .platform_properties = &.{},
     };
-    const action_digest = try action_cache.computeActionDigest(gpa, action, input_root);
+    const action_digest = try action_key.computeActionDigest(gpa, action, input_root);
 
     const exec = sb.executor();
     var res = try exec.execute(io, gpa, .{
@@ -1125,7 +1127,7 @@ test "SandboxExecutor hands an action a ZIG_PROGRESS pipe outside its environmen
         .outputs = &.{},
         .platform_properties = &.{},
     };
-    const action_digest = try action_cache.computeActionDigest(gpa, action, input_root);
+    const action_digest = try action_key.computeActionDigest(gpa, action, input_root);
     const exec = sb.executor();
 
     var plain = try exec.execute(io, gpa, .{ .action = action, .action_digest = action_digest, .input_root_digest = input_root });
@@ -1250,7 +1252,7 @@ test "SandboxExecutor mounts a pinned toolchain read-only, ahead of the host PAT
     };
     const digests = try set.digests(gpa, action.toolchains);
     defer gpa.free(digests);
-    const action_digest = try action_cache.computeActionDigestWithToolchains(gpa, action, input_root, digests);
+    const action_digest = try action_key.computeActionDigestWithToolchains(gpa, action, input_root, digests);
     var failure: ActionFailure = .{};
     defer failure.deinit();
     var res = sb.executor().execute(io, gpa, .{
@@ -1288,7 +1290,7 @@ test "SandboxExecutor mounts a pinned toolchain read-only, ahead of the host PAT
     };
     var bare_res = try sb.executor().execute(io, gpa, .{
         .action = bare,
-        .action_digest = try action_cache.computeActionDigestWithToolchains(gpa, bare, input_root, digests),
+        .action_digest = try action_key.computeActionDigestWithToolchains(gpa, bare, input_root, digests),
         .input_root_digest = input_root,
         .toolchains = mounts,
     });
@@ -1341,7 +1343,7 @@ test "SandboxExecutor fails when action tries to read undeclared repo file or om
         .outputs = &.{"out.txt"},
         .platform_properties = &.{},
     };
-    const d1 = try action_cache.computeActionDigest(gpa, read_undeclared, empty_root);
+    const d1 = try action_key.computeActionDigest(gpa, read_undeclared, empty_root);
     var failure: ActionFailure = .{};
     defer failure.deinit();
     try std.testing.expectError(error.ActionFailed, sb.execute(io, gpa, .{
@@ -1361,7 +1363,7 @@ test "SandboxExecutor fails when action tries to read undeclared repo file or om
         .outputs = &.{"expected.txt"},
         .platform_properties = &.{},
     };
-    const d2 = try action_cache.computeActionDigest(gpa, missing_out, empty_root);
+    const d2 = try action_key.computeActionDigest(gpa, missing_out, empty_root);
     try std.testing.expectError(error.MissingDeclaredOutput, sb.execute(io, gpa, .{
         .action = missing_out,
         .action_digest = d2,
@@ -1413,7 +1415,7 @@ test "SandboxExecutor rejects a declared output that is a symlink out of the san
             .outputs = &.{e.output},
             .platform_properties = &.{},
         };
-        const d = try action_cache.computeActionDigest(gpa, action, empty_root);
+        const d = try action_key.computeActionDigest(gpa, action, empty_root);
         var diag = diagnostic.Diagnostic.init(gpa);
         defer diag.deinit();
         try std.testing.expectError(error.OutputEscapesSandbox, sb.execute(io, gpa, .{
@@ -1435,7 +1437,7 @@ test "SandboxExecutor rejects a declared output that is a symlink out of the san
         .outputs = &.{"out.txt"},
         .platform_properties = &.{},
     };
-    const d_in = try action_cache.computeActionDigest(gpa, inside, empty_root);
+    const d_in = try action_key.computeActionDigest(gpa, inside, empty_root);
     var res = try sb.execute(io, gpa, .{ .action = inside, .action_digest = d_in, .input_root_digest = empty_root });
     defer res.deinit();
     try std.testing.expectEqualStrings("out.txt", res.output_files[0].path);
@@ -1530,7 +1532,7 @@ test "SandboxExecutor rejects a FIFO declared output without blocking on it" {
         .outputs = &.{"out.txt"},
         .platform_properties = &.{},
     };
-    const d = try action_cache.computeActionDigest(gpa, action, empty_root);
+    const d = try action_key.computeActionDigest(gpa, action, empty_root);
     var diag = diagnostic.Diagnostic.init(gpa);
     defer diag.deinit();
     try std.testing.expectError(error.MissingDeclaredOutput, sb.execute(io, gpa, .{
@@ -1572,7 +1574,7 @@ test "SandboxExecutor fails a timed-out action with its output so far and never 
         .outputs = &.{"out.txt"},
         .platform_properties = &.{},
     };
-    const digest = try action_cache.computeActionDigest(gpa, hang, empty_root);
+    const digest = try action_key.computeActionDigest(gpa, hang, empty_root);
     var failure: ActionFailure = .{};
     defer failure.deinit();
     try std.testing.expectError(error.ActionFailed, sb.execute(io, gpa, .{
@@ -1642,7 +1644,7 @@ test "SandboxExecutor spools a failing action's large output and reports all of 
         .outputs = &.{},
         .platform_properties = &.{},
     };
-    const digest = try action_cache.computeActionDigest(gpa, noisy, empty_root);
+    const digest = try action_key.computeActionDigest(gpa, noisy, empty_root);
     var failure: ActionFailure = .{};
     defer failure.deinit();
     try std.testing.expectError(error.ActionFailed, sb.execute(io, gpa, .{
@@ -1658,7 +1660,7 @@ test "SandboxExecutor spools a failing action's large output and reports all of 
     }
     try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
 
-    var diag = @import("diagnostic.zig").Diagnostic.init(gpa);
+    var diag = @import("../diagnostic/diagnostic.zig").Diagnostic.init(gpa);
     defer diag.deinit();
     if (failure_report.persist(io, gpa, &diag, .{ .workspace_root = root }, "//p:noisy#0", noisy.argv, &failure)) |p| gpa.free(p);
     const msg = diag.get().?;

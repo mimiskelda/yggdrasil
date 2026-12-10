@@ -8,7 +8,7 @@ const select_mod = @import("../loader/select.zig");
 const fs_mod = @import("../loader/fs.zig");
 const tags_mod = @import("../loader/target_tags.zig");
 const glob_match = @import("../loader/glob_match.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 
 pub const Label = label_mod.Label;
 pub const BuildConfig = select_mod.BuildConfig;

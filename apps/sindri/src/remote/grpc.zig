@@ -1,7 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const curl = @import("curl").c;
-const curl_pool = @import("curl_pool.zig");
+const curl_pool = @import("../http/curl_pool.zig");
 
 pub const GrpcError = error{
     CurlGlobalInitFailed,

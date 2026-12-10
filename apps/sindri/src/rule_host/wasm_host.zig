@@ -3,9 +3,9 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const depset_mod = @import("../depset/depset.zig");
-const ir = @import("../engine/ir.zig");
-const scheduler = @import("../engine/scheduler.zig");
-const diagnostic = @import("../engine/diagnostic.zig");
+const ir = @import("../ir/ir.zig");
+const artifact_registry = @import("../ir/artifact_registry.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const build_file = @import("../loader/build_file.zig");
 
 pub const c = @import("wasmtime_c");
@@ -13,7 +13,7 @@ pub const c = @import("wasmtime_c");
 pub const DepsetId = depset_mod.DepsetId;
 pub const ArtifactId = depset_mod.ArtifactId;
 pub const DepsetStore = depset_mod.DepsetStore;
-pub const ArtifactRegistry = scheduler.ArtifactRegistry;
+pub const ArtifactRegistry = artifact_registry.ArtifactRegistry;
 pub const Diagnostic = diagnostic.Diagnostic;
 
 pub const WasmHostError = error{

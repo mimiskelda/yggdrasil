@@ -5,7 +5,7 @@ const pipeline = @import("pipeline.zig");
 const archive_mod = @import("archive.zig");
 const rules_source = @import("rules_source.zig");
 const externals = @import("externals.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
 
 const BuildConfig = select_mod.BuildConfig;

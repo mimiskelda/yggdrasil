@@ -4,7 +4,7 @@ const kdl = @import("kdl");
 const label_mod = @import("../loader/label.zig");
 const glob_match = @import("../loader/glob_match.zig");
 const fs_mod = @import("../loader/fs.zig");
-const diagnostic = @import("diagnostic.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
 pub const Label = label_mod.Label;

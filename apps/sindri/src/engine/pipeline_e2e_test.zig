@@ -212,7 +212,7 @@ test "sindri run kills a run target at its rule's WORKSPACE.kdl timeout and name
     defer cfg.deinit();
     var warn_buf: Io.Writer.Allocating = .init(gpa);
     defer warn_buf.deinit();
-    var diag = @import("diagnostic.zig").Diagnostic.init(gpa);
+    var diag = @import("../diagnostic/diagnostic.zig").Diagnostic.init(gpa);
     defer diag.deinit();
 
     try std.testing.expectError(error.RunTimedOut, pipeline.runTarget(io, gpa, .{
@@ -1282,7 +1282,7 @@ test "sindri run --dry-run gives SINDRI_DRY_RUN=1 to publish run steps only" {
     var cfg = BuildConfig.init(gpa, "linux", "x86_64");
     defer cfg.deinit();
     var compiler: wat_fixture.TemplateCompiler = .{};
-    var diag = @import("diagnostic.zig").Diagnostic.init(gpa);
+    var diag = @import("../diagnostic/diagnostic.zig").Diagnostic.init(gpa);
     defer diag.deinit();
     const opts: pipeline.RunOptions = .{
         .workspace_root = fx.root,
