@@ -298,7 +298,7 @@ fn callResolver(a: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Modu
     return host.callEntry(a, module, "sindri_resolve", request, diag) catch |err| {
         if (diag) |d| d.set("resolver \"{s}\" failed: {s}", .{ name, d.get() orelse @errorName(err) });
         return switch (err) {
-            error.RuleFailed, error.WasmTrap => error.ResolverTrapped,
+            error.GuestFailed, error.WasmTrap => error.ResolverTrapped,
             else => err,
         };
     };

@@ -586,7 +586,7 @@ const Fill = struct {
         const out = host.callEntry(a, module, entry, request, &local) catch |err| {
             f.who().report(f.diag, "{s} failed: {s}", .{ entry, local.get() orelse @errorName(err) });
             return switch (err) {
-                error.RuleFailed, error.WasmTrap => error.PluginTrapped,
+                error.GuestFailed, error.WasmTrap => error.PluginTrapped,
                 else => err,
             };
         };
