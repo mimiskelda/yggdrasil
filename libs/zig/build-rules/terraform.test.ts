@@ -174,18 +174,18 @@ function pluginWasm(): string {
   return builtPlugin;
 }
 
-function storeWorkspace(t: TestContext, store: string, lockfile: string): string {
-  const root = workspace(t, ['plugin "terraform" wasm="plugin-terraform.wasm" {', `    store "${store}" { lockfile "${lockfile}" }`, '}']);
+function storeWorkspace(t: TestContext): string {
+  const root = workspace(t, ['plugin "terraform" wasm="plugin-terraform.wasm"']);
   fs.copyFileSync(pluginWasm(), path.join(root, 'plugin-terraform.wasm'));
   return root;
 }
 
-function writeModule(root: string, dir: string, store: string, files: Record<string, string>): void {
+function writeModule(root: string, dir: string, files: Record<string, string>): void {
   fs.mkdirSync(path.join(root, dir), { recursive: true });
   for (const [name, contents] of Object.entries(files)) fs.writeFileSync(path.join(root, dir, name), contents);
   fs.writeFileSync(
     path.join(root, dir, 'BUILD.kdl'),
-    `terraform_module "${dir}" {\n    srcs ".terraform.lock.hcl" {\n        glob "*.tf"\n    }\n}\n\nterraform_validate "validate" {\n    deps ":${dir}"\n    providers "${store}"\n}\n`,
+    `terraform_module "${dir}" {\n    srcs ".terraform.lock.hcl" {\n        glob "*.tf"\n    }\n}\n\nterraform_validate "validate" {\n    deps ":${dir}"\n}\n`,
   );
 }
 
@@ -293,8 +293,8 @@ function requiring(providers: Record<string, string>): string {
 
 test('validate installs a fake provider offline from the plugin store and gets as far as starting it', { timeout: 15 * 60_000 }, async (t) => {
   const registry = await fakeRegistry(t);
-  const root = storeWorkspace(t, 'tf_fake', 'fake/.terraform.lock.hcl');
-  writeModule(root, 'fake', 'tf_fake', {
+  const root = storeWorkspace(t);
+  writeModule(root, 'fake', {
     'main.tf': requiring({ fake: registry.source }),
     '.terraform.lock.hcl': lockFor(registry.source, [registry.h1, registry.zh]),
   });
@@ -319,21 +319,23 @@ test('validate installs a fake provider offline from the plugin store and gets a
 
 test('validate fails with the read-only lock message when the lock lacks a provider the module requires', { timeout: 15 * 60_000 }, async (t) => {
   const registry = await fakeRegistry(t);
-  const root = storeWorkspace(t, 'tf_fake', 'store.lock.hcl');
-  fs.writeFileSync(path.join(root, 'store.lock.hcl'), lockFor(registry.source, [registry.h1, registry.zh]));
-  writeModule(root, 'fake', 'tf_fake', { 'main.tf': requiring({ fake: registry.source }), '.terraform.lock.hcl': '' });
+  const root = storeWorkspace(t);
+  writeModule(root, 'fake', {
+    'main.tf': requiring({ fake: registry.source, other: registry.source.replace(/fake$/, 'other') }),
+    '.terraform.lock.hcl': lockFor(registry.source, [registry.h1, registry.zh]),
+  });
 
   const validate = await sindriAsync(root, ['build', '//fake:validate']);
   assert.notEqual(validate.status, 0, validate.output);
   assert.match(validate.output, /Provider dependency changes detected/);
   assert.match(validate.output, /lock\s+file is read-only/);
-  assert.match(validate.output, /^\s*fake: init failed offline\. terraform_validate takes the module's providers from the store "tf_fake"/m);
+  assert.match(validate.output, /^\s*fake: init failed offline\. terraform_validate takes the module's providers from the store \/\/fake:fake defines from fake\/\.terraform\.lock\.hcl/m);
 });
 
 test('the plugin store refuses a provider whose served zip the lock does not pin', { timeout: 15 * 60_000 }, async (t) => {
   const registry = await fakeRegistry(t);
-  const root = storeWorkspace(t, 'tf_fake', 'fake/.terraform.lock.hcl');
-  writeModule(root, 'fake', 'tf_fake', {
+  const root = storeWorkspace(t);
+  writeModule(root, 'fake', {
     'main.tf': requiring({ fake: registry.source }),
     '.terraform.lock.hcl': lockFor(registry.source, [registry.h1, `zh:${sha256('another zip').toString('hex')}`]),
   });
@@ -351,8 +353,8 @@ test(
     skip: process.env.SINDRI_TERRAFORM_NETWORK_TEST === '1' ? false : 'needs the public OpenTofu registry; set SINDRI_TERRAFORM_NETWORK_TEST=1 to run it',
   },
   async (t) => {
-    const root = storeWorkspace(t, 'tf_null', 'null/.terraform.lock.hcl');
-    writeModule(root, 'null', 'tf_null', {
+    const root = storeWorkspace(t);
+    writeModule(root, 'null', {
       'main.tf':
         'terraform {\n  required_providers {\n    null = {\n      source  = "hashicorp/null"\n      version = "3.2.4"\n    }\n  }\n}\n\nresource "null_resource" "x" {}\n',
     });

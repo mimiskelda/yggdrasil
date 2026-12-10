@@ -27,11 +27,6 @@ pub const Dep = union(enum) {
     target: struct { dir: []const u8, name: []const u8 },
 };
 
-pub const Store = struct {
-    name: []const u8,
-    lockfile: []const u8,
-};
-
 pub const Attr = struct {
     key: []const u8,
     value: []const u8,
@@ -61,7 +56,7 @@ const root_module = "a root module: one no other module in scope calls";
 pub const companions = [_]Companion{
     .{ .rule = "terraform_fmt_check", .name = "fmt-check", .when = .every, .about = every_module },
     .{ .rule = "terraform_fmt", .name = "fmt", .when = .every, .about = every_module },
-    .{ .rule = "terraform_validate", .name = "validate", .when = .validate, .about = "a module whose local module calls all resolve, whose providers are pinned by a store and whose remote modules are vendored" },
+    .{ .rule = "terraform_validate", .name = "validate", .when = .validate, .about = "a module whose local module calls all resolve, whose providers are pinned by its own lock file and whose remote modules are vendored" },
     .{ .rule = "terraform_plan", .name = "plan", .when = .root, .about = root_module },
     .{ .rule = "terraform_apply", .name = "apply", .when = .root, .about = root_module },
     .{ .rule = "terraform_destroy", .name = "destroy", .when = .root, .about = root_module },
@@ -103,7 +98,7 @@ const Module = struct {
     remote: State = .unknown,
 };
 
-pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: sync.Skips, message: *[]const u8) Error![]const Package {
+pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[]const u8) Error![]const Package {
     var builds: std.StringHashMapUnmanaged(File) = .empty;
     var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (files) |f| {
@@ -219,16 +214,13 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: 
         const local = closure(&by_dir, m, .local);
         const providers = local and closure(&by_dir, m, .providers);
         const remote = local and closure(&by_dir, m, .remote);
-        const store = if (providers or remote) try storeFor(a, stores, m.dir) else null;
-        var validate_attrs: std.ArrayList(Attr) = .empty;
-        if (store) |name| try validate_attrs.append(a, .{ .key = "providers", .value = name });
-        if (remote) try validate_attrs.append(a, .{ .key = "modules", .value = m.vendor });
+        const validate_attrs: []const Attr = if (remote) try a.dupe(Attr, &.{.{ .key = "modules", .value = m.vendor }}) else &.{};
         for (companions) |c| {
             if (skips.has(c.rule, m.dir)) continue;
             const name = existing(m.targets, c.rule, c.name) orelse name: {
                 const wanted = switch (c.when) {
                     .every => true,
-                    .validate => local and (!providers or store != null) and (!remote or vendored.contains(m.dir)),
+                    .validate => local and (!providers or locks.contains(m.dir)) and (!remote or vendored.contains(m.dir)),
                     .root => !called.contains(m.dir),
                     .vendor => remote and !called.contains(m.dir),
                 };
@@ -236,7 +228,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: 
                 try taken.put(a, c.name, {});
                 break :name c.name;
             };
-            const attrs: []const Attr = if (c.when == .validate) validate_attrs.items else &.{};
+            const attrs: []const Attr = if (c.when == .validate) validate_attrs else &.{};
             try out.append(a, .{ .dir = m.dir, .rule = c.rule, .name = name, .deps = module_dep, .attrs = attrs });
         }
     }
@@ -270,12 +262,6 @@ fn closure(by_dir: *const std.StringArrayHashMapUnmanaged(*Module), m: *Module, 
     };
     state.* = if (result) .yes else .no;
     return result;
-}
-
-fn storeFor(a: Allocator, stores: []const Store, dir: []const u8) Allocator.Error!?[]const u8 {
-    const lockfile = if (dir.len == 0) lock_name else try std.mem.concat(a, u8, &.{ dir, "/", lock_name });
-    for (stores) |st| if (std.mem.eql(u8, st.lockfile, lockfile)) return st.name;
-    return null;
 }
 
 fn isLocalPath(source: []const u8) bool {

@@ -5,24 +5,26 @@ const tf = sr.terraform;
 pub const declared_providers = .{ "DefaultInfo", "CheckInfo" };
 
 pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
-    const dir = try tf.moduleDir(ctx, input);
+    try tf.rejectProviders(ctx, input);
+    const module = try tf.module(ctx, input);
     const t = tf.tool(input);
-    const p = try tf.providers(ctx, input);
     const m = try tf.modules(ctx, input);
-    return tf.cachedCheckWith(ctx, input, try tf.validateToolchains(ctx, t, p), try tf.validateStepsWith(ctx, t, dir, p, m), &tf.offline_env);
+    return tf.cachedCheckWith(ctx, input, try ctx.list([]const u8, &.{t.toolchain}), try tf.validateStores(ctx, module), try tf.validateStepsWith(ctx, t, module, m), &tf.offline_env);
 }
 
 const testing = sr.testing;
 
-fn moduleInput(comptime pkg: []const u8, comptime dir: []const u8) sr.Input {
+fn moduleInputWith(comptime pkg: []const u8, comptime dir: []const u8, comptime store: []const u8) sr.Input {
     return .{ .pkg = pkg, .name = "validate", .deps = &.{.{ .label = "//" ++ pkg ++ ":live", .providers = &.{
         .{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 4 } }} },
-        .{ .name = "TerraformModuleInfo", .fields = &.{.{ .key = "dir", .value = .{ .string = dir } }} },
+        .{ .name = "TerraformModuleInfo", .fields = &.{ .{ .key = "dir", .value = .{ .string = dir } }, .{ .key = "store", .value = .{ .string = store } } } },
+        .{ .name = "StoreInfo", .fields = &.{ .{ .key = "label", .value = .{ .string = "//" ++ pkg ++ ":live" } }, .{ .key = "plugin", .value = .{ .string = "terraform" } } } },
     } }} };
 }
 
-const module_input = moduleInput("infra/live", "infra/live");
-const root_input = moduleInput("", ".");
+const module_input = moduleInputWith("infra/live", "infra/live", "");
+const root_input = moduleInputWith("", ".", "");
+const locked_input = moduleInputWith("infra/live", "infra/live", "//infra/live:live");
 
 const tf_attrs = [_]struct { []const u8, sr.Value }{ .{ "toolchain", testing.str("terraform") }, .{ "binary", testing.str("terraform") } };
 
@@ -70,32 +72,36 @@ test "validate inits offline with no plugins and validates the module" {
     try expectContains(scriptOf(with_tf), "'terraform' '-chdir=infra/live' 'validate' '-no-color'");
 }
 
-test "validate takes providers from a plugin store" {
+test "validate mounts the store its module defines from its own lock file as terraform_providers" {
     var t = testing.Fixture.init();
     defer t.deinit();
-    const out = try t.run(@This(), try t.withAttrs(module_input, &.{.{ "providers", testing.str("tf_live") }}));
+    const out = try t.run(@This(), locked_input);
     const a = out.actions[0];
     try std.testing.expectEqualStrings(
         \\set -eu
         \\export TMPDIR=/tmp HOME="$PWD/.sindri-home" TF_DATA_DIR="$PWD/.sindri-tf-data-dir"
         \\mkdir -p "$HOME" "$TF_DATA_DIR"
-        \\sindri_offline='infra/live: init failed offline. terraform_validate takes the module'\''s providers from the store "tf_live" (the lock file pinned in WORKSPACE.kdl); a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed.'
-        \\if ! 'tofu' '-chdir=infra/live' 'init' '-backend=false' '-input=false' '-no-color' '-lockfile=readonly' '-plugin-dir='"$SINDRI_TOOLCHAIN_TF_LIVE"; then printf '%s\n' "$sindri_offline" >&2; exit 1; fi
+        \\sindri_offline='infra/live: init failed offline. terraform_validate takes the module'\''s providers from the store //infra/live:live defines from infra/live/.terraform.lock.hcl; a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed.'
+        \\if ! 'tofu' '-chdir=infra/live' 'init' '-backend=false' '-input=false' '-no-color' '-lockfile=readonly' '-plugin-dir='"$SINDRI_TOOLCHAIN_TERRAFORM_PROVIDERS"; then printf '%s\n' "$sindri_offline" >&2; exit 1; fi
         \\'tofu' '-chdir=infra/live' 'validate' '-no-color'
         \\'printf' '%s is valid\n' 'infra/live'
     , scriptOf(out));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "opentofu", "tf_live" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"opentofu"}), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "terraform_providers", .label = "//infra/live:live" }}), a.stores);
     try std.testing.expect(hasEnv(a.env, "HTTPS_PROXY", "http://127.0.0.1:9"));
     try std.testing.expectEqualStrings("CheckInfo", out.providers[1].name);
 
-    const with_tf = try t.run(@This(), try t.withAttrs(module_input, &(.{.{ "providers", testing.str("tf_live") }} ++ tf_attrs)));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "terraform", "tf_live" }), with_tf.actions[0].toolchains);
-    try expectContains(scriptOf(with_tf), "'terraform' '-chdir=infra/live' 'init' '-backend=false' '-input=false' '-no-color' '-lockfile=readonly' '-plugin-dir='\"$SINDRI_TOOLCHAIN_TF_LIVE\"");
+    const with_tf = try t.run(@This(), try t.withAttrs(locked_input, &tf_attrs));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"terraform"}), with_tf.actions[0].toolchains);
+    try expectContains(scriptOf(with_tf), "'terraform' '-chdir=infra/live' 'init' '-backend=false' '-input=false' '-no-color' '-lockfile=readonly' '-plugin-dir='\"$SINDRI_TOOLCHAIN_TERRAFORM_PROVIDERS\"");
 
-    const bad = "attribute 'providers' must name a plugin store declared in WORKSPACE.kdl";
-    try t.expectFailure(@This(), try t.withAttrs(module_input, &.{.{ "providers", testing.str("") }}), bad);
-    try t.expectFailure(@This(), try t.withAttrs(module_input, &.{.{ "providers", .{ .bool = true } }}), bad);
-    try t.expectFailure(@This(), try t.withAttrs(module_input, &.{.{ "providers", testing.str("Tf-Live") }}), bad);
+    try std.testing.expectEqual(@as(usize, 0), (try t.run(@This(), module_input)).actions[0].stores.len);
+}
+
+test "the providers attribute is gone" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    try t.expectFailure(@This(), try t.withAttrs(module_input, &.{.{ "providers", testing.str("tf_live") }}), "attribute 'providers' was removed: terraform_validate takes the providers from its terraform_module's store, defined by the module's own .terraform.lock.hcl");
 }
 
 test "validate takes vendored remote modules" {
@@ -117,10 +123,10 @@ test "validate takes vendored remote modules" {
     try std.testing.expect(hasEnv(out.actions[0].env, "GIT_ALLOW_PROTOCOL", "none"));
     try std.testing.expectEqualStrings("CheckInfo", out.providers[1].name);
 
-    const store = scriptOf(try t.run(@This(), try t.withAttrs(module_input, &.{ .{ "providers", testing.str("tf_live") }, .{ "modules", testing.str("vendor/tf") } })));
-    try expectContains(store, "'tofu' '-chdir=infra/live' 'init' '-backend=false' '-input=false' '-no-color' '-get=false' '-lockfile=readonly' '-plugin-dir='\"$SINDRI_TOOLCHAIN_TF_LIVE\"");
+    const store = scriptOf(try t.run(@This(), try t.withAttrs(locked_input, &.{.{ "modules", testing.str("vendor/tf") }})));
+    try expectContains(store, "'tofu' '-chdir=infra/live' 'init' '-backend=false' '-input=false' '-no-color' '-get=false' '-lockfile=readonly' '-plugin-dir='\"$SINDRI_TOOLCHAIN_TERRAFORM_PROVIDERS\"");
     try expectContains(store, "[ ! -f 'infra/live/vendor/tf/modules.json' ] || cp 'infra/live/vendor/tf/modules.json' \"$TF_DATA_DIR/modules/modules.json\"");
-    try expectContains(store, "sindri_offline='infra/live: init failed offline. terraform_validate takes the module'\\''s providers from the store \"tf_live\" (the lock file pinned in WORKSPACE.kdl); a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed. It takes the module'\\''s remote modules from infra/live/vendor/tf, vendored by `sindri run //infra/live:modules-vendor`;");
+    try expectContains(store, "sindri_offline='infra/live: init failed offline. terraform_validate takes the module'\\''s providers from the store //infra/live:live defines from infra/live/.terraform.lock.hcl; a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed. It takes the module'\\''s remote modules from infra/live/vendor/tf, vendored by `sindri run //infra/live:modules-vendor`;");
 
     const at_root = scriptOf(try t.run(@This(), try t.withAttrs(root_input, &.{.{ "modules", testing.str("terraform_modules") }})));
     try expectContains(at_root, "[ ! -f 'terraform_modules/modules.json' ] || cp 'terraform_modules/modules.json' ");

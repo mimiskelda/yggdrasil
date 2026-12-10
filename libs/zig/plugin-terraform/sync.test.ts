@@ -18,7 +18,7 @@ function pinnedToolchain(source: string, name: string): string {
 const opentofu = pinnedToolchain(readFileSync(join(root, 'WORKSPACE.kdl'), 'utf8'), 'opentofu');
 
 const files: Record<string, string> = {
-  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${opentofu}\nplugin "terraform" wasm="plugin-terraform.wasm" {\n    sync {\n        include "**"\n    }\n    store "tf_pinned" { lockfile "pinned/.terraform.lock.hcl" }\n}\n`,
+  'WORKSPACE.kdl': `workspace "t"\nrules_dir "rules"\n${opentofu}\nplugin "terraform" wasm="plugin-terraform.wasm" {\n    sync {\n        include "**"\n    }\n}\n`,
   'live/main.tf': [
     '# module "commented" { source = "../modules/unused" }',
     'module "network" {',
@@ -112,7 +112,7 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   expect(readFileSync(join(dir, 'modules/unused/BUILD.kdl'), 'utf8')).toContain('terraform_module "unused" {');
   const pinned = readFileSync(join(dir, 'pinned/BUILD.kdl'), 'utf8');
   expect(pinned).toContain('terraform_module "pinned" {\n    srcs ".terraform.lock.hcl" {\n        glob "*.tf"\n    }\n}\n');
-  expect(pinned).toContain('terraform_validate "validate" {\n    providers "tf_pinned"\n    deps ":pinned"\n}\n');
+  expect(pinned).toContain('terraform_validate "validate" {\n    deps ":pinned"\n}\n');
   const unpinned = readFileSync(join(dir, 'unpinned/BUILD.kdl'), 'utf8');
   expect(unpinned).toContain('terraform_fmt_check "fmt-check"');
   expect(unpinned).not.toContain('terraform_validate');
