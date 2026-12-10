@@ -9,6 +9,12 @@ const ALLOWED_MARKUP = ['<details>', '<summary>', '</summary>', '</details>'];
 const MARKUP_START_RE = /(?:<|&lt;|&#0*60;|&#x0*3c;)(?=[A-Za-z/!?])/gi;
 const SECTION_RE = /<details><summary>([^<]*)<\/summary>/g;
 const SUMMARY_RE = /^(?<component>.*[^:]):? (?<version>\d+\.\d+\.\d+.*)$/;
+const BREAKING_RE = /^BREAKING[ -]CHANGE:/;
+const FOOTER_RE = /^[A-Za-z][\w-]*(?:: | #)/;
+const HEADER_RE = /^[A-Za-z]+(?:\([^)]*\))?!?: \S/;
+const OVERRIDE_RE = /BEGIN_COMMIT_OVERRIDE([\s\S]*?)END_COMMIT_OVERRIDE/;
+const REWORD =
+  'release-please copies a commit subject and its BREAKING CHANGE notes into the release PR, whose release-pr job rejects markup there and blocks the release; reword it without angle brackets, for example -jN for -j<N>, NAME.log for <name>.log, "a glob" for <glob>';
 
 export function expectedReleases(config, manifest) {
   return Object.entries(config.packages || {})
@@ -71,6 +77,69 @@ export function overflowBranch(body) {
   return match[1];
 }
 
+export function breakingNotes(message) {
+  const notes = [];
+  let note = null;
+  for (const line of message.split('\n')) {
+    if (BREAKING_RE.test(line)) {
+      note = [line];
+      notes.push(note);
+    } else if (note && line.trim() !== '' && !FOOTER_RE.test(line)) {
+      note.push(line);
+    } else {
+      note = null;
+    }
+  }
+  return notes.map((lines) => lines.join('\n'));
+}
+
+export function commitOverride(body) {
+  const match = OVERRIDE_RE.exec(body ?? '');
+  return match ? match[1] : null;
+}
+
+export function releaseNoteTexts({ pr, commits }) {
+  const texts = [];
+  if (pr) texts.push({ source: 'the pull request title', fix: 'edit the title', text: pr.title });
+  const override = pr ? commitOverride(pr.body) : null;
+  if (override !== null) {
+    const fix = 'edit the commit override in the pull request description';
+    for (const line of override.split('\n').filter((line) => HEADER_RE.test(line))) {
+      texts.push({ source: 'a commit subject in the commit override', fix, text: line });
+    }
+    for (const note of breakingNotes(override)) texts.push({ source: 'a BREAKING CHANGE note in the commit override', fix, text: note });
+    return texts;
+  }
+  const fix = 'reword the commit (git commit --amend, or git rebase with reword) and push it with --force-with-lease';
+  if (commits.length === 1) {
+    texts.push({ source: `the subject of commit ${commits[0].sha.slice(0, 7)}`, fix, text: commits[0].message.split('\n')[0] });
+  }
+  for (const { sha, message } of commits) {
+    for (const note of breakingNotes(message)) texts.push({ source: `a BREAKING CHANGE note in commit ${sha.slice(0, 7)}`, fix, text: note });
+  }
+  return texts;
+}
+
+export function pullRequestProblems({ pr, commits, rerun }) {
+  return releaseNoteTexts({ pr, commits }).flatMap(({ source, fix, text }) =>
+    strayMarkup(text).map((snippet) => {
+      const then = rerun && !fix.startsWith('reword the commit') ? `, then re-run this check (${rerun}), since an edit starts no run` : '';
+      return `${source} has markup ${JSON.stringify(snippet)}: ${REWORD}. To fix it, ${fix}${then}.`;
+    }),
+  );
+}
+
+export function parseCommits(log) {
+  return log
+    .split('\x1e')
+    .map((entry) => entry.replace(/^\n/, ''))
+    .filter((entry) => entry.includes('\x1f'))
+    .map((entry) => {
+      const [sha, message] = entry.split('\x1f');
+      return { sha, message: message.trimEnd() };
+    });
+}
+
 export function releasePrProblems({ body, expected, tags }) {
   const problems = strayMarkup(body).map(
     (snippet) =>
@@ -100,6 +169,15 @@ function remoteTags(git) {
   return parseTags(git(['ls-remote', '--tags', 'origin']));
 }
 
+function pullRequest({ env, git, gh }) {
+  if (!env.BASE_SHA) throw new Error('BASE_SHA is not set');
+  const commits = parseCommits(git(['log', '--format=%H%x1f%B%x1e', `${env.BASE_SHA}..HEAD`]));
+  const open = JSON.parse(
+    gh(['pr', 'list', '--repo', env.GITHUB_REPOSITORY, '--head', env.GITHUB_REF_NAME, '--state', 'open', '--json', 'title,body', '--limit', '1']),
+  );
+  return { pr: open[0] ?? null, commits };
+}
+
 function releasePrBody({ repo, gh }) {
   const body = gh(['pr', 'view', RELEASE_BRANCH, '--repo', repo, '--json', 'body', '--jq', '.body']);
   const branch = overflowBranch(body);
@@ -110,16 +188,18 @@ function releasePrBody({ repo, gh }) {
 export function main(argv, { root = process.cwd(), env = process.env, git = defaultGit, gh = defaultGh } = {}) {
   const [command, ...rest] = argv;
   if (rest.length > 0) throw new Error(`unexpected arguments: ${rest.join(' ')}`);
-  const expected = expectedReleases(readConfig(root), readManifest(root));
-  let problems;
-  if (command === 'tags') {
-    problems = missingTagProblems({ expected, tags: remoteTags(git) });
-  } else if (command === 'release-pr') {
-    problems = releasePrProblems({ body: releasePrBody({ repo: env.GITHUB_REPOSITORY, gh }), expected, tags: remoteTags(git) });
-  } else {
-    throw new Error('usage: release-guard.mjs tags | release-pr');
+  const expected = () => expectedReleases(readConfig(root), readManifest(root));
+  if (command === 'tags') return missingTagProblems({ expected: expected(), tags: remoteTags(git) });
+  if (command === 'release-pr') {
+    return releasePrProblems({ body: releasePrBody({ repo: env.GITHUB_REPOSITORY, gh }), expected: expected(), tags: remoteTags(git) });
   }
-  return problems;
+  if (command === 'pull-request') {
+    const { pr, commits } = pullRequest({ env, git, gh });
+    if (!pr) console.log(`release-guard: ${env.GITHUB_REF_NAME} has no open pull request yet, so only its commits are checked`);
+    const rerun = env.GITHUB_RUN_ID ? `gh run rerun ${env.GITHUB_RUN_ID} --failed` : null;
+    return pullRequestProblems({ pr, commits, rerun });
+  }
+  throw new Error('usage: release-guard.mjs tags | release-pr | pull-request');
 }
 
 const isMain = process.argv[1] && import.meta.url === `file://${path.resolve(process.argv[1]).split(path.sep).join('/')}`;
