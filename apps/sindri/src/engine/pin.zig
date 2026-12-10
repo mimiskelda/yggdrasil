@@ -288,8 +288,6 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
     var cas = try local_cas.LocalCas.open(io, a, opts.store_root);
     defer cas.deinit(io);
     var fetcher = fetch_mod.Fetcher.init(io, a, &cas);
-    var fetch_log: Io.Writer.Allocating = .init(a);
-    fetcher.diag_writer = &fetch_log.writer;
     if (opts.retry_delay) |d| fetcher.retry_delay = d;
 
     const checksum_digest = fetcher.fetchUnpinned(p.checksum_url) catch |err| {

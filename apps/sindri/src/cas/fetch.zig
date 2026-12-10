@@ -62,7 +62,7 @@ pub const Fetcher = struct {
     allocator: Allocator,
     cas: *LocalCas,
     stats: FetchStats = .{},
-    diag_writer: ?*Io.Writer = null,
+    ca_bundle: ?[:0]const u8 = null,
     retry_delay: Io.Duration = .fromMilliseconds(500),
     limits: Limits = .{},
     last_failure: Failure = .{},
@@ -73,6 +73,7 @@ pub const Fetcher = struct {
             .io = io,
             .allocator = allocator,
             .cas = cas,
+            .ca_bundle = curl_pool.systemCaBundle(),
         };
     }
 
@@ -93,7 +94,6 @@ pub const Fetcher = struct {
         const actual = try self.downloadRetrying(spec.url, tmp_name);
         if (!Digest.hashEql(actual.hash, expected_hash)) {
             self.mismatch_actual = actual.hash;
-            self.reportHashMismatch(spec.name, expected_hash, actual.hash);
             return error.HashMismatch;
         }
 
@@ -272,7 +272,7 @@ pub const Fetcher = struct {
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_LOW_SPEED_TIME, @as(c_long, self.limits.low_speed_time_s));
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_WRITEFUNCTION, &Sink.write);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_WRITEDATA, &sink);
-        if (curl_pool.systemCaBundle()) |path| _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
+        if (self.ca_bundle) |path| _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
 
         const rc = curl.curl_easy_perform(easy);
         if (sink.err) |err| return err;
@@ -338,28 +338,6 @@ pub const Fetcher = struct {
             return total;
         }
     };
-
-    fn reportHashMismatch(self: *Fetcher, name: []const u8, expected: [32]u8, actual: [32]u8) void {
-        const exp_hex = Digest.hashToHex(expected);
-        const act_hex = Digest.hashToHex(actual);
-
-        if (self.diag_writer) |w| {
-            w.print(
-                "hash mismatch for external '{s}':\n  expected: {s}\n  actual:   {s}\n",
-                .{ name, exp_hex[0..], act_hex[0..] },
-            ) catch {};
-            w.flush() catch {};
-            return;
-        }
-
-        var buf: [512]u8 = undefined;
-        const locked = self.io.lockStderr(&buf, null) catch return;
-        defer self.io.unlockStderr();
-        locked.file_writer.interface.print(
-            "hash mismatch for external '{s}':\n  expected: {s}\n  actual:   {s}\n",
-            .{ name, exp_hex[0..], act_hex[0..] },
-        ) catch {};
-    }
 };
 
 const LocalHttpFixture = struct {
@@ -449,11 +427,7 @@ test "Fetcher http_archive downloads, verifies sha256, caches, and rejects tampe
     var cas = try LocalCas.init(io, gpa, ws_root);
     defer cas.deinit(io);
 
-    var diag_out: Io.Writer.Allocating = .init(gpa);
-    defer diag_out.deinit();
-
     var fetcher = Fetcher.init(io, gpa, &cas);
-    fetcher.diag_writer = &diag_out.writer;
 
     {
         var server_thread = try std.Thread.spawn(.{}, LocalHttpFixture.serveOne, .{&http_fixture});
@@ -469,6 +443,7 @@ test "Fetcher http_archive downloads, verifies sha256, caches, and rejects tampe
         );
     }
     try std.testing.expectEqual(@as(usize, 1), http_fixture.request_count.load(.monotonic));
+    try std.testing.expectEqualSlices(u8, &Digest.fromBytes(archive_bytes).hash, &fetcher.mismatch_actual.?);
     try std.testing.expectEqual(@as(usize, 0), try cas.blobCount(io));
     try std.testing.expectEqual(@as(usize, 0), try cas.tmpCount(io));
 

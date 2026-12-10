@@ -156,8 +156,8 @@ pub fn installArchive(
             const ctx: FetchAll = .{ .io = io_, .gpa = f.gpa, .cas = f.cas, .spec = f.spec };
             try package_store.forEachParallel(FetchJob, jobs, &ctx, FetchAll.one);
             for (jobs) |j| if (j.err) |err| {
-                if (j.mismatch)
-                    diagnostic.report(f.diag, "{s} '{s}': {s} does not match its pinned sha256", .{ f.spec.what, f.spec.name, j.src.url })
+                if (j.mismatch_actual) |actual|
+                    diagnostic.report(f.diag, "{s} '{s}': {s} does not match its pinned sha256 (expected {s}, got {s})", .{ f.spec.what, f.spec.name, j.src.url, j.src.sha256, &std.fmt.bytesToHex(actual, .lower) })
                 else
                     diagnostic.report(f.diag, "failed to fetch {s} '{s}' from {s}: {s}{f}", .{ f.spec.what, f.spec.name, j.src.url, @errorName(err), j.failure });
                 return err;
@@ -294,7 +294,7 @@ const FetchJob = struct {
     src: ArchiveSource,
     fetched: ?fetch_mod.FetchResult = null,
     failure: fetch_mod.Failure = .{},
-    mismatch: bool = false,
+    mismatch_actual: ?[32]u8 = null,
     err: ?anyerror = null,
 };
 
@@ -308,11 +308,12 @@ const FetchAll = struct {
         var fetcher = fetch_mod.Fetcher.init(c.io, c.gpa, c.cas);
         const fetched = fetcher.fetchHttpArchive(.{ .name = c.spec.name, .url = job.src.url, .sha256 = job.src.sha256 }) catch |err| {
             job.failure = fetcher.last_failure;
+            if (err == error.HashMismatch) job.mismatch_actual = fetcher.mismatch_actual;
             return err;
         };
         const expected = try digest_mod.Digest.parseHexHash(job.src.sha256);
         if (!std.mem.eql(u8, &fetched.digest.hash, &expected)) {
-            job.mismatch = true;
+            job.mismatch_actual = fetched.digest.hash;
             return error.HashMismatch;
         }
         job.fetched = fetched;

@@ -336,13 +336,10 @@ pub const CachingExecutor = struct {
     }
 
     fn warn(self: *CachingExecutor, comptime fmt: []const u8, args: anytype) void {
-        if (self.warn_writer) |w| {
-            var buf: [4096]u8 = undefined;
-            if (std.fmt.bufPrint(&buf, fmt, args)) |line| w.writeAll(line) catch {} else |_| w.print(fmt, args) catch {};
-            w.flush() catch {};
-        } else {
-            std.log.warn(fmt[0 .. fmt.len - 1], args);
-        }
+        const w = self.warn_writer orelse return;
+        var buf: [4096]u8 = undefined;
+        if (std.fmt.bufPrint(&buf, fmt, args)) |line| w.writeAll(line) catch {} else |_| w.print(fmt, args) catch {};
+        w.flush() catch {};
     }
 };
 
