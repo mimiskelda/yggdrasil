@@ -323,14 +323,24 @@ pub fn select(
     return result;
 }
 
-const rules_global_inputs = [_][]const u8{ "*.zig", rule_file.zig_library_dir ++ "/**", "scripts/**" };
+const zig_library_inputs = [_][]const u8{ "src/**/*.zig", "src/*/*" };
 
-fn zigLibraryInput(io: Io, a: Allocator, workspace_root: []const u8, rules_dir: []const u8) !?[]const u8 {
+const rules_global_inputs = [_][]const u8{
+    "*.zig",
+    rule_file.zig_library_dir,
+    rule_file.zig_library_dir ++ "/" ++ zig_library_inputs[0],
+    rule_file.zig_library_dir ++ "/" ++ zig_library_inputs[1],
+    "scripts/**",
+};
+
+fn zigLibraryInputs(io: Io, a: Allocator, workspace_root: []const u8, rules_dir: []const u8) !?[zig_library_inputs.len][]const u8 {
     const link = try Io.Dir.path.resolve(a, &.{ workspace_root, rules_dir, rule_file.zig_library_dir });
     const real = Io.Dir.cwd().realPathFileAlloc(io, link, a) catch return null;
     const real_ws = Io.Dir.cwd().realPathFileAlloc(io, workspace_root, a) catch return null;
     if (real.len <= real_ws.len + 1 or !std.mem.startsWith(u8, real, real_ws) or real[real_ws.len] != '/') return null;
-    return try std.fmt.allocPrint(a, "{s}/**", .{real[real_ws.len + 1 ..]});
+    var out: [zig_library_inputs.len][]const u8 = undefined;
+    for (&out, zig_library_inputs) |*o, p| o.* = try std.fmt.allocPrint(a, "{s}/{s}", .{ real[real_ws.len + 1 ..], p });
+    return out;
 }
 
 fn rulesGlobalInputs(a: Allocator, rules_dir: []const u8) ![rules_global_inputs.len][]const u8 {
@@ -370,7 +380,7 @@ fn narrowToAffected(
     const untracked_rules = rules.untracked(ws_config);
     if (!untracked_rules) if (ws_config.rules_dir) |rd| {
         try globals.appendSlice(s, &try rulesGlobalInputs(s, rd));
-        if (try zigLibraryInput(io, s, workspace_root, rd)) |library| try globals.append(s, library);
+        if (try zigLibraryInputs(io, s, workspace_root, rd)) |library| try globals.appendSlice(s, &library);
     };
     try globals.appendSlice(s, ws_config.global_inputs);
 
@@ -1694,7 +1704,7 @@ test "--affected: an overlay rule file affects only the targets of that rule; an
     }
 }
 
-test "--affected: under rules_dir only top-level .zig rules, the Zig rule library and scripts/ mark everything; other files there are package sources" {
+test "--affected: under rules_dir only top-level .zig rules, the Zig rule library's sources and scripts/ mark everything; other files there are package sources" {
     var fx = try Fixture.create();
     defer fx.deinit();
     try fx.write("rules/BUILD.kdl", "check \"test\" {\n    srcs \"README.md\" \"stack.test.mjs\"\n}\n");
@@ -1706,6 +1716,7 @@ test "--affected: under rules_dir only top-level .zig rules, the Zig rule librar
     try fx.tmp.dir.createDirPath(std.testing.io, "libs/zig/sindri-rule/src");
     try fx.write("libs/zig/sindri-rule/src/root.zig", "const v = 1;\n");
     try fx.write("libs/zig/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source);
+    try fx.write("libs/zig/sindri-rule/README.md", "# sindri-rule\n");
     try fx.tmp.dir.symLink(std.testing.io, "../libs/zig/sindri-rule", "rules/sindri-rule", .{ .is_directory = true });
     try fx.tmp.dir.createDirPath(std.testing.io, "rules/testdata");
     try fx.write("rules/testdata/fixture.zig", "const v = 1;\n");
@@ -1741,6 +1752,9 @@ test "--affected: under rules_dir only top-level .zig rules, the Zig rule librar
     try fx.write("rules/testdata/fixture.zig", "const v = 2;\n");
     try fx.expectLabels(req, &.{});
 
+    try fx.write("libs/zig/sindri-rule/README.md", "# sindri-rule v2\n");
+    try fx.expectLabels(req, &.{});
+
     for ([_][]const u8{ "rules/genrule.zig", "libs/zig/sindri-rule/src/root.zig" }) |path| {
         const original = try fx.tmp.dir.readFileAlloc(std.testing.io, path, std.testing.allocator, .limited(4096));
         defer std.testing.allocator.free(original);
@@ -1763,13 +1777,13 @@ test "--affected: under rules_dir only top-level .zig rules, the Zig rule librar
     }
 }
 
-test "the rules' global inputs cover top-level Zig rules and the Zig rule library, not other Zig files" {
+test "the rules' global inputs cover top-level Zig rules and the Zig rule library's sources, not other files" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const patterns = try rulesGlobalInputs(arena.allocator(), "tools/rules/");
-    const global = [_][]const u8{ "tools/rules/genrule.zig", "tools/rules/sindri-rule/src/json.zig", "tools/rules/sindri-rule", "tools/rules/scripts/helper.ts" };
+    const global = [_][]const u8{ "tools/rules/genrule.zig", "tools/rules/sindri-rule/src/json.zig", "tools/rules/sindri-rule/src/templates/main.go", "tools/rules/sindri-rule", "tools/rules/scripts/helper.ts" };
     for (global) |path| try std.testing.expectEqualStrings(path, affected_mod.firstGlobalInput(&.{.{ .path = path, .kind = .modified }}, &patterns).?);
-    for ([_][]const u8{ "tools/rules/testdata/fixture.zig", "tools/rules/platform/host.zig", "tools/rules/x/y.roc", "tools/genrule.zig" }) |path|
+    for ([_][]const u8{ "tools/rules/testdata/fixture.zig", "tools/rules/platform/host.zig", "tools/rules/x/y.roc", "tools/genrule.zig", "tools/rules/sindri-rule/README.md", "tools/rules/sindri-rule/build.zig", "tools/rules/sindri-rule/CHANGELOG.md" }) |path|
         try std.testing.expect(affected_mod.firstGlobalInput(&.{.{ .path = path, .kind = .modified }}, &patterns) == null);
 }
 
