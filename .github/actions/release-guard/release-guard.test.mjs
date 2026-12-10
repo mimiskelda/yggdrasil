@@ -294,5 +294,5 @@ test('main pull-request reads the commits since the base and the open pull reque
   assert.match(problems[0], /^the pull request title has markup "<N> as --jobs"/);
   assert.match(problems[1], /^a BREAKING CHANGE note in commit d4f2d2b/);
   assert.deepEqual(calls[0].slice(-1), ['f67a335..HEAD']);
-  assert.deepEqual(calls[1].slice(0, 6), ['pr', 'list', '--repo', 'acme/tools', '--head', 'topic']);
+  assert.deepEqual(calls[1].slice(3, 8), ['repos/acme/tools/pulls', '-f', 'state=open', '-f', 'head=acme:topic']);
 });

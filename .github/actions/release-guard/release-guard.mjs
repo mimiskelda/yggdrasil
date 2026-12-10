@@ -173,7 +173,18 @@ function pullRequest({ env, git, gh }) {
   if (!env.BASE_SHA) throw new Error('BASE_SHA is not set');
   const commits = parseCommits(git(['log', '--format=%H%x1f%B%x1e', `${env.BASE_SHA}..HEAD`]));
   const open = JSON.parse(
-    gh(['pr', 'list', '--repo', env.GITHUB_REPOSITORY, '--head', env.GITHUB_REF_NAME, '--state', 'open', '--json', 'title,body', '--limit', '1']),
+    gh([
+      'api',
+      '-X',
+      'GET',
+      `repos/${env.GITHUB_REPOSITORY}/pulls`,
+      '-f',
+      'state=open',
+      '-f',
+      `head=${env.GITHUB_REPOSITORY.split('/')[0]}:${env.GITHUB_REF_NAME}`,
+      '--jq',
+      '[.[0] // empty | {title, body}]',
+    ]),
   );
   return { pr: open[0] ?? null, commits };
 }
