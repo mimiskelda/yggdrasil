@@ -195,6 +195,7 @@ test "every module gets fmt-check, fmt and validate, and a module no other modul
         "infra/live:validate terraform_validate -> :live",
         "infra/live:plan terraform_plan -> :live",
         "infra/live:apply terraform_apply -> :live",
+        "infra/live:destroy terraform_destroy -> :live",
         "infra/modules/network:fmt-check terraform_fmt_check -> :network",
         "infra/modules/network:fmt terraform_fmt -> :network",
         "infra/modules/network:validate terraform_validate -> :network",
@@ -219,10 +220,12 @@ test "validate only for modules that, with the local modules they call, need not
         "builtin:validate terraform_validate -> :builtin",
         "builtin:plan terraform_plan -> :builtin",
         "builtin:apply terraform_apply -> :builtin",
+        "builtin:destroy terraform_destroy -> :builtin",
         "json:fmt-check terraform_fmt_check -> :json",
         "json:fmt terraform_fmt -> :json",
         "json:plan terraform_plan -> :json",
         "json:apply terraform_apply -> :json",
+        "json:destroy terraform_destroy -> :json",
         "loop-a:fmt-check terraform_fmt_check -> :loop-a",
         "loop-a:fmt terraform_fmt -> :loop-a",
         "loop-b:fmt-check terraform_fmt_check -> :loop-b",
@@ -231,15 +234,18 @@ test "validate only for modules that, with the local modules they call, need not
         "outside:fmt terraform_fmt -> :outside",
         "outside:plan terraform_plan -> :outside",
         "outside:apply terraform_apply -> :outside",
+        "outside:destroy terraform_destroy -> :outside",
         "registry:fmt-check terraform_fmt_check -> :registry",
         "registry:fmt terraform_fmt -> :registry",
         "registry:plan terraform_plan -> :registry",
         "registry:apply terraform_apply -> :registry",
+        "registry:destroy terraform_destroy -> :registry",
         "registry:modules-vendor terraform_modules_vendor -> :registry",
         "uses-aws:fmt-check terraform_fmt_check -> :uses-aws",
         "uses-aws:fmt terraform_fmt -> :uses-aws",
         "uses-aws:plan terraform_plan -> :uses-aws",
         "uses-aws:apply terraform_apply -> :uses-aws",
+        "uses-aws:destroy terraform_destroy -> :uses-aws",
     });
 }
 
@@ -269,11 +275,13 @@ test "validate with providers for a module needing downloaded providers whose ow
         ":validate terraform_validate -> :root providers=tf_root",
         ":plan terraform_plan -> :root",
         ":apply terraform_apply -> :root",
+        ":destroy terraform_destroy -> :root",
         "live:fmt-check terraform_fmt_check -> :live",
         "live:fmt terraform_fmt -> :live",
         "live:validate terraform_validate -> :live providers=tf_live",
         "live:plan terraform_plan -> :live",
         "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
         "loop-a:fmt-check terraform_fmt_check -> :loop-a",
         "loop-a:fmt terraform_fmt -> :loop-a",
         "loop-b:fmt-check terraform_fmt_check -> :loop-b",
@@ -285,16 +293,19 @@ test "validate with providers for a module needing downloaded providers whose ow
         "plain:validate terraform_validate -> :plain",
         "plain:plan terraform_plan -> :plain",
         "plain:apply terraform_apply -> :plain",
+        "plain:destroy terraform_destroy -> :plain",
         "remote:fmt-check terraform_fmt_check -> :remote",
         "remote:fmt terraform_fmt -> :remote",
         "unpinned:fmt-check terraform_fmt_check -> :unpinned",
         "unpinned:fmt terraform_fmt -> :unpinned",
         "unpinned:plan terraform_plan -> :unpinned",
         "unpinned:apply terraform_apply -> :unpinned",
+        "unpinned:destroy terraform_destroy -> :unpinned",
         "via-remote:fmt-check terraform_fmt_check -> :via-remote",
         "via-remote:fmt terraform_fmt -> :via-remote",
         "via-remote:plan terraform_plan -> :via-remote",
         "via-remote:apply terraform_apply -> :via-remote",
+        "via-remote:destroy terraform_destroy -> :via-remote",
         "via-remote:modules-vendor terraform_modules_vendor -> :via-remote",
     });
 }
@@ -307,6 +318,9 @@ test "an existing validate is returned whether or not a store pins the module" {
         "a:fmt-check terraform_fmt_check -> :a",
         "a:fmt terraform_fmt -> :a",
         "a:check terraform_validate -> :a providers=tf_a",
+        "a:plan terraform_plan -> :a",
+        "a:apply terraform_apply -> :a",
+        "a:destroy terraform_destroy -> :a",
     });
 }
 
@@ -323,6 +337,7 @@ test "an example that calls its module is a root, and the module is not" {
         "vpc/examples/basic:validate terraform_validate -> :basic",
         "vpc/examples/basic:plan terraform_plan -> :basic",
         "vpc/examples/basic:apply terraform_apply -> :basic",
+        "vpc/examples/basic:destroy terraform_destroy -> :basic",
     });
 }
 
@@ -337,6 +352,7 @@ test "a called module keeps a hand-written plan, and gets no apply" {
         "live:validate terraform_validate -> :live",
         "live:plan terraform_plan -> :live",
         "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
         "shared:fmt-check terraform_fmt_check -> :shared",
         "shared:fmt terraform_fmt -> :shared",
         "shared:validate terraform_validate -> :shared",
@@ -344,20 +360,39 @@ test "a called module keeps a hand-written plan, and gets no apply" {
     });
 }
 
-test "plan and apply come only with a module's first generated targets, so a deleted one stays deleted" {
+test "a root gets plan, apply and destroy whenever they are missing, next to its other targets" {
     try expectTargets(&.{
         .{ .path = "kept/BUILD.kdl", .contents = "terraform_module \"kept\" {}\nterraform_fmt_check \"fmt-check\" { deps \":kept\" }\nterraform_plan \"plan\" { deps \":kept\" }\n" },
         .{ .path = "kept/main.tf", .contents = "" },
-        .{ .path = "destroy-only/BUILD.kdl", .contents = "terraform_destroy \"destroy\" { deps \":destroy-only\" }\n" },
+        .{ .path = "destroy-only/BUILD.kdl", .contents = "terraform_destroy \"teardown\" { deps \":destroy-only\" }\n" },
         .{ .path = "destroy-only/main.tf", .contents = "" },
     }, &.{
         "destroy-only:fmt-check terraform_fmt_check -> :destroy-only",
         "destroy-only:fmt terraform_fmt -> :destroy-only",
         "destroy-only:validate terraform_validate -> :destroy-only",
+        "destroy-only:plan terraform_plan -> :destroy-only",
+        "destroy-only:apply terraform_apply -> :destroy-only",
+        "destroy-only:teardown terraform_destroy -> :destroy-only",
         "kept:fmt-check terraform_fmt_check -> :kept",
         "kept:fmt terraform_fmt -> :kept",
         "kept:validate terraform_validate -> :kept",
         "kept:plan terraform_plan -> :kept",
+        "kept:apply terraform_apply -> :kept",
+        "kept:destroy terraform_destroy -> :kept",
+    });
+}
+
+test "a module that becomes a root gets plan, apply and destroy" {
+    try expectTargets(&.{
+        .{ .path = "shared/BUILD.kdl", .contents = "terraform_module \"shared\" {}\nterraform_fmt_check \"fmt-check\" { deps \":shared\" }\nterraform_fmt \"fmt\" { deps \":shared\" }\nterraform_validate \"validate\" { deps \":shared\" }\n" },
+        .{ .path = "shared/main.tf", .contents = "" },
+    }, &.{
+        "shared:fmt-check terraform_fmt_check -> :shared",
+        "shared:fmt terraform_fmt -> :shared",
+        "shared:validate terraform_validate -> :shared",
+        "shared:plan terraform_plan -> :shared",
+        "shared:apply terraform_apply -> :shared",
+        "shared:destroy terraform_destroy -> :shared",
     });
 }
 
@@ -370,10 +405,13 @@ test "a hand-written target of a kind keeps its name, and a name another target 
         "a:fmt-check terraform_fmt_check -> :stack",
         "a:validate terraform_validate -> :stack",
         "a:preview terraform_plan -> :stack",
+        "a:apply terraform_apply -> :stack",
+        "a:destroy terraform_destroy -> :stack",
         "plan:fmt-check terraform_fmt_check -> :plan",
         "plan:fmt terraform_fmt -> :plan",
         "plan:validate terraform_validate -> :plan",
         "plan:apply terraform_apply -> :plan",
+        "plan:destroy terraform_destroy -> :plan",
     });
 }
 
@@ -385,6 +423,7 @@ test "a root whose module calls a remote module gets modules-vendor and no valid
         "live:fmt terraform_fmt -> :live",
         "live:plan terraform_plan -> :live",
         "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
         "live:modules-vendor terraform_modules_vendor -> :live",
     });
 }
@@ -405,6 +444,7 @@ test "a vendored module gets validate with modules, and its manifest and tree in
         "live:validate terraform_validate -> :live modules=terraform_modules",
         "live:plan terraform_plan -> :live",
         "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
         "live:modules-vendor terraform_modules_vendor -> :live",
     });
 }
@@ -428,12 +468,14 @@ test "a vendor target's dir names the vendored tree" {
         "live:validate terraform_validate -> :live modules=vendor/tf",
         "live:plan terraform_plan -> :live",
         "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
         "live:get terraform_modules_vendor -> :live",
         "live/terraform_modules/other:fmt-check terraform_fmt_check -> :other",
         "live/terraform_modules/other:fmt terraform_fmt -> :other",
         "live/terraform_modules/other:validate terraform_validate -> :other",
         "live/terraform_modules/other:plan terraform_plan -> :other",
         "live/terraform_modules/other:apply terraform_apply -> :other",
+        "live/terraform_modules/other:destroy terraform_destroy -> :other",
     });
 }
 
@@ -473,12 +515,14 @@ test "validate gets the store of a root whose providers come only from vendored 
         "bare:validate terraform_validate -> :bare modules=terraform_modules",
         "bare:plan terraform_plan -> :bare",
         "bare:apply terraform_apply -> :bare",
+        "bare:destroy terraform_destroy -> :bare",
         "bare:modules-vendor terraform_modules_vendor -> :bare",
         "live:fmt-check terraform_fmt_check -> :live",
         "live:fmt terraform_fmt -> :live",
         "live:validate terraform_validate -> :live providers=tf_live modules=terraform_modules",
         "live:plan terraform_plan -> :live",
         "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
         "live:modules-vendor terraform_modules_vendor -> :live",
     });
 }
@@ -498,6 +542,7 @@ test "files in a vendored tree make no targets, locks or deps" {
         ":validate terraform_validate -> :root modules=terraform_modules",
         ":plan terraform_plan -> :root",
         ":apply terraform_apply -> :root",
+        ":destroy terraform_destroy -> :root",
         ":modules-vendor terraform_modules_vendor -> :root",
     });
 }
@@ -514,11 +559,13 @@ test "validate gets providers and modules for a pinned, vendored module" {
         "live:validate terraform_validate -> :live providers=tf_live modules=terraform_modules",
         "live:plan terraform_plan -> :live",
         "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
         "live:modules-vendor terraform_modules_vendor -> :live",
         "unpinned:fmt-check terraform_fmt_check -> :unpinned",
         "unpinned:fmt terraform_fmt -> :unpinned",
         "unpinned:plan terraform_plan -> :unpinned",
         "unpinned:apply terraform_apply -> :unpinned",
+        "unpinned:destroy terraform_destroy -> :unpinned",
         "unpinned:modules-vendor terraform_modules_vendor -> :unpinned",
     });
 }
@@ -534,6 +581,7 @@ test "a local module's remote call is vendored by its root" {
         "live:validate terraform_validate -> :live modules=terraform_modules",
         "live:plan terraform_plan -> :live",
         "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
         "live:modules-vendor terraform_modules_vendor -> :live",
         "net:fmt-check terraform_fmt_check -> :net",
         "net:fmt terraform_fmt -> :net",
@@ -551,14 +599,16 @@ test "an unresolvable or computed source blocks validate and vendoring, vendored
         "computed:fmt terraform_fmt -> :computed",
         "computed:plan terraform_plan -> :computed",
         "computed:apply terraform_apply -> :computed",
+        "computed:destroy terraform_destroy -> :computed",
         "missing:fmt-check terraform_fmt_check -> :missing",
         "missing:fmt terraform_fmt -> :missing",
         "missing:plan terraform_plan -> :missing",
         "missing:apply terraform_apply -> :missing",
+        "missing:destroy terraform_destroy -> :missing",
     });
 }
 
-test "an existing vendor target keeps its name and is not counted as set up, and a taken name is not created" {
+test "an existing vendor target keeps its name, and a taken name is not created" {
     try expectTargets(&.{
         .{ .path = "a/BUILD.kdl", .contents = "terraform_module \"a\" {}\nterraform_modules_vendor \"vendor\" {}\n" },
         .{ .path = "a/main.tf", .contents = "module \"vpc\" { source = \"example/vpc/aws\" }\n" },
@@ -569,11 +619,13 @@ test "an existing vendor target keeps its name and is not counted as set up, and
         "a:fmt terraform_fmt -> :a",
         "a:plan terraform_plan -> :a",
         "a:apply terraform_apply -> :a",
+        "a:destroy terraform_destroy -> :a",
         "a:vendor terraform_modules_vendor -> :a",
         "b:fmt-check terraform_fmt_check -> :b",
         "b:fmt terraform_fmt -> :b",
         "b:plan terraform_plan -> :b",
         "b:apply terraform_apply -> :b",
+        "b:destroy terraform_destroy -> :b",
     });
 }
 
@@ -599,6 +651,7 @@ test "a rule skipped in the whole scope is not created anywhere" {
         "infra/live:fmt terraform_fmt -> :live",
         "infra/live:validate terraform_validate -> :live",
         "infra/live:plan terraform_plan -> :live",
+        "infra/live:destroy terraform_destroy -> :live",
         "infra/modules/network:fmt-check terraform_fmt_check -> :network",
         "infra/modules/network:fmt terraform_fmt -> :network",
         "infra/modules/network:validate terraform_validate -> :network",
@@ -606,6 +659,7 @@ test "a rule skipped in the whole scope is not created anywhere" {
         "infra/tools:fmt terraform_fmt -> :tools",
         "infra/tools:validate terraform_validate -> :tools",
         "infra/tools:plan terraform_plan -> :tools",
+        "infra/tools:destroy terraform_destroy -> :tools",
     });
 }
 
@@ -617,12 +671,14 @@ test "a rule skipped in a directory glob is not created in the directories it ma
     }, .{ .list = &.{
         .{ .rule = "terraform_plan", .in = &.{"infra/modules/**"} },
         .{ .rule = "terraform_apply", .in = &.{"infra/modules/**"} },
+        .{ .rule = "terraform_destroy", .in = &.{"infra/modules/**"} },
         .{ .rule = "terraform_fmt", .in = &.{"infra/live"} },
     } }, &.{
         "infra/live:fmt-check terraform_fmt_check -> :live",
         "infra/live:validate terraform_validate -> :live",
         "infra/live:plan terraform_plan -> :live",
         "infra/live:apply terraform_apply -> :live",
+        "infra/live:destroy terraform_destroy -> :live",
         "infra/modules:fmt-check terraform_fmt_check -> :modules",
         "infra/modules:fmt terraform_fmt -> :modules",
         "infra/modules:validate terraform_validate -> :modules",
@@ -632,7 +688,7 @@ test "a rule skipped in a directory glob is not created in the directories it ma
     });
 }
 
-test "an existing target of a skipped rule is not returned, and still counts as set up" {
+test "an existing target of a skipped rule is not returned" {
     try expectSkipping(&.{
         .{ .path = "a/BUILD.kdl", .contents = "terraform_module \"a\" {}\nterraform_plan \"preview\" { deps \":a\" }\n" },
         .{ .path = "a/main.tf", .contents = "" },
@@ -640,6 +696,40 @@ test "an existing target of a skipped rule is not returned, and still counts as 
         "a:fmt-check terraform_fmt_check -> :a",
         "a:fmt terraform_fmt -> :a",
         "a:validate terraform_validate -> :a",
+        "a:apply terraform_apply -> :a",
+        "a:destroy terraform_destroy -> :a",
+    });
+}
+
+test "skipping terraform_destroy keeps plan and apply, in the whole scope or in the directories a glob matches" {
+    const files = [_]File{
+        .{ .path = "infra/live/main.tf", .contents = "" },
+        .{ .path = "infra/examples/basic/main.tf", .contents = "" },
+    };
+    try expectSkipping(&files, .{ .list = &.{.{ .rule = "terraform_destroy", .in = &.{"**"} }} }, &.{
+        "infra/examples/basic:fmt-check terraform_fmt_check -> :basic",
+        "infra/examples/basic:fmt terraform_fmt -> :basic",
+        "infra/examples/basic:validate terraform_validate -> :basic",
+        "infra/examples/basic:plan terraform_plan -> :basic",
+        "infra/examples/basic:apply terraform_apply -> :basic",
+        "infra/live:fmt-check terraform_fmt_check -> :live",
+        "infra/live:fmt terraform_fmt -> :live",
+        "infra/live:validate terraform_validate -> :live",
+        "infra/live:plan terraform_plan -> :live",
+        "infra/live:apply terraform_apply -> :live",
+    });
+    try expectSkipping(&files, .{ .list = &.{.{ .rule = "terraform_destroy", .in = &.{"infra/examples/**"} }} }, &.{
+        "infra/examples/basic:fmt-check terraform_fmt_check -> :basic",
+        "infra/examples/basic:fmt terraform_fmt -> :basic",
+        "infra/examples/basic:validate terraform_validate -> :basic",
+        "infra/examples/basic:plan terraform_plan -> :basic",
+        "infra/examples/basic:apply terraform_apply -> :basic",
+        "infra/live:fmt-check terraform_fmt_check -> :live",
+        "infra/live:fmt terraform_fmt -> :live",
+        "infra/live:validate terraform_validate -> :live",
+        "infra/live:plan terraform_plan -> :live",
+        "infra/live:apply terraform_apply -> :live",
+        "infra/live:destroy terraform_destroy -> :live",
     });
 }
 
@@ -671,6 +761,7 @@ test "declare lists terraform_module as required and every companion as a defaul
         "terraform_validate default validate",
         "terraform_plan default plan",
         "terraform_apply default apply",
+        "terraform_destroy default destroy",
         "terraform_modules_vendor default modules-vendor",
     }), lines.items);
 }
@@ -680,12 +771,12 @@ test "respond: the resolve request, with stores and skips" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}
+        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_apply","name":"apply","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_destroy","name":"destroy","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]},{"dir":"b","targets":[{"rule":"terraform_module","name":"b","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt_check","name":"fmt-check","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"b","name":"b"}]}]}]}
     , try root.respond(a,
         \\{"protocol":2,"request":"resolve","files":[{"path":"a/main.tf","contents":"module \"b\" {\n source = \"../b\"\n}\n"},{"path":"b/main.tf","contents":""}],"stores":[],"skip":[],"options":{}}
     ));
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}],"attrs":{"providers":"tf_a"}},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]}]}
+        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"terraform_module","name":"a","srcs":[],"globs":["*.tf"],"files":["main.tf"],"provides":[],"deps":[]},{"rule":"terraform_fmt","name":"fmt","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_validate","name":"validate","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}],"attrs":{"providers":"tf_a"}},{"rule":"terraform_plan","name":"plan","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]},{"rule":"terraform_destroy","name":"destroy","srcs":[],"globs":[],"provides":[],"deps":[{"dir":"a","name":"a"}]}]}]}
     , try root.respond(a,
         \\{"protocol":2,"request":"resolve","files":[{"path":"a/main.tf","contents":"resource \"aws_vpc\" \"v\" {}\n"}],"stores":[{"name":"tf_a","lockfile":"a/.terraform.lock.hcl"}],"skip":[{"rule":"terraform_apply","in":["**"]},{"rule":"terraform_fmt_check","in":["a"]}],"options":{}}
     ));

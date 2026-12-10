@@ -56,14 +56,15 @@ pub const When = enum { every, validate, root, vendor };
 pub const Companion = struct { rule: []const u8, name: []const u8, when: When, about: []const u8 };
 
 const every_module = "every directory with Terraform files";
-const root_not_set_up = "a root module (one no other module calls) whose BUILD.kdl has no Terraform command target yet";
+const root_module = "a root module: one no other module in scope calls";
 
 pub const companions = [_]Companion{
     .{ .rule = "terraform_fmt_check", .name = "fmt-check", .when = .every, .about = every_module },
     .{ .rule = "terraform_fmt", .name = "fmt", .when = .every, .about = every_module },
     .{ .rule = "terraform_validate", .name = "validate", .when = .validate, .about = "a module whose local module calls all resolve, whose providers are pinned by a store and whose remote modules are vendored" },
-    .{ .rule = "terraform_plan", .name = "plan", .when = .root, .about = root_not_set_up },
-    .{ .rule = "terraform_apply", .name = "apply", .when = .root, .about = root_not_set_up },
+    .{ .rule = "terraform_plan", .name = "plan", .when = .root, .about = root_module },
+    .{ .rule = "terraform_apply", .name = "apply", .when = .root, .about = root_module },
+    .{ .rule = "terraform_destroy", .name = "destroy", .when = .root, .about = root_module },
     .{ .rule = vendor_rule, .name = "modules-vendor", .when = .vendor, .about = "a root module that calls a remote module, itself or through its local modules" },
 };
 
@@ -75,8 +76,6 @@ const declared_rules = rules: {
     for (companions, out[1..]) |c, *r| r.* = .{ .rule = c.rule, .kind = .default, .name = c.name, .when = c.about };
     break :rules out;
 };
-
-const set_up_rules = [_][]const u8{ "terraform_fmt_check", "terraform_fmt", "terraform_validate", "terraform_plan", "terraform_apply", "terraform_destroy" };
 
 const Target = struct { rule: []const u8, name: []const u8 };
 
@@ -216,9 +215,6 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: 
         var taken: std.StringHashMapUnmanaged(void) = .empty;
         for (m.targets) |t| try taken.put(a, t.name, {});
         try taken.put(a, m.name, {});
-        const set_up = for (m.targets) |t| {
-            if (contains(&set_up_rules, t.rule)) break true;
-        } else false;
         const module_dep = try a.dupe(Dep, &.{.{ .target = .{ .dir = m.dir, .name = m.name } }});
         const local = closure(&by_dir, m, .local);
         const providers = local and closure(&by_dir, m, .providers);
@@ -233,7 +229,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: 
                 const wanted = switch (c.when) {
                     .every => true,
                     .validate => local and (!providers or store != null) and (!remote or vendored.contains(m.dir)),
-                    .root => !set_up and !called.contains(m.dir),
+                    .root => !called.contains(m.dir),
                     .vendor => remote and !called.contains(m.dir),
                 };
                 if (!wanted or taken.contains(c.name)) continue;
@@ -358,11 +354,6 @@ fn existing(targets: []const Target, kind: []const u8, default: []const u8) ?[]c
         if (first == null) first = t.name;
     }
     return first;
-}
-
-fn contains(list: []const []const u8, item: []const u8) bool {
-    for (list) |x| if (std.mem.eql(u8, x, item)) return true;
-    return false;
 }
 
 fn extensionOf(path: []const u8) ?[]const u8 {
