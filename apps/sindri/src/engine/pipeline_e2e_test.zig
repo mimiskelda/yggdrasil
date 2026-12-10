@@ -1093,6 +1093,54 @@ test "source stat cache: shared sources are persisted once, and an edit keeping 
     try std.testing.expectEqualStrings("two\ntwo\n", out2);
 }
 
+test "a rebuild leaves an unchanged sindri-out output in place and restores an edited one" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fx = try Fixture.init(io, gpa, "workspace \"w\"\nrules_dir \"rules\"\n",
+        \\genrule "a" {
+        \\    srcs "s.txt"
+        \\    outs "a.out"
+        \\    cmd "cat pkg/s.txt > pkg/a.out"
+        \\}
+        \\
+    );
+    defer fx.deinit(gpa);
+    try wat_fixture.writeStubRules(io, fx.tmp.dir, "rules");
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "pkg/s.txt", .data = "one\n" });
+
+    var cfg = BuildConfig.init(gpa, "linux", "x86_64");
+    defer cfg.deinit();
+    var compiler: wat_fixture.TemplateCompiler = .{};
+    const opts: pipeline.BuildOptions = .{
+        .workspace_root = fx.root,
+        .target_labels = &.{"//pkg:a"},
+        .config = &cfg,
+        .rule_compiler = compiler.compiler(),
+    };
+
+    var first = try pipeline.buildTarget(io, gpa, opts);
+    first.deinit();
+    const built = try fx.tmp.dir.statFile(io, "sindri-out/pkg/a.out", .{});
+
+    var second = try pipeline.buildTarget(io, gpa, opts);
+    second.deinit();
+    const kept = try fx.tmp.dir.statFile(io, "sindri-out/pkg/a.out", .{});
+    try std.testing.expectEqual(built.inode, kept.inode);
+    try std.testing.expectEqual(built.mtime.nanoseconds, kept.mtime.nanoseconds);
+
+    {
+        var f = try fx.tmp.dir.openFile(io, "sindri-out/pkg/a.out", .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, "two\n", 0);
+        try f.setTimestamps(io, .{ .modify_timestamp = .{ .new = kept.mtime } });
+    }
+    var third = try pipeline.buildTarget(io, gpa, opts);
+    third.deinit();
+    const restored = try fx.tmp.dir.readFileAlloc(io, "sindri-out/pkg/a.out", gpa, .limited(64));
+    defer gpa.free(restored);
+    try std.testing.expectEqualStrings("one\n", restored);
+}
+
 const RunDepsFixture = struct {
     tmp: std.testing.TmpDir,
     root: [:0]u8,
