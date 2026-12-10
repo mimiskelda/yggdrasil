@@ -30,7 +30,7 @@ fn clippyRun(ctx: *sr.Context, input: sr.Input) sr.Error!Step {
 const testing = sr.testing;
 
 fn testInput(t: *testing.Fixture, attrs: []const struct { []const u8, sr.Value }) !sr.Input {
-    return t.withAttrs(.{ .pkg = "libs/rust/greet", .name = "clippy", .srcs = &.{"Cargo.toml"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{try rust.runtimeDep(&t.ctx)}) }, attrs);
+    return t.withAttrs(.{ .pkg = "libs/rust/greet", .name = "clippy", .srcs = &.{"Cargo.toml"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{ try rust.workspaceDep(&t.ctx, "//:cargo-workspace", 3), try rust.runtimeDep(&t.ctx) }) }, attrs);
 }
 
 test "writes the offline cargo config and denies clippy warnings" {
@@ -59,7 +59,8 @@ test "lints in one cached check action" {
     const a = out.actions[0];
     try std.testing.expectEqualDeep(try sr.action.render(ctx, try ctx.concat(Step, &.{ try rust.prelude(ctx, .host, "zig-cc-runtime"), try clippySteps(ctx, input) }), .sandbox), a.argv);
     try std.testing.expectEqual(@as(usize, 0), a.outputs.len);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "cargo_crates", "zig" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "zig" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "cargo_crates", .label = "//:cargo-workspace" }}), a.stores);
     try std.testing.expect(out.run_spec != null);
     try std.testing.expectEqualStrings("CheckInfo", out.providers[1].name);
 }

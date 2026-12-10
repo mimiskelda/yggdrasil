@@ -45,7 +45,7 @@ fn send(a: std.mem.Allocator, c: Call) ![]const u8 {
     try jws.write(.{
         .protocol = c.protocol,
         .request = c.request,
-        .store = "cargo_crates",
+        .store = "//:cargo-workspace",
         .lockfiles = c.lockfiles orelse &[_]Lockfile{.{ .path = "Cargo.lock", .contents = c.lock }},
         .platform = .{ .os = "linux", .arch = "x86_64" },
         .round = c.round,
@@ -102,15 +102,15 @@ test "a malformed lock is an error naming the line" {
 test "a store given other than exactly one lock file is refused, naming those it was given" {
     try expectError(
         .{ .lockfiles = &.{ .{ .path = "Cargo.lock", .contents = v4_lock }, .{ .path = "tools/Cargo.lock", .contents = v4_lock } } },
-        "store \"cargo_crates\" takes exactly one lock file and was given 2: Cargo.lock, tools/Cargo.lock",
+        "store \"//:cargo-workspace\" takes exactly one lock file and was given 2: Cargo.lock, tools/Cargo.lock",
     );
-    try expectError(.{ .lockfiles = &.{} }, "store \"cargo_crates\" takes exactly one lock file and was given 0");
+    try expectError(.{ .lockfiles = &.{} }, "store \"//:cargo-workspace\" takes exactly one lock file and was given 0");
 }
 
 test "a request in another protocol, of another kind or for a later round is refused" {
     try expectError(.{ .protocol = 2 }, "unsupported store protocol 2");
     try expectError(.{ .request = "check" }, "unknown store request \"check\"");
-    try expectError(.{ .round = 1 }, "unexpected store round 1: the cargo_crates store takes 1 round");
+    try expectError(.{ .round = 1 }, "unexpected store round 1: the crate store takes 1 round");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"malformed store request: UnexpectedEndOfInput\"}", try store.respond(arena.allocator(), "{"));

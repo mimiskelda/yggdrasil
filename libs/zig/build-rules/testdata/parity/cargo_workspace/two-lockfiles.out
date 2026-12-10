@@ -1,0 +1,1 @@
+{"error":"a Cargo workspace has one Cargo.lock, but srcs name 'Cargo.lock' and 'tools/Cargo.lock'; give each Cargo workspace its own cargo_workspace target"}

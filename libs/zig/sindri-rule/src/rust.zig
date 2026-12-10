@@ -5,6 +5,7 @@ const attr = @import("attr.zig");
 const cmd_mod = @import("cmd.zig");
 const target_mod = @import("target.zig");
 const toolchain = @import("toolchain.zig");
+const store_mod = @import("store.zig");
 const Context = root.Context;
 const Error = root.Error;
 const Input = root.Input;
@@ -16,11 +17,50 @@ const Arg = cmd_mod.Arg;
 const Step = action.Step;
 const ScriptVar = action.ScriptVar;
 
-pub const toolchains = [_][]const u8{ "rust", crate_store, "zig" };
+pub const toolchains = [_][]const u8{ "rust", "zig" };
 
 pub const zig_cache_epoch: root.KeyValue = .{ .key = "SINDRI_ZIG_CACHE_EPOCH", .value = "1" };
 
-pub const crate_store = "cargo_crates";
+pub const store_plugin = "rust";
+
+pub const store_role = "cargo_crates";
+
+pub const lock_file_name = "Cargo.lock";
+
+pub const workspace_provider_name = "CargoWorkspaceInfo";
+
+pub fn workspaceProvider(ctx: *Context, store: []const u8) Error!Provider {
+    return .{ .name = workspace_provider_name, .fields = try ctx.list(root.ProviderField, &.{.{ .key = "store", .value = .{ .string = store } }}) };
+}
+
+pub fn workspaceOfTarget(ctx: *Context, input: Input) Error!Output {
+    var lock: ?[]const u8 = null;
+    for (input.srcs) |src| {
+        if (!std.mem.eql(u8, std.fs.path.basenamePosix(src), lock_file_name)) continue;
+        if (lock) |first| return ctx.fail("a Cargo workspace has one Cargo.lock, but srcs name '{s}' and '{s}'; give each Cargo workspace its own cargo_workspace target", .{ first, src });
+        lock = src;
+    }
+    const lockfile = lock orelse return ctx.fail("attribute 'srcs' must name the Cargo workspace's Cargo.lock: cargo_workspace defines the rust plugin's crate store from it", .{});
+    var out = try target_mod.sourceGroup(ctx, input);
+    out.providers = try ctx.concat(Provider, &.{ out.providers, &.{try workspaceProvider(ctx, input.label)} });
+    return store_mod.addDefinition(ctx, out, try store_mod.define(ctx, input, store_plugin, &.{lockfile}));
+}
+
+pub fn workspace(ctx: *Context, input: Input) Error![]const u8 {
+    var found: ?[]const u8 = null;
+    for (input.deps) |dep| {
+        const p = target_mod.provider(dep, workspace_provider_name) orelse continue;
+        const v = target_mod.providerField(p, "store") orelse return ctx.fail("dep {s} has a malformed {s} provider", .{ dep.label, workspace_provider_name });
+        if (v != .string or v.string.len == 0) return ctx.fail("dep {s} has a malformed {s} provider", .{ dep.label, workspace_provider_name });
+        if (found) |first| return ctx.fail("more than one dep provides {s}: {s} and {s}", .{ workspace_provider_name, first, dep.label });
+        found = v.string;
+    }
+    return found orelse ctx.fail("no dep provides {s}: add //:cargo-workspace to this target's deps", .{workspace_provider_name});
+}
+
+pub fn stores(ctx: *Context, input: Input) Error![]const root.StoreRequest {
+    return ctx.list(root.StoreRequest, &.{.{ .role = store_role, .label = try workspace(ctx, input) }});
+}
 
 pub const CargoTriple = struct { rust: []const u8, zig: []const u8 };
 
@@ -93,6 +133,7 @@ pub fn cachedTarget(ctx: *Context, input: Input, spec: CachedTarget) Error!Outpu
     a = try a.steps(ctx, try unpackDeps(ctx, spec.deps));
     a = try a.steps(ctx, spec.steps);
     a = try a.toolchains(ctx, &toolchains);
+    a = try a.stores(ctx, try stores(ctx, input));
     return cachedOutput(ctx, input, try a.build(ctx));
 }
 
@@ -500,6 +541,10 @@ const runtime_lines = action.scriptLines(
 
 const testing = @import("testing.zig");
 
+pub fn workspaceDep(ctx: *Context, label: []const u8, depset: u64) Error!Dep {
+    return .{ .label = label, .providers = try ctx.list(Provider, &.{ try target_mod.defaultInfo(ctx, depset), try workspaceProvider(ctx, label) }) };
+}
+
 fn renderedScript(ctx: *Context, steps: []const Step) ![]const u8 {
     const argv = try action.render(ctx, steps, .sandbox);
     try std.testing.expectEqual(@as(usize, 4), argv.len);
@@ -595,7 +640,7 @@ test "cachedTarget runs one cached action and copies its outputs to the workspac
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
-    const input: Input = .{ .pkg = "libs/rust/ffi", .name = "ffi", .src_artifact_ids = &.{7}, .deps = &.{.{ .label = "//:cargo-workspace", .providers = &.{.{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 3 } }} }} }} };
+    const input: Input = .{ .pkg = "libs/rust/ffi", .name = "ffi", .src_artifact_ids = &.{7}, .deps = try ctx.list(Dep, &.{try workspaceDep(ctx, "//:cargo-workspace", 3)}) };
     const steps = try ctx.list(Step, &.{ .{ .mkdir_parent = .{ .out = "dist/libffi.a" } }, .{ .run = try (try cargo(ctx, "build")).args(ctx, &.{target_arg}) } });
     const out = try cachedTarget(ctx, input, .{ .target = .{ .triple = "x86_64-unknown-linux-gnu" }, .runtime = "zig-cc-runtime", .deps = "cargo-deps-release.tar.xz", .steps = steps });
     const copy = "set -eu\nSINDRI_OUTPUTS=\"$PWD\"\ncd \"$SINDRI_WORKSPACE_ROOT\"\nmkdir -p \"$(dirname 'dist/libffi.a')\"\nrm -f 'dist/libffi.a'\ncp \"$SINDRI_OUTPUTS\"/'dist/libffi.a' 'dist/libffi.a'";
@@ -608,7 +653,8 @@ test "cachedTarget runs one cached action and copies its outputs to the workspac
     });
     try std.testing.expectEqualDeep(try action.render(ctx, want_steps, .sandbox), a.argv);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"dist/libffi.a"}), a.outputs);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "cargo_crates", "zig" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "zig" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const root.StoreRequest, &.{.{ .role = "cargo_crates", .label = "//:cargo-workspace" }}), a.stores);
     try std.testing.expectEqualDeep(@as([]const root.EnvVar, &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }}), a.env);
     try std.testing.expectEqual(@as(u64, 0), a.input_depset);
     try std.testing.expectEqualDeep(@as([]const root.DepsetDecl, &.{ .{ .direct = &.{7}, .transitive = &.{3} }, .{ .generated = &.{"dist/libffi.a"} } }), out.depsets);
@@ -622,7 +668,7 @@ test "cachedTarget without outputs only changes to the workspace" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
-    const out = try cachedTarget(ctx, .{}, .{ .target = .host, .runtime = null, .deps = null, .steps = &.{.{ .run = try cargo(ctx, "test") }} });
+    const out = try cachedTarget(ctx, .{ .deps = try ctx.list(Dep, &.{try workspaceDep(ctx, "//:cargo-workspace", 3)}) }, .{ .target = .host, .runtime = null, .deps = null, .steps = &.{.{ .run = try cargo(ctx, "test") }} });
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "/bin/sh", "-c", "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"", "--" }), out.run_spec.?.entrypoint);
 }
 
@@ -732,4 +778,45 @@ test "depsSteps loops over the triples and manifests and configures clippy offli
     try std.testing.expect(std.mem.indexOf(u8, build, "config.toml") == null);
     try expectContains(clippy, "sindri_cargo='clippy --all-targets'");
     try expectContains(clippy, "> \"$CARGO_HOME/config.toml\"");
+}
+
+test "a cargo_workspace target groups its files and defines the rust plugin's store over its one Cargo.lock" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    const ws: Input = .{ .label = "//:cargo-workspace", .name = "cargo-workspace", .srcs = &.{ "Cargo.toml", "Cargo.lock", "rustfmt.toml" }, .src_artifact_ids = &.{ 1, 2, 3 } };
+    const out = try workspaceOfTarget(ctx, ws);
+    try std.testing.expectEqualStrings(
+        \\{"depsets":[{"direct":[1,2,3],"generated":[],"transitive":[]}],"actions":[],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]},{"name":"CargoWorkspaceInfo","fields":[{"key":"store","value":{"type":"string","value":"//:cargo-workspace"}}]},{"name":"StoreInfo","fields":[{"key":"label","value":{"type":"string","value":"//:cargo-workspace"}},{"key":"plugin","value":{"type":"string","value":"rust"}}]}],"externals":[],"store":{"plugin":"rust","lockfiles":["Cargo.lock"]}}
+    , try t.encode(out));
+    const nested: Input = .{ .label = "//apps/x:crates", .pkg = "apps/x", .name = "crates", .srcs = &.{ "testdata/ws/Cargo.toml", "testdata/ws/Cargo.lock" }, .src_artifact_ids = &.{ 1, 2 } };
+    try std.testing.expectEqualDeep(root.StoreDef{ .plugin = "rust", .lockfiles = &.{"apps/x/testdata/ws/Cargo.lock"} }, (try workspaceOfTarget(ctx, nested)).store.?);
+}
+
+test "a cargo_workspace target needs exactly one Cargo.lock" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    try std.testing.expectError(error.RuleFailed, workspaceOfTarget(ctx, .{ .label = "//:w", .name = "w", .srcs = &.{"Cargo.toml"}, .src_artifact_ids = &.{1} }));
+    try std.testing.expectEqualStrings("attribute 'srcs' must name the Cargo workspace's Cargo.lock: cargo_workspace defines the rust plugin's crate store from it", ctx.message);
+    try std.testing.expectError(error.RuleFailed, workspaceOfTarget(ctx, .{ .label = "//:w", .name = "w", .srcs = &.{ "Cargo.lock", "b/Cargo.lock" }, .src_artifact_ids = &.{ 1, 2 } }));
+    try std.testing.expectEqualStrings("a Cargo workspace has one Cargo.lock, but srcs name 'Cargo.lock' and 'b/Cargo.lock'; give each Cargo workspace its own cargo_workspace target", ctx.message);
+}
+
+test "each Cargo action requests the crate store of the one Cargo workspace among its deps, as cargo_crates" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    const root_ws = try workspaceDep(ctx, "//:cargo-workspace", 3);
+    const other_ws = try workspaceDep(ctx, "//tools:cargo-workspace", 4);
+    const source: Dep = .{ .label = "//a:src" };
+    try std.testing.expectEqualDeep(@as([]const root.StoreRequest, &.{.{ .role = "cargo_crates", .label = "//:cargo-workspace" }}), try stores(ctx, .{ .deps = &.{ source, root_ws } }));
+    try std.testing.expectEqualDeep(@as([]const root.StoreRequest, &.{.{ .role = "cargo_crates", .label = "//tools:cargo-workspace" }}), try stores(ctx, .{ .deps = &.{other_ws} }));
+    try std.testing.expectError(error.RuleFailed, stores(ctx, .{ .deps = &.{source} }));
+    try std.testing.expectEqualStrings("no dep provides CargoWorkspaceInfo: add //:cargo-workspace to this target's deps", ctx.message);
+    try std.testing.expectError(error.RuleFailed, stores(ctx, .{ .deps = &.{ root_ws, other_ws } }));
+    try std.testing.expectEqualStrings("more than one dep provides CargoWorkspaceInfo: //:cargo-workspace and //tools:cargo-workspace", ctx.message);
+    const malformed: Dep = .{ .label = "//:bad", .providers = &.{.{ .name = "CargoWorkspaceInfo", .fields = &.{.{ .key = "store", .value = .{ .boolean = true } }} }} };
+    try std.testing.expectError(error.RuleFailed, stores(ctx, .{ .deps = &.{malformed} }));
+    try std.testing.expectEqualStrings("dep //:bad has a malformed CargoWorkspaceInfo provider", ctx.message);
 }

@@ -61,7 +61,7 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         return error.InvalidInput;
     }
     if (request.round != 0) {
-        message.* = try std.fmt.allocPrint(a, "unexpected store round {d}: the cargo_crates store takes 1 round", .{request.round});
+        message.* = try std.fmt.allocPrint(a, "unexpected store round {d}: the crate store takes 1 round", .{request.round});
         return error.InvalidInput;
     }
     const lockfile = try sdk.store.onlyLockfile(Lockfile, a, request.store, request.lockfiles, message);

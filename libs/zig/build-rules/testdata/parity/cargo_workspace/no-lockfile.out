@@ -1,0 +1,1 @@
+{"error":"attribute 'srcs' must name the Cargo workspace's Cargo.lock: cargo_workspace defines the rust plugin's crate store from it"}

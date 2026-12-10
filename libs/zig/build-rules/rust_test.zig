@@ -23,7 +23,7 @@ fn testCmd(ctx: *sr.Context, input: sr.Input) sr.Error!Cmd {
 const testing = sr.testing;
 
 fn testInput(t: *testing.Fixture, attrs: []const struct { []const u8, sr.Value }) !sr.Input {
-    return t.withAttrs(.{ .pkg = "libs/rust/greet", .name = "test", .srcs = &.{"Cargo.toml"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{try rust.runtimeDep(&t.ctx)}) }, attrs);
+    return t.withAttrs(.{ .pkg = "libs/rust/greet", .name = "test", .srcs = &.{"Cargo.toml"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{ try rust.workspaceDep(&t.ctx, "//:cargo-workspace", 3), try rust.runtimeDep(&t.ctx) }) }, attrs);
 }
 
 test "tests the crate or the named package for the host target" {
@@ -44,7 +44,8 @@ test "runs cargo test in one cached action on the target" {
     const a = out.actions[0];
     try std.testing.expectEqualDeep(try sr.action.render(ctx, try ctx.concat(Step, &.{ try rust.prelude(ctx, .host, "zig-cc-runtime"), &.{.{ .run = try testCmd(ctx, input) }} }), .sandbox), a.argv);
     try std.testing.expectEqual(@as(usize, 0), a.outputs.len);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "cargo_crates", "zig" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "rust", "zig" }), a.toolchains);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "cargo_crates", .label = "//:cargo-workspace" }}), a.stores);
     try std.testing.expect(sr.target.provider(.{ .label = "", .providers = out.providers }, "TestInfo") != null);
     try std.testing.expectEqual(sr.Exec.target, a.exec);
     try std.testing.expectEqual(sr.Exec.target, out.run_spec.?.exec);

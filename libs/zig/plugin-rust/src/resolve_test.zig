@@ -103,6 +103,7 @@ test "a library, a binary over it and a static library: targets, files and deps"
         },
     });
     try expectTargets(a, packages, &.{
+        "cargo_workspace :cargo-workspace",
         "cargo_lockfile :cargo-lock",
         "rust_deps :cargo-deps-test",
         "rust_deps :cargo-deps-clippy",
@@ -209,6 +210,7 @@ test "binaries: src/main.rs next to a library, src/bin, [[bin]] and autobins" {
         .{ .path = "libs/rust/manual/src/main.rs", .contents = "" },
     });
     try expectTargets(a, packages, &.{
+        "cargo_workspace :cargo-workspace",
         "cargo_lockfile :cargo-lock",
         "rust_library libs/rust/both:both",
         "rust_binary libs/rust/both:both-bin",
@@ -245,6 +247,7 @@ test "only workspace members are crates, and a nested crate's files are its own"
         .{ .path = "apps/sindri/testdata/cargo-crates/src/lib.rs", .contents = "" },
     });
     try expectTargets(a, packages, &.{
+        "cargo_workspace :cargo-workspace",
         "cargo_lockfile :lock-a",
         "cargo_lockfile :lock-b",
         "rust_library libs/rust/a:a",
@@ -271,6 +274,7 @@ test "rust_deps targets in the root BUILD.kdl: every member's manifest, and deps
         .{ .path = "apps/other/Cargo.toml", .contents = try manifest(a, "other", "") },
     });
     try expectTargets(a, packages, &.{
+        "cargo_workspace :cargo-workspace",
         "cargo_lockfile :cargo-lock",
         "rust_deps :cargo-deps-test",
         "rust_deps :cargo-deps-release",
@@ -296,6 +300,52 @@ test "rust_deps targets in the root BUILD.kdl: every member's manifest, and deps
     try expectDeps(a, try find(packages, "libs/rust/a", "a"), &.{ ":cargo-workspace", ":zig-cc-runtime" });
 }
 
+test "the cargo_workspace target groups the root Cargo.toml, Cargo.lock and rustfmt.toml that exist" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const crate = [_]File{
+        .{ .path = "Cargo.toml", .contents = workspace_manifest },
+        .{ .path = "libs/rust/a/Cargo.toml", .contents = try manifest(a, "a", "") },
+        .{ .path = "libs/rust/a/src/lib.rs", .contents = "" },
+        .{ .path = "libs/rust/a/Cargo.lock", .contents = "version = 4\n" },
+        .{ .path = "libs/rust/a/rustfmt.toml", .contents = "" },
+    };
+    const cases = [_]struct { extra: []const File, srcs: []const []const u8 }{
+        .{ .extra = &.{}, .srcs = &.{"Cargo.toml"} },
+        .{ .extra = &.{.{ .path = "Cargo.lock", .contents = "version = 4\n" }}, .srcs = &.{ "Cargo.toml", "Cargo.lock" } },
+        .{ .extra = &.{.{ .path = "rustfmt.toml", .contents = "edition = \"2024\"\n" }}, .srcs = &.{ "Cargo.toml", "rustfmt.toml" } },
+        .{ .extra = &.{ .{ .path = "rustfmt.toml", .contents = "" }, .{ .path = "Cargo.lock", .contents = "version = 4\n" } }, .srcs = &.{ "Cargo.toml", "Cargo.lock", "rustfmt.toml" } },
+    };
+    for (cases) |c| {
+        const packages = try run(a, try std.mem.concat(a, File, &.{ &crate, c.extra }));
+        try testing.expectEqualStrings("cargo_workspace", packages[0].rule);
+        const ws = try find(packages, "", "cargo-workspace");
+        try expectStrings(c.srcs, ws.srcs);
+        try expectStrings(c.srcs, ws.files);
+        try expectStrings(&.{}, ws.globs);
+        try expectStrings(&.{}, ws.provides);
+        try expectDeps(a, ws, &.{});
+        try expectDeps(a, try find(packages, "libs/rust/a", "a"), &.{ ":cargo-workspace", ":zig-cc-runtime" });
+        try expectStrings(&.{ "libs/rust/a/Cargo.toml", "libs/rust/a/src/lib.rs" }, (try find(packages, "", "cargo-lock")).files);
+    }
+}
+
+test "the cargo_workspace target is returned whether the root BUILD.kdl declares it or not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "", "cargo_workspace \"cargo-workspace\" {\n    srcs \"Cargo.toml\"\n}\n" }) |build| {
+        const packages = try run(a, &.{
+            .{ .path = "Cargo.toml", .contents = workspace_manifest },
+            .{ .path = "Cargo.lock", .contents = "version = 4\n" },
+            .{ .path = "BUILD.kdl", .contents = build },
+        });
+        try expectTargets(a, packages, &.{ "cargo_workspace :cargo-workspace", "cargo_lockfile :cargo-lock" });
+        try expectStrings(&.{ "Cargo.toml", "Cargo.lock" }, (try find(packages, "", "cargo-workspace")).srcs);
+    }
+}
+
 test "no rust_deps target in the root BUILD.kdl: none is created or depended on" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -318,6 +368,13 @@ test "no root workspace: nothing to sync" {
         .{ .path = "libs/rust/a/src/lib.rs", .contents = "" },
     });
     try testing.expectEqual(0, packages.len);
+    const library = try run(a, &.{
+        .{ .path = "Cargo.toml", .contents = try manifest(a, "solo", "") },
+        .{ .path = "Cargo.lock", .contents = "version = 4\n" },
+        .{ .path = "rustfmt.toml", .contents = "" },
+        .{ .path = "src/lib.rs", .contents = "" },
+    });
+    try testing.expectEqual(0, library.len);
 }
 
 test "errors name the file" {
@@ -354,7 +411,9 @@ test "respond: the declare request lists the file globs and every rule sync can 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"files":["**/Cargo.toml","**/BUILD.kdl","**/*.rs"],"rules":[
+        \\{"protocol":2,"files":["**/Cargo.toml","**/BUILD.kdl","**/*.rs","Cargo.lock","rustfmt.toml"],"rules":[
+    ++
+        \\{"rule":"cargo_workspace","kind":"required","name":"cargo-workspace","when":"the root Cargo workspace (its Cargo.toml, Cargo.lock and rustfmt.toml)"},
     ++
         \\{"rule":"rust_library","kind":"required","when":"every crate with a library, named after the crate"},
     ++
@@ -377,7 +436,7 @@ test "respond: a resolve round trip, and errors carry the protocol" {
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"","targets":[{"rule":"cargo_lockfile","name":"cargo-lock","srcs":["a/Cargo.toml"],"globs":["a/src/**/*.rs"],"files":["a/Cargo.toml","a/src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"}]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_test","name":"test","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_clippy","name":"clippy","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
+        \\{"protocol":2,"packages":[{"dir":"","targets":[{"rule":"cargo_workspace","name":"cargo-workspace","srcs":["Cargo.toml"],"globs":[],"files":["Cargo.toml"],"provides":[],"deps":[]},{"rule":"cargo_lockfile","name":"cargo-lock","srcs":["a/Cargo.toml"],"globs":["a/src/**/*.rs"],"files":["a/Cargo.toml","a/src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"}]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_test","name":"test","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]},{"rule":"rust_clippy","name":"clippy","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":[],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
     , try root.respond(a,
         \\{"protocol":2,"request":"resolve","stores":[],"skip":[],"options":{},"files":[
         \\{"path":"Cargo.toml","contents":"[workspace]\nmembers = [\"a\"]\n"},
@@ -412,7 +471,7 @@ test "respond: the skip list reaches the reply" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings(
-        \\{"protocol":2,"packages":[{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
+        \\{"protocol":2,"packages":[{"dir":"","targets":[{"rule":"cargo_workspace","name":"cargo-workspace","srcs":["Cargo.toml"],"globs":[],"files":["Cargo.toml"],"provides":[],"deps":[]}]},{"dir":"a","targets":[{"rule":"rust_library","name":"a","srcs":["Cargo.toml"],"globs":["src/**/*.rs"],"files":["Cargo.toml","src/lib.rs"],"provides":["cargo:a"],"deps":[{"dir":"","name":"cargo-workspace"},{"dir":"","name":"zig-cc-runtime"}]}]}]}
     , try root.respond(arena.allocator(),
         \\{"protocol":2,"request":"resolve","stores":[],"options":{},"files":[
         \\{"path":"Cargo.toml","contents":"[workspace]\nmembers = [\"a\"]\n"},
@@ -441,6 +500,7 @@ test "a default rule skipped in the whole scope drops its targets, the existing 
         .{ .rule = "cargo_lockfile", .in = &.{"**"} },
     });
     try expectTargets(a, packages, &.{
+        "cargo_workspace :cargo-workspace",
         "rust_deps :cargo-deps-test",
         "rust_deps :cargo-deps-clippy",
         "rust_deps :cargo-deps-release",
@@ -461,6 +521,7 @@ test "a default rule skipped in a directory glob is dropped there and kept elsew
         .{ .rule = "rust_binary", .in = &.{"libs/rust/app/**"} },
     });
     try expectTargets(a, packages, &.{
+        "cargo_workspace :cargo-workspace",
         "cargo_lockfile :cargo-lock",
         "rust_deps :cargo-deps-test",
         "rust_deps :cargo-deps-clippy",
