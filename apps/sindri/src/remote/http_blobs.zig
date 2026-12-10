@@ -21,6 +21,7 @@ pub const BlobError = error{
     DownloadTooLong,
     LocalReadFailed,
     LocalWriteFailed,
+    CorruptBlob,
     CurlInitFailed,
     Timeout,
 } || Allocator.Error;
@@ -160,7 +161,7 @@ pub const HttpBlobClient = struct {
     }
 
     pub fn put(self: *const HttpBlobClient, io: Io, digest: CasDigest, src: Io.File) BlobError!void {
-        var ctx: ReadCtx = .{ .io = io, .file = src, .remaining = digest.size_bytes };
+        var ctx: ReadCtx = .{ .io = io, .file = src, .remaining = digest.size_bytes, .expected_hash = digest.hash };
         var req = try self.begin(digest);
         defer req.deinit(self.allocator);
         try req.header("content-type: application/octet-stream");
@@ -171,7 +172,8 @@ pub const HttpBlobClient = struct {
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_SEEKFUNCTION, &seekCallback);
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_SEEKDATA, &ctx);
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_WRITEFUNCTION, &discardCallback);
-        const status = try perform(&req);
+        const status = perform(&req) catch |err| return if (ctx.corrupt) error.CorruptBlob else err;
+        if (ctx.corrupt) return error.CorruptBlob;
         if (ctx.failed) return error.LocalReadFailed;
         return putResult(status);
     }
@@ -222,6 +224,17 @@ const ReadCtx = struct {
     offset: u64 = 0,
     remaining: u64,
     failed: bool = false,
+    corrupt: bool = false,
+    expected_hash: [32]u8,
+    hasher: Sha256 = .init(.{}),
+    hashed: ?u64 = 0,
+    fn verified(self: *ReadCtx) bool {
+        if (self.hashed == null) return false;
+        var copy = self.hasher;
+        var hash: [32]u8 = undefined;
+        copy.final(&hash);
+        return std.mem.eql(u8, &hash, &self.expected_hash);
+    }
 };
 
 fn seekCallback(userdata: ?*anyopaque, offset: curl.curl_off_t, origin: c_int) callconv(.c) c_int {
@@ -230,6 +243,12 @@ fn seekCallback(userdata: ?*anyopaque, offset: curl.curl_off_t, origin: c_int) c
     const total = ctx.offset + ctx.remaining;
     const to: u64 = @intCast(offset);
     if (to > total) return curl.CURL_SEEKFUNC_FAIL;
+    if (to == 0) {
+        ctx.hasher = .init(.{});
+        ctx.hashed = 0;
+    } else {
+        ctx.hashed = null;
+    }
     ctx.offset = to;
     ctx.remaining = total - to;
     return curl.CURL_SEEKFUNC_OK;
@@ -247,8 +266,20 @@ fn readCallback(buffer: [*c]u8, size: usize, nitems: usize, userdata: ?*anyopaqu
         ctx.failed = true;
         return curl.CURL_READFUNC_ABORT;
     }
+    if (ctx.hashed) |hashed| {
+        if (hashed == ctx.offset) {
+            ctx.hasher.update(buffer[0..n]);
+            ctx.hashed = hashed + n;
+        } else {
+            ctx.hashed = null;
+        }
+    }
     ctx.offset += n;
     ctx.remaining -= n;
+    if (ctx.remaining == 0 and !ctx.verified()) {
+        ctx.corrupt = true;
+        return curl.CURL_READFUNC_ABORT;
+    }
     return n;
 }
 

@@ -1,6 +1,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const digest_mod = @import("../cas/digest.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const action_cache = @import("../cas/action_cache.zig");
@@ -42,6 +43,7 @@ pub const ClientError = error{
     RemoteBlobMissing,
     InvalidRemoteDigest,
     MissingLocalBlob,
+    CorruptBlob,
     DownloadHashMismatch,
     UploadSizeMismatch,
     BatchUpdateFailed,
@@ -347,6 +349,10 @@ pub const CacheClient = struct {
                 owned = true;
                 break :blk cas.getBytes(io, allocator, d) catch |err| switch (err) {
                     error.BlobNotFound => return error.MissingLocalBlob,
+                    error.CorruptBlob => {
+                        cas.evict(io, d);
+                        return err;
+                    },
                     else => return err,
                 };
             };
@@ -424,6 +430,13 @@ pub const CacheClient = struct {
             else => return err,
         };
         defer file.close(io);
+        self.uploadOpenBlob(io, allocator, digest, file) catch |err| {
+            if (err == error.CorruptBlob) cas.evict(io, digest);
+            return err;
+        };
+    }
+
+    fn uploadOpenBlob(self: *CacheClient, io: Io, allocator: Allocator, digest: CasDigest, file: Io.File) !void {
         if (self.blob_store) |store| {
             try store.put(io, digest, file);
             _ = self.stats.blobs_uploaded_stream.fetchAdd(1, .monotonic);
@@ -479,6 +492,7 @@ pub const CacheClient = struct {
             .resource = resource,
             .size = digest.size_bytes,
             .chunk_size = @max(@as(usize, 1), self.bytestream_chunk_size),
+            .expected_hash = digest.hash,
         };
         defer source.deinit();
         var sink: WriteResponseSink = .{};
@@ -614,6 +628,8 @@ const WriteSource = struct {
     started: bool = false,
     chunk: []u8 = &.{},
     encoded: []u8 = &.{},
+    hasher: Sha256 = .init(.{}),
+    expected_hash: [32]u8,
 
     const Blob = union(enum) {
         bytes: []const u8,
@@ -651,6 +667,12 @@ const WriteSource = struct {
                     const got = try f.file.readPositional(f.io, &.{self.chunk[filled..n]}, self.offset + filled);
                     if (got == 0) return error.MissingLocalBlob;
                     filled += got;
+                }
+                self.hasher.update(self.chunk[0..n]);
+                if (self.offset + n == self.size) {
+                    var hash: [32]u8 = undefined;
+                    self.hasher.final(&hash);
+                    if (!std.mem.eql(u8, &hash, &self.expected_hash)) return error.CorruptBlob;
                 }
                 break :blk self.chunk[0..n];
             },
@@ -1264,4 +1286,46 @@ test "uploadMissingBlobs uploads only the blobs it asked about, whatever else th
     try std.testing.expect(server.blobs.contains(asked.hash));
     try std.testing.expect(!server.blobs.contains(unrelated.hash));
     try std.testing.expectEqualSlices(usize, &.{1}, server.batch_update_calls.items);
+}
+
+fn corruptInPlace(io: Io, cas: *const LocalCas, digest: CasDigest) !void {
+    const hex = digest.toHex();
+    var file = try cas.blobs_dir.openFile(io, &hex, .{ .mode = .read_write });
+    defer file.close(io);
+    try file.writePositionalAll(io, "X", digest.size_bytes - 1);
+}
+
+test "uploadBlobs refuses and evicts a local blob changed in place, on the batch and the ByteStream path" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+
+    const small = try cas.putBytes(io, "small blob");
+    const large = try cas.putBytes(io, "a blob above the sixteen byte threshold");
+    const intact = try cas.putBytes(io, "another blob above the sixteen byte threshold");
+    try corruptInPlace(io, &cas, small);
+    try corruptInPlace(io, &cas, large);
+    try std.testing.expect(cas.contains(io, small));
+    try std.testing.expect(cas.contains(io, large));
+
+    var server: CountingCas = .{};
+    defer server.deinit(gpa);
+    var client = try CacheClient.init(gpa, server.transport(), .{ .batch_blob_threshold = 16, .bytestream_chunk_size = 8 });
+    defer client.deinit();
+
+    try std.testing.expectError(error.CorruptBlob, client.uploadBlobs(io, gpa, &cas, &.{}, &.{small}));
+    try std.testing.expectError(error.CorruptBlob, client.uploadBlobs(io, gpa, &cas, &.{}, &.{large}));
+    try client.uploadBlobs(io, gpa, &cas, &.{}, &.{intact});
+
+    try std.testing.expect(!cas.contains(io, small));
+    try std.testing.expect(!cas.contains(io, large));
+    try std.testing.expect(cas.contains(io, intact));
+    try std.testing.expect(!server.blobs.contains(small.hash));
+    try std.testing.expect(!server.blobs.contains(large.hash));
+    try std.testing.expect(server.blobs.contains(intact.hash));
 }

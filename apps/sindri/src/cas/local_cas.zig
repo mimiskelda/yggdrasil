@@ -225,6 +225,11 @@ pub const LocalCas = struct {
         return file;
     }
 
+    pub fn evict(self: *const LocalCas, io: Io, digest: Digest) void {
+        const hex = digest.toHex();
+        self.blobs_dir.deleteFile(io, &hex) catch {};
+    }
+
     pub fn getBytes(self: *const LocalCas, io: Io, allocator: Allocator, digest: Digest) ![]u8 {
         const bytes = try self.getBytesByHash(io, allocator, digest.hash);
         errdefer allocator.free(bytes);
