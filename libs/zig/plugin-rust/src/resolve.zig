@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
 const toml = @import("toml.zig");
-const glob = @import("glob.zig");
+const glob = @import("sindri_plugin").glob;
 
 pub const file_globs = [_][]const u8{ "**/Cargo.toml", "**/BUILD.kdl", "**/*.rs" };
 

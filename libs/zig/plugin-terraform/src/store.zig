@@ -1,5 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const sdk = @import("sindri_plugin");
+const json = sdk.reply.json;
 const lock = @import("lock.zig");
 const Provider = lock.Provider;
 
@@ -12,11 +14,7 @@ pub const Response = struct {
     body: []const u8 = "",
 };
 
-pub const Entry = struct {
-    path: []const u8,
-    sha256: []const u8,
-    executable: bool = false,
-};
+pub const Entry = sdk.store.Entry;
 
 const Lockfile = struct {
     path: []const u8,
@@ -134,7 +132,7 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         message.* = try std.fmt.allocPrint(a, "unsupported platform: Terraform providers are not built for arch \"{s}\"", .{request.platform.arch});
         return error.InvalidInput;
     };
-    const lockfile = try onlyLockfile(a, request.store, request.lockfiles, message);
+    const lockfile = try sdk.store.onlyLockfile(Lockfile, a, request.store, request.lockfiles, message);
     const providers = try lock.parse(a, lockfile.path, lockfile.contents, message);
     const cx: Context = .{
         .a = a,
@@ -155,17 +153,6 @@ fn reply(a: Allocator, input: []const u8, message: *[]const u8) Error![]const u8
         2 => storeReply(a, try archives(cx, os, arch, request.responses), true),
         else => cx.fail("unexpected store round {d}: the providers store takes 3 rounds", .{request.round}),
     };
-}
-
-fn onlyLockfile(a: Allocator, name: []const u8, lockfiles: []const Lockfile, message: *[]const u8) Error!Lockfile {
-    if (lockfiles.len == 1) return lockfiles[0];
-    var paths: std.ArrayList(u8) = .empty;
-    for (lockfiles, 0..) |l, i| {
-        if (i > 0) try paths.appendSlice(a, ", ");
-        try paths.appendSlice(a, l.path);
-    }
-    message.* = try std.fmt.allocPrint(a, "store \"{s}\" takes exactly one lock file and was given {d}{s}{s}", .{ name, lockfiles.len, if (lockfiles.len == 0) "" else ": ", paths.items });
-    return error.InvalidInput;
 }
 
 fn hosts(cx: Context) Allocator.Error![]const []const u8 {
@@ -268,26 +255,7 @@ fn verify(cx: Context, listing: []const Entry) Error!void {
     }
 }
 
-pub fn hash1(a: Allocator, files: []Entry) Allocator.Error![]const u8 {
-    std.mem.sort(Entry, files, {}, struct {
-        fn lt(_: void, x: Entry, y: Entry) bool {
-            return std.mem.lessThan(u8, x.path, y.path);
-        }
-    }.lt);
-    var sha = std.crypto.hash.sha2.Sha256.init(.{});
-    for (files) |f| {
-        sha.update(f.sha256);
-        sha.update("  ");
-        sha.update(f.path);
-        sha.update("\n");
-    }
-    const digest = sha.finalResult();
-    const encoder = std.base64.standard.Encoder;
-    const out = try a.alloc(u8, 3 + encoder.calcSize(digest.len));
-    @memcpy(out[0..3], "h1:");
-    _ = encoder.encode(out[3..], &digest);
-    return out;
-}
+pub const hash1 = sdk.store.hash1;
 
 pub fn resolveUrl(a: Allocator, base: []const u8, ref: []const u8) Allocator.Error![]const u8 {
     if (hasScheme(ref)) return ref;
@@ -344,13 +312,6 @@ fn removeDots(a: Allocator, path: []const u8) Allocator.Error![]const u8 {
 fn storeReply(a: Allocator, list: []const Archive, check: bool) Allocator.Error![]const u8 {
     const no_files: []const []const u8 = &.{};
     return json(a, .{ .protocol = protocol_version, .store = .{ .archives = list, .files = no_files, .check = check } });
-}
-
-fn json(a: Allocator, value: anytype) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    var jws: std.json.Stringify = .{ .writer = &out.writer };
-    jws.write(value) catch return error.OutOfMemory;
-    return out.written();
 }
 
 pub fn failure(a: Allocator, message: []const u8) Allocator.Error![]const u8 {

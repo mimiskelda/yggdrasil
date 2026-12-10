@@ -2,7 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
 const scan = @import("scan.zig");
-const glob = @import("glob.zig");
+const glob = @import("sindri_plugin").glob;
 
 pub const rule = "ts_library";
 

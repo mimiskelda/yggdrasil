@@ -2,7 +2,7 @@ zig_library "lib" {
     srcs "build.zig" "build.zig.zon" {
         glob "src/*.zig"
     }
-    deps "//libs/zig/kdl:lib"
+    deps "//libs/zig/kdl:lib" "//libs/zig/sindri-plugin:lib"
 }
 
 zig_test "test" {

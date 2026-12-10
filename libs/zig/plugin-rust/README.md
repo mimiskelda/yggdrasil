@@ -103,4 +103,4 @@ Every Rust target depends on `//:cargo-workspace` and `//:zig-cc-runtime` (the p
 - `src/cargo_lock.zig`: the `Cargo.lock` parser.
 - `src/store.zig`: the `cargo_crates` store (store protocol 3).
 - `src/root.zig`: the JSON protocol of `sindri_plugin` and `sindri_resolve`.
-- `src/wasm.zig`: the exports Sindri calls.
+- `src/wasm.zig`: the exports Sindri calls, through [sindri-plugin](../sindri-plugin/README.md).

@@ -1,25 +1,15 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const sdk = @import("sindri_plugin");
 pub const hcl = @import("hcl.zig");
 pub const resolve = @import("resolve.zig");
 pub const lock = @import("lock.zig");
 pub const store = @import("store.zig");
 
-pub const protocol_version = 1;
+pub const protocol_version = sdk.reply.protocol_version;
 
 pub fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
-    const request = std.json.parseFromSliceLeaky(struct { protocol: i64, request: []const u8 }, a, input, .{ .ignore_unknown_fields = true }) catch
-        return pluginReply(a, .{ .protocol = protocol_version, .@"error" = "malformed plugin request" });
-    if (request.protocol != protocol_version) return pluginReply(a, .{ .protocol = protocol_version, .@"error" = "unsupported protocol" });
-    if (!std.mem.eql(u8, request.request, "plugin")) return pluginReply(a, .{ .protocol = protocol_version, .@"error" = "unknown request" });
-    return pluginReply(a, .{ .protocol = protocol_version, .capabilities = .{ .sync = 1, .store = store.protocol_version } });
-}
-
-fn pluginReply(a: Allocator, value: anytype) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    var jws: std.json.Stringify = .{ .writer = &out.writer };
-    jws.write(value) catch return error.OutOfMemory;
-    return out.written();
+    return sdk.reply.handshake(a, input, .{ .sync = protocol_version, .store = store.protocol_version });
 }
 
 const Request = struct {
@@ -108,10 +98,7 @@ fn writePackages(jws: *std.json.Stringify, packages: []const resolve.Package) st
 }
 
 fn failure(a: Allocator, message: []const u8) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    var jws: std.json.Stringify = .{ .writer = &out.writer };
-    jws.write(.{ .@"error" = message }) catch return error.OutOfMemory;
-    return out.written();
+    return sdk.reply.json(a, .{ .@"error" = message });
 }
 
 test {

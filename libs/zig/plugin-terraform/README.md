@@ -127,7 +127,7 @@ An invalid `.tf.json` or `BUILD.kdl` fails `sync` with the file's path; malforme
 - `src/hcl.zig`: the module-call scanner (HCL and JSON).
 - `src/resolve.zig`: modules, targets and deps.
 - `src/root.zig`: the JSON protocol.
-- `src/wasm.zig`: the exports Sindri calls.
+- `src/wasm.zig`: the exports Sindri calls, through [sindri-plugin](../sindri-plugin/README.md).
 
 ## Store
 
