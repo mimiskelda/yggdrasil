@@ -42,10 +42,11 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     pack_input.deps = pack_deps.items;
     const dist = if (input.pkg.len == 0) "dist" else try ctx.print("dist/{s}", .{input.pkg});
     const tarball = try ctx.print("{s}/{s}", .{ dist, try archiveName(ctx, package_name) });
-    const pack = try (try (try (try Action.init(0)
+    const pack = try (try (try (try (try Action.init(0)
         .steps(ctx, try bun.actionPrelude(ctx, true)))
         .steps(ctx, try packSteps(ctx, try target.workspacePath(ctx, input, "."), package_name, tarball)))
-        .toolchains(ctx, &(bun.toolchains ++ .{bun.package_store})))
+        .toolchains(ctx, &bun.toolchains))
+        .stores(ctx, try bun.installStores(ctx, pack_input)))
         .build(ctx);
     const checks = try (try (try Cmd.init("bun").args(ctx, &.{
         .{ .toolchain_path = .{ .name = "rule_scripts", .path = "npm-package-checks.ts" } },
@@ -117,7 +118,12 @@ fn filesDep(comptime label: []const u8, comptime id: u64) sr.Dep {
     return comptime .{ .label = label, .providers = &.{.{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = id } }} }} };
 }
 
-const result_deps = [_]sr.Dep{ filesDep("//:bun-workspace", 1), filesDep("//libs/ts/result:result", 2), filesDep(result_policy, 9) };
+const workspace_dep: sr.Dep = .{ .label = "//:bun-workspace", .providers = &.{
+    .{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 1 } }} },
+    .{ .name = "BunWorkspaceInfo", .fields = &.{.{ .key = "store", .value = .{ .string = "//:bun-workspace" } }} },
+} };
+
+const result_deps = [_]sr.Dep{ workspace_dep, filesDep("//libs/ts/result:result", 2), filesDep(result_policy, 9) };
 
 const result_pkg: sr.Input = .{
     .pkg = "libs/ts/result",
@@ -176,7 +182,9 @@ test "packs the package in an action, checks the tarball in another and provides
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{archive}), pack.outputs);
     try std.testing.expectEqual(@as(u64, 0), pack.input_depset);
     try std.testing.expectEqualDeep(@as([]const sr.EnvVar, &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }}), pack.env);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "bun_packages" }), pack.toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"bun"}), pack.toolchains);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "bun_packages", .label = "//:bun-workspace" }}), pack.stores);
+    try std.testing.expectEqual(@as(usize, 0), check.stores.len);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "/bin/sh", "-c", check_script, "--" }), check.argv);
     try std.testing.expectEqual(@as(usize, 0), check.outputs.len);
     try std.testing.expectEqual(@as(u64, 1), check.input_depset);
@@ -221,6 +229,9 @@ test "names the missing attribute, policy dep or policy file" {
     var two_files = result_pkg;
     two_files.depset_files = &.{.{ .key = 9, .value = &.{ policy_file, "policy/other.ts" } }};
     try t.expectFailure(@This(), try withResultAttrs(&t, two_files), "//:npm-package-policy must provide exactly one file (the npm policy module), found 2");
+    var no_workspace = result_pkg;
+    no_workspace.deps = result_deps[1..];
+    try t.expectFailure(@This(), try withResultAttrs(&t, no_workspace), "this target installs Bun packages, but its deps reach no Bun workspace: add the workspace's bun_workspace target (//:bun-workspace at the workspace root) to its deps");
 }
 
 test "a policy label starting with a colon names a target in the package" {

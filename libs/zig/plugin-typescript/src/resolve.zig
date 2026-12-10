@@ -1,5 +1,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const paths = @import("path.zig");
+const dirname = paths.dirname;
+const basename = paths.basename;
+const lessThan = paths.lessThan;
+const sortedUnique = paths.sortedUnique;
 const kdl = @import("kdl");
 const scan = @import("scan.zig");
 const sdk = @import("sindri_plugin");
@@ -8,9 +13,15 @@ const sync = sdk.sync;
 
 pub const rule = "ts_library";
 
-pub const file_globs = [_][]const u8{ "**/package.json", "**/BUILD.kdl", "**/tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts" };
+pub const workspace_rule = "bun_workspace";
+pub const workspace_target = "bun-workspace";
+
+const workspace_files = [_][]const u8{ "package.json", "bun.lock", "bunfig.toml" };
+
+pub const file_globs = [_][]const u8{ "**/package.json", "**/bun.lock", "**/bunfig.toml", "**/BUILD.kdl", "**/tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts" };
 
 pub const declaration: sync.Declaration = .{ .files = &file_globs, .rules = &.{
+    .{ .rule = workspace_rule, .kind = .required, .name = workspace_target, .when = "every directory with a bun.lock: the Bun workspace root, whose bun.lock defines the package store" },
     .{ .rule = rule, .kind = .required, .when = "every directory with a package.json, and every directory whose BUILD.kdl has a ts_library that owns TypeScript sources" },
     .{ .rule = sync.any_rule, .kind = .existing, .when = "an existing target whose srcs or entry_point name TypeScript sources no ts_library owns: its deps" },
 } };
@@ -138,7 +149,7 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
                 message.* = try std.fmt.allocPrint(a, "{s}: not a valid package.json", .{f.path});
                 return error.InvalidInput;
             };
-            if (manifest.workspace_root) continue;
+            if (manifest.workspace_root or hasLockBeside(files, dirname(f.path))) continue;
             const c = try candidate(a, &by_dir, &order, dirname(f.path));
             c.manifest = true;
             c.package_name = manifest.name;
@@ -225,6 +236,10 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
             .deps = try depsOf(a, null, t.sources.items, known),
         });
     }
+    for (files) |f| {
+        if (!std.mem.eql(u8, basename(f.path), "bun.lock")) continue;
+        try out.append(a, try workspaceTarget(a, dirname(f.path), known));
+    }
     std.mem.sort(Package, out.items, {}, struct {
         fn lt(_: void, x: Package, y: Package) bool {
             switch (std.mem.order(u8, x.dir, y.dir)) {
@@ -238,6 +253,24 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
         }
     }.lt);
     return out.items;
+}
+
+fn workspaceTarget(a: Allocator, dir: []const u8, known: Known) Allocator.Error!Package {
+    var srcs: std.ArrayList([]const u8) = .empty;
+    for (workspace_files) |name| {
+        const path = if (dir.len == 0) name else try std.mem.concat(a, u8, &.{ dir, "/", name });
+        if (known.exists(path)) try srcs.append(a, name);
+    }
+    return .{
+        .dir = dir,
+        .rule = workspace_rule,
+        .name = workspace_target,
+        .srcs = srcs.items,
+        .globs = &.{},
+        .files = srcs.items,
+        .provides = &.{},
+        .deps = &.{},
+    };
 }
 
 const Known = struct {
@@ -357,6 +390,13 @@ fn createdGlobs(a: Allocator, c: *const Candidate) ![]const []const u8 {
     return sortedUnique(a, globs.items);
 }
 
+fn hasLockBeside(files: []const File, dir: []const u8) bool {
+    for (files) |f| {
+        if (std.mem.eql(u8, basename(f.path), "bun.lock") and std.mem.eql(u8, dirname(f.path), dir)) return true;
+    }
+    return false;
+}
+
 const Manifest = struct {
     name: ?[]const u8,
     workspace_root: bool,
@@ -439,27 +479,6 @@ fn isSource(name: []const u8) bool {
     return false;
 }
 
-fn dirname(path: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |s| path[0..s] else "";
-}
-
-fn basename(path: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |s| path[s + 1 ..] else path;
-}
-
 fn relative(dir: []const u8, path: []const u8) []const u8 {
     return if (dir.len == 0) path else path[dir.len + 1 ..];
-}
-
-fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
-}
-
-fn sortedUnique(a: Allocator, items: [][]const u8) ![]const []const u8 {
-    std.mem.sort([]const u8, items, {}, lessThan);
-    var out: std.ArrayList([]const u8) = .empty;
-    for (items) |s| {
-        if (out.items.len == 0 or !std.mem.eql(u8, out.items[out.items.len - 1], s)) try out.append(a, s);
-    }
-    return out.items;
 }

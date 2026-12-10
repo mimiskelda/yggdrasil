@@ -8,9 +8,10 @@
 
 // The workspace files every cached Bun action needs: the root manifest and
 // lockfile (`bun install --frozen-lockfile` inside the action), plus the lint
-// and format settings. Bun targets in packages depend on it.
-ts_library "bun-workspace" {
-    srcs "package.json" "bun.lock" "bunfig.toml" ".prettierignore"
+// and format settings. It defines the Bun package store; Bun targets in
+// packages depend on it.
+bun_workspace "bun-workspace" {
+    srcs "package.json" "bun.lock" "bunfig.toml" (keep)".prettierignore"
 }
 
 // The root Cargo workspace (manifest, lockfile and rustfmt settings) every

@@ -41,7 +41,7 @@ fn asPath(ctx: *sr.Context, path: []const u8) sr.Error![]const u8 {
 
 const testing = sr.testing;
 
-const blank: sr.Input = .{};
+const blank: sr.Input = .{ .deps = &.{testing.bun_workspace} };
 
 const result_pkg: struct { []const u8, sr.Value } = .{ "package_name", testing.str("@mimiskelda/result") };
 

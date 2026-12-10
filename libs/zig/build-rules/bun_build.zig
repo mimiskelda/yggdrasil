@@ -54,7 +54,7 @@ fn jsName(ctx: *sr.Context, entry: []const u8) sr.Error![]const u8 {
 
 const testing = sr.testing;
 
-const build_input: sr.Input = .{ .label = "//libs/ts/result:build", .pkg = "libs/ts/result", .name = "build" };
+const build_input: sr.Input = .{ .label = "//libs/ts/result:build", .pkg = "libs/ts/result", .name = "build", .deps = &.{testing.bun_workspace} };
 
 fn sh(ctx: *sr.Context, lines: []const []const u8) ![]const []const u8 {
     return ctx.list([]const u8, &.{ "/bin/sh", "-c", try std.mem.join(ctx.arena, "\n", lines), "--" });

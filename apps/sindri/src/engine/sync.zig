@@ -75,6 +75,16 @@ pub const Scope = struct {
         for (self.include) |p| if (glob_match.match(p, path)) return true;
         return false;
     }
+
+    pub fn coversPackage(self: Scope, dir: []const u8) bool {
+        if (self.covers(dir)) return true;
+        for (self.include) |p| {
+            const parent = std.fs.path.dirnamePosix(p) orelse "";
+            if (!std.mem.eql(u8, parent, dir)) continue;
+            if (self.covers(p)) return true;
+        }
+        return false;
+    }
 };
 
 pub const StoreInfo = struct {
@@ -188,7 +198,7 @@ pub fn parseResolveResponse(
         const pkg = try object(pkg_val, resolver, "a package", diag);
         const dir = try string(pkg.get("dir"), resolver, "package \"dir\"", diag);
         if (!path_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "package dir \"{s}\" is not a normalized workspace-relative path", .{dir});
-        if (!scope.covers(dir)) return invalid(diag, resolver, "package dir \"{s}\" is outside the resolver's include/exclude", .{dir});
+        if (!scope.coversPackage(dir)) return invalid(diag, resolver, "package dir \"{s}\" is outside the resolver's include/exclude", .{dir});
         const targets = try array(pkg.get("targets"), resolver, "targets", diag);
         for (targets) |t_val| {
             const t = try object(t_val, resolver, "a target", diag);
@@ -1543,6 +1553,16 @@ test "plan rejects one target from two resolvers and one key from two targets" {
         .{ .resolver = "r", .dir = "a", .rule = "lib", .name = "a", .provides = &.{"k"} },
         .{ .resolver = "r", .dir = "b", .rule = "lib", .name = "b", .provides = &.{"k"} },
     }, &diag));
+}
+
+test "a package dir is in scope when an include pattern covers it or names a file directly in it" {
+    const scope: Scope = .{ .include = &.{ "apps/**", "package.json", "tools/bun.lock" }, .exclude = &.{ "apps/vendor/**", "tools/bun.lock" } };
+    try testing.expect(scope.coversPackage("apps/web"));
+    try testing.expect(scope.coversPackage(""));
+    try testing.expect(!scope.coversPackage("apps/vendor/x"));
+    try testing.expect(!scope.coversPackage("tools"));
+    try testing.expect(!scope.coversPackage("libs"));
+    try testing.expect(!scope.covers(""));
 }
 
 test "parseResolveResponse checks the protocol, the scope and the resolver's error" {

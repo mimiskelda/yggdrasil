@@ -51,9 +51,7 @@ function consumer(t: TestContext, rules = `rules_dir ${JSON.stringify(rulesDir)}
     [
       'workspace "consumer"',
       rules,
-      'plugin "typescript" wasm="plugin-typescript.wasm" {',
-      '    store "bun_packages" { lockfile "bun.lock" }',
-      '}',
+      'plugin "typescript" wasm="plugin-typescript.wasm"',
       pinnedNode(pins, 'toolchain', 'bun'),
       pinnedNode(pins, 'toolchain', 'buf'),
       '',

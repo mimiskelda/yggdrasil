@@ -57,7 +57,7 @@ fn send(a: std.mem.Allocator, c: Call) ![]const u8 {
     try jws.write(.{
         .protocol = c.protocol,
         .request = c.request,
-        .store = "bun_packages",
+        .store = "//:bun-workspace",
         .lockfiles = c.lockfiles orelse &[_]Lockfile{.{ .path = "bun.lock", .contents = c.lock }},
         .platform = .{ .os = c.os, .arch = c.arch },
         .round = c.round,
@@ -128,9 +128,9 @@ test "store refuses a platform npm has no name for" {
 test "store refuses anything but exactly one lock file, naming those it was given" {
     try expectError(
         .{ .lockfiles = &.{ .{ .path = "bun.lock", .contents = lock_file }, .{ .path = "apps/web/bun.lock", .contents = lock_file } } },
-        "store \"bun_packages\" takes exactly one lock file and was given 2: bun.lock, apps/web/bun.lock",
+        "store \"//:bun-workspace\" takes exactly one lock file and was given 2: bun.lock, apps/web/bun.lock",
     );
-    try expectError(.{ .lockfiles = &.{} }, "store \"bun_packages\" takes exactly one lock file and was given 0");
+    try expectError(.{ .lockfiles = &.{} }, "store \"//:bun-workspace\" takes exactly one lock file and was given 0");
 }
 
 test "store refuses another protocol, request or round" {
@@ -144,10 +144,10 @@ test "store refuses another protocol, request or round" {
     try testing.expectEqualStrings("malformed store request: MissingField", parsed.@"error");
 }
 
-test "plugin advertises sync protocol 2 and store protocol 3" {
+test "plugin advertises sync protocol 2, store protocol 3 and affected protocol 2" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3}}", try root.plugin(a, "{\"protocol\":1,\"request\":\"plugin\"}"));
+    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3,\"affected\":2}}", try root.plugin(a, "{\"protocol\":1,\"request\":\"plugin\"}"));
     try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"unsupported protocol\"}", try root.plugin(a, "{\"protocol\":2,\"request\":\"plugin\"}"));
 }

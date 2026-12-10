@@ -282,6 +282,54 @@ test "an invalid package.json fails with its path" {
     try testing.expectEqualStrings("libs/ts/a/package.json: not a valid package.json", message);
 }
 
+test "every directory with a bun.lock gets a bun_workspace over the workspace files it has" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = try run(a, &.{
+        .{ .path = "package.json", .contents = "{\"name\": \"root\", \"workspaces\": [\"apps/*\"]}" },
+        .{ .path = "bun.lock", .contents = "{}" },
+        .{ .path = "bunfig.toml", .contents = "" },
+        .{ .path = "apps/a/package.json", .contents = "{\"name\": \"a\"}" },
+        .{ .path = "apps/a/index.ts", .contents = "" },
+        .{ .path = "tools/bun.lock", .contents = "{}" },
+        .{ .path = "tools/BUILD.kdl", .contents = "" },
+        .{ .path = "other/bunfig.toml", .contents = "" },
+        .{ .path = "other/package.json", .contents = "{\"name\": \"other\", \"workspaces\": []}" },
+    });
+    var got: std.ArrayList([]const u8) = .empty;
+    for (packages) |p| {
+        try got.append(a, try std.fmt.allocPrint(a, "{s}:{s} {s} srcs={s} files={s} deps={d}", .{
+            p.dir,
+            p.name,
+            p.rule,
+            try std.mem.join(a, ",", p.srcs),
+            try std.mem.join(a, ",", p.files orelse &.{}),
+            p.deps.len,
+        }));
+    }
+    try testing.expectEqualDeep(@as([]const []const u8, &.{
+        ":bun-workspace bun_workspace srcs=package.json,bun.lock,bunfig.toml files=package.json,bun.lock,bunfig.toml deps=0",
+        "apps/a:a ts_library srcs=package.json files=index.ts,package.json deps=0",
+        "tools:bun-workspace bun_workspace srcs=bun.lock files=bun.lock deps=0",
+    }), got.items);
+}
+
+test "a package.json beside a bun.lock is the workspace root, not a package, even without workspaces" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = try run(a, &.{
+        .{ .path = "package.json", .contents = "{\"name\": \"root\"}" },
+        .{ .path = "bun.lock", .contents = "{}" },
+        .{ .path = "apps/a/package.json", .contents = "{\"name\": \"a\"}" },
+        .{ .path = "apps/a/index.ts", .contents = "" },
+    });
+    var got: std.ArrayList([]const u8) = .empty;
+    for (packages) |p| try got.append(a, try std.fmt.allocPrint(a, "{s}:{s} {s}", .{ p.dir, p.name, p.rule }));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ ":bun-workspace bun_workspace", "apps/a:a ts_library" }), got.items);
+}
+
 test "bare specifiers map to package names" {
     try testing.expectEqualStrings("@mimiskelda/a", resolve.packageName("@mimiskelda/a/v1/x").?);
     try testing.expectEqualStrings("zod", resolve.packageName("zod/mini").?);
@@ -320,25 +368,29 @@ test "a target of a skipped rule is not returned, in the directories the skip co
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "apps/x:run bun_run", "libs/ts/a:a ts_library" }), got.items);
 }
 
-test "declare lists ts_library as required and any existing target as maintained" {
+test "declare lists bun_workspace and ts_library as required and any existing target as maintained" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const Declared = struct {
         protocol: i64,
         files: []const []const u8,
-        rules: []const struct { rule: []const u8, kind: []const u8, when: []const u8 },
+        rules: []const struct { rule: []const u8, kind: []const u8, name: ?[]const u8 = null, when: []const u8 },
         options: []const std.json.Value,
     };
     const got = try std.json.parseFromSliceLeaky(Declared, a, try root.respond(a, "{\"protocol\":2,\"request\":\"declare\",\"stores\":[]}"), .{});
     try testing.expectEqual(2, got.protocol);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "**/package.json", "**/BUILD.kdl", "**/tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts" }), got.files);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "**/package.json", "**/bun.lock", "**/bunfig.toml", "**/BUILD.kdl", "**/tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts" }), got.files);
     try testing.expectEqual(0, got.options.len);
-    try testing.expectEqual(2, got.rules.len);
-    try testing.expectEqualStrings("ts_library", got.rules[0].rule);
+    try testing.expectEqual(3, got.rules.len);
+    try testing.expectEqualStrings("bun_workspace", got.rules[0].rule);
     try testing.expectEqualStrings("required", got.rules[0].kind);
-    try testing.expectEqualStrings("*", got.rules[1].rule);
-    try testing.expectEqualStrings("existing", got.rules[1].kind);
+    try testing.expectEqualStrings("bun-workspace", got.rules[0].name.?);
+    try testing.expectEqualStrings("ts_library", got.rules[1].rule);
+    try testing.expectEqualStrings("required", got.rules[1].kind);
+    try testing.expectEqual(null, got.rules[1].name);
+    try testing.expectEqualStrings("*", got.rules[2].rule);
+    try testing.expectEqualStrings("existing", got.rules[2].kind);
 }
 
 test "respond answers a resolve request over JSON, applying its skips" {

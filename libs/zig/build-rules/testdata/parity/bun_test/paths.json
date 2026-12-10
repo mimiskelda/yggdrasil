@@ -1,1 +1,1 @@
-{"label":"//:test","package":"","name":"test","rule":"bun_test","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"paths":"a"},"externals":{},"depset_files":{}}
+{"label":"//:test","package":"","name":"test","rule":"bun_test","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//:bun-workspace","providers":[{"name":"BunWorkspaceInfo","fields":[{"key":"store","value":{"type":"string","value":"//:bun-workspace"}}]}]}],"attrs":{"paths":"a"},"externals":{},"depset_files":{}}

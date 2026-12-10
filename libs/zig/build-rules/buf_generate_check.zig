@@ -26,6 +26,8 @@ fn checkSteps(ctx: *sr.Context, generator: Cmd) sr.Error![]const Step {
 
 const testing = sr.testing;
 
+const in_workspace: sr.Input = .{ .deps = &.{testing.bun_workspace} };
+
 const layout = [_]struct { []const u8, std.json.Value }{
     .{ "scope", testing.str("acme") },
     .{ "header", testing.str("Generated. DO NOT EDIT.") },
@@ -34,7 +36,7 @@ const layout = [_]struct { []const u8, std.json.Value }{
 
 fn expectAction(t: *testing.Fixture, attrs: []const struct { []const u8, std.json.Value }, generator: Cmd) !void {
     const ctx = &t.ctx;
-    const commands = try bun.commandsOf(ctx, try t.run(@This(), try t.withAttrs(.{}, attrs)));
+    const commands = try bun.commandsOf(ctx, try t.run(@This(), try t.withAttrs(in_workspace, attrs)));
     const steps = try ctx.concat(Step, &.{ try bun.actionPrelude(ctx, true), &.{ buf.require_workspace, .{ .run = try (try generator.flag(ctx, "--check")).rest(ctx) } } });
     try std.testing.expectEqualDeep(try sr.action.render(ctx, steps, .sandbox), commands.action.?);
 }
@@ -50,18 +52,19 @@ test "checks the generator's output in a cached action after an offline install"
         sr.cmd.Arg.optEqOf("--gen-root", .{ .lit = "gen" }),
     }));
     try expectAction(&t, &.{.{ "generator", testing.str("tools/gen.ts") }}, try Cmd.init("bun").input(ctx, "tools/gen.ts"));
-    try t.expectFailure(@This(), try t.withAttrs(.{}, &.{.{ "check", .{ .bool = true } }}), "`buf_generate_check` always checks; remove `check`");
+    try t.expectFailure(@This(), try t.withAttrs(in_workspace, &.{.{ "check", .{ .bool = true } }}), "`buf_generate_check` always checks; remove `check`");
 }
 
 test "requires the Buf workspace and adds buf and the generator's toolchains" {
     var t = testing.Fixture.init();
     defer t.deinit();
-    const out = try t.run(@This(), try t.withAttrs(.{}, &layout));
+    const out = try t.run(@This(), try t.withAttrs(in_workspace, &layout));
     try std.testing.expectEqual(@as(usize, 1), out.actions.len);
     const script = out.actions[0].argv[2];
     try std.testing.expect(std.mem.indexOf(u8, script, "'buf.yaml'") != null);
     try std.testing.expect(std.mem.indexOf(u8, script, "add //:buf-workspace") != null);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "bun_packages", "buf", "rule_scripts" }), out.actions[0].toolchains);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "buf", "rule_scripts" }), out.actions[0].toolchains);
+    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "bun_packages", .label = "//:bun-workspace" }}), out.actions[0].stores);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "buf", "rule_scripts" }), out.run_spec.?.toolchains);
     try std.testing.expectEqualStrings("CheckInfo", out.providers[1].name);
 }

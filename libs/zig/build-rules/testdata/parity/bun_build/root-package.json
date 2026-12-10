@@ -1,1 +1,1 @@
-{"label":"//:build","package":"","name":"build","rule":"bun_build","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"entry_points":"index.ts"},"externals":{},"depset_files":{}}
+{"label":"//:build","package":"","name":"build","rule":"bun_build","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//:bun-workspace","providers":[{"name":"BunWorkspaceInfo","fields":[{"key":"store","value":{"type":"string","value":"//:bun-workspace"}}]}]}],"attrs":{"entry_points":"index.ts"},"externals":{},"depset_files":{}}

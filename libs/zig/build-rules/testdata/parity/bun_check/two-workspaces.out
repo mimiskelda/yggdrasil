@@ -1,0 +1,1 @@
+{"error":"deps reach two Bun workspaces: //:bun-workspace and //other:bun-workspace"}

@@ -1,5 +1,5 @@
 // The conventions the rules expect a consuming workspace to provide.
-ts_library "bun-workspace" {
+bun_workspace "bun-workspace" {
     srcs "package.json" "bun.lock" "bunfig.toml"
 }
 

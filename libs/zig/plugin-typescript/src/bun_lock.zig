@@ -54,7 +54,7 @@ pub fn parse(a: Allocator, bytes: []const u8, registry: []const u8, message: *[]
     return list.items;
 }
 
-fn parseDocument(a: Allocator, bytes: []const u8, message: *[]const u8) ParseError!std.json.ObjectMap {
+pub fn parseDocument(a: Allocator, bytes: []const u8, message: *[]const u8) ParseError!std.json.ObjectMap {
     const json = try stripTrailingCommas(a, bytes);
     const root = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -68,6 +68,169 @@ fn parseDocument(a: Allocator, bytes: []const u8, message: *[]const u8) ParseErr
     if (version.integer != 1 and version.integer != 2)
         return fail(a, message, error.UnsupportedLockfileVersion, "unsupported lockfileVersion {d} (expected 1 or 2)", .{version.integer});
     return root.object;
+}
+
+pub const Workspace = struct {
+    fingerprint: u64,
+    deps: std.ArrayList([]const u8) = .empty,
+};
+
+pub const Name = struct {
+    fingerprint: u64 = 0,
+    deps: std.ArrayList([]const u8) = .empty,
+    links: std.ArrayList([]const u8) = .empty,
+};
+
+pub const Graph = struct {
+    top: std.StringArrayHashMapUnmanaged(u64) = .empty,
+    workspaces: std.StringArrayHashMapUnmanaged(Workspace) = .empty,
+    workspace_by_name: std.StringHashMapUnmanaged([]const u8) = .empty,
+    names: std.StringHashMapUnmanaged(Name) = .empty,
+};
+
+const workspace_dep_fields = [_][]const u8{ "dependencies", "devDependencies", "optionalDependencies", "peerDependencies" };
+const package_dep_fields = [_][]const u8{ "dependencies", "optionalDependencies", "peerDependencies" };
+
+pub fn parseGraph(a: Allocator, bytes: []const u8, message: *[]const u8) ParseError!Graph {
+    const root = try parseDocument(a, bytes, message);
+    var graph: Graph = .{};
+    var it = root.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        if (std.mem.eql(u8, key, "workspaces") or std.mem.eql(u8, key, "packages")) continue;
+        try graph.top.put(a, key, jsonFingerprint(e.value_ptr.*));
+    }
+
+    const workspaces = root.get("workspaces") orelse
+        return fail(a, message, error.InvalidLockfile, "missing \"workspaces\"", .{});
+    if (workspaces != .object) return fail(a, message, error.InvalidLockfile, "\"workspaces\" is not an object", .{});
+    var wit = workspaces.object.iterator();
+    while (wit.next()) |e| {
+        const path = e.key_ptr.*;
+        const v = e.value_ptr.*;
+        if (v != .object) return fail(a, message, error.InvalidLockfile, "workspace \"{s}\" is not an object", .{path});
+        var ws: Workspace = .{ .fingerprint = jsonFingerprint(v) };
+        try appendDepNames(a, &ws.deps, v.object, &workspace_dep_fields, message, path);
+        try graph.workspaces.put(a, path, ws);
+        if (v.object.get("name")) |n| {
+            if (n == .string) try graph.workspace_by_name.put(a, n.string, path);
+        }
+    }
+
+    const packages = root.get("packages") orelse
+        return fail(a, message, error.InvalidLockfile, "missing \"packages\"", .{});
+    if (packages != .object) return fail(a, message, error.InvalidLockfile, "\"packages\" is not an object", .{});
+    var pit = packages.object.iterator();
+    while (pit.next()) |e| {
+        const key = e.key_ptr.*;
+        const v = e.value_ptr.*;
+        if (v != .array or v.array.items.len == 0 or v.array.items[0] != .string)
+            return fail(a, message, error.InvalidLockfile, "package \"{s}\": expected an array starting with \"<name>@<version>\"", .{key});
+        const gop = try graph.names.getOrPut(a, installedName(key));
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const group = gop.value_ptr;
+        var eh = Hasher.init(0);
+        hashBytes(&eh, key);
+        hashJson(&eh, v);
+        group.fingerprint +%= eh.final();
+
+        const id = v.array.items[0].string;
+        if (id.len > 1) {
+            if (std.mem.findScalarLast(u8, id[1..], '@')) |at| {
+                const resolution = id[at + 2 ..];
+                if (std.mem.startsWith(u8, resolution, "workspace:"))
+                    try group.links.append(a, resolution["workspace:".len..]);
+            }
+        }
+        for (v.array.items[1..]) |item| {
+            if (item != .object) continue;
+            try appendDepNames(a, &group.deps, item.object, &package_dep_fields, message, key);
+            break;
+        }
+    }
+    return graph;
+}
+
+fn appendDepNames(a: Allocator, out: *std.ArrayList([]const u8), obj: std.json.ObjectMap, fields: []const []const u8, message: *[]const u8, what: []const u8) ParseError!void {
+    for (fields) |field| {
+        const v = obj.get(field) orelse continue;
+        if (v != .object) return fail(a, message, error.InvalidLockfile, "\"{s}\": \"{s}\" is not an object", .{ what, field });
+        for (v.object.keys()) |name| try out.append(a, name);
+    }
+}
+
+pub fn installedName(key: []const u8) []const u8 {
+    const last = std.mem.findScalarLast(u8, key, '/') orelse return key;
+    const before = key[0..last];
+    const prev = if (std.mem.findScalarLast(u8, before, '/')) |i| i + 1 else 0;
+    if (prev < before.len and before[prev] == '@') return key[prev..];
+    return key[last + 1 ..];
+}
+
+const Hasher = std.hash.Wyhash;
+
+fn hashBytes(h: *Hasher, bytes: []const u8) void {
+    hashLen(h, bytes.len);
+    h.update(bytes);
+}
+
+fn hashLen(h: *Hasher, n: usize) void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, n, .little);
+    h.update(&buf);
+}
+
+fn hashJson(h: *Hasher, v: std.json.Value) void {
+    switch (v) {
+        .null => h.update("n"),
+        .bool => |b| h.update(&.{ 'b', @intFromBool(b) }),
+        .integer => |n| {
+            h.update("i");
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(i64, &buf, n, .little);
+            h.update(&buf);
+        },
+        .float => |f| {
+            h.update("f");
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, @bitCast(f), .little);
+            h.update(&buf);
+        },
+        .number_string => |s| {
+            h.update("d");
+            hashBytes(h, s);
+        },
+        .string => |s| {
+            h.update("s");
+            hashBytes(h, s);
+        },
+        .array => |arr| {
+            h.update("a");
+            hashLen(h, arr.items.len);
+            for (arr.items) |item| hashJson(h, item);
+        },
+        .object => |obj| {
+            h.update("o");
+            hashLen(h, obj.count());
+            var sum: u64 = 0;
+            var it = obj.iterator();
+            while (it.next()) |e| {
+                var eh = Hasher.init(0);
+                hashBytes(&eh, e.key_ptr.*);
+                hashJson(&eh, e.value_ptr.*);
+                sum +%= eh.final();
+            }
+            var buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &buf, sum, .little);
+            h.update(&buf);
+        },
+    }
+}
+
+pub fn jsonFingerprint(v: std.json.Value) u64 {
+    var h = Hasher.init(0);
+    hashJson(&h, v);
+    return h.final();
 }
 
 fn parseEntry(a: Allocator, key: []const u8, value: std.json.Value, registry: []const u8, message: *[]const u8) ParseError!?Package {

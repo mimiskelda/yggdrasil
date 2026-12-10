@@ -1,0 +1,1 @@
+{"error":"this target installs Bun packages, but its deps reach no Bun workspace: add the workspace's bun_workspace target (//:bun-workspace at the workspace root) to its deps"}

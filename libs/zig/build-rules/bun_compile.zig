@@ -60,7 +60,7 @@ fn compileSteps(ctx: *sr.Context, input: sr.Input) sr.Error![]const Step {
 
 const testing = sr.testing;
 
-const native_input: sr.Input = .{ .label = "//apps/regent:native", .pkg = "apps/regent", .name = "native" };
+const native_input: sr.Input = .{ .label = "//apps/regent:native", .pkg = "apps/regent", .name = "native", .deps = &.{testing.bun_workspace} };
 
 const entry_attr: struct { []const u8, sr.Value } = .{ "entry_point", testing.str("native/cli.ts") };
 const output_attr: struct { []const u8, sr.Value } = .{ "output_path", testing.str("dist/regent") };
