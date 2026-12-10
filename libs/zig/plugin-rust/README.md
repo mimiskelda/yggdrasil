@@ -31,7 +31,7 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
 Rules name the store in `toolchains` and find it at `$SINDRI_TOOLCHAIN_CARGO_CRATES`: a Cargo directory source of every crates.io crate `Cargo.lock` pins. The store answers in one round without fetching anything itself, and its contents do not depend on the platform (Sindri still keys it on the execution platform, as every plugin store):
 
 - Only crates whose `source` is crates.io (`registry+https://github.com/rust-lang/crates.io-index` or `sparse+https://index.crates.io/`) count. Workspace and path packages, which have no `source`, are skipped. A git source or another registry is an error, as is a crates.io crate without a `checksum` or one listed twice.
-- The store takes one lock file: one given more (`lockfile` child nodes) fails naming them. `Cargo.lock` must be version 3 or 4.
+- The store takes one lock file: one given more (several paths in its `lockfile` child) fails naming them. `Cargo.lock` must be version 3 or 4.
 - Each crate is an archive: `https://static.crates.io/crates/<name>/<name>-<version>.crate`, pinned by its `Cargo.lock` checksum, a `tar_gz` unpacked with one leading component stripped and normalized (regular files only) into `<name>-<version>`. A file `<name>-<version>/.cargo-checksum.json` holds `{"files":{},"package":"<checksum>"}`.
 - The store is read-only.
 
