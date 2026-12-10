@@ -203,7 +203,12 @@ fn retrying(fetcher: *fetch_mod.Fetcher, failure: *fetch_mod.Failure, comptime f
     var attempt: usize = 1;
     while (true) : (attempt += 1) {
         if (@call(.auto, fetch, args)) |p| return p else |err| switch (err) {
-            error.HashMismatch, error.OutOfMemory, error.ResponseTooLarge => return err,
+            error.HashMismatch, error.OutOfMemory => return err,
+            error.ResponseTooLarge => {
+                failure.* = fetcher.last_failure;
+                failure.attempts = attempt;
+                return err;
+            },
             else => {
                 if (attempt == fetch_attempts or fetcher.last_failure.isClientError()) {
                     failure.* = fetcher.last_failure;
@@ -480,6 +485,7 @@ const FlakyServer = struct {
     failures: usize,
     requests: usize,
     failure_status: std.http.Status = .service_unavailable,
+    max_download_bytes: u64 = (fetch_mod.Limits{}).max_download_bytes,
     served: usize = 0,
 
     fn run(self: *FlakyServer) void {
@@ -507,6 +513,7 @@ const FlakyServer = struct {
         defer t.join();
         var fetcher = fetch_mod.Fetcher.init(std.testing.io, std.testing.allocator, cas);
         fetcher.retry_delay = .zero;
+        fetcher.limits.max_download_bytes = self.max_download_bytes;
         return fetchPinnedRetrying(&fetcher, url, Sha256, expected, failure);
     }
 };
@@ -558,6 +565,26 @@ test "fetchPinnedRetrying does not retry a download that does not match its pin"
     try std.testing.expectError(error.HashMismatch, tampered.fetch(&ws.cas, sum, &failure));
     try std.testing.expectEqual(@as(usize, 1), tampered.served);
     try std.testing.expectEqual(@as(usize, 0), try ws.cas.blobCount(io));
+}
+
+test "fetchPinnedRetrying does not retry a download over its byte limit and records the limit" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ws = try TestWorkspace.init(gpa, "lock", "");
+    defer ws.deinit(gpa);
+    var sum: [32]u8 = undefined;
+    Sha256.hash("payload", &sum, .{});
+
+    var big = try flakyServer("payload", 0, 1);
+    big.max_download_bytes = 6;
+    defer big.server.deinit(io);
+    var failure: fetch_mod.Failure = .{};
+    try std.testing.expectError(error.ResponseTooLarge, big.fetch(&ws.cas, sum, &failure));
+    try std.testing.expectEqual(@as(usize, 1), big.served);
+    try std.testing.expectEqual(@as(usize, 0), try ws.cas.blobCount(io));
+    try std.testing.expectEqual(@as(usize, 0), try ws.cas.tmpCount(io));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(" (the response passed its 6-byte limit; 1 attempt)", try std.fmt.bufPrint(&buf, "{f}", .{failure}));
 }
 
 test "fetchPinnedRetrying does not retry an HTTP 4xx response and records its status" {
