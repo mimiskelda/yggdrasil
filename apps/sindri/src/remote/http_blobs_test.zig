@@ -428,3 +428,41 @@ test "HttpBlobClient reuses the connection an earlier request left open" {
     stub.join();
     try std.testing.expectEqualSlices(bool, &.{ true, true }, stub.authorized[0..2]);
 }
+
+test "HttpBlobClient refuses to upload a local blob changed in place and evicts it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const plan = [_]BlobStub.Reply{ .store, .store };
+    var seen: [plan.len]BlobStub.Seen = @splat(.{});
+    var h: Harness = undefined;
+    try h.start(gpa, &plan, &seen);
+    defer h.deinit(gpa);
+
+    var refusing: RefusingTransport = .{};
+    var client = try CacheClient.init(gpa, refusing.transport(), .{ .batch_blob_threshold = 16, .blob_store = h.http.store() });
+    defer client.deinit();
+
+    var local: TestCas = undefined;
+    try local.init(gpa);
+    defer local.deinit();
+    const changed = try local.cas.putBytes(io, "a blob above the threshold that changes in place");
+    const intact = try local.cas.putBytes(io, "a blob above the threshold that stays as written");
+    {
+        const hex = changed.toHex();
+        var file = try local.cas.blobs_dir.openFile(io, &hex, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, "X", 0);
+    }
+
+    try std.testing.expectError(error.CorruptBlob, client.uploadBlobs(io, gpa, &local.cas, &.{}, &.{changed}));
+    try client.uploadBlobs(io, gpa, &local.cas, &.{}, &.{intact});
+    h.join();
+
+    try std.testing.expect(!local.cas.contains(io, changed));
+    try std.testing.expect(local.cas.contains(io, intact));
+    try std.testing.expect(seen[0].body_len < changed.size_bytes);
+    var target_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(try expectedTarget(&target_buf, intact), h.stub.stored_target[0..h.stub.stored_target_len]);
+    try std.testing.expectEqual(@as(usize, 1), client.stats.blobs_uploaded_stream.load(.monotonic));
+}

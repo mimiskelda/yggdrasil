@@ -21,6 +21,7 @@ pub const BlobError = error{
     DownloadTooLong,
     LocalReadFailed,
     LocalWriteFailed,
+    CorruptBlob,
     CurlInitFailed,
     Timeout,
 } || Allocator.Error;
@@ -160,7 +161,8 @@ pub const HttpBlobClient = struct {
     }
 
     pub fn put(self: *const HttpBlobClient, io: Io, digest: CasDigest, src: Io.File) BlobError!void {
-        var ctx: ReadCtx = .{ .io = io, .file = src, .remaining = digest.size_bytes };
+        var ctx: ReadCtx = .{ .io = io, .file = src, .remaining = digest.size_bytes, .expected_hash = digest.hash };
+        if (digest.size_bytes == 0 and !ctx.verified()) return error.CorruptBlob;
         var req = try self.begin(digest);
         defer req.deinit(self.allocator);
         try req.header("content-type: application/octet-stream");
@@ -171,7 +173,8 @@ pub const HttpBlobClient = struct {
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_SEEKFUNCTION, &seekCallback);
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_SEEKDATA, &ctx);
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_WRITEFUNCTION, &discardCallback);
-        const status = try perform(&req);
+        const status = perform(&req) catch |err| return if (ctx.corrupt) error.CorruptBlob else err;
+        if (ctx.corrupt) return error.CorruptBlob;
         if (ctx.failed) return error.LocalReadFailed;
         return putResult(status);
     }
@@ -222,6 +225,17 @@ const ReadCtx = struct {
     offset: u64 = 0,
     remaining: u64,
     failed: bool = false,
+    corrupt: bool = false,
+    expected_hash: [32]u8,
+    hasher: Sha256 = .init(.{}),
+    hashed: ?u64 = 0,
+    fn verified(self: *ReadCtx) bool {
+        if (self.hashed == null) return false;
+        var copy = self.hasher;
+        var hash: [32]u8 = undefined;
+        copy.final(&hash);
+        return std.mem.eql(u8, &hash, &self.expected_hash);
+    }
 };
 
 fn seekCallback(userdata: ?*anyopaque, offset: curl.curl_off_t, origin: c_int) callconv(.c) c_int {
@@ -230,6 +244,12 @@ fn seekCallback(userdata: ?*anyopaque, offset: curl.curl_off_t, origin: c_int) c
     const total = ctx.offset + ctx.remaining;
     const to: u64 = @intCast(offset);
     if (to > total) return curl.CURL_SEEKFUNC_FAIL;
+    if (to == 0) {
+        ctx.hasher = .init(.{});
+        ctx.hashed = 0;
+    } else {
+        ctx.hashed = null;
+    }
     ctx.offset = to;
     ctx.remaining = total - to;
     return curl.CURL_SEEKFUNC_OK;
@@ -247,8 +267,20 @@ fn readCallback(buffer: [*c]u8, size: usize, nitems: usize, userdata: ?*anyopaqu
         ctx.failed = true;
         return curl.CURL_READFUNC_ABORT;
     }
+    if (ctx.hashed) |hashed| {
+        if (hashed == ctx.offset) {
+            ctx.hasher.update(buffer[0..n]);
+            ctx.hashed = hashed + n;
+        } else {
+            ctx.hashed = null;
+        }
+    }
     ctx.offset += n;
     ctx.remaining -= n;
+    if (ctx.remaining == 0 and !ctx.verified()) {
+        ctx.corrupt = true;
+        return curl.CURL_READFUNC_ABORT;
+    }
     return n;
 }
 
@@ -334,4 +366,28 @@ test "HttpBlobClient takes a bearer token only over https or to a loopback host"
     }
     var anonymous = try HttpBlobClient.init(gpa, "http://cache.example.com", .{});
     anonymous.deinit();
+}
+
+test "readCallback verifies the hash across a rewind to the start and fails after any other seek" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob = "a blob the read callback streams in two parts";
+    var file = try tmp.dir.createFile(io, "blob", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, blob, 0);
+    const digest = CasDigest.fromBytes(blob);
+
+    var buf: [blob.len]u8 = undefined;
+    var rewound: ReadCtx = .{ .io = io, .file = file, .remaining = digest.size_bytes, .expected_hash = digest.hash };
+    try std.testing.expectEqual(@as(usize, 10), readCallback(&buf, 1, 10, &rewound));
+    try std.testing.expectEqual(@as(c_int, curl.CURL_SEEKFUNC_OK), seekCallback(&rewound, 0, curl.SEEK_SET));
+    try std.testing.expectEqual(@as(usize, blob.len), readCallback(&buf, 1, buf.len, &rewound));
+    try std.testing.expect(!rewound.corrupt);
+
+    var skipped: ReadCtx = .{ .io = io, .file = file, .remaining = digest.size_bytes, .expected_hash = digest.hash };
+    try std.testing.expectEqual(@as(usize, 10), readCallback(&buf, 1, 10, &skipped));
+    try std.testing.expectEqual(@as(c_int, curl.CURL_SEEKFUNC_OK), seekCallback(&skipped, 5, curl.SEEK_SET));
+    try std.testing.expectEqual(@as(usize, curl.CURL_READFUNC_ABORT), readCallback(&buf, 1, buf.len, &skipped));
+    try std.testing.expect(skipped.corrupt);
 }
