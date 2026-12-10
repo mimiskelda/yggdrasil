@@ -1,0 +1,1 @@
+{"label":"//pkg:gen","package":"pkg","name":"gen","rule":"genrule","srcs":["in.txt"],"src_artifact_ids":[21],"deps":[],"attrs":{"cmd":"x","out":"o","stores":"go_fixture=//pkg:lock-store"},"externals":{},"depset_files":{}}

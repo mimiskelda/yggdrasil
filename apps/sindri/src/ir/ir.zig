@@ -35,6 +35,16 @@ pub const Property = struct {
     }
 };
 
+pub const StoreRequest = struct {
+    role: []const u8,
+    label: []const u8,
+};
+
+pub const StoreDef = struct {
+    plugin: []const u8,
+    lockfiles: []const []const u8,
+};
+
 pub const Action = struct {
     argv: []const []const u8,
     env: []const EnvVar,
@@ -42,6 +52,7 @@ pub const Action = struct {
     outputs: []const []const u8,
     platform_properties: []const Property,
     toolchains: []const []const u8 = &.{},
+    stores: []const StoreRequest = &.{},
     exec: Exec = .any,
 
     pub fn jsonStringify(self: Action, jws: anytype) !void {
@@ -78,6 +89,7 @@ pub const Action = struct {
             try jws.objectField("toolchains");
             try jws.write(self.toolchains);
         }
+        try writeStores(jws, self.stores);
         try writeExec(jws, self.exec);
         try jws.endObject();
     }
@@ -88,6 +100,7 @@ pub const RunSpec = struct {
     pass_through_env: []const []const u8,
     input_depset: DepsetId,
     toolchains: []const []const u8 = &.{},
+    stores: []const StoreRequest = &.{},
     exec: Exec = .any,
     locks: []const []const u8 = &.{},
 
@@ -103,6 +116,7 @@ pub const RunSpec = struct {
             try jws.objectField("toolchains");
             try jws.write(self.toolchains);
         }
+        try writeStores(jws, self.stores);
         try writeExec(jws, self.exec);
         if (self.locks.len > 0) {
             try jws.objectField("locks");
@@ -111,6 +125,12 @@ pub const RunSpec = struct {
         try jws.endObject();
     }
 };
+
+fn writeStores(jws: anytype, stores: []const StoreRequest) !void {
+    if (stores.len == 0) return;
+    try jws.objectField("stores");
+    try jws.write(stores);
+}
 
 fn writeExec(jws: anytype, exec: Exec) !void {
     if (exec == .any) return;
@@ -212,6 +232,7 @@ pub const RuleOutput = struct {
     run_spec: ?RunSpec,
     providers: []const Provider,
     externals: []const []const u8 = &.{},
+    store: ?StoreDef = null,
 
     pub fn deinit(self: *RuleOutput) void {
         self.arena.deinit();
@@ -235,6 +256,10 @@ pub const RuleOutput = struct {
         try jws.write(self.providers);
         try jws.objectField("externals");
         try jws.write(self.externals);
+        if (self.store) |st| {
+            try jws.objectField("store");
+            try jws.write(st);
+        }
         try jws.endObject();
     }
 
@@ -394,13 +419,72 @@ pub fn parseRuleOutputValue(allocator: Allocator, value: std.json.Value, f: *Par
         },
     } else &.{};
 
+    const store: ?StoreDef = if (root.get("store")) |s_val| switch (s_val) {
+        .null => null,
+        else => blk: {
+            const m = f.field("store");
+            defer f.leave(m);
+            break :blk try parseStoreDef(a, s_val, f);
+        },
+    } else null;
+
     return .{
         .arena = arena,
         .actions = actions,
         .run_spec = run_spec,
         .providers = providers,
         .externals = externals,
+        .store = store,
     };
+}
+
+fn parseStoreDef(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError!StoreDef {
+    const obj = switch (val) {
+        .object => |o| o,
+        else => return f.fail("must be an object or null"),
+    };
+    const plugin = try requiredString(a, obj, "plugin", f);
+    const lockfiles = try requiredStrings(a, obj, "lockfiles", f);
+    const m = f.field("lockfiles");
+    defer f.leave(m);
+    if (lockfiles.len == 0) return f.fail("must name at least one lock file");
+    for (lockfiles, 0..) |path, i| {
+        const mi = f.index(i);
+        defer f.leave(mi);
+        if (!path_mod.isCleanRelativePath(path)) return f.fail("is not a clean relative path");
+        for (lockfiles[0..i]) |prev| if (std.mem.eql(u8, prev, path)) return f.fail("names a lock file twice");
+    }
+    return .{ .plugin = plugin, .lockfiles = lockfiles };
+}
+
+fn requiredString(a: Allocator, obj: std.json.ObjectMap, key: []const u8, f: *ParseFailure) IrError![]const u8 {
+    const m = f.field(key);
+    defer f.leave(m);
+    return switch (obj.get(key) orelse return f.fail("is missing")) {
+        .string => |s| if (s.len == 0) f.fail("must not be empty") else try a.dupe(u8, s),
+        else => f.fail("must be a string"),
+    };
+}
+
+fn parseStores(a: Allocator, obj: std.json.ObjectMap, f: *ParseFailure) IrError![]const StoreRequest {
+    const v = obj.get("stores") orelse return &.{};
+    const m = f.field("stores");
+    defer f.leave(m);
+    const arr = switch (v) {
+        .array => |x| x.items,
+        else => return f.fail("must be a list"),
+    };
+    const out = try a.alloc(StoreRequest, arr.len);
+    for (arr, out, 0..) |item, *dst, i| {
+        const mi = f.index(i);
+        defer f.leave(mi);
+        const o = switch (item) {
+            .object => |x| x,
+            else => return f.fail("must be an object"),
+        };
+        dst.* = .{ .role = try requiredString(a, o, "role", f), .label = try requiredString(a, o, "label", f) };
+    }
+    return out;
 }
 
 fn dedupStrings(items: [][]const u8) []const []const u8 {
@@ -466,6 +550,7 @@ fn parseActionJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError!
         .outputs = outputs,
         .platform_properties = try optionalKeyValues(Property, a, obj, "platform_properties", f),
         .toolchains = try optionalToolchains(a, obj, f),
+        .stores = try parseStores(a, obj, f),
         .exec = try parseExec(obj, f),
     };
 }
@@ -483,6 +568,7 @@ fn parseRunSpecJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError
         .pass_through_env = pass_through_env,
         .input_depset = input_depset,
         .toolchains = try optionalToolchains(a, obj, f),
+        .stores = try parseStores(a, obj, f),
         .exec = try parseExec(obj, f),
         .locks = try parseLocks(a, obj, f),
     };
@@ -819,4 +905,58 @@ test "an action output that is absolute, empty or leaves its directory fails the
     );
     defer ok.deinit();
     try std.testing.expectEqualStrings("pkg/out.txt", ok.actions[0].outputs[0]);
+}
+
+test "a store definition and store requests are read, survive a JSON round trip, and are left out when absent" {
+    const gpa = std.testing.allocator;
+    var out = try parseRuleOutputJson(gpa,
+        \\{"actions":[{"argv":["go"],"input_depset":0,"outputs":[],"stores":[{"role":"go_modules","label":"//:go-workspace"}]}],
+        \\ "run_spec":{"entrypoint":["sh"],"input_depset":0,"stores":[{"role":"mods","label":"//a:b"}]},
+        \\ "store":{"plugin":"go","lockfiles":["go.work.sum","app/go.sum"]}}
+    );
+    defer out.deinit();
+    try std.testing.expectEqualStrings("go_modules", out.actions[0].stores[0].role);
+    try std.testing.expectEqualStrings("//:go-workspace", out.actions[0].stores[0].label);
+    try std.testing.expectEqualStrings("//a:b", out.run_spec.?.stores[0].label);
+    try std.testing.expectEqualStrings("go", out.store.?.plugin);
+    try std.testing.expectEqualStrings("app/go.sum", out.store.?.lockfiles[1]);
+    const json = try out.toJsonAlloc(gpa);
+    defer gpa.free(json);
+    var again = try parseRuleOutputJson(gpa, json);
+    defer again.deinit();
+    try std.testing.expectEqualDeep(out.store, again.store);
+    try std.testing.expectEqualDeep(out.actions[0].stores, again.actions[0].stores);
+
+    var bare = try parseRuleOutputJson(gpa,
+        \\{"actions":[{"argv":["a"],"input_depset":0,"outputs":[]}],"store":null}
+    );
+    defer bare.deinit();
+    try std.testing.expect(bare.store == null);
+    const bare_json = try bare.toJsonAlloc(gpa);
+    defer gpa.free(bare_json);
+    try std.testing.expect(std.mem.find(u8, bare_json, "store") == null);
+}
+
+test "a malformed store definition or store request fails the parse, naming the field" {
+    const gpa = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "{\"store\":{\"plugin\":\"go\",\"lockfiles\":[]}}", "store.lockfiles: must name at least one lock file" },
+        .{ "{\"store\":{\"plugin\":\"\",\"lockfiles\":[\"a\"]}}", "store.plugin: must not be empty" },
+        .{ "{\"store\":{\"lockfiles\":[\"a\"]}}", "store.plugin: is missing" },
+        .{ "{\"store\":{\"plugin\":\"go\",\"lockfiles\":[\"a\",\"../b\"]}}", "store.lockfiles[1]: is not a clean relative path" },
+        .{ "{\"store\":{\"plugin\":\"go\",\"lockfiles\":[\"a\",\"a\"]}}", "store.lockfiles[1]: names a lock file twice" },
+        .{ "{\"store\":\"go\"}", "store: must be an object or null" },
+        .{ "{\"actions\":[{\"argv\":[\"a\"],\"input_depset\":0,\"outputs\":[],\"stores\":[{\"role\":\"r\"}]}]}", "actions[0].stores[0].label: is missing" },
+        .{ "{\"actions\":[{\"argv\":[\"a\"],\"input_depset\":0,\"outputs\":[],\"stores\":{}}]}", "actions[0].stores: must be a list" },
+        .{ "{\"run_spec\":{\"entrypoint\":[\"a\"],\"input_depset\":0,\"stores\":[\"r\"]}}", "run_spec.stores[0]: must be an object" },
+    };
+    for (cases) |c| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, gpa, c[0], .{});
+        defer parsed.deinit();
+        var f: ParseFailure = .{};
+        try std.testing.expectError(error.InvalidRuleOutput, parseRuleOutputValue(gpa, parsed.value, &f));
+        const shown = try std.fmt.allocPrint(gpa, "{s}: {s}", .{ f.path(), f.problem });
+        defer gpa.free(shown);
+        try std.testing.expectEqualStrings(c[1], shown);
+    }
 }

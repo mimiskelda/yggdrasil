@@ -1,0 +1,1 @@
+{"label":"//:cargo-store","package":"","name":"cargo-store","rule":"plugin_store","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"plugin":"rust"},"externals":{},"depset_files":{}}

@@ -16,6 +16,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     for (raw_outs, outs) |o, *q| q.* = try target.qualify(ctx, input, o);
     const env = try overrideEnv(ctx, &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }}, try attr.optionalStringList(ctx, input, "env"));
     const toolchains = try attr.optionalStringList(ctx, input, "toolchains");
+    const stores = try sr.store.requests(ctx, input, "stores");
     return .{
         .depsets = try ctx.list(sr.DepsetDecl, &.{ try target.inputsDepset(ctx, input), .{ .generated = outs } }),
         .actions = try ctx.list(sr.Action, &.{.{
@@ -23,6 +24,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
             .env = env,
             .outputs = outs,
             .toolchains = toolchains,
+            .stores = stores,
         }}),
         .providers = try ctx.list(sr.Provider, &.{.{ .name = "DefaultInfo", .fields = try ctx.list(sr.ProviderField, &.{
             .{ .key = "files", .value = .{ .depset = 1 } },
@@ -95,6 +97,27 @@ test "outs wins over out, env entries override by key in order, toolchains pass 
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "zig" }), action.toolchains);
     const single = try t.run(@This(), try t.withAttrs(gen, &.{ .{ "cmd", testing.str("x") }, .{ "out", testing.str("o") }, .{ "toolchains", testing.str("bun") } }));
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"bun"}), single.actions[0].toolchains);
+}
+
+const store_dep: sr.Dep = .{ .label = "//pkg:lock-store", .providers = &.{
+    .{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 6 } }} },
+    .{ .name = "StoreInfo", .fields = &.{ .{ .key = "label", .value = .{ .string = "//pkg:lock-store" } }, .{ .key = "plugin", .value = .{ .string = "go" } } } },
+} };
+
+test "stores requests the stores of deps under their roles" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    var with_store = gen;
+    with_store.deps = &.{ gen.deps[0], store_dep };
+    const out = try t.run(@This(), try t.withAttrs(with_store, &.{
+        .{ "cmd", testing.str("ls \"$SINDRI_TOOLCHAIN_GO_FIXTURE\" > pkg/o") },
+        .{ "outs", testing.str("o") },
+        .{ "stores", testing.str("go_fixture=:lock-store") },
+    }));
+    try std.testing.expectEqualStrings(
+        \\{"depsets":[{"direct":[21],"generated":[],"transitive":[4,6]},{"direct":[],"generated":["pkg/o"],"transitive":[]}],"actions":[{"argv":["/bin/sh","-c","ls \"$SINDRI_TOOLCHAIN_GO_FIXTURE\" > pkg/o"],"env":[{"key":"PATH","value":"/usr/bin:/bin"}],"input_depset":0,"outputs":["pkg/o"],"platform_properties":[],"toolchains":[],"stores":[{"role":"go_fixture","label":"//pkg:lock-store"}]}],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":1}},{"key":"outputs","value":{"type":"string_list","value":["pkg/o"]}}]}],"externals":[]}
+    , try t.encode(out));
+    try t.expectFailure(@This(), try t.withAttrs(gen, &.{ .{ "cmd", testing.str("x") }, .{ "outs", testing.str("o") }, .{ "stores", testing.str("go_fixture=:lock-store") } }), "attribute 'stores': //pkg:lock-store is not in this target's deps; add it to deps");
 }
 
 test "names the attribute that is missing or malformed" {

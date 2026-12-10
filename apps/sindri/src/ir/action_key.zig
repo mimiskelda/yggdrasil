@@ -24,9 +24,11 @@ pub fn computeActionDigestWithToolchains(
     allocator: Allocator,
     action: Action,
     input_root_digest: Digest,
-    toolchain_digests: []const [32]u8,
+    mount_digests: []const [32]u8,
 ) Allocator.Error!ActionDigest {
-    std.debug.assert(toolchain_digests.len == action.toolchains.len);
+    std.debug.assert(mount_digests.len == action.toolchains.len + action.stores.len);
+    const toolchain_digests = mount_digests[0..action.toolchains.len];
+    const store_digests = mount_digests[action.toolchains.len..];
     const sorted_env = try sortedView(ir.EnvVar, allocator, action.env, envLessThan);
     defer freeView(ir.EnvVar, allocator, sorted_env, action.env);
     const sorted_outputs = try sortedView([]const u8, allocator, action.outputs, path_mod.lessThanStr);
@@ -69,6 +71,15 @@ pub fn computeActionDigestWithToolchains(
         hashUpdateU32(&hasher, &total_bytes, @intCast(action.toolchains.len));
         for (action.toolchains, toolchain_digests) |name, d| {
             hashUpdateBytes(&hasher, &total_bytes, name);
+            hashUpdate(&hasher, &total_bytes, &d);
+        }
+    }
+
+    if (action.stores.len > 0) {
+        hashUpdate(&hasher, &total_bytes, "stores\x00");
+        hashUpdateU32(&hasher, &total_bytes, @intCast(action.stores.len));
+        for (action.stores, store_digests) |req, d| {
+            hashUpdateBytes(&hasher, &total_bytes, req.role);
             hashUpdate(&hasher, &total_bytes, &d);
         }
     }
@@ -142,6 +153,34 @@ test "computeActionDigestWithToolchains keys on toolchain names, digests and ord
     try std.testing.expect(k1.eql(try computeActionDigestWithToolchains(gpa, with, root, &.{ bun_a, zig })));
     try std.testing.expect(!k1.eql(try computeActionDigestWithToolchains(gpa, with, root, &.{ bun_b, zig })));
     try std.testing.expect(!k1.eql(try computeActionDigestWithToolchains(gpa, swapped, root, &.{ zig, bun_a })));
+}
+
+test "an action's store requests key on role, store key and order, never on the defining label" {
+    const gpa = std.testing.allocator;
+    const root = Digest.fromBytes("tree");
+    const plain: Action = .{ .argv = &.{"go"}, .env = &.{}, .input_depset = 0, .outputs = &.{"o"}, .platform_properties = &.{}, .toolchains = &.{"go"} };
+    var one = plain;
+    one.stores = &.{.{ .role = "go_modules", .label = "//:go-workspace" }};
+    var relabelled = plain;
+    relabelled.stores = &.{.{ .role = "go_modules", .label = "//other:store" }};
+    var renamed = plain;
+    renamed.stores = &.{.{ .role = "modules", .label = "//:go-workspace" }};
+    var two = plain;
+    two.stores = &.{ .{ .role = "a", .label = "//:a" }, .{ .role = "b", .label = "//:b" } };
+    var two_swapped = plain;
+    two_swapped.stores = &.{ .{ .role = "b", .label = "//:b" }, .{ .role = "a", .label = "//:a" } };
+    const go: [32]u8 = @splat(1);
+    const store_a: [32]u8 = @splat(2);
+    const store_b: [32]u8 = @splat(3);
+
+    const base = try computeActionDigestWithToolchains(gpa, plain, root, &.{go});
+    const k1 = try computeActionDigestWithToolchains(gpa, one, root, &.{ go, store_a });
+    try std.testing.expect(!k1.eql(base));
+    try std.testing.expect(k1.eql(try computeActionDigestWithToolchains(gpa, relabelled, root, &.{ go, store_a })));
+    try std.testing.expect(!k1.eql(try computeActionDigestWithToolchains(gpa, one, root, &.{ go, store_b })));
+    try std.testing.expect(!k1.eql(try computeActionDigestWithToolchains(gpa, renamed, root, &.{ go, store_a })));
+    const k2 = try computeActionDigestWithToolchains(gpa, two, root, &.{ go, store_a, store_b });
+    try std.testing.expect(!k2.eql(try computeActionDigestWithToolchains(gpa, two_swapped, root, &.{ go, store_b, store_a })));
 }
 
 test "the execution constraint is not part of the action key" {

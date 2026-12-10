@@ -1552,7 +1552,7 @@ fn prepareRun(
     try filtered_env.put("SINDRI_WORKSPACE_ROOT", opts.workspace_root);
     try filtered_env.put(store_dir.env_var, cas.store_path);
     if (opts.dry_run) try filtered_env.put("SINDRI_DRY_RUN", "1");
-    const mounts = try state.toolchains.host.ensure(io, gpa, run_spec.toolchains, opts.diagnostic);
+    const mounts = try state.toolchains.host.ensureMounts(io, gpa, run_spec.toolchains, run_spec.stores, opts.diagnostic);
     defer gpa.free(mounts);
     try toolchains_mod.applyEnv(gpa, &filtered_env, mounts, {}, struct {
         fn root(_: void, m: toolchains_mod.Mount, _: []u8) []const u8 {
@@ -1619,7 +1619,7 @@ const ToolchainSets = struct {
         ws_root: []const u8,
         cas: *LocalCas,
         own: *workspace_mod.WorkspaceConfig,
-        plugin_module_paths: []const ?[]const u8,
+        store_plugin_paths: StorePluginPaths,
         is_remote: bool,
         remote_platform: ?toolchains_mod.Platform,
         target: toolchains_mod.Platform,
@@ -1631,6 +1631,23 @@ const ToolchainSets = struct {
         else
             .local;
         const execution = try execution_platform.select(own.arena.allocator(), executor, target, diag);
+        const plugin_module_paths = store_plugin_paths.stores;
+        const plugins = try gpa.alloc(?toolchains_mod.PluginModule, own.plugins.len);
+        defer gpa.free(plugins);
+        for (own.plugins, plugins, 0..) |p, *dst, i| {
+            const built: ?[]const u8 = if (i < store_plugin_paths.plugins.len) store_plugin_paths.plugins[i] else null;
+            const file_path: ?[]const u8 = switch (p.module) {
+                .path => |path| path,
+                .label => built,
+                .http => null,
+            };
+            const file_sha = if (file_path) |path| lockfileSha256(io, gpa, ws_root, path) else null;
+            const sha = toolchains_mod.pluginModuleSha256(p.module, file_sha) orelse {
+                dst.* = null;
+                continue;
+            };
+            dst.* = .{ .module = if (p.module == .label) .{ .path = built.? } else p.module, .sha256 = sha };
+        }
         const store_locks = try gpa.alloc([]const ?[32]u8, own.plugin_stores.len);
         @memset(store_locks, &.{});
         defer {
@@ -1654,6 +1671,7 @@ const ToolchainSets = struct {
             .plugin_stores = store_locks,
             .plugin_modules = store_modules,
             .plugin_module_paths = plugin_module_paths,
+            .plugins = plugins,
         };
         const rs = try gpa.create(toolchains_mod.RuleScripts);
         errdefer gpa.destroy(rs);
@@ -1731,17 +1749,22 @@ fn reachableSourcePaths(a: Allocator, target_map: *const std.StringHashMapUnmana
     return paths.items;
 }
 
-fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, ws: *const workspace_mod.WorkspaceConfig) ![]const ?[]const u8 {
-    if (opts.building_store_plugins) return &.{};
+const StorePluginPaths = struct {
+    plugins: []const ?[]const u8 = &.{},
+    stores: []const ?[]const u8 = &.{},
+};
+
+fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, ws: *const workspace_mod.WorkspaceConfig) !StorePluginPaths {
+    if (opts.building_store_plugins) return .{};
     var labels: std.ArrayList([]const u8) = .empty;
-    for (ws.plugin_stores) |ps| {
-        if (ps.module != .label) continue;
+    for (ws.plugins) |p| {
+        if (p.module != .label) continue;
         for (labels.items) |l| {
-            if (std.mem.eql(u8, l, ps.module.label)) break;
-        } else try labels.append(a, ps.module.label);
+            if (std.mem.eql(u8, l, p.module.label)) break;
+        } else try labels.append(a, p.module.label);
     }
-    if (labels.items.len == 0) return &.{};
-    if (!opts.all_rules and onlyStorePluginLabels(opts.target_labels, labels.items)) return &.{};
+    if (labels.items.len == 0) return .{};
+    if (!opts.all_rules and onlyStorePluginLabels(opts.target_labels, labels.items)) return .{};
     var remote = opts.remote;
     if (remote.download_outputs == .minimal) remote.download_outputs = .toplevel;
     const built = try buildWasmModules(io, gpa, a, .{
@@ -1761,15 +1784,20 @@ fn buildStorePlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
         .trace = opts.trace,
         .building_store_plugins = true,
     });
-    const paths = try a.alloc(?[]const u8, ws.plugin_stores.len);
-    for (ws.plugin_stores, paths) |ps, *path| {
-        path.* = null;
-        if (ps.module != .label) continue;
-        for (labels.items, built) |l, p| {
-            if (std.mem.eql(u8, l, ps.module.label)) path.* = p;
+    const builtPath = struct {
+        fn of(ls: []const []const u8, bs: []const []const u8, module: workspace_mod.PluginModule) ?[]const u8 {
+            if (module != .label) return null;
+            for (ls, bs) |l, p| {
+                if (std.mem.eql(u8, l, module.label)) return p;
+            }
+            return null;
         }
-    }
-    return paths;
+    }.of;
+    const plugins = try a.alloc(?[]const u8, ws.plugins.len);
+    for (ws.plugins, plugins) |p, *path| path.* = builtPath(labels.items, built, p.module);
+    const stores = try a.alloc(?[]const u8, ws.plugin_stores.len);
+    for (ws.plugin_stores, stores) |ps, *path| path.* = builtPath(labels.items, built, ps.module);
+    return .{ .plugins = plugins, .stores = stores };
 }
 
 fn onlyStorePluginLabels(targets: []const []const u8, plugin_labels: []const []const u8) bool {
@@ -1891,7 +1919,7 @@ fn executeHermeticPhaseWith(
     const own_ws = try ToolchainSets.parseWorkspace(gpa, ws_source, opts.diagnostic);
     var store_plugins_arena = std.heap.ArenaAllocator.init(gpa);
     defer store_plugins_arena.deinit();
-    const plugin_module_paths = buildStorePlugins(io, gpa, store_plugins_arena.allocator(), opts, own_ws) catch |err| {
+    const store_plugin_paths = buildStorePlugins(io, gpa, store_plugins_arena.allocator(), opts, own_ws) catch |err| {
         ToolchainSets.destroyWorkspace(gpa, own_ws);
         return err;
     };
@@ -1901,7 +1929,7 @@ fn executeHermeticPhaseWith(
         opts.workspace_root,
         cas,
         own_ws,
-        plugin_module_paths,
+        store_plugin_paths,
         remote_ptr != null,
         opts.remote.platform,
         .{ .os = opts.config.os, .arch = opts.config.arch },
@@ -2074,6 +2102,46 @@ fn executeHermeticPhaseWith(
         runs_target: bool,
         target_is_host: bool,
 
+        fn registerStore(ctx: *@This(), target: *const Target, def: ir.StoreDef, src_digests: []const [32]u8) !void {
+            const sums = try ctx.gpa.alloc([32]u8, def.lockfiles.len);
+            defer ctx.gpa.free(sums);
+            for (def.lockfiles, sums) |lockfile, *sum| {
+                const i = for (target.srcs, 0..) |src, i| {
+                    const rel = try sourcePath(ctx.gpa, target.package, src);
+                    defer ctx.gpa.free(rel);
+                    if (std.mem.eql(u8, rel, lockfile)) break i;
+                } else {
+                    diagnostic.report(ctx.diag, "rule for {s} defines a store with lock file {s}, which is not one of its srcs", .{ target.label, lockfile });
+                    return error.InvalidRuleOutput;
+                };
+                sum.* = src_digests[i];
+            }
+            const store_def: toolchains_mod.StoreDefinition = .{ .plugin = def.plugin, .lockfiles = def.lockfiles, .lockfile_sha256s = sums };
+            try ctx.toolchains.host.registerStore(ctx.io, target.label, store_def, ctx.diag);
+            if (ctx.toolchains.remote) |r| try r.registerStore(ctx.io, target.label, store_def, ctx.diag);
+        }
+
+        fn checkStoreRequests(ctx: *@This(), target: *const Target, set: *toolchains_mod.Set, stores: []const ir.StoreRequest, toolchain_names: []const []const u8) !void {
+            for (stores) |req| {
+                var seen: std.StringHashMapUnmanaged(void) = .empty;
+                defer seen.deinit(ctx.gpa);
+                if (try ctx.reaches(&seen, target, req.label)) continue;
+                diagnostic.report(ctx.diag, "rule for {s} requested store {s} as role '{s}', but {s} is not among its deps; a store comes through deps", .{ target.label, req.label, req.role, req.label });
+                return error.UnknownStore;
+            }
+            try set.checkStores(ctx.io, stores, toolchain_names, target.label, ctx.diag);
+        }
+
+        fn reaches(ctx: *@This(), seen: *std.StringHashMapUnmanaged(void), from: *const Target, label: []const u8) Allocator.Error!bool {
+            if (std.mem.eql(u8, from.label, label)) return true;
+            for (from.deps) |dep| {
+                if ((try seen.getOrPut(ctx.gpa, dep)).found_existing) continue;
+                const t = ctx.target_map.get(dep) orelse continue;
+                if (try ctx.reaches(seen, t, label)) return true;
+            }
+            return false;
+        }
+
         fn evalTarget(ctx: *@This(), label: []const u8) anyerror!void {
             if (ctx.rule_outputs.contains(label)) return;
             const target = ctx.target_map.get(label) orelse return error.TargetNotFound;
@@ -2098,6 +2166,8 @@ fn executeHermeticPhaseWith(
             const t_ingest = trace_mod.now(ctx.io);
             const src_ids = try ctx.gpa.alloc(ArtifactId, target.srcs.len);
             defer ctx.gpa.free(src_ids);
+            const src_digests = try ctx.gpa.alloc([32]u8, target.srcs.len);
+            defer ctx.gpa.free(src_digests);
             for (target.srcs, 0..) |src, i| {
                 const rel_path = try sourcePath(ctx.gpa, target.package, src);
                 defer ctx.gpa.free(rel_path);
@@ -2115,6 +2185,7 @@ fn executeHermeticPhaseWith(
                 };
                 const is_exec = path_mod.isExecutableMode(src_file.permissions);
                 src_ids[i] = try ctx.artifacts.registerSource(rel_path, src_file.digest, is_exec);
+                src_digests[i] = src_file.digest.hash;
             }
             const t_ingested = trace_mod.now(ctx.io);
             ctx.prof.ingest_srcs += t_ingested - t_ingest;
@@ -2140,6 +2211,7 @@ fn executeHermeticPhaseWith(
                 target.label,
                 ctx.diag,
             );
+            if (rule_out.store) |def| try ctx.registerStore(target, def, src_digests);
             for (rule_out.actions) |act| {
                 if (act.exec == .target and !ctx.runs_target) continue;
                 if (ctx.toolchains.remote != null) if (ctx.toolchains.execution.chosen) |c| {
@@ -2147,11 +2219,13 @@ fn executeHermeticPhaseWith(
                 };
                 try ctx.toolchains.exec().check(act.toolchains, target.label, ctx.diag);
                 try ctx.toolchains.exec().resolveRequested(ctx.io, ctx.sources, ctx.ws_dir, act.toolchains, target.label, ctx.diag);
+                try ctx.checkStoreRequests(target, ctx.toolchains.exec(), act.stores, act.toolchains);
             }
             if (rule_out.run_spec) |rs| {
                 if (rs.exec == .any or ctx.target_is_host) {
                     try ctx.toolchains.host.check(rs.toolchains, target.label, ctx.diag);
                     try ctx.toolchains.host.resolveRequested(ctx.io, ctx.sources, ctx.ws_dir, rs.toolchains, target.label, ctx.diag);
+                    try ctx.checkStoreRequests(target, ctx.toolchains.host, rs.stores, rs.toolchains);
                 }
             }
 

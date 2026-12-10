@@ -84,6 +84,23 @@ pub fn lockfilesDigest(paths: []const []const u8, sha256s: []const [32]u8) [32]u
     return h.finalResult();
 }
 
+const target_store_key_domain = "sindri-target-store-v1\x00";
+
+pub fn targetStoreDigest(module_sha256: [32]u8, lockfile_paths: []const []const u8, lockfile_sha256s: []const [32]u8, os: []const u8, arch: []const u8) [32]u8 {
+    std.debug.assert(lockfile_paths.len == lockfile_sha256s.len and lockfile_paths.len > 0);
+    var h = Sha256.init(.{});
+    h.update(target_store_key_domain);
+    hashStr(&h, &module_sha256);
+    hashLen(&h, lockfile_paths.len);
+    for (lockfile_paths, lockfile_sha256s) |path, *sum| {
+        hashStr(&h, path);
+        hashStr(&h, sum);
+    }
+    hashStr(&h, os);
+    hashStr(&h, arch);
+    return h.finalResult();
+}
+
 pub fn pluginModuleSha256(module: workspace_mod.PluginModule, file_sha256: ?[32]u8) ?[32]u8 {
     return switch (module) {
         .http => |pin| blk: {
@@ -187,6 +204,27 @@ test "multi-archive toolchain digests cover every archive sha256 and exclude, in
     };
     for (digests, 0..) |x, i| for (digests[0..i]) |y| try testing.expect(!std.mem.eql(u8, &x, &y));
     try testing.expectEqualSlices(u8, &ab, &keyDigest(rust, plat(&.{ .{ .url = "m1", .sha256 = a }, .{ .url = "m2", .sha256 = b } })));
+}
+
+test "a target-defined store keys on the module, every lock file path and sha256 in order, and the platform" {
+    const module_a: [32]u8 = @splat(1);
+    const module_b: [32]u8 = @splat(2);
+    const sum_a: [32]u8 = @splat(3);
+    const sum_b: [32]u8 = @splat(4);
+    const base = targetStoreDigest(module_a, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_b }, "linux", "x86_64");
+    const variants = [_][32]u8{
+        base,
+        targetStoreDigest(module_b, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_b }, "linux", "x86_64"),
+        targetStoreDigest(module_a, &.{ "app/go.sum", "go.work.sum" }, &.{ sum_b, sum_a }, "linux", "x86_64"),
+        targetStoreDigest(module_a, &.{ "go.work.sum", "lib/go.sum" }, &.{ sum_a, sum_b }, "linux", "x86_64"),
+        targetStoreDigest(module_a, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_a }, "linux", "x86_64"),
+        targetStoreDigest(module_a, &.{"go.work.sum"}, &.{sum_a}, "linux", "x86_64"),
+        targetStoreDigest(module_a, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_b }, "macos", "x86_64"),
+        targetStoreDigest(module_a, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_b }, "linux", "aarch64"),
+        pluginStoreDigest(module_a, "go_modules", sum_a, "linux", "x86_64"),
+    };
+    for (variants, 0..) |x, i| for (variants[0..i]) |y| try testing.expect(!std.mem.eql(u8, &x, &y));
+    try testing.expectEqualSlices(u8, &base, &targetStoreDigest(module_a, &.{ "go.work.sum", "app/go.sum" }, &.{ sum_a, sum_b }, "linux", "x86_64"));
 }
 
 test "Platform.parse splits <os>-<arch>" {

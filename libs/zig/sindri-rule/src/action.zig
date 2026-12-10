@@ -52,6 +52,7 @@ pub const Action = struct {
     input_depset: u64,
     step_list: []const Step = &.{},
     toolchain_list: []const []const u8 = &.{},
+    store_list: []const root.StoreRequest = &.{},
     env_vars: []const EnvVar = &default_env,
     extra: []const []const u8 = &.{},
     exec: root.Exec = .any,
@@ -88,6 +89,12 @@ pub const Action = struct {
         return out;
     }
 
+    pub fn stores(self: Action, ctx: *Context, requests: []const root.StoreRequest) Error!Action {
+        var out = self;
+        out.store_list = try ctx.concat(root.StoreRequest, &.{ self.store_list, requests });
+        return out;
+    }
+
     pub fn env(self: Action, ctx: *Context, key: []const u8, value: []const u8) Error!Action {
         var vars: std.ArrayList(EnvVar) = .empty;
         for (self.env_vars) |e| if (!std.mem.eql(u8, e.key, key)) try vars.append(ctx.arena, e);
@@ -111,6 +118,7 @@ pub const Action = struct {
             .outputs = try target.dedup(ctx, try ctx.concat([]const u8, &.{ try outputs(ctx, self.step_list), self.extra })),
             .platform_properties = &.{},
             .toolchains = self.toolchain_list,
+            .stores = self.store_list,
             .exec = self.exec,
         };
     }
@@ -416,6 +424,8 @@ test "build collects outputs, env, toolchains and the argv" {
     });
     a = try a.run(ctx, try (try Cmd.init("bun").arg(ctx, "build")).args(ctx, &.{Arg.optEqOf("--outfile", .{ .out = out })}));
     a = try a.toolchains(ctx, &.{"bun"});
+    a = try a.stores(ctx, &.{.{ .role = "bun_packages", .label = "//:bun-store" }});
+    a = try a.stores(ctx, &.{.{ .role = "extra", .label = "//x:extra" }});
     a = try a.env(ctx, "PATH", "/opt/bin");
     a = try a.env(ctx, "CI", "1");
     a = try a.extraOutputs(ctx, &.{"dist/app.map"});
@@ -423,6 +433,7 @@ test "build collects outputs, env, toolchains and the argv" {
     try expectArgv(&.{ "dist/app", "dist/cat.txt", "dist/copy", "dist/app.map" }, built.outputs);
     try std.testing.expectEqual(@as(u64, 2), built.input_depset);
     try expectArgv(&.{"bun"}, built.toolchains);
+    try std.testing.expectEqualDeep(@as([]const root.StoreRequest, &.{ .{ .role = "bun_packages", .label = "//:bun-store" }, .{ .role = "extra", .label = "//x:extra" } }), built.stores);
     try std.testing.expectEqualDeep(@as([]const EnvVar, &.{ .{ .key = "PATH", .value = "/opt/bin" }, .{ .key = "CI", .value = "1" } }), built.env);
     try std.testing.expectEqual(@as(usize, 0), built.platform_properties.len);
     try std.testing.expectEqual(root.Exec.any, built.exec);
@@ -431,6 +442,7 @@ test "build collects outputs, env, toolchains and the argv" {
     try expectArgv(&.{ "bun", "x", "dist/y" }, simple.argv);
     try expectArgv(&.{"dist/y"}, simple.outputs);
     try std.testing.expectEqualDeep(@as([]const EnvVar, &default_env), simple.env);
+    try std.testing.expectEqual(@as(usize, 0), simple.stores.len);
 }
 
 test "env replaces a key by moving it to the end, outputs keep the first of duplicates" {

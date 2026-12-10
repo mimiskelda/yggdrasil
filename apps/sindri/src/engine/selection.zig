@@ -1568,7 +1568,7 @@ test "a wildcard selection checks the rules' protocol before reading a declarati
     defer diag.deinit();
     const gpa = std.testing.allocator;
     try std.testing.expectError(error.UnsupportedRuleProtocol, select(std.testing.io, gpa, fx.root, fx.root, &fx.cfg, &fx.env, .{ .patterns = &.{"//modules/..."} }, &diag));
-    try std.testing.expectEqualStrings("rules at rules speak rule protocol 1; this Sindri speaks 4: update the rules pin (or rules_dir) to rules for protocol 4", diag.get().?);
+    try std.testing.expectEqualStrings("rules at rules speak rule protocol 1; this Sindri speaks 5: update the rules pin (or rules_dir) to rules for protocol 5", diag.get().?);
     try fx.expectLabels(.{ .patterns = &.{"//modules/net:mod"} }, &.{"//modules/net:mod"});
 }
 

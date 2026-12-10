@@ -28,14 +28,21 @@ genrule "wasm" {
     cmd "R=\"$PWD\"; export ZIG_GLOBAL_CACHE_DIR=\"$R/.zig-global-cache\" ZIG_LOCAL_CACHE_DIR=\"$R/.zig-cache\"; mkdir -p \"$ZIG_GLOBAL_CACHE_DIR\" && tar -xJf libs/zig/curl/zig-cache.tar.xz -C \"$ZIG_GLOBAL_CACHE_DIR\" && (cd libs/zig/plugin-go && zig build -Doptimize=ReleaseSmall --prefix \"$R/.zig-out\") && cp .zig-out/bin/plugin-go.wasm libs/zig/plugin-go/plugin-go.wasm"
 }
 
-// The Go module stores (WORKSPACE.kdl `go_fixture_single`, `go_fixture_work`)
+// The Go module stores (`:fixture-single-store`, WORKSPACE.kdl `go_fixture_work`)
 // end to end: a module importing rsc.io/quote/v3 (and through it rsc.io/sampler
 // and golang.org/x/text) is vetted, tested and run with the pinned `go`
 // toolchain, offline, with the module cache set to the store. The go.work
 // fixture pins golang.org/x/text only in go.work.sum.
+plugin_store "fixture-single-store" {
+    plugin "go"
+    srcs "testdata/single/go.sum"
+}
+
 genrule "fixture-single" {
     srcs "testdata/single/go.mod" "testdata/single/go.sum" "testdata/single/main.go" "testdata/single/main_test.go"
-    toolchains "go" "go_fixture_single"
+    deps ":fixture-single-store"
+    toolchains "go"
+    stores "go_fixture_single=:fixture-single-store"
     outs "fixture-single.txt"
     cmd "set -eu; export GOMODCACHE=\"$SINDRI_TOOLCHAIN_GO_FIXTURE_SINGLE\" GOPROXY=off GOSUMDB=off GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOENV=off GOWORK=off CGO_ENABLED=0 GOCACHE=\"$PWD/.go-cache\" GOPATH=\"$PWD/.go-path\"; out=\"$PWD/libs/zig/plugin-go/fixture-single.txt\"; cd libs/zig/plugin-go/testdata/single; go vet ./...; go test -count=1 ./... > \"$out\"; go run . >> \"$out\"; go list -m all >> \"$out\""
 }

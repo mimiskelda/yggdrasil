@@ -172,6 +172,7 @@ test {
     _ = @import("engine/out_stat.zig");
     _ = @import("engine/shared_store_e2e_test.zig");
     _ = @import("engine/plugin_store_e2e_test.zig");
+    _ = @import("engine/target_store_e2e_test.zig");
     _ = pin;
     _ = @import("engine/pin_e2e_test.zig");
     _ = remote.proto;
