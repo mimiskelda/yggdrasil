@@ -1,6 +1,6 @@
 # plugin-terraform
 
-The Terraform / OpenTofu [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 1), which finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan, apply and module vendoring targets next to it; and `store` (store protocol 3), which turns a `.terraform.lock.hcl` into an offline provider mirror ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the resolver has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md) and [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md); the rules are in [`libs/zig/build-rules`](../../roc/build-rules/README.md#terraform--opentofu).
+The Terraform / OpenTofu [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 1), which finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan, apply and module vendoring targets next to it; and `store` (store protocol 3), which turns a `.terraform.lock.hcl` into an offline provider mirror ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md) and [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md); the rules are in [`libs/zig/build-rules`](../build-rules/README.md#terraform--opentofu).
 
 ```kdl
 // WORKSPACE.kdl
@@ -40,7 +40,7 @@ To move it to another release, run `sindri pin plugin terraform <version> --from
 
 ## Format, validate, plan and apply targets
 
-Next to each `terraform_module` the resolver returns the targets of the [Terraform rules](../../roc/build-rules/README.md#terraform--opentofu), each with only `deps ":<module>"`, and `providers` on a `validate` whose module a store pins (below; [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md)):
+Next to each `terraform_module` the resolver returns the targets of the [Terraform rules](../build-rules/README.md#terraform--opentofu), each with only `deps ":<module>"`, and `providers` on a `validate` whose module a store pins (below; [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md)):
 
 ```kdl
 // infra/live/BUILD.kdl, a root module that needs no downloaded provider

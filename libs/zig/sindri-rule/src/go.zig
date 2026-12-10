@@ -4,6 +4,7 @@ const action = @import("action.zig");
 const attr = @import("attr.zig");
 const cmd_mod = @import("cmd.zig");
 const target_mod = @import("target.zig");
+const toolchain_mod = @import("toolchain.zig");
 const Context = root.Context;
 const Error = root.Error;
 const Input = root.Input;
@@ -31,7 +32,7 @@ pub fn workspaceProvider(ctx: *Context, ws: Workspace) Error!Provider {
 
 pub fn workspaceOfTarget(ctx: *Context, input: Input) Error!Workspace {
     const store = if (attr.get(input, "store") == null) "" else attr.string(input, "store") orelse return ctx.fail("attribute 'store' must be a string", .{});
-    for (store) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return ctx.fail("attribute 'store' must name a WORKSPACE.kdl store (letters, digits and '_'), got '{s}'", .{store});
+    if (store.len > 0 and !toolchain_mod.isName(store)) return ctx.fail("attribute 'store' must name a WORKSPACE.kdl store (a lowercase letter, then [a-z0-9_]), got '{s}'", .{store});
     return .{ .dir = input.pkg, .work = root.contains(input.srcs, "go.work"), .store = store };
 }
 

@@ -5,6 +5,7 @@ const attr = @import("attr.zig");
 const cmd_mod = @import("cmd.zig");
 const rust = @import("rust.zig");
 const target_mod = @import("target.zig");
+const toolchain = @import("toolchain.zig");
 const Context = root.Context;
 const Error = root.Error;
 const Input = root.Input;
@@ -166,7 +167,7 @@ fn parseOption(ctx: *Context, entry: []const u8) Error!ToolchainOption {
         const eq = std.mem.indexOfScalar(u8, entry, '=').?;
         const option = entry[0..eq];
         const tool = entry[eq + 1 ..];
-        if (isOption(option) and isToolchain(tool)) return .{ .option = option, .tool = tool };
+        if (isOption(option) and toolchain.isName(tool)) return .{ .option = option, .tool = tool };
     }
     return ctx.fail("attribute 'toolchain_options' entries must be '<option>=<toolchain>', got '{s}'", .{entry});
 }
@@ -176,7 +177,7 @@ fn toolchainList(ctx: *Context, extra: []const []const u8, options: []const Tool
     const tools = try ctx.arena.alloc([]const u8, options.len);
     for (options, tools) |o, *t| t.* = o.tool;
     for (try ctx.concat([]const u8, &.{ &.{"zig"}, extra, tools })) |tool| {
-        if (!isToolchain(tool)) return ctx.fail("attribute 'toolchains' must name WORKSPACE.kdl toolchains, got '{s}'", .{tool});
+        if (!toolchain.isName(tool)) return ctx.fail("attribute 'toolchains' must name WORKSPACE.kdl toolchains, got '{s}'", .{tool});
         if (!root.contains(out.items, tool)) try out.append(ctx.arena, tool);
     }
     return out.items;
@@ -185,12 +186,6 @@ fn toolchainList(ctx: *Context, extra: []const []const u8, options: []const Tool
 fn isOption(s: []const u8) bool {
     if (s.len == 0) return false;
     for (s) |b| if (!(isLower(b) or (b >= 'A' and b <= 'Z') or isDigit(b) or b == '_' or b == '-' or b == '.')) return false;
-    return true;
-}
-
-fn isToolchain(s: []const u8) bool {
-    if (s.len == 0 or !isLower(s[0])) return false;
-    for (s[1..]) |b| if (!(isLower(b) or isDigit(b) or b == '_')) return false;
     return true;
 }
 

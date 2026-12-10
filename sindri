@@ -359,7 +359,7 @@ download() {
 # sindri-prebuilt-$HASH, which the main pipeline publishes for each source
 # hash (Linux only) and the release pipeline completes (macOS). The checksum is
 # the sidecar published with it: the same repository, whose release assets
-# only its pipeline writes. Needs a token (the repository is private), and
+# only its pipeline writes. Needs a token, and
 # gives up within seconds when the API is unreachable.
 hash_release_entry() {
     token=$(github_token)

@@ -6,7 +6,7 @@ pub const declared_providers = .{ "DefaultInfo", "PublishInfo" };
 pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     const honours_dry_run = try sr.attr.boolOr(ctx, input, "dry_run", false);
     const first: []const sr.action.Step = if (honours_dry_run) &.{} else try ctx.list(sr.action.Step, &.{try refuseDryRun(ctx, input.label)});
-    return sr.target.withMarker(ctx, try sr.bun.scriptOrEntryTargetWith(ctx, input, first), "PublishInfo");
+    return sr.target.asPublish(ctx, try sr.bun.scriptOrEntryTargetWith(ctx, input, first));
 }
 
 fn refuseDryRun(ctx: *sr.Context, label: []const u8) sr.Error!sr.action.Step {

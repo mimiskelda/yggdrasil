@@ -4,7 +4,7 @@ const sr = @import("sindri_rule");
 pub const declared_providers = .{ "DefaultInfo", "ServeInfo" };
 
 pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
-    return sr.target.withMarker(ctx, try sr.bun.scriptOrEntryTarget(ctx, input), "ServeInfo");
+    return sr.target.asServe(ctx, try sr.bun.scriptOrEntryTarget(ctx, input));
 }
 
 const testing = sr.testing;

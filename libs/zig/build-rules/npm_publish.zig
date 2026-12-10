@@ -36,7 +36,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     }});
     var unpublished = info;
     unpublished.publish_files = 0;
-    return npm.addProvider(ctx, try target.withMarker(ctx, out, "PublishInfo"), unpublished);
+    return npm.addProvider(ctx, try target.asPublish(ctx, out), unpublished);
 }
 
 const testing = sr.testing;
