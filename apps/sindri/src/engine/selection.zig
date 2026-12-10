@@ -6,11 +6,12 @@ const tags_mod = @import("../loader/target_tags.zig");
 const build_file = @import("../loader/build_file.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const glob_match = @import("../loader/glob_match.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const select_mod = @import("../loader/select.zig");
 const graph_mod = @import("graph.zig");
 const affected_mod = @import("affected.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
+const failure_report = @import("failure_report.zig");
 const rule_decl = @import("../loader/rule_decl.zig");
 const rule_decls = @import("rule_decls.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
@@ -140,7 +141,7 @@ pub fn select(
     errdefer if (!arena_owned_by_result) arena.deinit();
     const a = arena.allocator();
 
-    const ws_source = try readWorkspaceFile(io, a, workspace_root, fs_mod.workspace_filename, fs_mod.max_kdl_bytes);
+    const ws_source = try readWorkspaceFile(io, a, workspace_root, path_mod.workspace_filename, path_mod.max_kdl_bytes);
     var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
     defer ws_config.deinit();
     var own_rules = rules_source.Resolver.init(gpa, workspace_root, null, null);
@@ -197,7 +198,7 @@ pub fn select(
     };
 
     const universe_pkgs = try discoverPackages(io, gpa, a, workspace_root, includes.items, excludes.items, req.allow_empty, diag);
-    std.mem.sort([]const u8, universe_pkgs.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, universe_pkgs.items, {}, path_mod.lessThanStr);
 
     var stats: Stats = .{ .packages_indexed = universe_pkgs.items.len };
     var decls: ?rule_decls.Cache = null;
@@ -282,7 +283,7 @@ pub fn select(
         }
     }
 
-    std.mem.sort([]const u8, candidates.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, candidates.items, {}, path_mod.lessThanStr);
     const none_of_kind = req.only != null and candidates.items.len == 0 and stats.other_behaviour > 0;
 
     var result: Selection = .{
@@ -389,9 +390,9 @@ fn narrowToAffected(
     };
     if (global_input == null) {
         for (changed) |cf| {
-            if (!std.mem.eql(u8, cf.path, fs_mod.workspace_filename)) continue;
-            const old = try gitShowOptional(io, s, workspace_root, merge_base, fs_mod.workspace_filename);
-            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, s, workspace_root, fs_mod.workspace_filename, fs_mod.max_kdl_bytes);
+            if (!std.mem.eql(u8, cf.path, path_mod.workspace_filename)) continue;
+            const old = try gitShowOptional(io, s, workspace_root, merge_base, path_mod.workspace_filename);
+            const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, s, workspace_root, path_mod.workspace_filename, path_mod.max_kdl_bytes);
             if (try affected_mod.workspaceChangedIgnoringTags(s, old, new)) global_input = cf.path;
         }
     }
@@ -512,7 +513,7 @@ fn narrowToAffected(
         var build_changes: std.ArrayList(affected_mod.BuildFileChange) = .empty;
         for (changed) |cf| {
             var c = cf;
-            if (fs_mod.isBuildFile(cf.path)) {
+            if (path_mod.isBuildFile(cf.path)) {
                 try owned.append(s, c);
                 const pkg = buildFilePackage(cf.path);
                 if (!loaded_pkgs.contains(pkg)) continue;
@@ -526,7 +527,7 @@ fn narrowToAffected(
             try owned.append(s, c);
         }
 
-        std.mem.sort([]const u8, workspace_targets.items, {}, fs_mod.lessThanStr);
+        std.mem.sort([]const u8, workspace_targets.items, {}, path_mod.lessThanStr);
         try direct.appendSlice(s, workspace_targets.items);
         try direct.appendSlice(s, try affected_mod.directlyAffected(s, index_targets, owned.items, build_changes.items));
         for (bun_inputs.items) |*bi| {
@@ -616,7 +617,7 @@ fn runAffectedPlugin(
         error.OutOfMemory => error.OutOfMemory,
         else => {
             var why: Io.Writer.Allocating = .init(ctx.s);
-            diagnostic.writeMessage(ctx.io, &why.writer, local.get() orelse @errorName(err)) catch return error.OutOfMemory;
+            failure_report.writeMessage(ctx.io, &why.writer, local.get() orelse @errorName(err)) catch return error.OutOfMemory;
             return .{ .fallback = why.written() };
         },
     };
@@ -1161,7 +1162,7 @@ fn visitDirInner(
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         switch (entry.kind) {
-            .file, .sym_link => if (std.mem.eql(u8, entry.name, fs_mod.build_filename)) {
+            .file, .sym_link => if (std.mem.eql(u8, entry.name, path_mod.build_filename)) {
                 visit.has_build = true;
             },
             .directory => {
@@ -1192,7 +1193,7 @@ fn subtreeExcluded(excludes: []const pattern_mod.Pattern, dir: []const u8) bool 
 }
 
 fn hasBuildFile(io: Io, a: Allocator, root_dir: Io.Dir, pkg: []const u8) !bool {
-    const rel = if (pkg.len == 0) try a.dupe(u8, fs_mod.build_filename) else try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg, fs_mod.build_filename });
+    const rel = if (pkg.len == 0) try a.dupe(u8, path_mod.build_filename) else try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg, path_mod.build_filename });
     root_dir.access(io, rel, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -1201,28 +1202,28 @@ fn hasBuildFile(io: Io, a: Allocator, root_dir: Io.Dir, pkg: []const u8) !bool {
 }
 
 fn readWorkspaceFile(io: Io, a: Allocator, ws_root: []const u8, rel: []const u8, limit: usize) ![]const u8 {
-    if (!fs_mod.isCleanRelativePath(rel)) return error.FileOutsideWorkspace;
+    if (!path_mod.isCleanRelativePath(rel)) return error.FileOutsideWorkspace;
     var root_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
     defer root_dir.close(io);
     const root_real = try root_dir.realPathFileAlloc(io, ".", a);
     defer a.free(root_real);
     const real = try root_dir.realPathFileAlloc(io, rel, a);
     defer a.free(real);
-    if (!fs_mod.isWithinRoot(root_real, real)) return error.FileOutsideWorkspace;
+    if (!path_mod.isWithinRoot(root_real, real)) return error.FileOutsideWorkspace;
     return Io.Dir.cwd().readFileAlloc(io, real, a, .limited(limit));
 }
 
 fn readBuildFile(io: Io, a: Allocator, ws_root: []const u8, pkg: []const u8) ![]const u8 {
     const path = if (pkg.len == 0)
-        try Io.Dir.path.join(a, &.{ ws_root, fs_mod.build_filename })
+        try Io.Dir.path.join(a, &.{ ws_root, path_mod.build_filename })
     else
-        try Io.Dir.path.join(a, &.{ ws_root, pkg, fs_mod.build_filename });
-    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(fs_mod.max_kdl_bytes));
+        try Io.Dir.path.join(a, &.{ ws_root, pkg, path_mod.build_filename });
+    return Io.Dir.cwd().readFileAlloc(io, path, a, .limited(path_mod.max_kdl_bytes));
 }
 
 fn buildFilePackage(path: []const u8) []const u8 {
-    if (std.mem.eql(u8, path, fs_mod.build_filename)) return "";
-    return path[0 .. path.len - fs_mod.build_filename.len - 1];
+    if (std.mem.eql(u8, path, path_mod.build_filename)) return "";
+    return path[0 .. path.len - path_mod.build_filename.len - 1];
 }
 
 pub fn ownerPackage(io: Io, a: Allocator, ws_root: []const u8, path: []const u8) !?[]const u8 {

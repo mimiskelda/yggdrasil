@@ -5,7 +5,7 @@ const local_cas = @import("../cas/local_cas.zig");
 const fetch_mod = @import("../cas/fetch.zig");
 const digest_mod = @import("../cas/digest.zig");
 const workspace_mod = @import("../loader/workspace.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const validate = @import("../loader/validate.zig");
 const wasm_host = @import("../rule_host/wasm_host.zig");
 const rule_cache = @import("../rule_host/rule_cache.zig");
@@ -478,7 +478,7 @@ const HashStore = struct {
             off += n;
         }
         job.sha256 = sha.finalResult();
-        job.executable = fs_mod.isExecutableMode((try file.stat(h.io)).permissions);
+        job.executable = path_mod.isExecutableMode((try file.stat(h.io)).permissions);
     }
 };
 

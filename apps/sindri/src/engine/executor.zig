@@ -8,7 +8,7 @@ const merkle = @import("../cas/merkle.zig");
 const action_cache = @import("../cas/action_cache.zig");
 const action_key = @import("../ir/action_key.zig");
 const read_only_tree = @import("../cas/read_only_tree.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const ir = @import("../ir/ir.zig");
 const failure_report = @import("failure_report.zig");
 const toolchains_mod = @import("toolchains.zig");
@@ -153,7 +153,7 @@ pub const SandboxExecutor = struct {
         if (req.action.argv.len == 0) return error.EmptyArgv;
 
         for (req.action.outputs) |out_path| {
-            if (!fs_mod.isCleanRelativePath(out_path)) return error.InvalidOutputPath;
+            if (!path_mod.isCleanRelativePath(out_path)) return error.InvalidOutputPath;
             if (isBelowMountDir(out_path)) return error.InvalidOutputPath;
         }
         std.debug.assert(req.toolchains.len == req.action.toolchains.len);
@@ -380,7 +380,7 @@ pub fn materializeFile(
     is_executable: bool,
     opts: MaterializeOptions,
 ) !void {
-    if (!fs_mod.isCleanRelativePath(rel_path)) return error.InvalidOutputPath;
+    if (!path_mod.isCleanRelativePath(rel_path)) return error.InvalidOutputPath;
     const parent = Io.Dir.path.dirname(rel_path);
     if (parent) |p| {
         if (p.len > 0) {
@@ -527,7 +527,7 @@ fn openCheckedOutput(io: Io, allocator: Allocator, sandbox_dir: Io.Dir, sandbox_
         keep_probe = true;
         break :blk probe;
     };
-    return .{ .file = file, .is_executable = fs_mod.isExecutableMode(st.permissions) };
+    return .{ .file = file, .is_executable = path_mod.isExecutableMode(st.permissions) };
 }
 
 fn checkInSandbox(sandbox_real: []const u8, real: []const u8, out_path: []const u8, diag: ?*diagnostic.Diagnostic) ![]const u8 {

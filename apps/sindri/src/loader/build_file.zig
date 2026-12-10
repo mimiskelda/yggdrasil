@@ -1,10 +1,9 @@
 const std = @import("std");
-const Io = std.Io;
 const kdl = @import("kdl");
 const Allocator = std.mem.Allocator;
 const label_mod = @import("label.zig");
 const select_mod = @import("select.zig");
-const fs_mod = @import("fs.zig");
+const path_mod = @import("path.zig");
 const glob_match = @import("glob_match.zig");
 const timeout_mod = @import("timeout.zig");
 const attempts_mod = @import("attempts.zig");
@@ -94,27 +93,6 @@ pub const GlobExpander = struct {
 
     pub fn expand(self: GlobExpander, allocator: Allocator, pattern: []const u8, excludes: []const []const u8) anyerror![]const []const u8 {
         return self.expandFn(self.ctx, allocator, pattern, excludes);
-    }
-
-    pub fn fromDir(io: Io, dir: Io.Dir) DirGlobCtx {
-        return .{ .io = io, .dir = dir };
-    }
-};
-
-pub const DirGlobCtx = struct {
-    io: Io,
-    dir: Io.Dir,
-
-    pub fn expander(self: *const DirGlobCtx) GlobExpander {
-        return .{
-            .ctx = self,
-            .expandFn = expandDirFn,
-        };
-    }
-
-    fn expandDirFn(ctx: *const anyopaque, allocator: Allocator, pattern: []const u8, excludes: []const []const u8) anyerror![]const []const u8 {
-        const self: *const DirGlobCtx = @ptrCast(@alignCast(ctx));
-        return fs_mod.expandGlob(self.io, allocator, self.dir, pattern, excludes);
     }
 };
 
@@ -220,8 +198,8 @@ fn parseTarget(
 }
 
 pub fn buildFilePath(buf: []u8, package_path: []const u8) []const u8 {
-    if (package_path.len == 0) return fs_mod.build_filename;
-    return std.fmt.bufPrint(buf, "{s}/{s}", .{ package_path, fs_mod.build_filename }) catch fs_mod.build_filename;
+    if (package_path.len == 0) return path_mod.build_filename;
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ package_path, path_mod.build_filename }) catch path_mod.build_filename;
 }
 
 const Failure = struct {
@@ -604,16 +582,35 @@ fn upsertAttr(a: Allocator, attrs: *std.ArrayList(AttrEntry), key: []const u8, v
     });
 }
 
+const FileList = struct {
+    files: []const []const u8,
+
+    fn expander(self: *const FileList) GlobExpander {
+        return .{ .ctx = self, .expandFn = expandFn };
+    }
+
+    fn expandFn(ctx: *const anyopaque, allocator: Allocator, pattern: []const u8, excludes: []const []const u8) anyerror![]const []const u8 {
+        const self: *const FileList = @ptrCast(@alignCast(ctx));
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |p| allocator.free(p);
+            out.deinit(allocator);
+        }
+        for (self.files) |f| {
+            if (!glob_match.match(pattern, f)) continue;
+            const excluded = for (excludes) |e| {
+                if (glob_match.match(e, f)) break true;
+            } else false;
+            if (!excluded) try out.append(allocator, try allocator.dupe(u8, f));
+        }
+        std.mem.sort([]const u8, out.items, {}, path_mod.lessThanStr);
+        return out.toOwnedSlice(allocator);
+    }
+};
+
 test "parseBuildFile resolves select, globs, deps, and attributes" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "src/net");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/net/b.zig", .data = "" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/net/a.zig", .data = "" });
+    const tree: FileList = .{ .files = &.{ "src/net/b.zig", "src/net/a.zig", "src/other/c.zig" } };
 
     const src =
         \\zig_binary "server" {
@@ -637,8 +634,7 @@ test "parseBuildFile resolves select, globs, deps, and attributes" {
     var cfg = BuildConfig.init(gpa, "linux", "x86_64");
     defer cfg.deinit();
 
-    const dir_ctx = GlobExpander.fromDir(io, tmp.dir);
-    var pkg = try parseBuildFile(gpa, "apps/api", src, &cfg, dir_ctx.expander());
+    var pkg = try parseBuildFile(gpa, "apps/api", src, &cfg, tree.expander());
     defer pkg.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), pkg.targets.len);
@@ -664,19 +660,10 @@ test "parseBuildFile resolves select, globs, deps, and attributes" {
 
 test "parseBuildFile applies a glob's exclude patterns and rejects other glob children" {
     const gpa = std.testing.allocator;
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io, "ts/a/dist");
-    try tmp.dir.writeFile(io, .{ .sub_path = "ts/a/index.ts", .data = "" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ts/a/dist/index.js", .data = "" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "ts/a/index.test.ts", .data = "" });
+    const tree: FileList = .{ .files = &.{ "ts/a/index.ts", "ts/a/dist/index.js", "ts/a/index.test.ts" } };
 
     var cfg = BuildConfig.init(gpa, "linux", "x86_64");
     defer cfg.deinit();
-    const dir_ctx = GlobExpander.fromDir(io, tmp.dir);
 
     const src =
         \\ts_library "tree" {
@@ -687,7 +674,7 @@ test "parseBuildFile applies a glob's exclude patterns and rejects other glob ch
         \\    }
         \\}
     ;
-    var pkg = try parseBuildFile(gpa, "gen", src, &cfg, dir_ctx.expander());
+    var pkg = try parseBuildFile(gpa, "gen", src, &cfg, tree.expander());
     defer pkg.deinit();
     const srcs = pkg.findTarget("tree").?.srcs;
     try std.testing.expectEqual(@as(usize, 1), srcs.len);
@@ -709,7 +696,7 @@ test "parseBuildFile applies a glob's exclude patterns and rejects other glob ch
         ,
     };
     for (bad_globs) |bad| {
-        try std.testing.expectError(error.InvalidGlob, parseBuildFile(gpa, "gen", bad, &cfg, dir_ctx.expander()));
+        try std.testing.expectError(error.InvalidGlob, parseBuildFile(gpa, "gen", bad, &cfg, tree.expander()));
     }
 }
 

@@ -8,7 +8,7 @@ const workspace_mod = @import("../loader/workspace.zig");
 const pattern_mod = @import("../loader/pattern.zig");
 const glob_match = @import("../loader/glob_match.zig");
 const gitignore = @import("../loader/gitignore.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const wasm_host = @import("../rule_host/wasm_host.zig");
 const rule_cache = @import("../rule_host/rule_cache.zig");
 const LocalCas = @import("../cas/local_cas.zig").LocalCas;
@@ -82,7 +82,7 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     var root = try Io.Dir.openDirAbsolute(io, opts.workspace_root, .{ .iterate = true });
     defer root.close(io);
 
-    const ws_src = try root.readFileAlloc(io, fs_mod.workspace_filename, a, .limited(fs_mod.max_kdl_bytes));
+    const ws_src = try root.readFileAlloc(io, path_mod.workspace_filename, a, .limited(path_mod.max_kdl_bytes));
     var ws = workspace_mod.parseReporting(gpa, ws_src, diag) catch |err| {
         if (diag == null or diag.?.get() == null) diagnostic.report(diag, "WORKSPACE.kdl: {s}", .{@errorName(err)});
         return err;
@@ -166,10 +166,10 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         if (selected.items.len == 0) continue;
 
         const build_path = if (pkg.dir.len == 0)
-            fs_mod.build_filename
+            path_mod.build_filename
         else
-            try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg.dir, fs_mod.build_filename });
-        const current: ?[]const u8 = root.readFileAlloc(io, build_path, a, .limited(fs_mod.max_kdl_bytes)) catch |err| switch (err) {
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ pkg.dir, path_mod.build_filename });
+        const current: ?[]const u8 = root.readFileAlloc(io, build_path, a, .limited(path_mod.max_kdl_bytes)) catch |err| switch (err) {
             error.FileNotFound => null,
             else => return err,
         };
@@ -250,7 +250,7 @@ fn listFiles(io: Io, a: Allocator, root: Io.Dir, scopes: []const sync.Scope) ![]
             }
         }
     }
-    std.mem.sort([]const u8, out.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, out.items, {}, path_mod.lessThanStr);
     return out.items;
 }
 

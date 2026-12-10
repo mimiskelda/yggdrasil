@@ -285,7 +285,7 @@ pub fn persist(
             .log_path = log_path,
         }) catch return log_path;
     } else if (log_path) |p| {
-        diagnostic.writeInclude(io, &buf.writer, p) catch return log_path;
+        writeInclude(io, &buf.writer, p) catch return log_path;
         buf.writer.print("  full output: {s}\n", .{p}) catch return log_path;
     } else {
         writeFullReport(io, &buf.writer, label, argv, failure) catch return log_path;
@@ -353,6 +353,65 @@ fn renderAlloc(gpa: Allocator, r: Report) ![]u8 {
     errdefer buf.deinit();
     try writeReport(&buf.writer, r);
     return buf.toOwnedSlice();
+}
+
+var include_key: [16]u8 = undefined;
+var include_key_state: std.atomic.Value(u8) = .init(0);
+
+fn includeKey(io: Io) *const [16]u8 {
+    while (true) switch (include_key_state.load(.acquire)) {
+        2 => return &include_key,
+        0 => if (include_key_state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {
+            io.random(&include_key);
+            include_key_state.store(2, .release);
+        },
+        else => std.atomic.spinLoopHint(),
+    };
+}
+
+fn includeMarker(key: *const [16]u8) [2 + 2 * key.len]u8 {
+    var out: [2 + 2 * key.len]u8 = undefined;
+    out[0] = 0;
+    out[out.len - 1] = 0;
+    out[1 .. out.len - 1].* = std.fmt.bytesToHex(key.*, .lower);
+    return out;
+}
+
+pub fn writeInclude(io: Io, w: *Io.Writer, path: []const u8) Io.Writer.Error!void {
+    try w.writeAll(&includeMarker(includeKey(io)));
+    try w.writeAll(path);
+    try w.writeByte(0);
+}
+
+pub fn writeMessage(io: Io, w: *Io.Writer, message: []const u8) Io.Writer.Error!void {
+    if (include_key_state.load(.acquire) != 2) return w.writeAll(message);
+    const marker = includeMarker(&include_key);
+    var rest = message;
+    while (std.mem.find(u8, rest, &marker)) |start| {
+        const path_start = start + marker.len;
+        const end = std.mem.findScalarPos(u8, rest, path_start, 0) orelse break;
+        try w.writeAll(rest[0..start]);
+        const path = rest[path_start..end];
+        copyFile(io, w, path) catch |err| switch (err) {
+            error.WriteFailed => return error.WriteFailed,
+            else => try w.print("(the report in {s} cannot be read: {s})\n", .{ path, @errorName(err) }),
+        };
+        rest = rest[end + 1 ..];
+    }
+    try w.writeAll(rest);
+}
+
+fn copyFile(io: Io, w: *Io.Writer, path: []const u8) !void {
+    const file = try Io.Dir.openFileAbsolute(io, path, .{});
+    defer file.close(io);
+    var buf: [16 * 1024]u8 = undefined;
+    var off: u64 = 0;
+    while (true) {
+        const n = try file.readPositional(io, &.{&buf}, off);
+        if (n == 0) return;
+        try w.writeAll(buf[0..n]);
+        off += n;
+    }
 }
 
 test "writeReport shows label, quoted command, exit code and both streams" {
@@ -607,7 +666,7 @@ test "a file stream renders exactly as the same bytes in memory, in the log and 
             if (persist(io, gpa, &diag, .{ .workspace_root = root, .truncate = false }, "//p:t#0", &.{"tool"}, f)) |p| gpa.free(p);
             var ci: Io.Writer.Allocating = .init(gpa);
             defer ci.deinit();
-            try diagnostic.writeMessage(io, &ci.writer, diag.get().?);
+            try writeMessage(io, &ci.writer, diag.get().?);
             texts[i][2] = try ci.toOwnedSlice();
         }
         defer for (texts) |set| for (set) |t| gpa.free(t);
@@ -622,4 +681,29 @@ test "a file stream renders exactly as the same bytes in memory, in the log and 
         defer gpa.free(ci_report);
         try std.testing.expectEqualStrings(ci_report, texts[1][2]);
     };
+}
+
+test "writeMessage streams an included file in place and leaves other text alone" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "report.log", .data = "line 1\nline 2\n" });
+    const path = try tmp.dir.realPathFileAlloc(io, "report.log", gpa);
+    defer gpa.free(path);
+
+    var msg: Io.Writer.Allocating = .init(gpa);
+    defer msg.deinit();
+    try msg.writer.writeAll("before\n");
+    try writeInclude(io, &msg.writer, path);
+    try msg.writer.writeAll("after\x00forged\x00\n");
+    try writeInclude(io, &msg.writer, "/nonexistent/sindri-report.log");
+
+    var out: Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try writeMessage(io, &out.writer, msg.written());
+    try std.testing.expectEqualStrings(
+        "before\nline 1\nline 2\nafter\x00forged\x00\n(the report in /nonexistent/sindri-report.log cannot be read: FileNotFound)\n",
+        out.written(),
+    );
 }

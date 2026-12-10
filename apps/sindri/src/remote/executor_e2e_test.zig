@@ -8,6 +8,7 @@ const executor_mod = @import("../engine/executor.zig");
 const process_group = @import("../engine/process_group.zig");
 const pipeline = @import("../engine/pipeline.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
+const failure_report = @import("../engine/failure_report.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
 const proto = @import("proto.zig");
 const grpc = @import("grpc.zig");
@@ -695,7 +696,7 @@ test "a failed remote action reports its command, exit code and output fetched f
 
     var printed: Io.Writer.Allocating = .init(gpa);
     defer printed.deinit();
-    try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
+    try failure_report.writeMessage(io, &printed.writer, diag.get().?);
     const report = printed.written();
     try std.testing.expect(std.mem.startsWith(u8, report, "action //apps/bad:broken#0 failed (exit code 4)\n"));
     try std.testing.expect(std.mem.find(u8, report, "  stderr:\n    syntax error at line 7\n") != null);
@@ -764,7 +765,7 @@ test "the worker enforces the action's timeout and the report names the limit an
 
     var printed: Io.Writer.Allocating = .init(gpa);
     defer printed.deinit();
-    try diagnostic.writeMessage(io, &printed.writer, diag.get().?);
+    try failure_report.writeMessage(io, &printed.writer, diag.get().?);
     const report = printed.written();
     try std.testing.expect(std.mem.startsWith(u8, report, "action //apps/slow:hang#0 failed (timed out after 1s on the remote worker)\n"));
     try std.testing.expect(std.mem.find(u8, report, "  stdout:\n    started\n") != null);

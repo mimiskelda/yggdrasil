@@ -3,7 +3,7 @@ const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
 const label_mod = @import("../loader/label.zig");
 const glob_match = @import("../loader/glob_match.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
@@ -158,7 +158,7 @@ pub fn parseResolveResponse(
     for (packages) |pkg_val| {
         const pkg = try object(pkg_val, resolver, "a package", diag);
         const dir = try string(pkg.get("dir"), resolver, "package \"dir\"", diag);
-        if (!fs_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "package dir \"{s}\" is not a normalized workspace-relative path", .{dir});
+        if (!path_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "package dir \"{s}\" is not a normalized workspace-relative path", .{dir});
         if (!scope.covers(dir)) return invalid(diag, resolver, "package dir \"{s}\" is outside the resolver's include/exclude", .{dir});
         const targets = try array(pkg.get("targets"), resolver, "targets", diag);
         for (targets) |t_val| {
@@ -172,7 +172,7 @@ pub fn parseResolveResponse(
             for (deps_vals, deps) |d_val, *d| d.* = try parseDep(a, resolver, d_val, diag);
             const files: ?[]const []const u8 = if (t.get("files")) |v| try stringArray(a, v, resolver, "files", diag) else null;
             for (files orelse &.{}) |f| {
-                if (f.len == 0 or !fs_mod.isNormalizedDir(f)) return invalid(diag, resolver, "file \"{s}\" is not a normalized package-relative path", .{f});
+                if (f.len == 0 or !path_mod.isNormalizedDir(f)) return invalid(diag, resolver, "file \"{s}\" is not a normalized package-relative path", .{f});
             }
             try out.append(a, .{
                 .resolver = resolver,
@@ -199,7 +199,7 @@ fn parseAttrs(a: Allocator, resolver: []const u8, val: ?std.json.Value, diag: ?*
     while (it.next()) |entry| : (i += 1) {
         const key = entry.key_ptr.*;
         if (!validRule(key)) return invalid(diag, resolver, "attr key \"{s}\" is not a bare KDL identifier", .{key});
-        if (fs_mod.containsStr(&reserved_attr_keys, key)) return invalid(diag, resolver, "attr key \"{s}\" is reserved", .{key});
+        if (path_mod.containsStr(&reserved_attr_keys, key)) return invalid(diag, resolver, "attr key \"{s}\" is reserved", .{key});
         const what = try std.fmt.allocPrint(a, "attr \"{s}\"", .{key});
         out[i] = .{ .key = key, .value = try string(entry.value_ptr.*, resolver, what, diag) };
     }
@@ -215,7 +215,7 @@ fn parseDep(a: Allocator, resolver: []const u8, val: std.json.Value, diag: ?*Dia
     const dir = try string(obj.get("dir"), resolver, "dep \"dir\"", diag);
     const name = try string(obj.get("name"), resolver, "dep \"name\"", diag);
     if (obj.count() != 2) return invalid(diag, resolver, "a target dep has fields besides \"dir\" and \"name\"", .{});
-    if (!fs_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "dep dir \"{s}\" is not a normalized workspace-relative path", .{dir});
+    if (!path_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "dep dir \"{s}\" is not a normalized workspace-relative path", .{dir});
     _ = labelOf(a, dir, name) catch return invalid(diag, resolver, "dep name \"{s}\" is not a valid label name", .{name});
     return .{ .target = .{ .dir = dir, .name = name } };
 }
@@ -266,9 +266,9 @@ pub fn plan(a: Allocator, resolved: []const Resolved, diag: ?*Diagnostic) SyncEr
                     .target => |t| try labelOf(a, t.dir, t.name),
                 };
                 if (std.mem.eql(u8, dep_label, self_label)) continue;
-                if (!fs_mod.containsStr(deps.items, dep_label)) try deps.append(a, dep_label);
+                if (!path_mod.containsStr(deps.items, dep_label)) try deps.append(a, dep_label);
             }
-            std.mem.sort([]const u8, deps.items, {}, fs_mod.lessThanStr);
+            std.mem.sort([]const u8, deps.items, {}, path_mod.lessThanStr);
             try targets.append(a, .{ .rule = r.rule, .name = r.name, .srcs = r.srcs, .globs = r.globs, .files = if (r.files) |f| try sortedUnique(a, f) else null, .attrs = r.attrs, .deps = deps.items });
         }
         try packages.append(a, .{ .dir = dir, .targets = targets.items });
@@ -404,7 +404,7 @@ fn depsEdits(
         k.* = false;
         for (dn.typed_args) |arg| {
             const canonical = try canonicalDep(a, dir, label, arg.value, diag);
-            if (isKeep(arg.type_annotation) or fs_mod.containsStr(derived, canonical)) {
+            if (isKeep(arg.type_annotation) or path_mod.containsStr(derived, canonical)) {
                 try present.append(a, canonical);
                 last_kept = arg.span;
                 k.* = true;
@@ -417,7 +417,7 @@ fn depsEdits(
 
     var added: std.Io.Writer.Allocating = .init(a);
     for (derived) |d| {
-        if (fs_mod.containsStr(present.items, d)) continue;
+        if (path_mod.containsStr(present.items, d)) continue;
         added.writer.writeByte(' ') catch return error.OutOfMemory;
         kdl.writeString(&added.writer, shortLabel(dir, d)) catch return error.OutOfMemory;
         try changes.append(a, .{ .kind = .add_dep, .target = label, .detail = d });
@@ -568,7 +568,7 @@ fn srcsEdits(
             c.* = true;
         }
     }
-    std.mem.sort([]const u8, new_globs.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, new_globs.items, {}, path_mod.lessThanStr);
     const literal_args = try argsText(a, new_literals.items);
     const glob_args = try argsText(a, new_globs.items);
     for (new_literals.items) |f| try changes.append(a, .{ .kind = .add_src, .target = label, .detail = f });
@@ -912,7 +912,7 @@ fn isHorizontalSpace(ch: u8) bool {
 
 fn sortedUnique(a: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
     const sorted = try a.dupe([]const u8, items);
-    std.mem.sort([]const u8, sorted, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, sorted, {}, path_mod.lessThanStr);
     var n: usize = 0;
     for (sorted) |x| {
         if (n > 0 and std.mem.eql(u8, sorted[n - 1], x)) continue;

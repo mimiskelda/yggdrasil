@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const workspace_mod = @import("../loader/workspace.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const ir = @import("../ir/ir.zig");
 const local_cas = @import("../cas/local_cas.zig");
 const merkle = @import("../cas/merkle.zig");
@@ -184,7 +184,7 @@ pub const RuleScripts = struct {
                 try entries.append(gpa, .{
                     .path = path,
                     .digest = src.digest,
-                    .is_executable = fs_mod.isExecutableMode(src.permissions),
+                    .is_executable = path_mod.isExecutableMode(src.permissions),
                 });
             },
             else => {
@@ -707,7 +707,7 @@ const Ingest = struct {
 
     fn one(in: *const Ingest, job: *IngestJob) !void {
         const st = try in.dir.statFile(in.io, job.entry.path, .{});
-        job.entry.is_executable = fs_mod.isExecutableMode(st.permissions);
+        job.entry.is_executable = path_mod.isExecutableMode(st.permissions);
         job.entry.digest = try in.cas.putFile(in.io, in.dir, job.entry.path);
     }
 };

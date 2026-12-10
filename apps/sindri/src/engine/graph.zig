@@ -5,6 +5,7 @@ const label_mod = @import("../loader/label.zig");
 const workspace_mod = @import("../loader/workspace.zig");
 const build_file_mod = @import("../loader/build_file.zig");
 const select_mod = @import("../loader/select.zig");
+const path_mod = @import("../loader/path.zig");
 const fs_mod = @import("../loader/fs.zig");
 const tags_mod = @import("../loader/target_tags.zig");
 const glob_match = @import("../loader/glob_match.zig");
@@ -45,7 +46,7 @@ pub const ResolvedGraph = struct {
 
         var roots: std.ArrayList([]const u8) = .empty;
         for (root_labels_raw) |raw| try roots.append(a, try (try Label.parseCanonical(raw)).formatAlloc(a));
-        std.mem.sort([]const u8, roots.items, {}, fs_mod.lessThanStr);
+        std.mem.sort([]const u8, roots.items, {}, path_mod.lessThanStr);
         var unique: usize = 0;
         for (roots.items) |r| {
             if (unique > 0 and std.mem.eql(u8, roots.items[unique - 1], r)) continue;
@@ -78,7 +79,7 @@ pub const ResolvedGraph = struct {
             try targets.append(a, try cloneTarget(a, t));
             try packages.append(a, try a.dupe(u8, t.package));
         }
-        std.mem.sort([]const u8, packages.items, {}, fs_mod.lessThanStr);
+        std.mem.sort([]const u8, packages.items, {}, path_mod.lessThanStr);
         unique = 0;
         for (packages.items) |p| {
             if (unique > 0 and std.mem.eql(u8, packages.items[unique - 1], p)) continue;
@@ -263,14 +264,14 @@ fn parsePackageFromDisk(
     };
     defer pkg_dir.close(io);
 
-    const build_source = pkg_dir.readFileAlloc(io, fs_mod.build_filename, gpa, .limited(fs_mod.max_kdl_bytes)) catch |err| switch (err) {
+    const build_source = pkg_dir.readFileAlloc(io, path_mod.build_filename, gpa, .limited(path_mod.max_kdl_bytes)) catch |err| switch (err) {
         error.FileNotFound => return error.PackageNotFound,
         else => return err,
     };
     defer gpa.free(build_source);
 
-    const dir_ctx = build_file_mod.GlobExpander.fromDir(io, pkg_dir);
-    var pkg = try build_file_mod.parseBuildFileReporting(gpa, pkg_path, build_source, config, dir_ctx.expander(), diag);
+    const dir_glob: fs_mod.DirGlob = .{ .io = io, .dir = pkg_dir };
+    var pkg = try build_file_mod.parseBuildFileReporting(gpa, pkg_path, build_source, config, dir_glob.expander(), diag);
     errdefer pkg.deinit();
     try resolvePackageTags(&pkg, vocab, diag);
     return pkg;
@@ -331,12 +332,12 @@ pub fn loadTargetGraphRootsWith(
         const lbl = try Label.parseCanonical(raw);
         try root_canon.append(gpa, try lbl.formatAlloc(gpa));
     }
-    std.mem.sort([]const u8, root_canon.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, root_canon.items, {}, path_mod.lessThanStr);
 
-    const ws_path = try Io.Dir.path.join(gpa, &.{ workspace_root, fs_mod.workspace_filename });
+    const ws_path = try Io.Dir.path.join(gpa, &.{ workspace_root, path_mod.workspace_filename });
     defer gpa.free(ws_path);
 
-    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(fs_mod.max_kdl_bytes));
+    const ws_source = try Io.Dir.cwd().readFileAlloc(io, ws_path, gpa, .limited(path_mod.max_kdl_bytes));
     defer gpa.free(ws_source);
 
     var ws_config = try workspace_mod.parseReporting(gpa, ws_source, options.diagnostic);
@@ -469,7 +470,7 @@ pub fn loadTargetGraphRootsWith(
     while (pit.next()) |k| {
         try parsed_pkgs.append(a, try a.dupe(u8, k.*));
     }
-    std.mem.sort([]const u8, parsed_pkgs.items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, parsed_pkgs.items, {}, path_mod.lessThanStr);
 
     var roots_out: std.ArrayList([]const u8) = .empty;
     for (root_canon.items, 0..) |r, i| {

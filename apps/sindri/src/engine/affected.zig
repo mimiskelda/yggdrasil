@@ -1,7 +1,7 @@
 const std = @import("std");
 const kdl = @import("kdl");
 const glob_match = @import("../loader/glob_match.zig");
-const fs_mod = @import("../loader/fs.zig");
+const path_mod = @import("../loader/path.zig");
 const query_graph = @import("query_graph.zig");
 const Allocator = std.mem.Allocator;
 
@@ -350,7 +350,7 @@ pub const BuildFileChange = struct {
 };
 
 fn sortStrings(items: [][]const u8) void {
-    std.mem.sort([]const u8, items, {}, fs_mod.lessThanStr);
+    std.mem.sort([]const u8, items, {}, path_mod.lessThanStr);
 }
 
 fn targetNameOf(label: []const u8) []const u8 {
@@ -402,7 +402,7 @@ pub fn directlyAffected(
 
     for (changed, listed) |cf, is_listed| {
         if (cf.kind == .deleted) markGlobMatches(targets, cf.path, hit);
-        if (fs_mod.isBuildFile(cf.path) or is_listed or cf.kind != .deleted) continue;
+        if (path_mod.isBuildFile(cf.path) or is_listed or cf.kind != .deleted) continue;
         if (cf.owner_package) |pkg| {
             for (targets, 0..) |t, ti| {
                 if (std.mem.eql(u8, t.package, pkg)) hit[ti] = true;
@@ -945,7 +945,7 @@ fn markReaders(targets: []const IndexTarget, cf: ChangedFile, marked: []bool) vo
     }
     if (cf.kind != .deleted) return;
     markGlobMatches(targets, cf.path, marked);
-    if (listed or fs_mod.isBuildFile(cf.path)) return;
+    if (listed or path_mod.isBuildFile(cf.path)) return;
     const pkg = cf.owner_package orelse return;
     for (targets, marked) |t, *m| {
         if (std.mem.eql(u8, t.package, pkg)) m.* = true;
@@ -975,7 +975,7 @@ pub fn pluginAffected(
     const in_scope = try allocator.alloc(bool, targets.len);
     defer allocator.free(in_scope);
     for (targets, in_scope) |t, *s| {
-        s.* = t.all_packages or fs_mod.containsStr(labels, t.label);
+        s.* = t.all_packages or path_mod.containsStr(labels, t.label);
         for (packages) |p| {
             if (s.*) break;
             if (isAtOrBelow(t.package, p)) s.* = true;
