@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/mimiskelda/yggdrasil/compare/kdl-v1.4.0...kdl-v2.0.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sindri:** a top-level WORKSPACE.kdl node Sindri does not read now fails the load, naming the node, its line and the accepted names. A workspace that still carries an obsolete node, such as an old top-level `sync` block, must remove it.
+
+### Bug Fixes
+
+* **sindri:** locate WORKSPACE.kdl and BUILD.kdl load errors and reject unknown workspace nodes ([#144](https://github.com/mimiskelda/yggdrasil/issues/144)) ([8630895](https://github.com/mimiskelda/yggdrasil/commit/86308959e57ec4838cfaf9a470728c5f4763ce3f))
+
 ## [1.4.0](https://github.com/mimiskelda/hoddmimir/compare/kdl-v1.3.0...kdl-v1.4.0) (2026-12-04)
 
 
