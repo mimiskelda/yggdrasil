@@ -1,1 +1,1 @@
-{"label":"//:native","package":"","name":"native","rule":"bun_compile","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"entry_point":"cli.ts","output_path":"dist/cli"},"externals":{},"depset_files":{}}
+{"label":"//:native","package":"","name":"native","rule":"bun_compile","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//:bun-workspace","providers":[{"name":"BunWorkspaceInfo","fields":[{"key":"store","value":{"type":"string","value":"//:bun-workspace"}}]}]}],"attrs":{"entry_point":"cli.ts","output_path":"dist/cli"},"externals":{},"depset_files":{}}

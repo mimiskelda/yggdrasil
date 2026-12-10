@@ -25,20 +25,21 @@ tags {
 }
 
 // Plugins (apps/sindri/README.md#plugins): `sync` derives BUILD.kdl deps from
-// the sources (`sindri sync`); `include` covers every directory an import can reach.
-// `store "bun_packages"` is every npm package bun.lock pins, for the execution
-// platform: Sindri fetches each tarball the plugin names (checked against the
-// lockfile's sha512 integrity) and unpacks it the way Bun's install cache holds
-// it. Bun actions request it like a toolchain and install with
-// `bun install --offline`, so they need no network
+// the sources (`sindri sync`); `include` covers every directory an import can
+// reach, and the root's Bun workspace files, from which it writes the
+// `bun_workspace` target. That target defines the plugin's store of every npm
+// package bun.lock pins, for the execution platform: Sindri fetches each
+// tarball the plugin names (checked against the lockfile's sha512 integrity)
+// and unpacks it the way Bun's install cache holds it. Bun actions mount it as
+// `bun_packages` and install with `bun install --offline`, so they need no
+// network. `affected` narrows a bun.lock or root package.json change to the
+// workspace packages whose dependencies changed
 // (libs/zig/plugin-typescript/README.md).
 plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
     sync {
-        include "apps/**" "scripts/**"
+        include "apps/**" "scripts/**" "package.json" "bun.lock" "bunfig.toml"
     }
-    store "bun_packages" {
-        lockfile "bun.lock"
-    }
+    affected "bun.lock" "package.json"
 }
 // The root Cargo workspace's member crates, the root `cargo_lockfile` and the
 // root `cargo_workspace` (libs/zig/plugin-rust/README.md). `**` covers the root

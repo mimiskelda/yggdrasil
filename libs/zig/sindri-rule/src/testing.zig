@@ -10,6 +10,8 @@ pub fn num(text: []const u8) Value {
     return .{ .number_string = text };
 }
 
+pub const bun_workspace: root.Dep = .{ .label = "//:bun-workspace", .providers = &.{.{ .name = "BunWorkspaceInfo", .fields = &.{.{ .key = "store", .value = .{ .string = "//:bun-workspace" } }} }} };
+
 pub const Fixture = struct {
     state: *std.heap.ArenaAllocator,
     ctx: root.Context,

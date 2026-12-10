@@ -1,0 +1,1 @@
+{"depsets":[{"direct":[3],"generated":[],"transitive":[5,6]}],"actions":[],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]},{"name":"BunWorkspaceInfo","fields":[{"key":"store","value":{"type":"string","value":"//:bun-workspace"}}]}],"externals":[]}

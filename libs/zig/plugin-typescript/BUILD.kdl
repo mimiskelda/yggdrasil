@@ -31,3 +31,11 @@ genrule "wasm" {
     outs "plugin-typescript.wasm"
     cmd "R=\"$PWD\"; export ZIG_GLOBAL_CACHE_DIR=\"$R/.zig-global-cache\" ZIG_LOCAL_CACHE_DIR=\"$R/.zig-cache\"; mkdir -p \"$ZIG_GLOBAL_CACHE_DIR\" && tar -xJf libs/zig/curl/zig-cache.tar.xz -C \"$ZIG_GLOBAL_CACHE_DIR\" && (cd libs/zig/plugin-typescript && zig build -Doptimize=ReleaseSmall --prefix \"$R/.zig-out\") && cp .zig-out/bin/plugin-typescript.wasm libs/zig/plugin-typescript/plugin-typescript.wasm"
 }
+
+bun_test "affected-test" {
+    hermetic #false
+    srcs "affected.test.ts"
+    deps ":wasm" (keep)"//:install"
+    paths "libs/zig/plugin-typescript/affected.test.ts"
+    pass_through_env "SINDRI_LAUNCHER_OPTIMIZE"
+}

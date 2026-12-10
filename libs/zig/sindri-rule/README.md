@@ -21,7 +21,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 - `declared_providers` is a list of string literals (`.{ ... }`, `&.{ ... }` or a typed array) in one top-level `pub const` declaration. Sindri parses it from the source with `std.zig.Ast` to select targets by provider without compiling the rule; the library compares every result against it, and a rule that declares two built-in behaviours (`TestInfo`, `CheckInfo`, `FixInfo`, `PublishInfo`, `ServeInfo`) does not compile.
 - `rule` gets the decoded input and returns the output. `ctx.fail(fmt, args)` fails the rule with a message, which Sindri reports as `rule '<rule>' failed for <label>: <message>`. Everything a rule allocates comes from `ctx.arena` and lives for one evaluation.
 - A rule imports `std`, `sindri_rule` and, in an overlay, helper modules (`Helper.zig`, starting with an uppercase letter). It never imports another rule.
-- `test` blocks sit in the rule file. `sr.testing.Fixture` gives an arena, attribute builders (`withAttrs`, `str`, `num`, `strs`, `array`), `run`, `expectFailure` and `encode`.
+- `test` blocks sit in the rule file. `sr.testing.Fixture` gives an arena, attribute builders (`withAttrs`, `str`, `num`, `strs`, `array`), `run`, `expectFailure` and `encode`; `sr.testing.bun_workspace` is a `//:bun-workspace` dep that provides `BunWorkspaceInfo`, for the tests of installing Bun rules.
 
 ## Modules
 
@@ -32,7 +32,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 - `store`: target-defined plugin stores: the `StoreInfo` provider (`provider`, `decode`), `define(ctx, input, plugin, lockfiles)` (the `Output.store` definition, lock files among the target's srcs as workspace paths, and the provider) with `addDefinition`, and `requests(ctx, input, key)` (`role=label` entries checked against the deps' `StoreInfo`), which `Action.stores` and `target.RunTarget.stores` take.
 - `cmd`, `action`, `exec`, `toolchain`: typed commands, action steps rendered to an argv, the `ExecutableInfo` provider, and the shared toolchain run targets.
 - `rust`: the Rust and Cargo family's helpers: Cargo targets, the cached Cargo action and its prelude, the `RustDepsInfo`, `ZigCcRuntimeInfo` and `RustStaticLibInfo` providers.
-- `bun`: the Bun family's helpers (`runTarget`, `cachedTarget`, `cachedOrRun`, `scriptOrEntryTarget`, `scriptTarget`, `typeCheck`, `workspaceCheck`, `commandsOf`, ...).
+- `bun`: the Bun family's helpers (`runTarget`, `cachedTarget`, `cachedOrRun`, `scriptOrEntryTarget`, `scriptTarget`, `typeCheck`, `workspaceCheck`, `commandsOf`, ...) and the Bun workspace: the `BunWorkspaceInfo` provider (`workspaceProvider`, `workspaceOfTarget`), `workspaceStore`, `forwardWorkspace` and `installStores` (the `bun_packages` store request of an installing action).
 - `buf`: the Buf family's helpers (`generator`, `generatorToolchains`, `cachedTarget`, `require_workspace`).
 - `zig`: the Zig family's helpers: the shared `zig build` target of `zig_test`, `zig_cache` and `zig_install` (`target`), its commands and steps, the `ZigCacheInfo` and `ZigPrefixInfo` providers, and `nativeFlags`.
 - `npm`, `release`: the `NpmPackageInfo` and `ReleaseAssetInfo` providers (`provider`, `addProvider`, `fromDeps`).

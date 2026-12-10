@@ -44,7 +44,6 @@ pub const Result = struct {
     value: qe.Value,
     labels: []const []const u8,
     stats: Stats = .{},
-    bun_inputs: []const selection.BunInput = &.{},
     plugin_inputs: []const selection.PluginInput = &.{},
 
     pub fn deinit(self: *Result) void {
@@ -117,7 +116,6 @@ pub fn run(
         try roots.appendSlice(a, ls);
     }
     var affected_labels: std.StringHashMapUnmanaged([]const []const u8) = .empty;
-    var bun_inputs: std.ArrayList(selection.BunInput) = .empty;
     var plugin_inputs: std.ArrayList(selection.PluginInput) = .empty;
     for (needs.affected.items) |ref| {
         const key = ref orelse "";
@@ -131,12 +129,6 @@ pub fn run(
         }, diag);
         defer sel.deinit();
         const ls = try dupeStrings(a, sel.labels);
-        if (sel.affected) |aff| for (aff.bun_inputs) |bi| try bun_inputs.append(a, .{
-            .path = try a.dupe(u8, bi.path),
-            .changed_packages = try dupeStrings(a, bi.changed_packages),
-            .targets = try dupeStrings(a, bi.targets),
-            .fallback = if (bi.fallback) |f| try a.dupe(u8, f) else null,
-        });
         if (sel.affected) |aff| for (aff.plugin_inputs) |pi| try plugin_inputs.append(a, .{
             .plugin = try a.dupe(u8, pi.plugin),
             .files = try dupeStrings(a, pi.files),
@@ -244,7 +236,6 @@ pub fn run(
         .value = value,
         .labels = labels,
         .stats = stats,
-        .bun_inputs = bun_inputs.items,
         .plugin_inputs = plugin_inputs.items,
     };
 }

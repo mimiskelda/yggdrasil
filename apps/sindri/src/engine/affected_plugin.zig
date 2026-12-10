@@ -105,12 +105,10 @@ pub fn assign(
     a: Allocator,
     claim_lists: []const []const []const u8,
     changed: []const affected.ChangedFile,
-    skip: []const []const u8,
 ) Allocator.Error![]const []const affected.ChangedFile {
     const lists = try a.alloc(std.ArrayList(affected.ChangedFile), claim_lists.len);
     @memset(lists, .empty);
     outer: for (changed) |cf| {
-        for (skip) |sp| if (std.mem.eql(u8, sp, cf.path)) continue :outer;
         for (claim_lists, lists) |patterns, *list| {
             if (!claims(patterns, cf.path)) continue;
             try list.append(a, cf);
@@ -387,7 +385,7 @@ fn expectFallback(needle: []const u8, reply: Reply) !void {
     }
 }
 
-test "assign gives each changed file to the first plugin whose claims match it, skipping engine-handled files" {
+test "assign gives each changed file to the first plugin whose claims match it" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -398,13 +396,14 @@ test "assign gives each changed file to the first plugin whose claims match it, 
         .{ .path = "mods/a/go.mod", .kind = .added },
         .{ .path = "mods/a/x.lock", .kind = .deleted },
     };
-    const lists = try assign(a, &.{ &.{ "go.work", "**/go.mod", "**/go.sum" }, &.{ "**/go.mod", "**/*.lock" } }, &changed, &.{"bun.lock"});
+    const lists = try assign(a, &.{ &.{ "go.work", "**/go.mod", "**/go.sum" }, &.{ "**/go.mod", "**/*.lock" } }, &changed);
     try testing.expectEqual(@as(usize, 2), lists[0].len);
     try testing.expectEqualStrings("go.sum", lists[0][0].path);
     try testing.expectEqualStrings("mods/a/go.mod", lists[0][1].path);
-    try testing.expectEqual(@as(usize, 1), lists[1].len);
-    try testing.expectEqualStrings("mods/a/x.lock", lists[1][0].path);
-    try testing.expectEqual(@as(usize, 0), (try assign(a, &.{&.{"**/go.sum"}}, changed[0..2], &.{}))[0].len);
+    try testing.expectEqual(@as(usize, 2), lists[1].len);
+    try testing.expectEqualStrings("bun.lock", lists[1][0].path);
+    try testing.expectEqualStrings("mods/a/x.lock", lists[1][1].path);
+    try testing.expectEqual(@as(usize, 0), (try assign(a, &.{&.{"**/go.sum"}}, changed[0..2]))[0].len);
 }
 
 test "fileRefs adds the requested files at both revisions, with their change kind, sorted and once each" {

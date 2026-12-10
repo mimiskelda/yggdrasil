@@ -60,7 +60,6 @@ pub const AffectedInfo = struct {
     merge_base: []const u8,
     changed_files: []const affected_mod.ChangedFile,
     global_input: ?[]const u8,
-    bun_inputs: []const BunInput = &.{},
     plugin_inputs: []const PluginInput = &.{},
     workspace_targets: []const []const u8 = &.{},
 };
@@ -75,13 +74,6 @@ pub const PluginInput = struct {
     rounds: u32 = 0,
     store_files: usize = 0,
     store_bytes: usize = 0,
-};
-
-pub const BunInput = struct {
-    path: []const u8,
-    changed_packages: []const []const u8 = &.{},
-    targets: []const []const u8 = &.{},
-    fallback: ?[]const u8 = null,
 };
 
 pub const Stats = struct {
@@ -411,49 +403,11 @@ fn narrowToAffected(
         }
     }
 
-    var bun_inputs: std.ArrayList(BunInput) = .empty;
-    if (global_input == null) {
-        for (ws_config.plugin_stores) |spec| {
-            if (!std.mem.eql(u8, Io.Dir.path.basenamePosix(spec.lockfile), "bun.lock")) continue;
-            const lockfile = try a.dupe(u8, spec.lockfile);
-            const dir = Io.Dir.path.dirnamePosix(lockfile) orelse "";
-            const manifest = try joinPath(a, dir, "package.json");
-            for ([_][]const u8{ lockfile, manifest }, 0..) |path, i| {
-                if (global_input != null) break;
-                const cf = findChange(changed, path) orelse continue;
-                if (containsBunInput(bun_inputs.items, path)) continue;
-                const old = try gitShowOptional(io, s, workspace_root, merge_base, path);
-                const new: ?[]const u8 = if (cf.kind == .deleted) null else try readWorkspaceFile(io, s, workspace_root, path, 16 * 1024 * 1024);
-                const change = if (i == 0)
-                    try affected_mod.diffBunLockfile(s, old, new)
-                else
-                    try affected_mod.diffRootManifest(s, old, new);
-                switch (change) {
-                    .global => |why| {
-                        try bun_inputs.append(a, .{ .path = path, .fallback = try a.dupe(u8, why) });
-                        global_input = path;
-                    },
-                    .packages => |pkgs| {
-                        const full = try a.alloc([]const u8, pkgs.len);
-                        for (full, pkgs) |*f, p| f.* = if (dir.len == 0) try a.dupe(u8, p) else if (p.len == 0) dir else try joinPath(a, dir, p);
-                        try bun_inputs.append(a, .{ .path = path, .changed_packages = full });
-                    },
-                }
-            }
-        }
-    }
-
     var claimed: []const []const affected_mod.ChangedFile = &.{};
     if (global_input == null and ws_config.affected_plugins.len > 0) {
         const claim_lists = try s.alloc([]const []const u8, ws_config.affected_plugins.len);
         for (claim_lists, ws_config.affected_plugins) |*c, spec| c.* = spec.claims;
-        var engine_handled: std.ArrayList([]const u8) = .empty;
-        for (ws_config.plugin_stores) |spec| {
-            if (!std.mem.eql(u8, Io.Dir.path.basenamePosix(spec.lockfile), "bun.lock")) continue;
-            try engine_handled.append(s, spec.lockfile);
-            try engine_handled.append(s, try joinPath(s, Io.Dir.path.dirnamePosix(spec.lockfile) orelse "", "package.json"));
-        }
-        claimed = try affected_plugin.assign(s, claim_lists, changed, engine_handled.items);
+        claimed = try affected_plugin.assign(s, claim_lists, changed);
     }
 
     var plugin_inputs: std.ArrayList(PluginInput) = .empty;
@@ -539,7 +493,7 @@ fn narrowToAffected(
                 try build_changes.append(s, .{ .package = pkg, .diff = try affected_mod.diffBuildFile(s, old, new) });
                 continue;
             }
-            if (containsBunInput(bun_inputs.items, cf.path) or narrowed.contains(cf.path)) continue;
+            if (narrowed.contains(cf.path)) continue;
             if (cf.kind == .deleted) c.owner_package = try ownerPackage(io, s, workspace_root, cf.path);
             try owned.append(s, c);
         }
@@ -547,10 +501,6 @@ fn narrowToAffected(
         std.mem.sort([]const u8, workspace_targets.items, {}, path_mod.lessThanStr);
         try direct.appendSlice(s, workspace_targets.items);
         try direct.appendSlice(s, try affected_mod.directlyAffected(s, index_targets, owned.items, build_changes.items));
-        for (bun_inputs.items) |*bi| {
-            bi.targets = try a.dupe([]const u8, try affected_mod.bunAffected(s, index_targets, bi.path, bi.changed_packages));
-            try direct.appendSlice(s, bi.targets);
-        }
         sel.labels = try a.dupe([]const u8, try affected_mod.affectedAmong(s, index_targets, direct.items, sel.labels));
         sel.graph = g;
     }
@@ -560,7 +510,6 @@ fn narrowToAffected(
         .merge_base = try a.dupe(u8, merge_base),
         .changed_files = changed,
         .global_input = global_input,
-        .bun_inputs = bun_inputs.items,
         .plugin_inputs = plugin_inputs.items,
         .workspace_targets = workspace_targets.items,
     };
@@ -984,25 +933,6 @@ fn overlayChange(overlay_dir: []const u8, path: []const u8) OverlayChange {
     const name = rule_file.split(rest) orelse return .none;
     if (std.ascii.isUpper(name[0])) return .global;
     return .{ .rule = name };
-}
-
-fn joinPath(a: Allocator, dir: []const u8, rel: []const u8) ![]const u8 {
-    if (dir.len == 0) return rel;
-    return std.fmt.allocPrint(a, "{s}/{s}", .{ dir, rel });
-}
-
-fn findChange(changed: []const affected_mod.ChangedFile, path: []const u8) ?affected_mod.ChangedFile {
-    for (changed) |cf| {
-        if (std.mem.eql(u8, cf.path, path)) return cf;
-    }
-    return null;
-}
-
-fn containsBunInput(inputs: []const BunInput, path: []const u8) bool {
-    for (inputs) |bi| {
-        if (std.mem.eql(u8, bi.path, path)) return true;
-    }
-    return false;
 }
 
 const IndexSlot = struct {
@@ -1834,7 +1764,7 @@ test "--affected fails loudly when the base ref does not exist" {
     try std.testing.expectError(error.GitFailed, fx.run("", .{ .patterns = &.{"//stacks/..."}, .affected = .{ .base_ref = "origin/does-not-exist" } }));
 }
 
-test "--affected: a lockfile change reaches only the Bun targets of packages whose dependencies changed" {
+test "--affected: an unclaimed bun.lock or package.json is an ordinary input that affects every target reading it, even beside a WORKSPACE.kdl store" {
     var fx = try Fixture.create();
     defer fx.deinit();
     const lock =
@@ -1854,27 +1784,20 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
     const files = [_][2][]const u8{
         .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\" {\n    store \"bun_packages\" { lockfile \"bun.lock\" }\n}\n" },
         .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
-        .{ "rules/bun_install.zig", "pub const declared_providers = .{\"DefaultInfo\", \"AllPackagesInfo\"};\n" },
-        .{ "rules/bun_check.zig", "pub const declared_providers = .{\"DefaultInfo\", \"CheckInfo\"};\n" },
-        .{ "rules/bun_test.zig", "pub const declared_providers = .{\"DefaultInfo\", \"TestInfo\"};\n" },
         .{
             "BUILD.kdl",
             \\lib "bun-workspace" {
             \\    srcs "package.json" "bun.lock"
             \\}
-            \\bun_install "install" {
-            \\    srcs "package.json" "bun.lock"
-            \\}
-            \\bun_check "check" {
+            \\lib "install" {
             \\    srcs "package.json" "bun.lock"
             \\}
             \\
         },
         .{ "package.json", "{ \"name\": \"root\", \"workspaces\": [\"apps/*\"] }\n" },
         .{ "bun.lock", lock },
-        .{ "apps/a/BUILD.kdl", "bun_test \"test\" {\n    deps \"//:bun-workspace\"\n}\n" },
-        .{ "apps/b/BUILD.kdl", "bun_test \"test\" {\n    deps \"//:bun-workspace\"\n}\n" },
-        .{ "apps/c/BUILD.kdl", "deploy \"deploy\" {\n    deps \"//apps/b:test\"\n}\n" },
+        .{ "apps/a/BUILD.kdl", "test_rule \"test\" {\n    deps \"//:bun-workspace\"\n}\n" },
+        .{ "apps/b/BUILD.kdl", "test_rule \"test\" {\n    deps \"//:bun-workspace\"\n}\n" },
         .{ "libs/zig/k/BUILD.kdl", "zig_test \"test\" {\n    srcs \"k.zig\"\n}\n" },
         .{ "libs/zig/k/k.zig", "test {}\n" },
     };
@@ -1884,6 +1807,7 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
     }
     if (!try fx.gitInit()) return error.SkipZigTest;
     const req: Request = .{ .patterns = &.{ "//:all", "//apps/...", "//libs/..." }, .affected = .{ .base_ref = "HEAD" }, .allow_empty = true };
+    const readers: []const []const u8 = &.{ "//:bun-workspace", "//:install", "//apps/a:test", "//apps/b:test" };
 
     const added = try std.mem.replaceOwned(u8, std.testing.allocator, lock, "\"name\": \"b\" }", "\"name\": \"b\", \"dependencies\": { \"ms\": \"^2\" } }");
     defer std.testing.allocator.free(added);
@@ -1891,30 +1815,22 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
     {
         var sel = try fx.run("", req);
         defer sel.deinit();
-        try expectStrings(&.{ "//:install", "//apps/b:test", "//apps/c:deploy" }, sel.labels);
-        const aff = sel.affected.?;
-        try std.testing.expect(aff.global_input == null);
-        try std.testing.expectEqual(@as(usize, 1), aff.bun_inputs.len);
-        try std.testing.expectEqualStrings("bun.lock", aff.bun_inputs[0].path);
-        try expectStrings(&.{"apps/b"}, aff.bun_inputs[0].changed_packages);
-        try expectStrings(&.{ "//:install", "//apps/b:test", "//apps/c:deploy" }, aff.bun_inputs[0].targets);
+        try expectStrings(readers, sel.labels);
+        try std.testing.expect(sel.affected.?.global_input == null);
+        try std.testing.expectEqual(@as(usize, 0), sel.affected.?.plugin_inputs.len);
     }
 
     try fx.write("bun.lock", "<<<<<<< HEAD\n");
     {
         var sel = try fx.run("", req);
         defer sel.deinit();
-        try std.testing.expectEqual(@as(usize, 7), sel.labels.len);
-        try std.testing.expectEqualStrings("bun.lock", sel.affected.?.global_input.?);
-        try std.testing.expect(std.mem.find(u8, sel.affected.?.bun_inputs[0].fallback.?, "not valid JSON") != null);
+        try expectStrings(readers, sel.labels);
+        try std.testing.expect(sel.affected.?.global_input == null);
     }
 
     try fx.write("bun.lock", lock);
-    try fx.write("package.json", "{ \"name\": \"root\", \"workspaces\": [\"apps/*\", \"libs/*\"] }\n");
-    try fx.expectLabels(req, &.{ "//:bun-workspace", "//:check", "//:install", "//apps/a:test", "//apps/b:test", "//apps/c:deploy" });
-
     try fx.write("package.json", "{\n  \"workspaces\": [\"apps/*\"],\n  \"name\": \"root\"\n}\n");
-    try fx.expectLabels(req, &.{});
+    try fx.expectLabels(req, readers);
 }
 
 test "--affected always selects the targets whose rule declares WorkspaceInfo, and their dependents" {

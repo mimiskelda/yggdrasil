@@ -4,17 +4,26 @@ const action = @import("action.zig");
 const attr = @import("attr.zig");
 const cmd_mod = @import("cmd.zig");
 const target = @import("target.zig");
+const store_mod = @import("store.zig");
 const Context = root.Context;
 const Error = root.Error;
 const Input = root.Input;
 const Output = root.Output;
+const Provider = root.Provider;
+const StoreRequest = root.StoreRequest;
 const Cmd = cmd_mod.Cmd;
 const Arg = cmd_mod.Arg;
 const Step = action.Step;
 
 pub const toolchains = [_][]const u8{"bun"};
 
-pub const package_store = "bun_packages";
+pub const store_plugin = "typescript";
+
+pub const store_role = "bun_packages";
+
+pub const lock_file = "bun.lock";
+
+pub const workspace_provider_name = "BunWorkspaceInfo";
 
 pub const pass_through_env = [_][]const u8{ "PATH", "HOME", "TMPDIR", "TERM", "NO_COLOR", "FORCE_COLOR", "BUN_*" };
 
@@ -31,6 +40,44 @@ pub const workspace_install: Step = .{ .run_to_stderr = .{
 } };
 
 pub const run_toolchains = toolchains ++ .{scripts_mount};
+
+pub fn workspaceProvider(ctx: *Context, store: []const u8) Error!Provider {
+    return .{ .name = workspace_provider_name, .fields = try ctx.list(root.ProviderField, &.{.{ .key = "store", .value = .{ .string = store } }}) };
+}
+
+pub fn workspaceOfTarget(ctx: *Context, input: Input) Error!Output {
+    if (!root.contains(input.srcs, lock_file)) return ctx.fail("bun_workspace needs bun.lock among its srcs", .{});
+    var out = try target.sourceGroup(ctx, input);
+    out.providers = try ctx.concat(Provider, &.{ out.providers, &.{try workspaceProvider(ctx, input.label)} });
+    return store_mod.addDefinition(ctx, out, try store_mod.define(ctx, input, store_plugin, &.{lock_file}));
+}
+
+pub fn workspaceStore(ctx: *Context, input: Input) Error!?[]const u8 {
+    var found: ?[]const u8 = null;
+    for (input.deps) |dep| {
+        const p = target.provider(dep, workspace_provider_name) orelse continue;
+        const field = target.providerField(p, "store") orelse return ctx.fail("dep {s} has a malformed {s} provider", .{ dep.label, workspace_provider_name });
+        if (field != .string) return ctx.fail("dep {s} has a malformed {s} provider", .{ dep.label, workspace_provider_name });
+        const label = field.string;
+        if (label.len == 0) continue;
+        if (found) |f| {
+            if (!std.mem.eql(u8, f, label)) return ctx.fail("deps reach two Bun workspaces: {s} and {s}", .{ f, label });
+        } else found = label;
+    }
+    return found;
+}
+
+pub fn forwardWorkspace(ctx: *Context, input: Input, out: Output) Error!Output {
+    var result = out;
+    const store = try workspaceStore(ctx, input) orelse "";
+    result.providers = try ctx.concat(Provider, &.{ out.providers, &.{try workspaceProvider(ctx, store)} });
+    return result;
+}
+
+pub fn installStores(ctx: *Context, input: Input) Error![]const StoreRequest {
+    const label = try workspaceStore(ctx, input) orelse return ctx.fail("this target installs Bun packages, but its deps reach no Bun workspace: add the workspace's bun_workspace target (//:bun-workspace at the workspace root) to its deps", .{});
+    return ctx.list(StoreRequest, &.{.{ .role = store_role, .label = label }});
+}
 
 pub const RunSpec = struct {
     steps: []const Step,
@@ -102,10 +149,12 @@ pub const CachedSpec = struct {
 };
 
 pub fn cachedTarget(ctx: *Context, input: Input, spec: CachedSpec) Error!Output {
-    const built = try (try (try (try action.Action.init(0)
+    const requests: []const StoreRequest = if (spec.install) try installStores(ctx, input) else &.{};
+    const built = try (try (try (try (try action.Action.init(0)
         .steps(ctx, try actionPrelude(ctx, spec.install)))
         .steps(ctx, spec.steps))
-        .toolchains(ctx, if (spec.install) &(toolchains ++ .{package_store}) else &toolchains))
+        .toolchains(ctx, &toolchains))
+        .stores(ctx, requests))
         .extraOutputs(ctx, spec.extra_outputs);
     const act = try built.build(ctx);
     const copy: []const Step = if (act.outputs.len == 0) &.{} else try ctx.list(Step, &.{.{ .copy_to_workspace = act.outputs }});
@@ -190,6 +239,62 @@ fn sh(script: []const u8) [4][]const u8 {
     return .{ "/bin/sh", "-c", script, "--" };
 }
 
+fn workspaceDep(ctx: *Context, label: []const u8, store: []const u8) !root.Dep {
+    return .{ .label = label, .providers = try ctx.list(Provider, &.{
+        .{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 11 } }} },
+        try workspaceProvider(ctx, store),
+    }) };
+}
+
+test "workspaceStore finds the one Bun workspace among the direct deps, ignoring deps that reach none" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    try std.testing.expectEqual(@as(?[]const u8, null), try workspaceStore(ctx, .{}));
+    try std.testing.expectEqual(@as(?[]const u8, null), try workspaceStore(ctx, .{ .deps = &.{try workspaceDep(ctx, "//libs/ts/a:a", "")} }));
+    const found = try workspaceStore(ctx, .{ .deps = &.{
+        try workspaceDep(ctx, "//libs/ts/a:a", ""),
+        try workspaceDep(ctx, "//:bun-workspace", "//:bun-workspace"),
+        try workspaceDep(ctx, "//libs/ts/b:b", "//:bun-workspace"),
+    } });
+    try std.testing.expectEqualStrings("//:bun-workspace", found.?);
+}
+
+test "workspaceStore fails when the deps reach two Bun workspaces or carry a malformed provider" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    try std.testing.expectError(error.RuleFailed, workspaceStore(ctx, .{ .deps = &.{
+        try workspaceDep(ctx, "//:bun-workspace", "//:bun-workspace"),
+        try workspaceDep(ctx, "//other:lib", "//other:bun-workspace"),
+    } }));
+    try std.testing.expectEqualStrings("deps reach two Bun workspaces: //:bun-workspace and //other:bun-workspace", ctx.message);
+    const malformed: root.Dep = .{ .label = "//x:y", .providers = &.{.{ .name = "BunWorkspaceInfo", .fields = &.{.{ .key = "store", .value = .{ .boolean = true } }} }} };
+    try std.testing.expectError(error.RuleFailed, workspaceStore(ctx, .{ .deps = &.{malformed} }));
+    try std.testing.expectEqualStrings("dep //x:y has a malformed BunWorkspaceInfo provider", ctx.message);
+}
+
+test "forwardWorkspace passes the deps' Bun workspace on, or an empty one when they reach none" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    const lib: Input = .{ .label = "//libs/ts/a:a", .deps = &.{try workspaceDep(ctx, "//:bun-workspace", "//:bun-workspace")} };
+    const forwarded = try forwardWorkspace(ctx, lib, try target.sourceGroup(ctx, lib));
+    const consumer: Input = .{ .deps = &.{.{ .label = lib.label, .providers = forwarded.providers }} };
+    try std.testing.expectEqualStrings("//:bun-workspace", (try workspaceStore(ctx, consumer)).?);
+    const alone = try forwardWorkspace(ctx, .{}, try target.sourceGroup(ctx, .{}));
+    try std.testing.expectEqualDeep(try workspaceProvider(ctx, ""), alone.providers[1]);
+    try std.testing.expectEqual(@as(?[]const u8, null), try workspaceStore(ctx, .{ .deps = &.{.{ .label = "//x:x", .providers = alone.providers }} }));
+}
+
+test "an installing cachedTarget fails at analysis when no dep reaches a Bun workspace" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    try std.testing.expectError(error.RuleFailed, cachedTarget(ctx, .{}, .{ .steps = &.{}, .install = true }));
+    try std.testing.expectEqualStrings("this target installs Bun packages, but its deps reach no Bun workspace: add the workspace's bun_workspace target (//:bun-workspace at the workspace root) to its deps", ctx.message);
+}
+
 test "runTarget installs the workspace, then runs the steps with Bun's toolchain and environment" {
     var t = testing.Fixture.init();
     defer t.deinit();
@@ -211,7 +316,7 @@ test "cachedTarget builds in the sandbox with an offline install and replays the
         .{ .mkdir_parent = .{ .out = "dist/a" } },
         .{ .run = try (try (try Cmd.init("bun").arg(ctx, "build")).args(ctx, &.{Arg.optOf("--outfile", .{ .out = "dist/a" })})).rest(ctx) },
     };
-    const out = try cachedTarget(ctx, .{ .pkg = "libs/ts/result", .name = "build", .src_artifact_ids = &.{7} }, .{ .steps = &steps, .install = true, .extra_outputs = &.{"dist/a.map"} });
+    const out = try cachedTarget(ctx, .{ .pkg = "libs/ts/result", .name = "build", .src_artifact_ids = &.{7}, .deps = &.{try workspaceDep(ctx, "//:bun-workspace", "//:bun-workspace")} }, .{ .steps = &steps, .install = true, .extra_outputs = &.{"dist/a.map"} });
     const action_script = action.scriptLines(
         \\set -eu
         \\export TMPDIR=/tmp HOME="$PWD/.sindri-home"
@@ -246,9 +351,10 @@ test "cachedTarget builds in the sandbox with an offline install and replays the
     const act = out.actions[0];
     try expectArgv(&sh(try std.mem.join(ctx.arena, "\n", action_script)), act.argv);
     try expectArgv(&.{ "dist/a", "dist/a.map" }, act.outputs);
-    try expectArgv(&.{ "bun", "bun_packages" }, act.toolchains);
+    try expectArgv(&.{"bun"}, act.toolchains);
+    try std.testing.expectEqualDeep(@as([]const StoreRequest, &.{.{ .role = "bun_packages", .label = "//:bun-workspace" }}), act.stores);
     try std.testing.expectEqualDeep(@as([]const root.EnvVar, &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }}), act.env);
-    try std.testing.expectEqualDeep(@as([]const root.DepsetDecl, &.{ .{ .direct = &.{7} }, .{ .generated = &.{ "dist/a", "dist/a.map" } } }), out.depsets);
+    try std.testing.expectEqualDeep(@as([]const root.DepsetDecl, &.{ .{ .direct = &.{7}, .transitive = &.{11} }, .{ .generated = &.{ "dist/a", "dist/a.map" } } }), out.depsets);
     const spec = out.run_spec.?;
     try expectArgv(&sh(try std.mem.join(ctx.arena, "\n", replay_script)), spec.entrypoint);
     try std.testing.expectEqual(@as(u64, 1), spec.input_depset);
@@ -265,6 +371,7 @@ test "cachedTarget without an install needs only Bun and replays without copying
     try std.testing.expectEqual(@as(usize, 1), out.actions.len);
     const act = out.actions[0];
     try expectArgv(&.{"bun"}, act.toolchains);
+    try std.testing.expectEqual(@as(usize, 0), act.stores.len);
     try expectArgv(&.{}, act.outputs);
     try expectArgv(try action.render(ctx, try ctx.concat(Step, &.{ try actionPrelude(ctx, false), &.{.{ .run = lint }} }), .sandbox), act.argv);
     try expectArgv(&sh("set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n[ \"$#\" -gt 0 ] || exit 0\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'lint' '.' \"$@\""), out.run_spec.?.entrypoint);

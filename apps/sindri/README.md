@@ -281,17 +281,15 @@ For a remotely executed action, each requested toolchain's tree (the merged tree
 
 ## Bun packages
 
-The npm packages `bun.lock` pins come from a store of the typescript plugin, not from Sindri itself ([libs/zig/plugin-typescript/README.md](../../libs/zig/plugin-typescript/README.md#store), [decision](../../docs/decisions/2026-12-07-bun-packages-from-the-typescript-plugin.md)):
+The npm packages `bun.lock` pins come from a store of the typescript plugin, not from Sindri itself ([libs/zig/plugin-typescript/README.md](../../libs/zig/plugin-typescript/README.md#store), [decision](../../docs/decisions/2026-12-10-bun-workspace-defines-the-package-store.md)). A `bun_workspace` target at the workspace root owns `package.json`, `bun.lock` and `bunfig.toml` and [defines the store](#stores-defined-by-targets) from `bun.lock`:
 
 ```kdl
-plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
-    store "bun_packages" {
-        lockfile "bun.lock"
-    }
+bun_workspace "bun-workspace" {
+    srcs "package.json" "bun.lock" "bunfig.toml"
 }
 ```
 
-The Bun rules request it as `.toolchains = &.{ "bun", "bun_packages" }` and install with `bun install --frozen-lockfile --offline` from it ([Store capability](#store-capability)).
+The Bun rules that install find the workspace in their deps (`BunWorkspaceInfo`, forwarded by `ts_library`), request its store as role `bun_packages` (`$SINDRI_TOOLCHAIN_BUN_PACKAGES`) and install with `bun install --frozen-lockfile --offline` from it ([Store capability](#store-capability)).
 
 ## Cargo crates
 
@@ -471,17 +469,11 @@ A target is **directly affected** in any of these cases:
 
 A target is **affected** when it, or any of its transitive dependencies, is directly affected.
 
-A change to the lock file of a [plugin store](#store-capability) named `bun.lock` (the typescript plugin's `bun_packages`) or the **root `package.json`** beside it is not treated as a change to the `srcs` that list it. It is attributed to the workspace packages whose resolved dependencies changed ([decision 0031](../../docs/decisions/0031-sindri-affected-bun-lockfile.md)):
-
-- **Changed packages.** The base and head lockfiles are compared. A package changed when its own `workspaces` entry changed (a direct dependency added, removed or re-ranged), or when its dependency closure reaches a package name whose entries differ (another version, integrity or dependency list). The closure follows `dependencies`, `optionalDependencies` and `peerDependencies` and links to other workspace packages. A structural change to the root `package.json` is attributed to the root package; formatting and key order do not count.
-- **Directly affected targets.** A target is directly affected when it reads the file (lists it in `srcs`, or a transitive dependency does, as Bun targets do through `//:bun-workspace`) and it or a transitive dependency belongs to a package at or below a changed package or has a rule that declares `AllPackagesInfo` ([decisions 0057](../../docs/decisions/0057-sindri-affected-all-packages-tag.md) and [0121](../../docs/decisions/0121-sindri-retire-behavioural-tags.md); in this repository `//:install`). Sindri reads the marker from the rule's `declared_providers`, parse-only, as for `--provides`. A root package change therefore reaches every Bun target. Zig targets never read the lockfile, so they are never affected this way.
-- **Fallback.** These are global inputs, with a note on stderr: a lockfile or manifest that was added or deleted, cannot be parsed or has an unknown `lockfileVersion`, and a change to any lockfile field besides `workspaces` and `packages` (`overrides`, `patchedDependencies`, `configVersion`, ...).
-
-`sindri query` (selectors and expressions alike), `build` and `run` print a note on stderr naming the changed packages (`note: --affected: bun.lock: dependencies changed for apps/draupnir`). `--output=json` lists them under `affected.bun_inputs`, with the directly affected targets and any fallback reason.
+Sindri has no ecosystem knowledge of its own here: a `bun.lock` or root `package.json` change is narrowed to the workspace packages whose resolved dependencies changed only by the typescript plugin's `affected` capability, when the workspace claims those files (`affected "bun.lock" "package.json"`, [libs/zig/plugin-typescript/README.md](../../libs/zig/plugin-typescript/README.md), [decision](../../docs/decisions/2026-12-10-bun-workspace-defines-the-package-store.md)). Unclaimed, they are ordinary `srcs`: every target that reads them (Bun targets do through `//:bun-workspace`) is affected.
 
 A change to a file a [plugin](#plugins) **claims** in its `affected` child (`go.sum`, `**/go.mod`) is narrowed by that plugin the same way: it is not treated as a change to the `srcs` that list it, and the plugin says which of the targets that read it it really affects ([decision](../../docs/decisions/2026-12-09-sindri-affected-plugin-capability.md); the protocol is in [Writing an affected plugin](#writing-an-affected-plugin)):
 
-- **When.** Only when no global input already marked every target, and only for a changed file that matches some plugin's claims. A changed file goes to the first plugin, in `WORKSPACE.kdl` order, whose claims match it; the files the `bun.lock` rule above handles are never offered to a plugin. Each plugin is called once per run, with all its changed claimed files. Claims are read from `WORKSPACE.kdl`, so when no changed file matches one, no plugin module is loaded or built. A `wasm="//pkg:target"` module is built on demand, through the same builder as `sync`, and only then; a `wasm=` file or `url=`/`sha256=` module is loaded directly.
+- **When.** Only when no global input already marked every target, and only for a changed file that matches some plugin's claims. A changed file goes to the first plugin, in `WORKSPACE.kdl` order, whose claims match it. Each plugin is called once per run, with all its changed claimed files. Claims are read from `WORKSPACE.kdl`, so when no changed file matches one, no plugin module is loaded or built. A `wasm="//pkg:target"` module is built on demand, through the same builder as `sync`, and only then; a `wasm=` file or `url=`/`sha256=` module is loaded directly.
 - **Store.** The plugin may read files from a [store](#store-capability) its own plugin node declares, or from a [store a target defines](#stores-defined-by-targets) for it, over several rounds. Sindri learns a target-defined store by analysing, and only analysing, the targets that read one of the plugin's changed claimed files and whose rule declares `StoreInfo` (`go_workspace`, `plugin_store`): it evaluates those targets' rules and their dependencies' and runs no action, so a change to `go.sum` or `go.work` analyses `//:go-workspace` alone. Sindri materialises the store on its first read, exactly as a build for the host platform would (same key, same install), and only then: a store is never touched unless a claimed file changed and the plugin asks to read it.
 - **Directly affected targets.** The plugin answers with workspace packages and target labels. A target is directly affected when it reads a changed claimed file (lists it in `srcs`, or a transitive dependency does) and it, or a transitive dependency, is named in the answer, belongs to a package at or below an answered package, or has a rule that declares `AllPackagesInfo`. The usual rule then adds dependents. A plugin can only remove targets from what the change would affect without it, never add one.
 - **Fallback.** When the plugin answers `global` or `error`, cannot be loaded or built, does not offer `affected` at protocol 2, traps or breaks the protocol, exceeds a read limit, or when a file it needs cannot be read (git cannot show a base version, a file or store file is not UTF-8 or is larger than 16 MiB, a target that defines its store cannot be analysed, its store cannot be installed), its changed claimed files are ordinary changed `srcs`: every target that reads them is affected, with a note on stderr. They are not global inputs.
@@ -508,14 +500,14 @@ A change to a **global input** marks every target in the universe:
 
 `.sindri/` and `sindri-out/` are never inputs.
 
-Cost: `--affected` loads (parses, never rule-evaluates) the graph of the candidate roots and their transitive dependencies only, and the pipeline reuses that graph. The one exception is a plugin's store-defining readers, above, which are analysed when that plugin is called. Git runs concurrently with package discovery. A changed lockfile is parsed twice (base and head), and only then. A plugin runs, and its store is installed or read, only when one of its claimed files changed.
+Cost: `--affected` loads (parses, never rule-evaluates) the graph of the candidate roots and their transitive dependencies only, and the pipeline reuses that graph. The one exception is a plugin's store-defining readers, above, which are analysed when that plugin is called. Git runs concurrently with package discovery. A plugin runs, and its store is installed or read, only when one of its claimed files changed.
 
 ### Composition, roots and outputs
 
 Filters select **roots**. A selected target's dependencies are always built, even when they are untagged, excluded, or do not provide the selected providers. `sindri query` prints the selected roots:
 
 - `--output=label` (default): sorted, one per line.
-- `--output=json`: `{"targets":[...],"stats":{...},"affected":{"base_ref","merge_base","global_input","bun_inputs":[{"path","changed_packages","targets","fallback"}],"plugin_inputs":[{"plugin","files","packages","named_targets","targets","fallback"}],"workspace_targets":[...],"changed_files":[...]}}`.
+- `--output=json`: `{"targets":[...],"stats":{...},"affected":{"base_ref","merge_base","global_input","plugin_inputs":[{"plugin","files","packages","named_targets","targets","fallback"}],"workspace_targets":[...],"changed_files":[...]}}`.
 - `--output=graph`: the resolved graph JSON of the roots and their dependencies.
 - `--output=dot`: [Graphviz DOT](https://graphviz.org/doc/info/lang.html) of the roots and the dependency edges between them (`| dot -Tsvg > graph.svg`).
 
@@ -928,7 +920,7 @@ Verification stays in Sindri:
 A plugin with the `affected` capability tells `--affected` which of the targets that read a changed claimed file really depend on the change ([Affected targets](#affected-targets)). **Affected protocol 2.** Sindri speaks only protocol 2: a module that offers `affected` 1 falls back with ``plugin "go" offers `affected` protocol 1, but this Sindri speaks affected protocol 2; update the plugin``.
 
 - **Exports:** `memory`, `sindri_alloc`, `sindri_plugin` listing `"affected": 2`, and `sindri_affected(ptr: i32, len: i32) -> i64`, all with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)): a UTF-8 JSON request in, `(out_ptr << 32) | out_len` of a UTF-8 JSON reply out. The only import is the optional `sindri.rule_error`. Each call gets a fresh instance: keep no state in the module, and carry what a later round needs in `state`.
-- **Claims:** the `affected` child of the plugin node ([Plugins](#plugins)). The plugin is called only when a changed file (between the merge base and the working tree, untracked files included) matches them, and is never offered `bun.lock` or the `package.json` beside it.
+- **Claims:** the `affected` child of the plugin node ([Plugins](#plugins)). The plugin is called only when a changed file (between the merge base and the working tree, untracked files included) matches them.
 - **Stores:** the `store` children of the same plugin node ([Store capability](#store-capability)), and the stores defined for this plugin by the targets that read a changed claimed file ([Stores defined by targets](#stores-defined-by-targets)). The plugin may read their files; a store of another plugin is out of reach.
 
 Sindri calls `sindri_affected`:
@@ -1051,7 +1043,7 @@ plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
 - A repository without the resolver's sources pins a released module instead: `url="https://example.com/plugin-typescript.wasm" sha256="<64 lowercase hex>"` in place of `wasm`. The URL serves the `.wasm` file itself. `sync` downloads it (three attempts), checks its sha256 and keeps it in the store's CAS, so later runs, in every worktree sharing the store, read it from there without the network. A download that does not match its pin fails `sync` with the expected and actual sha256 and is neither used nor kept; a failed download names the plugin and the URL. A plugin takes either `wasm` or `url` with `sha256`.
 - Before asking for files, `sync` checks the module's capabilities ([Plugins](#plugins)): a module that does not offer `sync` at protocol 2 fails `sync`.
 - `sync` needs the workspace's rules (`rules_dir`, a `rules` archive or `--rules-dir`), because it checks each plugin's rules against them; without a rules source it fails.
-- `include` and `exclude`, in the plugin's `sync` child, are workspace-relative globs. They limit both the files the resolver may read and the package directories whose `BUILD.kdl` it may edit; `exclude` wins. `**` covers the root package.
+- `include` and `exclude`, in the plugin's `sync` child, are workspace-relative globs. They limit both the files the resolver may read and the package directories whose `BUILD.kdl` it may edit; `exclude` wins. `**` covers the root package. A package directory is also in scope when an `include` pattern names a file directly in it (`include "package.json"` covers the root package), unless `exclude` drops that pattern.
 - Files the workspace's `.gitignore` files ignore never reach a resolver, so git-ignored build output (`dist/*.d.ts` after a local build) cannot make `sync --check` drift. Sindri reads the `.gitignore` at the root and in every directory it enters, with gitignore(5)'s rules (negation, directory-only and anchored patterns, `**`, a deeper file overriding its parents), and does not enter an ignored directory. `.gitignore` files above the workspace root, `.git/info/exclude` and `core.excludesFile` are not read, and `git` is not run, so every clone gets the same answer; a tracked file a `.gitignore` matches is skipped too. Hidden directories, `node_modules` and `sindri-out` are never entered ([decision 0079](../../docs/decisions/0079-sindri-sync-skips-git-ignored-files.md)).
 - The repository declares two: `typescript` ([`libs/zig/plugin-typescript`](../../libs/zig/plugin-typescript/README.md)), which derives deps from imports, and `rust` ([`libs/zig/plugin-rust`](../../libs/zig/plugin-rust/README.md)), which derives the Rust targets' `srcs` and `deps` from `Cargo.toml`.
 - **Rules and skips** ([decision](../../docs/decisions/2026-12-10-sync-plugins-declare-their-rules.md)). Each plugin declares every rule it can emit ([Writing a sync plugin](#writing-a-sync-plugin)). The `sync` block can turn rules off, for the whole scope or in a glob of package directories (as `include` matches them, so `infra/modules/**` covers `infra/modules` itself), and set the options the plugin declares:

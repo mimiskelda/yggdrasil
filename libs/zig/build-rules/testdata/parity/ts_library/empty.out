@@ -1,1 +1,1 @@
-{"depsets":[{"direct":[],"generated":[],"transitive":[]}],"actions":[],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]}],"externals":[]}
+{"depsets":[{"direct":[],"generated":[],"transitive":[]}],"actions":[],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]},{"name":"BunWorkspaceInfo","fields":[{"key":"store","value":{"type":"string","value":""}}]}],"externals":[]}
