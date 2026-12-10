@@ -175,7 +175,7 @@ function pluginWasm(): string {
 }
 
 function storeWorkspace(t: TestContext, store: string, lockfile: string): string {
-  const root = workspace(t, ['plugin "terraform" wasm="plugin-terraform.wasm" {', `    store "${store}" lockfile="${lockfile}"`, '}']);
+  const root = workspace(t, ['plugin "terraform" wasm="plugin-terraform.wasm" {', `    store "${store}" { lockfile "${lockfile}" }`, '}']);
   fs.copyFileSync(pluginWasm(), path.join(root, 'plugin-terraform.wasm'));
   return root;
 }

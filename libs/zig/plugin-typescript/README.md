@@ -97,7 +97,9 @@ A `store` child of the plugin node turns a `bun.lock` into the tree of Bun's ins
 ```kdl
 // WORKSPACE.kdl
 plugin "typescript" url="…/plugin-typescript.wasm" sha256="<sha256>" {
-    store "bun_packages" lockfile="bun.lock"
+    store "bun_packages" {
+        lockfile "bun.lock"
+    }
 }
 ```
 

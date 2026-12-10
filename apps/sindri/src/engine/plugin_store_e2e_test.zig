@@ -124,7 +124,9 @@ test "a store whose plugin is a workspace label builds the plugin first, then fi
         \\workspace "w"
         \\rules_dir "rules"
         \\plugin "fixture" wasm="//tools:plugin" {
-        \\    store "pkgs" lockfile="registry.lock"
+        \\    store "pkgs" {
+        \\        lockfile "registry.lock"
+        \\    }
         \\}
         \\
     , plugin_genrule);
@@ -175,8 +177,8 @@ test "a store with several lock files reads a pin from the second and is keyed a
         \\workspace "w"
         \\rules_dir "rules"
         \\plugin "fixture" wasm="tools/fixture.wasm" {
-        \\    store "pkgs" lockfile="registry.lock" {
-        \\        lockfile "deps/second.lock"
+        \\    store "pkgs" {
+        \\        lockfile "registry.lock" "deps/second.lock"
         \\    }
         \\}
         \\
@@ -215,7 +217,9 @@ test "a label plugin whose own build needs its store fails, naming the store, th
         \\workspace "w"
         \\rules_dir "rules"
         \\plugin "fixture" wasm="//tools:plugin" {
-        \\    store "pkgs" lockfile="registry.lock"
+        \\    store "pkgs" {
+        \\        lockfile "registry.lock"
+        \\    }
         \\}
         \\
     , "store_user \"plugin\"\n");
@@ -259,7 +263,9 @@ test "a build of only store-serving label plugins builds them once, in the build
         \\workspace "w"
         \\rules_dir "rules"
         \\plugin "fixture" wasm="//tools:plugin" {
-        \\    store "pkgs" lockfile="registry.lock"
+        \\    store "pkgs" {
+        \\        lockfile "registry.lock"
+        \\    }
         \\}
         \\
     , plugin_genrule);
@@ -287,7 +293,9 @@ test "a build of only a label plugin whose own build needs its store still fails
         \\workspace "w"
         \\rules_dir "rules"
         \\plugin "fixture" wasm="//tools:plugin" {
-        \\    store "pkgs" lockfile="registry.lock"
+        \\    store "pkgs" {
+        \\        lockfile "registry.lock"
+        \\    }
         \\}
         \\
     , "store_user \"plugin\"\n");

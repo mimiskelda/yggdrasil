@@ -1252,7 +1252,9 @@ test "workspaceChangedIgnoringTags counts a plugin with a store, whose url and s
     const plugin =
         \\plugin "tf" url="https://e.invalid/tf-{s}.wasm" sha256="{s}" {{
         \\    sync {{ include "{s}"; }}
-        \\    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+        \\    store "tf_live" {{
+        \\        lockfile "infra/live/.terraform.lock.hcl"
+        \\    }}
         \\}}
         \\
     ;

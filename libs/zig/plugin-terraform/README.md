@@ -79,7 +79,9 @@ terraform_destroy "destroy" {
   // WORKSPACE.kdl
   plugin "terraform" wasm="//libs/zig/plugin-terraform:wasm" {
       sync { include "infra/**" }
-      store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+      store "tf_live" {
+          lockfile "infra/live/.terraform.lock.hcl"
+      }
   }
   // infra/live/BUILD.kdl
   terraform_validate "validate" {
@@ -169,7 +171,9 @@ A `store` child of the plugin node turns a lock file into an OpenTofu filesystem
 
 ```kdl
 plugin "terraform" url="https://github.com/mimiskelda/yggdrasil/releases/download/plugin-terraform-v<version>/plugin-terraform.wasm" sha256="<sha256>" {
-    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+    store "tf_live" {
+        lockfile "infra/live/.terraform.lock.hcl"
+    }
 }
 ```
 

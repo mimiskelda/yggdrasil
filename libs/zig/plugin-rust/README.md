@@ -22,7 +22,9 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
     sync {
         include "**"
     }
-    store "cargo_crates" lockfile="Cargo.lock"
+    store "cargo_crates" {
+        lockfile "Cargo.lock"
+    }
 }
 ```
 
