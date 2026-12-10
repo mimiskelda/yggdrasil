@@ -182,6 +182,15 @@ fn reportNodeError(d: *diagnostic.Diagnostic, source: []const u8, node: kdl.Node
     }
 }
 
+fn reject(diag: ?*diagnostic.Diagnostic, comptime fmt: []const u8, args: anytype) error{InvalidWorkspace} {
+    diagnostic.report(diag, workspace_file ++ ": " ++ fmt, args);
+    return error.InvalidWorkspace;
+}
+
+fn once(diag: ?*diagnostic.Diagnostic, seen: bool, comptime node_name: []const u8) error{InvalidWorkspace}!void {
+    if (seen) return reject(diag, "`" ++ node_name ++ "` appears more than once; a workspace has at most one", .{});
+}
+
 pub fn parse(allocator: Allocator, source: []const u8) WorkspaceError!WorkspaceConfig {
     return parseReporting(allocator, source, null);
 }
@@ -226,11 +235,10 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
                 name = try a.dupe(u8, s);
             }
         } else if (std.mem.eql(u8, node.name, "rules_dir")) {
-            if (rules_dir != null or node.args.len != 1) return error.InvalidWorkspace;
-            const raw = node.args[0].asString() orelse return error.InvalidWorkspace;
-            rules_dir = try normalizeRulesDir(a, raw);
+            try once(diag, rules_dir != null, "rules_dir");
+            rules_dir = try parseRulesDir(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "rules")) {
-            if (rules_archive != null) return error.InvalidWorkspace;
+            try once(diag, rules_archive != null, "rules");
             rules_archive = try parseRulesBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "rules_overlay")) {
             if (rules_overlay != null) {
@@ -239,45 +247,22 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             }
             rules_overlay = try parseRulesOverlay(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "tags")) {
-            if (vocab != null) return error.InvalidWorkspace;
-            vocab = try parseTagsBlock(a, node);
+            try once(diag, vocab != null, "tags");
+            vocab = try parseTagsBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "plugin")) {
             try parsePlugin(a, node, &plugin_names, &sync_resolvers, &plugin_stores, &affected_plugins, diag);
         } else if (std.mem.eql(u8, node.name, "affected")) {
-            if (global_inputs != null) return error.InvalidWorkspace;
-            global_inputs = try parseAffectedBlock(a, node);
+            try once(diag, global_inputs != null, "affected");
+            global_inputs = try parseAffectedBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "timeout")) {
-            if (timeouts != null) return error.InvalidWorkspace;
-            timeouts = try parseTimeoutBlock(a, node);
+            try once(diag, timeouts != null, "timeout");
+            timeouts = try parseTimeoutBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "flaky_attempts")) {
-            if (flaky_attempts != null) return error.InvalidWorkspace;
-            flaky_attempts = try parseAttemptsBlock(a, node);
+            try once(diag, flaky_attempts != null, "flaky_attempts");
+            flaky_attempts = try parseAttemptsBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "visibility")) {
             has_visibility_block = true;
-            for (node.children) |child| {
-                if (!std.mem.eql(u8, child.name, "allow_deps")) {
-                    return error.InvalidWorkspace;
-                }
-                const from_raw = child.getStringProperty("from") orelse return error.InvalidWorkspace;
-
-                var to_list: std.ArrayList([]const u8) = .empty;
-                for (child.properties) |prop| {
-                    if (std.mem.eql(u8, prop.key, "to")) {
-                        const s = prop.value.asString() orelse return error.InvalidWorkspace;
-                        try to_list.append(a, try a.dupe(u8, s));
-                    }
-                }
-                for (child.args) |arg| {
-                    const s = arg.asString() orelse return error.InvalidWorkspace;
-                    try to_list.append(a, try a.dupe(u8, s));
-                }
-                if (to_list.items.len == 0) return error.InvalidWorkspace;
-
-                try rules.append(a, .{
-                    .from = try a.dupe(u8, from_raw),
-                    .to = try to_list.toOwnedSlice(a),
-                });
-            }
+            try parseVisibilityBlock(a, node, &rules, diag);
         } else if (std.mem.eql(u8, node.name, "execution")) {
             if (execution_platforms != null) {
                 diagnostic.report(diag, "WORKSPACE.kdl declares more than one `execution` block", .{});
@@ -287,22 +272,23 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         } else if (std.mem.eql(u8, node.name, "toolchain")) {
             const spec = try parseToolchain(a, node, diag);
             for (toolchains.items) |tc| {
-                if (std.mem.eql(u8, tc.name, spec.name)) return error.InvalidWorkspace;
+                if (std.mem.eql(u8, tc.name, spec.name)) return reject(diag, "toolchain \"{s}\" is declared more than once", .{spec.name});
             }
             try toolchains.append(a, spec);
         } else if (std.mem.eql(u8, node.name, "external")) {
+            if (node.args.len != 0 or node.properties.len != 0) return reject(diag, "`external` takes no arguments or properties; declare each archive as an `http_archive` child", .{});
             for (node.children) |child| {
                 if (std.mem.eql(u8, child.name, "http_archive")) {
                     const spec = try parseHttpArchive(a, child, diag);
                     const gop = try ext_names.getOrPut(allocator, spec.name);
-                    if (gop.found_existing) return error.InvalidWorkspace;
+                    if (gop.found_existing) return reject(diag, "external \"{s}\" is declared more than once", .{spec.name});
                     try externals.append(a, spec);
                 } else if (std.mem.eql(u8, child.name, "git_repo")) {
                     const git_name = if (child.args.len > 0) child.args[0].asString() orelse "" else "";
                     diagnostic.report(diag, "WORKSPACE.kdl: external git_repo \"{f}\" is no longer supported; remove it (only http_archive externals remain)", .{std.zig.fmtString(git_name)});
                     return error.InvalidWorkspace;
                 } else {
-                    return error.InvalidWorkspace;
+                    return reject(diag, "unknown node \"{f}\" in `external` (expected `http_archive`)", .{std.zig.fmtString(child.name)});
                 }
             }
         } else {
@@ -412,14 +398,7 @@ fn parseExecutionPlatform(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagn
         diagnostic.report(diag, "WORKSPACE.kdl: an `execution` platform needs os= and arch=", .{});
         return error.InvalidWorkspace;
     };
-    if (std.meta.stringToEnum(std.Target.Os.Tag, os_v) == null) {
-        diagnostic.report(diag, "WORKSPACE.kdl: `execution` platform os \"{f}\" is not a known os (Zig's names, such as linux or macos)", .{std.zig.fmtString(os_v)});
-        return error.InvalidWorkspace;
-    }
-    if (std.meta.stringToEnum(std.Target.Cpu.Arch, arch_v) == null) {
-        diagnostic.report(diag, "WORKSPACE.kdl: `execution` platform arch \"{f}\" is not a known arch (Zig's names, such as x86_64 or aarch64)", .{std.zig.fmtString(arch_v)});
-        return error.InvalidWorkspace;
-    }
+    try requireKnownPlatform(diag, "execution", os_v, arch_v);
 
     var properties: std.ArrayList(ExecutionProperty) = .empty;
     for (node.children) |child| {
@@ -452,61 +431,72 @@ fn parseExecutionPlatform(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagn
     return .{ .os = os_v, .arch = arch_v, .properties = try properties.toOwnedSlice(a) };
 }
 
-fn parseTimeoutBlock(a: Allocator, node: kdl.Node) WorkspaceError!timeout_mod.Timeouts {
-    if (node.args.len > 1 or node.properties.len != 0) return error.InvalidWorkspace;
+fn parseTimeoutBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!timeout_mod.Timeouts {
+    const usage = "`timeout [\"<default>\"]` takes at most one duration and `rule \"<rule>\" \"<duration>\"` children";
+    if (node.args.len > 1 or node.properties.len != 0) return reject(diag, "{s}", .{usage});
     var out: timeout_mod.Timeouts = .{};
     if (node.args.len == 1) {
-        const text = node.args[0].asString() orelse return error.InvalidWorkspace;
-        out.default = timeout_mod.parse(text) catch return error.InvalidWorkspace;
+        const text = node.args[0].asString() orelse return reject(diag, "{s}", .{usage});
+        out.default = try durationOf(diag, text);
     }
     var rules: std.ArrayList(timeout_mod.RuleTimeout) = .empty;
     for (node.children) |child| {
-        if (!std.mem.eql(u8, child.name, "rule")) return error.InvalidWorkspace;
-        const args = try stringArgs(a, child);
-        if (args.len != 2) return error.InvalidWorkspace;
+        if (!std.mem.eql(u8, child.name, "rule")) return reject(diag, "unknown node \"{f}\" in `timeout` (expected `rule`)", .{std.zig.fmtString(child.name)});
+        const args = try stringArgs(a, child, diag);
+        if (args.len != 2) return reject(diag, "{s}", .{usage});
         for (rules.items) |r| {
-            if (std.mem.eql(u8, r.rule, args[0])) return error.InvalidWorkspace;
+            if (std.mem.eql(u8, r.rule, args[0])) return reject(diag, "`timeout` sets rule \"{f}\" more than once", .{std.zig.fmtString(args[0])});
         }
-        const limit = timeout_mod.parse(args[1]) catch return error.InvalidWorkspace;
-        try rules.append(a, .{ .rule = args[0], .limit = limit });
+        try rules.append(a, .{ .rule = args[0], .limit = try durationOf(diag, args[1]) });
     }
     out.rules = try rules.toOwnedSlice(a);
     return out;
 }
 
-fn parseAttemptsBlock(a: Allocator, node: kdl.Node) WorkspaceError!attempts_mod.Attempts {
-    if (node.args.len > 1 or node.properties.len != 0) return error.InvalidWorkspace;
+fn durationOf(diag: ?*diagnostic.Diagnostic, text: []const u8) error{InvalidWorkspace}!timeout_mod.Limit {
+    return timeout_mod.parse(text) catch reject(diag, "timeout \"{f}\" is not a duration: a positive whole number of s, m or h (such as 90s, 20m or 1h), or none", .{std.zig.fmtString(text)});
+}
+
+fn parseAttemptsBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!attempts_mod.Attempts {
+    const usage = "`flaky_attempts [<default>]` takes at most one count and `rule \"<rule>\" <count>` children";
+    if (node.args.len > 1 or node.properties.len != 0) return reject(diag, "{s}", .{usage});
     var out: attempts_mod.Attempts = .{};
-    if (node.args.len == 1) out.default = try attemptsOf(node.args[0]);
+    if (node.args.len == 1) out.default = try attemptsOf(diag, node.args[0]);
     var rules: std.ArrayList(attempts_mod.RuleAttempts) = .empty;
     for (node.children) |child| {
-        if (!std.mem.eql(u8, child.name, "rule")) return error.InvalidWorkspace;
-        if (child.args.len != 2 or child.properties.len != 0 or child.children.len != 0) return error.InvalidWorkspace;
-        const rule = child.args[0].asString() orelse return error.InvalidWorkspace;
+        if (!std.mem.eql(u8, child.name, "rule")) return reject(diag, "unknown node \"{f}\" in `flaky_attempts` (expected `rule`)", .{std.zig.fmtString(child.name)});
+        if (child.args.len != 2 or child.properties.len != 0 or child.children.len != 0) return reject(diag, "{s}", .{usage});
+        const rule = child.args[0].asString() orelse return reject(diag, "{s}", .{usage});
         for (rules.items) |r| {
-            if (std.mem.eql(u8, r.rule, rule)) return error.InvalidWorkspace;
+            if (std.mem.eql(u8, r.rule, rule)) return reject(diag, "`flaky_attempts` sets rule \"{f}\" more than once", .{std.zig.fmtString(rule)});
         }
-        try rules.append(a, .{ .rule = try a.dupe(u8, rule), .count = try attemptsOf(child.args[1]) });
+        try rules.append(a, .{ .rule = try a.dupe(u8, rule), .count = try attemptsOf(diag, child.args[1]) });
     }
     out.rules = try rules.toOwnedSlice(a);
     return out;
 }
 
-fn attemptsOf(value: kdl.Value) WorkspaceError!u32 {
+fn attemptsOf(diag: ?*diagnostic.Diagnostic, value: kdl.Value) error{InvalidWorkspace}!u32 {
     return switch (value) {
         .integer => |n| attempts_mod.fromInt(n),
         .string => |s| attempts_mod.parse(s),
         else => error.InvalidAttempts,
-    } catch error.InvalidWorkspace;
+    } catch reject(diag, "`flaky_attempts` counts are whole numbers from 1 to {d}", .{attempts_mod.max_count});
 }
 
-fn stringArgs(a: Allocator, node: kdl.Node) WorkspaceError![]const []const u8 {
-    if (node.args.len == 0 or node.properties.len != 0 or node.children.len != 0) return error.InvalidWorkspace;
+fn stringArgs(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError![]const []const u8 {
+    if (node.args.len == 0 or node.properties.len != 0 or node.children.len != 0) return reject(diag, "`{f}` takes one or more strings and no properties or children", .{std.zig.fmtString(node.name)});
     const out = try a.alloc([]const u8, node.args.len);
     for (node.args, 0..) |arg, i| {
-        out[i] = try a.dupe(u8, arg.asString() orelse return error.InvalidWorkspace);
+        out[i] = try a.dupe(u8, arg.asString() orelse return reject(diag, "`{f}` takes only strings", .{std.zig.fmtString(node.name)}));
     }
     return out;
+}
+
+fn requireRelativeGlobs(diag: ?*diagnostic.Diagnostic, node_name: []const u8, patterns: []const []const u8) error{InvalidWorkspace}!void {
+    for (patterns) |pattern| {
+        if (pattern.len == 0 or pattern[0] == '/') return reject(diag, "`{f}` pattern \"{f}\" must be a non-empty workspace-relative glob", .{ std.zig.fmtString(node_name), std.zig.fmtString(pattern) });
+    }
 }
 
 fn hasDuplicate(items: []const []const u8) bool {
@@ -518,40 +508,41 @@ fn hasDuplicate(items: []const []const u8) bool {
     return false;
 }
 
-fn parseTagsBlock(a: Allocator, node: kdl.Node) WorkspaceError!tags_mod.Vocabulary {
-    if (node.args.len != 0 or node.properties.len != 0) return error.InvalidWorkspace;
+fn parseTagsBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!tags_mod.Vocabulary {
+    if (node.args.len != 0 or node.properties.len != 0) return reject(diag, "`tags` takes no arguments or properties; declare `tag`, `key` and `derive` children", .{});
 
     var plain: std.ArrayList([]const u8) = .empty;
     var keys: std.ArrayList(tags_mod.KeyDecl) = .empty;
     var derive: std.ArrayList([]const u8) = .empty;
 
     for (node.children) |child| {
-        const args = try stringArgs(a, child);
-        if (std.mem.eql(u8, child.name, "tag")) {
+        const is_tag = std.mem.eql(u8, child.name, "tag");
+        const is_key = std.mem.eql(u8, child.name, "key");
+        if (!is_tag and !is_key and !std.mem.eql(u8, child.name, "derive")) return reject(diag, "unknown node \"{f}\" in `tags` (expected `tag`, `key` or `derive`)", .{std.zig.fmtString(child.name)});
+        const args = try stringArgs(a, child, diag);
+        if (is_tag or is_key) {
             for (args) |t| {
-                if (!tags_mod.isValidName(t)) return error.InvalidWorkspace;
-                try plain.append(a, t);
+                if (!tags_mod.isValidName(t)) return reject(diag, "tag name \"{f}\" must be letters, digits, '_', '-', '.', '/' or ':'", .{std.zig.fmtString(t)});
             }
-        } else if (std.mem.eql(u8, child.name, "key")) {
-            for (args) |t| {
-                if (!tags_mod.isValidName(t)) return error.InvalidWorkspace;
-            }
+        }
+        if (is_tag) {
+            try plain.appendSlice(a, args);
+        } else if (is_key) {
             for (keys.items) |k| {
-                if (std.mem.eql(u8, k.key, args[0])) return error.InvalidWorkspace;
+                if (std.mem.eql(u8, k.key, args[0])) return reject(diag, "`tags` declares key \"{s}\" more than once", .{args[0]});
             }
             const values = args[1..];
-            if (hasDuplicate(values)) return error.InvalidWorkspace;
+            if (hasDuplicate(values)) return reject(diag, "`tags` key \"{s}\" lists a value more than once", .{args[0]});
             try keys.append(a, .{ .key = args[0], .values = values });
-        } else if (std.mem.eql(u8, child.name, "derive")) {
+        } else {
             for (args) |tpl| {
-                tags_mod.validateTemplate(tpl) catch return error.InvalidWorkspace;
+                tags_mod.validateTemplate(tpl) catch return reject(diag, "`derive` template \"{f}\" must be non-empty '/'-separated segments, each `{{key}}` at most once", .{std.zig.fmtString(tpl)});
                 try derive.append(a, tpl);
             }
-        } else {
-            return error.InvalidWorkspace;
         }
     }
-    if (hasDuplicate(plain.items) or hasDuplicate(derive.items)) return error.InvalidWorkspace;
+    if (hasDuplicate(plain.items)) return reject(diag, "`tags` declares a tag more than once", .{});
+    if (hasDuplicate(derive.items)) return reject(diag, "`tags` declares a `derive` template more than once", .{});
 
     const vocab: tags_mod.Vocabulary = .{
         .declared = true,
@@ -559,21 +550,47 @@ fn parseTagsBlock(a: Allocator, node: kdl.Node) WorkspaceError!tags_mod.Vocabula
         .keys = try keys.toOwnedSlice(a),
         .derive = try derive.toOwnedSlice(a),
     };
-    vocab.checkDerive(null) catch return error.InvalidWorkspace;
+    var culprit: []const u8 = "";
+    vocab.checkDerive(&culprit) catch return reject(diag, "`derive` names \"{f}\", which is not a declared `key`", .{std.zig.fmtString(culprit)});
     return vocab;
 }
 
-fn parseAffectedBlock(a: Allocator, node: kdl.Node) WorkspaceError![]const []const u8 {
-    if (node.args.len != 0 or node.properties.len != 0) return error.InvalidWorkspace;
+fn parseAffectedBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError![]const []const u8 {
+    if (node.args.len != 0 or node.properties.len != 0) return reject(diag, "`affected` takes no arguments or properties; declare `global_inputs` children", .{});
     var inputs: std.ArrayList([]const u8) = .empty;
     for (node.children) |child| {
-        if (!std.mem.eql(u8, child.name, "global_inputs")) return error.InvalidWorkspace;
-        for (try stringArgs(a, child)) |pattern| {
-            if (pattern.len == 0 or pattern[0] == '/') return error.InvalidWorkspace;
-            try inputs.append(a, pattern);
-        }
+        if (!std.mem.eql(u8, child.name, "global_inputs")) return reject(diag, "unknown node \"{f}\" in `affected` (expected `global_inputs`)", .{std.zig.fmtString(child.name)});
+        const patterns = try stringArgs(a, child, diag);
+        try requireRelativeGlobs(diag, child.name, patterns);
+        try inputs.appendSlice(a, patterns);
     }
     return inputs.toOwnedSlice(a);
+}
+
+fn parseVisibilityBlock(a: Allocator, node: kdl.Node, rules: *std.ArrayList(AllowDepsRule), diag: ?*diagnostic.Diagnostic) WorkspaceError!void {
+    const usage = "`allow_deps from=\"<glob>\" to=\"<glob>\" [\"<glob>\" ...]`";
+    if (node.args.len != 0 or node.properties.len != 0) return reject(diag, "`visibility` takes no arguments or properties; declare {s} children", .{usage});
+    for (node.children) |child| {
+        if (!std.mem.eql(u8, child.name, "allow_deps")) return reject(diag, "unknown node \"{f}\" in `visibility` (expected {s})", .{ std.zig.fmtString(child.name), usage });
+        if (child.children.len != 0) return reject(diag, "`allow_deps` takes no children: {s}", .{usage});
+        var from: ?[]const u8 = null;
+        var to_list: std.ArrayList([]const u8) = .empty;
+        for (child.properties) |prop| {
+            const v = prop.value.asString() orelse return reject(diag, "`allow_deps` {s}= must be a string", .{prop.key});
+            if (std.mem.eql(u8, prop.key, "to")) {
+                try to_list.append(a, try a.dupe(u8, v));
+            } else if (std.mem.eql(u8, prop.key, "from") and from == null) {
+                from = try a.dupe(u8, v);
+            } else return reject(diag, "`allow_deps` takes one from= and to= globs, not {s}=: {s}", .{ prop.key, usage });
+        }
+        for (child.args) |arg| {
+            const v = arg.asString() orelse return reject(diag, "`allow_deps` globs must be strings: {s}", .{usage});
+            try to_list.append(a, try a.dupe(u8, v));
+        }
+        const from_v = from orelse return reject(diag, "`allow_deps` needs from=: {s}", .{usage});
+        if (to_list.items.len == 0) return reject(diag, "`allow_deps from=\"{f}\"` needs at least one to= glob", .{std.zig.fmtString(from_v)});
+        try rules.append(a, .{ .from = from_v, .to = try to_list.toOwnedSlice(a) });
+    }
 }
 
 fn parsePlugin(
@@ -585,9 +602,10 @@ fn parsePlugin(
     affected: *std.ArrayList(AffectedPluginSpec),
     diag: ?*diagnostic.Diagnostic,
 ) WorkspaceError!void {
-    if (node.args.len != 1) return error.InvalidWorkspace;
-    const raw_name = node.args[0].asString() orelse return error.InvalidWorkspace;
-    if (raw_name.len == 0) return error.InvalidWorkspace;
+    const name_usage = "`plugin \"<name>\"` takes one non-empty string name";
+    if (node.args.len != 1) return reject(diag, "{s}", .{name_usage});
+    const raw_name = node.args[0].asString() orelse return reject(diag, "{s}", .{name_usage});
+    if (raw_name.len == 0) return reject(diag, "{s}", .{name_usage});
     for (names.items) |n| {
         if (std.mem.eql(u8, n, raw_name)) {
             diagnostic.report(diag, "WORKSPACE.kdl declares plugin \"{s}\" twice", .{raw_name});
@@ -601,7 +619,7 @@ fn parsePlugin(
     var has_affected = false;
     for (node.children) |child| {
         if (std.mem.eql(u8, child.name, "sync")) {
-            if (has_sync or child.args.len != 0 or child.properties.len != 0) return error.InvalidWorkspace;
+            if (has_sync or child.args.len != 0 or child.properties.len != 0) return reject(diag, "plugin \"{s}\": `sync` appears once, with only `include` and `exclude` children", .{name});
             has_sync = true;
             var include: std.ArrayList([]const u8) = .empty;
             var exclude: std.ArrayList([]const u8) = .empty;
@@ -611,11 +629,10 @@ fn parsePlugin(
                 else if (std.mem.eql(u8, list.name, "exclude"))
                     &exclude
                 else
-                    return error.InvalidWorkspace;
-                for (try stringArgs(a, list)) |pattern| {
-                    if (pattern.len == 0 or pattern[0] == '/') return error.InvalidWorkspace;
-                    try dest.append(a, pattern);
-                }
+                    return reject(diag, "plugin \"{s}\": unknown node \"{f}\" in `sync` (expected `include` or `exclude`)", .{ name, std.zig.fmtString(list.name) });
+                const patterns = try stringArgs(a, list, diag);
+                try requireRelativeGlobs(diag, list.name, patterns);
+                try dest.appendSlice(a, patterns);
             }
             if (include.items.len == 0) {
                 diagnostic.report(diag, "plugin \"{s}\": `sync` needs at least one `include` pattern", .{name});
@@ -631,7 +648,7 @@ fn parsePlugin(
                 return error.InvalidWorkspace;
             }
             has_affected = true;
-            const claims = try stringArgs(a, child);
+            const claims = try stringArgs(a, child, diag);
             for (claims) |pattern| if (pattern.len == 0 or pattern[0] == '/') {
                 diagnostic.report(diag, "plugin \"{s}\": {s}", .{ name, usage });
                 return error.InvalidWorkspace;
@@ -645,15 +662,15 @@ fn parsePlugin(
 }
 
 fn parsePluginStore(a: Allocator, plugin: []const u8, module: PluginModule, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!PluginStoreSpec {
-    if (node.args.len != 1) return error.InvalidWorkspace;
-    const name = node.args[0].asString() orelse return error.InvalidWorkspace;
+    if (node.args.len != 1) return reject(diag, "plugin \"{s}\": `store \"<name>\"` takes one name", .{plugin});
+    const name = node.args[0].asString() orelse return reject(diag, "plugin \"{s}\": a store name must be a string", .{plugin});
     if (!isToolchainName(name)) {
         diagnostic.report(diag, "plugin \"{s}\": store name \"{f}\" must start with a lowercase letter and use only [a-z0-9_]", .{ plugin, std.zig.fmtString(name) });
         return error.InvalidWorkspace;
     }
     var lockfile: ?[]const u8 = null;
     for (node.properties) |prop| {
-        const v = prop.value.asString() orelse return error.InvalidWorkspace;
+        const v = prop.value.asString() orelse return reject(diag, "plugin \"{s}\": store \"{s}\": lockfile= must be a string", .{ plugin, name });
         if (!std.mem.eql(u8, prop.key, "lockfile") or lockfile != null or std.mem.eql(u8, v, ".")) {
             diagnostic.report(diag, "plugin \"{s}\": store \"{s}\" takes exactly one property, `lockfile=\"<path>\"`", .{ plugin, name });
             return error.InvalidWorkspace;
@@ -677,7 +694,7 @@ fn parsePluginStore(a: Allocator, plugin: []const u8, module: PluginModule, node
             return error.InvalidWorkspace;
         }
         for (child.args) |arg| {
-            const v = arg.asString() orelse return error.InvalidWorkspace;
+            const v = arg.asString() orelse return reject(diag, "plugin \"{s}\": store \"{s}\": a lock file path must be a string", .{ plugin, name });
             if (std.mem.eql(u8, v, ".")) {
                 diagnostic.report(diag, "plugin \"{s}\": store \"{s}\": lock file \".\" is not a file", .{ plugin, name });
                 return error.InvalidWorkspace;
@@ -715,15 +732,15 @@ fn parsePluginModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*dia
             diagnostic.report(diag, "plugin \"{s}\" {s}; '{s}' is not one of its properties", .{ name, usage, prop.key });
             return error.InvalidWorkspace;
         };
-        if (slot.* != null) return error.InvalidWorkspace;
-        slot.* = prop.value.asString() orelse return error.InvalidWorkspace;
+        if (slot.* != null) return reject(diag, "plugin \"{s}\" sets {s}= more than once", .{ name, prop.key });
+        slot.* = prop.value.asString() orelse return reject(diag, "plugin \"{s}\": {s}= must be a string", .{ name, prop.key });
     }
     if (wasm) |w| {
         if (url != null or sha256 != null) {
             diagnostic.report(diag, "plugin \"{s}\" {s}, not both", .{ name, usage });
             return error.InvalidWorkspace;
         }
-        if (w.len == 0 or (w[0] == '/' and !std.mem.startsWith(u8, w, "//"))) return error.InvalidWorkspace;
+        if (w.len == 0 or (w[0] == '/' and !std.mem.startsWith(u8, w, "//"))) return reject(diag, "plugin \"{s}\": wasm=\"{f}\" must be a workspace-relative path or a //label", .{ name, std.zig.fmtString(w) });
         const owned = try a.dupe(u8, w);
         return if (std.mem.startsWith(u8, w, "//")) .{ .label = owned } else .{ .path = owned };
     }
@@ -736,8 +753,10 @@ fn parsePluginModule(a: Allocator, name: []const u8, node: kdl.Node, diag: ?*dia
     return .{ .http = .{ .url = try a.dupe(u8, u), .sha256 = try a.dupe(u8, sha) } };
 }
 
-fn normalizeRulesDir(a: Allocator, raw: []const u8) (error{InvalidWorkspace} || Allocator.Error)![]const u8 {
-    if (raw.len == 0) return error.InvalidWorkspace;
+fn parseRulesDir(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError![]const u8 {
+    if (node.args.len != 1 or node.properties.len != 0 or node.children.len != 0) return reject(diag, "`rules_dir \"<directory>\"` takes one directory", .{});
+    const raw = node.args[0].asString() orelse return reject(diag, "`rules_dir` takes a string directory", .{});
+    if (raw.len == 0) return reject(diag, "`rules_dir` names an empty directory", .{});
     return Io.Dir.path.resolvePosix(a, &.{raw});
 }
 
@@ -759,8 +778,8 @@ fn parseRulesBlock(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) 
             diagnostic.report(diag, "{s}; '{s}' is not one of its properties", .{ usage, prop.key });
             return error.InvalidWorkspace;
         };
-        if (slot.* != null) return error.InvalidWorkspace;
-        slot.* = prop.value.asString() orelse return error.InvalidWorkspace;
+        if (slot.* != null) return reject(diag, "{s}; it sets {s}= more than once", .{ usage, prop.key });
+        slot.* = prop.value.asString() orelse return reject(diag, "{s}; {s}= must be a string", .{ usage, prop.key });
     }
     const u = url orelse "";
     const sha = sha256 orelse "";
@@ -814,53 +833,58 @@ pub fn isRuleName(name: []const u8) bool {
 }
 
 fn parseToolchain(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!ToolchainSpec {
-    if (node.args.len != 1) return error.InvalidWorkspace;
-    const name = node.args[0].asString() orelse return error.InvalidWorkspace;
-    if (!isToolchainName(name)) return error.InvalidWorkspace;
+    const usage = "`toolchain \"<name>\" version=\"<version>\" [strip_components=<0-16>]` takes `path` and `platform` children";
+    if (node.args.len != 1) return reject(diag, "{s}", .{usage});
+    const name = node.args[0].asString() orelse return reject(diag, "{s}", .{usage});
+    if (!isToolchainName(name)) return reject(diag, "toolchain name \"{f}\" must start with a lowercase letter and use only [a-z0-9_]", .{std.zig.fmtString(name)});
     var version: ?[]const u8 = null;
-    var strip: u32 = 0;
+    var strip: ?u32 = null;
     for (node.properties) |prop| {
-        if (std.mem.eql(u8, prop.key, "version")) {
-            version = prop.value.asString() orelse return error.InvalidWorkspace;
-        } else if (std.mem.eql(u8, prop.key, "strip_components")) {
-            const n = prop.value.asInt() orelse return error.InvalidWorkspace;
-            if (n < 0 or n > 16) return error.InvalidWorkspace;
+        const is_version = std.mem.eql(u8, prop.key, "version");
+        if (!is_version and !std.mem.eql(u8, prop.key, "strip_components")) return reject(diag, "toolchain \"{s}\": unknown property \"{f}\" (expected version= and strip_components=)", .{ name, std.zig.fmtString(prop.key) });
+        if (if (is_version) version != null else strip != null) return reject(diag, "toolchain \"{s}\": {s}= is set more than once", .{ name, prop.key });
+        if (is_version) {
+            version = prop.value.asString() orelse return reject(diag, "toolchain \"{s}\": version= must be a string", .{name});
+        } else {
+            const n = prop.value.asInt() orelse return reject(diag, "toolchain \"{s}\": strip_components= must be an integer from 0 to 16", .{name});
+            if (n < 0 or n > 16) return reject(diag, "toolchain \"{s}\": strip_components= must be an integer from 0 to 16", .{name});
             strip = @intCast(n);
-        } else return error.InvalidWorkspace;
+        }
     }
-    const ver = version orelse return error.InvalidWorkspace;
-    if (ver.len == 0) return error.InvalidWorkspace;
+    const ver = version orelse return reject(diag, "toolchain \"{s}\" needs a non-empty version=", .{name});
+    if (ver.len == 0) return reject(diag, "toolchain \"{s}\" needs a non-empty version=", .{name});
 
     var paths: std.ArrayList([]const u8) = .empty;
     var platforms: std.ArrayList(ToolchainPlatform) = .empty;
     for (node.children) |child| {
         if (std.mem.eql(u8, child.name, "path")) {
-            for (try stringArgs(a, child)) |p| {
+            for (try stringArgs(a, child, diag)) |p| {
                 try requireSafePath(diag, "toolchain", name, "path", p);
                 try paths.append(a, p);
             }
         } else if (std.mem.eql(u8, child.name, "platform")) {
-            const plat = try parseToolchainPlatform(a, child);
+            const plat = try parseToolchainPlatform(a, name, child, diag);
             for (platforms.items) |p| {
-                if (std.mem.eql(u8, p.os, plat.os) and std.mem.eql(u8, p.arch, plat.arch)) return error.InvalidWorkspace;
+                if (std.mem.eql(u8, p.os, plat.os) and std.mem.eql(u8, p.arch, plat.arch)) return reject(diag, "toolchain \"{s}\" declares platform os=\"{s}\" arch=\"{s}\" more than once", .{ name, plat.os, plat.arch });
             }
             try platforms.append(a, plat);
-        } else return error.InvalidWorkspace;
+        } else return reject(diag, "toolchain \"{s}\": unknown node \"{f}\" (expected `path` or `platform`)", .{ name, std.zig.fmtString(child.name) });
     }
-    if (platforms.items.len == 0) return error.InvalidWorkspace;
+    if (platforms.items.len == 0) return reject(diag, "toolchain \"{s}\" declares no platform", .{name});
     if (paths.items.len == 0) try paths.append(a, ".");
-    if (hasDuplicate(paths.items)) return error.InvalidWorkspace;
+    if (hasDuplicate(paths.items)) return reject(diag, "toolchain \"{s}\" lists a path more than once", .{name});
     return .{
         .name = try a.dupe(u8, name),
         .version = try a.dupe(u8, ver),
-        .strip_components = strip,
+        .strip_components = strip orelse 0,
         .paths = try paths.toOwnedSlice(a),
         .platforms = try platforms.toOwnedSlice(a),
     };
 }
 
-fn parseToolchainPlatform(a: Allocator, node: kdl.Node) WorkspaceError!ToolchainPlatform {
-    if (node.args.len != 0) return error.InvalidWorkspace;
+fn parseToolchainPlatform(a: Allocator, toolchain: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!ToolchainPlatform {
+    const usage = "a toolchain `platform` takes os=, arch= and either url= and sha256= or `archive url=\"<url>\" sha256=\"<64 lowercase hex>\"` children";
+    if (node.args.len != 0) return reject(diag, "toolchain \"{s}\": {s}", .{ toolchain, usage });
     var os: ?[]const u8 = null;
     var arch: ?[]const u8 = null;
     var url: ?[]const u8 = null;
@@ -875,19 +899,19 @@ fn parseToolchainPlatform(a: Allocator, node: kdl.Node) WorkspaceError!Toolchain
         else if (std.mem.eql(u8, prop.key, "sha256"))
             &sha
         else
-            return error.InvalidWorkspace;
-        try setOnce(a, slot, prop.value);
+            return reject(diag, "toolchain \"{s}\": unknown property \"{f}\" on a `platform`; {s}", .{ toolchain, std.zig.fmtString(prop.key), usage });
+        try setOnce(a, diag, toolchain, slot, prop.key, prop.value);
     }
+    const os_v = os orelse return reject(diag, "toolchain \"{s}\": {s}", .{ toolchain, usage });
+    const arch_v = arch orelse return reject(diag, "toolchain \"{s}\": {s}", .{ toolchain, usage });
+    try requireKnownPlatform(diag, "toolchain", os_v, arch_v);
     var archives: std.ArrayList(ToolchainArchive) = .empty;
     if (url != null or sha != null) {
-        if (node.children.len != 0) return error.InvalidWorkspace;
-        try archives.append(a, .{
-            .url = url orelse return error.InvalidWorkspace,
-            .sha256 = sha orelse return error.InvalidWorkspace,
-        });
+        if (node.children.len != 0 or url == null or sha == null) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: {s}", .{ toolchain, os_v, arch_v, usage });
+        try archives.append(a, .{ .url = url.?, .sha256 = sha.? });
     }
     for (node.children) |child| {
-        if (!std.mem.eql(u8, child.name, "archive") or child.args.len != 0) return error.InvalidWorkspace;
+        if (!std.mem.eql(u8, child.name, "archive") or child.args.len != 0) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: {s}", .{ toolchain, os_v, arch_v, usage });
         var a_url: ?[]const u8 = null;
         var a_sha: ?[]const u8 = null;
         for (child.properties) |prop| {
@@ -896,37 +920,38 @@ fn parseToolchainPlatform(a: Allocator, node: kdl.Node) WorkspaceError!Toolchain
             else if (std.mem.eql(u8, prop.key, "sha256"))
                 &a_sha
             else
-                return error.InvalidWorkspace;
-            try setOnce(a, slot, prop.value);
+                return reject(diag, "toolchain \"{s}\" platform {s}-{s}: unknown property \"{f}\" on an `archive` (expected url= and sha256=)", .{ toolchain, os_v, arch_v, std.zig.fmtString(prop.key) });
+            try setOnce(a, diag, toolchain, slot, prop.key, prop.value);
         }
         var excludes: std.ArrayList([]const u8) = .empty;
         for (child.children) |ex| {
-            if (!std.mem.eql(u8, ex.name, "exclude")) return error.InvalidWorkspace;
-            for (try stringArgs(a, ex)) |g| {
-                if (g.len == 0 or g[0] == '/') return error.InvalidWorkspace;
-                try excludes.append(a, g);
-            }
+            if (!std.mem.eql(u8, ex.name, "exclude")) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: unknown node \"{f}\" in an `archive` (expected `exclude`)", .{ toolchain, os_v, arch_v, std.zig.fmtString(ex.name) });
+            const globs = try stringArgs(a, ex, diag);
+            try requireRelativeGlobs(diag, ex.name, globs);
+            try excludes.appendSlice(a, globs);
         }
         try archives.append(a, .{
-            .url = a_url orelse return error.InvalidWorkspace,
-            .sha256 = a_sha orelse return error.InvalidWorkspace,
+            .url = a_url orelse return reject(diag, "toolchain \"{s}\" platform {s}-{s}: an `archive` needs url= and sha256=", .{ toolchain, os_v, arch_v }),
+            .sha256 = a_sha orelse return reject(diag, "toolchain \"{s}\" platform {s}-{s}: an `archive` needs url= and sha256=", .{ toolchain, os_v, arch_v }),
             .excludes = try excludes.toOwnedSlice(a),
         });
     }
-    if (archives.items.len == 0) return error.InvalidWorkspace;
+    if (archives.items.len == 0) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: {s}", .{ toolchain, os_v, arch_v, usage });
     for (archives.items) |ar| {
-        if (!isLowerHexSha256(ar.sha256)) return error.InvalidWorkspace;
+        if (!isLowerHexSha256(ar.sha256)) return reject(diag, "toolchain \"{s}\" platform {s}-{s}: sha256 \"{f}\" is not 64 lowercase hex digits", .{ toolchain, os_v, arch_v, std.zig.fmtString(ar.sha256) });
     }
-    return .{
-        .os = os orelse return error.InvalidWorkspace,
-        .arch = arch orelse return error.InvalidWorkspace,
-        .archives = try archives.toOwnedSlice(a),
-    };
+    return .{ .os = os_v, .arch = arch_v, .archives = try archives.toOwnedSlice(a) };
 }
 
-fn setOnce(a: Allocator, slot: *?[]const u8, value: kdl.Value) WorkspaceError!void {
-    const v = value.asString() orelse return error.InvalidWorkspace;
-    if (slot.* != null or v.len == 0) return error.InvalidWorkspace;
+fn requireKnownPlatform(diag: ?*diagnostic.Diagnostic, comptime block: []const u8, os: []const u8, arch: []const u8) error{InvalidWorkspace}!void {
+    if (std.meta.stringToEnum(std.Target.Os.Tag, os) == null) return reject(diag, "`" ++ block ++ "` platform os \"{f}\" is not a known os (Zig's names, such as linux or macos)", .{std.zig.fmtString(os)});
+    if (std.meta.stringToEnum(std.Target.Cpu.Arch, arch) == null) return reject(diag, "`" ++ block ++ "` platform arch \"{f}\" is not a known arch (Zig's names, such as x86_64 or aarch64)", .{std.zig.fmtString(arch)});
+}
+
+fn setOnce(a: Allocator, diag: ?*diagnostic.Diagnostic, toolchain: []const u8, slot: *?[]const u8, key: []const u8, value: kdl.Value) WorkspaceError!void {
+    const v = value.asString() orelse return reject(diag, "toolchain \"{s}\": {s}= must be a string", .{ toolchain, key });
+    if (slot.* != null) return reject(diag, "toolchain \"{s}\": {s}= is set more than once", .{ toolchain, key });
+    if (v.len == 0) return reject(diag, "toolchain \"{s}\": {s}= is empty", .{ toolchain, key });
     slot.* = try a.dupe(u8, v);
 }
 
@@ -978,30 +1003,28 @@ fn isLowerHexSha256(s: []const u8) bool {
 }
 
 fn parseHttpArchive(a: Allocator, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!HttpArchiveSpec {
-    if (node.args.len != 1) return error.InvalidWorkspace;
-    const name = node.args[0].asString() orelse return error.InvalidWorkspace;
+    if (node.args.len != 1) return reject(diag, "`http_archive \"<name>\"` takes one name, then url= and sha256= as properties or as `url` and `sha256` children", .{});
+    const name = node.args[0].asString() orelse return reject(diag, "an `http_archive` name must be a string", .{});
     try requireExternalName(diag, "http_archive", name);
 
-    var url: ?[]const u8 = node.getStringProperty("url");
-    var sha256: ?[]const u8 = node.getStringProperty("sha256");
-
+    var url: ?[]const u8 = null;
+    var sha256: ?[]const u8 = null;
+    for (node.properties) |prop| try setArchiveField(diag, name, &url, &sha256, prop.key, prop.value);
     for (node.children) |child| {
-        if (std.mem.eql(u8, child.name, "url")) {
-            if (child.args.len != 1) return error.InvalidWorkspace;
-            url = child.args[0].asString() orelse return error.InvalidWorkspace;
-        } else if (std.mem.eql(u8, child.name, "sha256")) {
-            if (child.args.len != 1) return error.InvalidWorkspace;
-            sha256 = child.args[0].asString() orelse return error.InvalidWorkspace;
-        } else {
-            return error.InvalidWorkspace;
-        }
+        if (child.args.len != 1 or child.properties.len != 0 or child.children.len != 0) return reject(diag, "http_archive \"{s}\": a `{f}` child takes one string", .{ name, std.zig.fmtString(child.name) });
+        try setArchiveField(diag, name, &url, &sha256, child.name, child.args[0]);
     }
+    const u = url orelse return reject(diag, "http_archive \"{s}\" needs a url", .{name});
+    if (u.len == 0) return reject(diag, "http_archive \"{s}\" needs a url", .{name});
+    const sha = sha256 orelse return reject(diag, "http_archive \"{s}\" needs a sha256", .{name});
+    if (!isLowerHexSha256(sha)) return reject(diag, "http_archive \"{s}\": sha256 \"{f}\" is not 64 lowercase hex digits", .{ name, std.zig.fmtString(sha) });
+    return .{ .name = try a.dupe(u8, name), .url = try a.dupe(u8, u), .sha256 = try a.dupe(u8, sha) };
+}
 
-    return .{
-        .name = try a.dupe(u8, name),
-        .url = try a.dupe(u8, url orelse return error.InvalidWorkspace),
-        .sha256 = try a.dupe(u8, sha256 orelse return error.InvalidWorkspace),
-    };
+fn setArchiveField(diag: ?*diagnostic.Diagnostic, name: []const u8, url: *?[]const u8, sha256: *?[]const u8, key: []const u8, value: kdl.Value) error{InvalidWorkspace}!void {
+    const slot = if (std.mem.eql(u8, key, "url")) url else if (std.mem.eql(u8, key, "sha256")) sha256 else return reject(diag, "http_archive \"{s}\": \"{f}\" is not url or sha256", .{ name, std.zig.fmtString(key) });
+    if (slot.* != null) return reject(diag, "http_archive \"{s}\" sets {s} more than once", .{ name, key });
+    slot.* = value.asString() orelse return reject(diag, "http_archive \"{s}\": {s} must be a string", .{ name, key });
 }
 
 test "parse WORKSPACE.kdl visibility rules and enforce layer boundaries" {
@@ -1631,12 +1654,12 @@ test "parse WORKSPACE.kdl rejects an unknown top-level node, naming it and where
     try std.testing.expectError(error.InvalidWorkspace, parse(gpa, "sync {\n}\n"));
 }
 
-test "parse WORKSPACE.kdl locates syntax errors and nodes that fail without a message of their own" {
+test "parse WORKSPACE.kdl locates syntax errors and the block a fault is in" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { src: []const u8, msg: []const u8 }{
         .{ .src = "workspace \"w\" {\n", .msg = "WORKSPACE.kdl:1:15: children block `{` is never closed\n    workspace \"w\" {\n                  ^" },
-        .{ .src = "workspace \"w\"\nrules_dir \"a\"\n  rules_dir \"b\"\n", .msg = "WORKSPACE.kdl:3:3: invalid `rules_dir` node\n      rules_dir \"b\"\n      ^" },
-        .{ .src = "visibility {\n    allow_deps to=\"x\"\n}\n", .msg = "WORKSPACE.kdl:1:1: invalid `visibility` node\n    visibility {\n    ^" },
+        .{ .src = "workspace \"w\"\nrules_dir \"a\"\n  rules_dir \"b\"\n", .msg = "WORKSPACE.kdl:3:3: `rules_dir` appears more than once; a workspace has at most one\n      rules_dir \"b\"\n      ^" },
+        .{ .src = "visibility {\n    allow_deps to=\"x\"\n}\n", .msg = "WORKSPACE.kdl:1:1: `allow_deps` needs from=: `allow_deps from=\"<glob>\" to=\"<glob>\" [\"<glob>\" ...]`\n    visibility {\n    ^" },
     };
     for (cases) |c| {
         var diag = diagnostic.Diagnostic.init(gpa);
@@ -1714,4 +1737,105 @@ test "parse WORKSPACE.kdl rules_overlay over either base" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "parse WORKSPACE.kdl names the fault of every rejected block, not only where it is" {
+    const gpa = std.testing.allocator;
+    const sha = "0000000000000000000000000000000000000000000000000000000000000001";
+    const plat = "platform os=\"linux\" arch=\"x86_64\" url=\"u\" sha256=\"" ++ sha ++ "\"";
+    const cases = [_]struct { src: []const u8, msg: []const u8 }{
+        .{ .src = "rules_dir", .msg = "`rules_dir \"<directory>\"` takes one directory" },
+        .{ .src = "rules_dir \"\"", .msg = "`rules_dir` names an empty directory" },
+        .{ .src = "tags {\n}\ntags {\n}", .msg = "`tags` appears more than once; a workspace has at most one" },
+        .{ .src = "tags {\n    bogus \"x\"\n}", .msg = "unknown node \"bogus\" in `tags` (expected `tag`, `key` or `derive`)" },
+        .{ .src = "tags {\n    tag \"has space\"\n}", .msg = "tag name \"has space\" must be letters, digits, '_', '-', '.', '/' or ':'" },
+        .{ .src = "tags {\n    derive \"stacks/{env}\"\n}", .msg = "`derive` names \"env\", which is not a declared `key`" },
+        .{ .src = "affected {\n    global_inputs \"/abs/**\"\n}", .msg = "`global_inputs` pattern \"/abs/**\" must be a non-empty workspace-relative glob" },
+        .{ .src = "affected {\n    global_inputs\n}", .msg = "`global_inputs` takes one or more strings and no properties or children" },
+        .{ .src = "timeout \"20x\"", .msg = "timeout \"20x\" is not a duration: a positive whole number of s, m or h (such as 90s, 20m or 1h), or none" },
+        .{ .src = "timeout {\n    rule \"a\" \"1m\"\n    rule \"a\" \"2m\"\n}", .msg = "`timeout` sets rule \"a\" more than once" },
+        .{ .src = "flaky_attempts 0", .msg = "`flaky_attempts` counts are whole numbers from 1 to 100" },
+        .{ .src = "flaky_attempts {\n    retry \"a\" 2\n}", .msg = "unknown node \"retry\" in `flaky_attempts` (expected `rule`)" },
+        .{ .src = "visibility {\n    allow_deps from=\"a\"\n}", .msg = "`allow_deps from=\"a\"` needs at least one to= glob" },
+        .{ .src = "visibility {\n    allow_deps from=\"a\" too=\"b\" \"c\"\n}", .msg = "`allow_deps` takes one from= and to= globs, not too=: `allow_deps from=\"<glob>\" to=\"<glob>\" [\"<glob>\" ...]`" },
+        .{ .src = "visibility {\n    deny_deps from=\"a\" to=\"b\"\n}", .msg = "unknown node \"deny_deps\" in `visibility` (expected `allow_deps from=\"<glob>\" to=\"<glob>\" [\"<glob>\" ...]`)" },
+        .{ .src = "toolchain \"a\" { " ++ plat ++ " }", .msg = "toolchain \"a\" needs a non-empty version=" },
+        .{ .src = "toolchain \"a\" version=\"1\" { bin \"x\"; " ++ plat ++ " }", .msg = "toolchain \"a\": unknown node \"bin\" (expected `path` or `platform`)" },
+        .{ .src = "toolchain \"a\" version=\"1\" strip_components=-1 { " ++ plat ++ " }", .msg = "toolchain \"a\": strip_components= must be an integer from 0 to 16" },
+        .{ .src = "toolchain \"a\" version=\"1\" version=\"2\" { " ++ plat ++ " }", .msg = "toolchain \"a\": version= is set more than once" },
+        .{ .src = "toolchain \"a\" version=\"1\" { " ++ plat ++ "; " ++ plat ++ " }", .msg = "toolchain \"a\" declares platform os=\"linux\" arch=\"x86_64\" more than once" },
+        .{ .src = "toolchain \"a\" version=\"1\" { platform os=\"linux\" arch=\"x86_64\" url=\"u\" sha256=\"abc\" }", .msg = "toolchain \"a\" platform linux-x86_64: sha256 \"abc\" is not 64 lowercase hex digits" },
+        .{ .src = "toolchain \"a\" version=\"1\"\ntoolchain \"a\" version=\"2\" { " ++ plat ++ " }", .msg = "toolchain \"a\" declares no platform" },
+        .{ .src = "external \"x\" {\n}", .msg = "`external` takes no arguments or properties; declare each archive as an `http_archive` child" },
+        .{ .src = "external {\n    zip_archive \"a\"\n}", .msg = "unknown node \"zip_archive\" in `external` (expected `http_archive`)" },
+        .{ .src = "external {\n    http_archive \"a\" url=\"u\" sha256=\"" ++ sha ++ "\"\n    http_archive \"a\" url=\"v\" sha256=\"" ++ sha ++ "\"\n}", .msg = "external \"a\" is declared more than once" },
+        .{ .src = "plugin \"\" wasm=\"p.wasm\"", .msg = "`plugin \"<name>\"` takes one non-empty string name" },
+        .{ .src = "plugin \"p\" wasm=\"p.wasm\" {\n    sync {\n        only \"**\"\n    }\n}", .msg = "plugin \"p\": unknown node \"only\" in `sync` (expected `include` or `exclude`)" },
+        .{ .src = "plugin \"p\" wasm=\"/abs/p.wasm\"", .msg = "plugin \"p\": wasm=\"/abs/p.wasm\" must be a workspace-relative path or a //label" },
+    };
+    for (cases) |c| {
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        if (parseReporting(gpa, c.src, &diag)) |ws_ok| {
+            var ws = ws_ok;
+            ws.deinit();
+            std.debug.print("accepted: {s}\n", .{c.src});
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidWorkspace, err);
+        const got = diag.get().?;
+        const msg_start = std.mem.find(u8, got, ": ").? + 2;
+        const line_end = std.mem.findScalar(u8, got, '\n') orelse got.len;
+        try std.testing.expect(std.mem.startsWith(u8, got, "WORKSPACE.kdl:"));
+        std.testing.expectEqualStrings(c.msg, got[msg_start..line_end]) catch |e| {
+            std.debug.print("source: {s}\n", .{c.src});
+            return e;
+        };
+    }
+}
+
+test "parse WORKSPACE.kdl checks a toolchain platform's os and arch as the execution block does" {
+    const gpa = std.testing.allocator;
+    const sha = "0000000000000000000000000000000000000000000000000000000000000001";
+    const cases = [_]struct { os: []const u8, arch: []const u8, msg: []const u8 }{
+        .{ .os = "darwin", .arch = "aarch64", .msg = "`toolchain` platform os \"darwin\" is not a known os (Zig's names, such as linux or macos)" },
+        .{ .os = "linux", .arch = "amd64", .msg = "`toolchain` platform arch \"amd64\" is not a known arch (Zig's names, such as x86_64 or aarch64)" },
+    };
+    for (cases) |c| {
+        const src = try std.fmt.allocPrint(gpa, "toolchain \"a\" version=\"1\" {{\n    platform os=\"{s}\" arch=\"{s}\" url=\"u\" sha256=\"{s}\"\n}}", .{ c.os, c.arch, sha });
+        defer gpa.free(src);
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expectError(error.InvalidWorkspace, parseReporting(gpa, src, &diag));
+        try expectLocated(gpa, "WORKSPACE.kdl:1:1: ", c.msg, diag.get().?);
+    }
+    var ws = try parse(gpa, "toolchain \"a\" version=\"1\" {\n    platform os=\"linux\" arch=\"riscv64\" url=\"u\" sha256=\"" ++ sha ++ "\"\n}");
+    defer ws.deinit();
+    try std.testing.expectEqualStrings("riscv64", ws.toolchains[0].platforms[0].arch);
+}
+
+test "parse WORKSPACE.kdl http_archive takes url and sha256 once each, checks the sha256 and refuses other keys" {
+    const gpa = std.testing.allocator;
+    const sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    const cases = [_]struct { body: []const u8, msg: []const u8 }{
+        .{ .body = "url=\"u\" sha256=\"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855\"", .msg = "http_archive \"t\": sha256 \"E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855\" is not 64 lowercase hex digits" },
+        .{ .body = "url=\"u\" sha256=\"abc\"", .msg = "http_archive \"t\": sha256 \"abc\" is not 64 lowercase hex digits" },
+        .{ .body = "url=\"u\" sha256=\"" ++ sha ++ "\" strip_components=1", .msg = "http_archive \"t\": \"strip_components\" is not url or sha256" },
+        .{ .body = "url=\"u\" sha256=\"" ++ sha ++ "\" {\n        url \"v\"\n    }", .msg = "http_archive \"t\" sets url more than once" },
+        .{ .body = "{\n        url \"u\"\n        sha256 \"" ++ sha ++ "\"\n        sha256 \"" ++ sha ++ "\"\n    }", .msg = "http_archive \"t\" sets sha256 more than once" },
+        .{ .body = "{\n        url \"u\" \"v\"\n        sha256 \"" ++ sha ++ "\"\n    }", .msg = "http_archive \"t\": a `url` child takes one string" },
+        .{ .body = "sha256=\"" ++ sha ++ "\"", .msg = "http_archive \"t\" needs a url" },
+        .{ .body = "url=\"u\"", .msg = "http_archive \"t\" needs a sha256" },
+    };
+    for (cases) |c| {
+        const src = try std.fmt.allocPrint(gpa, "external {{\n    http_archive \"t\" {s}\n}}", .{c.body});
+        defer gpa.free(src);
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expectError(error.InvalidWorkspace, parseReporting(gpa, src, &diag));
+        try expectLocated(gpa, "WORKSPACE.kdl:1:1: ", c.msg, diag.get().?);
+    }
+    var ws = try parse(gpa, "external {\n    http_archive \"p\" url=\"u\" sha256=\"" ++ sha ++ "\"\n    http_archive \"c\" {\n        url \"v\"\n        sha256 \"" ++ sha ++ "\"\n    }\n}");
+    defer ws.deinit();
+    try std.testing.expectEqualStrings("u", ws.findExternal("p").?.url);
+    try std.testing.expectEqualStrings("v", ws.findExternal("c").?.url);
 }
