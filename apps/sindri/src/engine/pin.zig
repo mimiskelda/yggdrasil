@@ -244,9 +244,10 @@ pub const Protocol = union(enum) {
     invalid,
 };
 
-pub fn protocolOf(source: ?[]const u8) Protocol {
+pub fn protocolOf(a: Allocator, source: ?[]const u8) Allocator.Error!Protocol {
     const s = source orelse return .missing;
-    const v = rule_protocol.parse(s) catch |err| return switch (err) {
+    const v = rule_protocol.parse(a, s) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
         error.MissingDeclaration => .missing,
         error.InvalidDeclaration => .invalid,
     };
@@ -359,7 +360,7 @@ pub fn run(io: Io, a: Allocator, opts: Options, out: *Io.Writer, warn: *Io.Write
                 return err;
             };
             const tree = try Io.Dir.path.join(a, &.{ opts.store_root, rel });
-            protocol = protocolOf(try readProtocolSource(io, a, tree));
+            protocol = try protocolOf(a, try readProtocolSource(io, a, tree));
             if (overrides.len > 0) {
                 lost_overrides = try rules_source.missingOverrides(io, a, tree, overrides);
             }

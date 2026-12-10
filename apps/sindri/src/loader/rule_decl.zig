@@ -1,5 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const zig_decl = @import("zig_decl.zig");
 
 pub const declaration = "declared_providers";
 
@@ -60,63 +61,15 @@ pub fn behaviourOf(names: []const []const u8, conflict: *BehaviourConflict) erro
     return found;
 }
 
-pub const ParseError = error{ MissingDeclaration, InvalidDeclaration, OutOfMemory };
+pub const ParseError = zig_decl.Error;
 
 pub const zig_declaration = "pub const " ++ declaration;
 
-fn lineStart(source: []const u8, head: []const u8) ?usize {
-    if (std.mem.startsWith(u8, source, head)) return head.len;
-    var from: usize = 0;
-    while (std.mem.findPos(u8, source, from, head)) |at| {
-        if (at > 0 and source[at - 1] == '\n') return at + head.len;
-        from = at + 1;
-    }
-    return null;
-}
-
-fn skipSpace(source: []const u8, from: usize) usize {
-    var at = from;
-    while (at < source.len and std.mem.findScalar(u8, " \t\r\n", source[at]) != null) at += 1;
-    return at;
-}
-
 pub fn parse(a: Allocator, source: []const u8) ParseError![]const []const u8 {
-    const head = zig_declaration ++ " =";
-    const at = skipSpace(source, lineStart(source, head) orelse return error.MissingDeclaration);
-    if (!std.mem.startsWith(u8, source[at..], ".{")) return error.InvalidDeclaration;
-    const list = try parseList(a, source, at + 2, '}');
-    const semi = skipSpace(source, list.end);
-    if (semi == source.len or source[semi] != ';') return error.InvalidDeclaration;
-    return list.names;
-}
-
-const List = struct { names: []const []const u8, end: usize };
-
-fn parseList(a: Allocator, source: []const u8, start: usize, close: u8) ParseError!List {
-    var names: std.ArrayList([]const u8) = .empty;
-    var i = start;
-    var want_name = true;
-    while (i < source.len) {
-        if (source[i] == close) return .{ .names = names.items, .end = i + 1 };
-        switch (source[i]) {
-            ' ', '\t', '\r', '\n' => i += 1,
-            ',' => {
-                if (want_name) return error.InvalidDeclaration;
-                want_name = true;
-                i += 1;
-            },
-            '"' => {
-                if (!want_name) return error.InvalidDeclaration;
-                const end = std.mem.findAnyPos(u8, source, i + 1, "\"\\\n") orelse return error.InvalidDeclaration;
-                if (source[end] != '"' or end == i + 1) return error.InvalidDeclaration;
-                try names.append(a, source[i + 1 .. end]);
-                want_name = false;
-                i = end + 1;
-            },
-            else => return error.InvalidDeclaration,
-        }
-    }
-    return error.InvalidDeclaration;
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const tree = try zig_decl.parseTree(scratch.allocator(), source);
+    return zig_decl.stringList(a, &tree, try zig_decl.publicConst(&tree, declaration));
 }
 
 pub fn declares(names: []const []const u8, provider: []const u8) bool {
@@ -160,7 +113,7 @@ test "firstDifference names an undeclared result provider, then a missing declar
     try std.testing.expect(missing.declared);
 }
 
-test "parse reads a top-level tuple of string literals in one or several lines" {
+test "parse reads the top-level declaration in any form Zig accepts" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -172,21 +125,31 @@ test "parse reads a top-level tuple of string literals in one or several lines" 
     }.f;
     try expectNames(&.{"DefaultInfo"}, try parse(a, "const std = @import(\"std\");\n\npub const declared_providers = .{\"DefaultInfo\"};\n\npub fn rule() void {}\n"));
     try expectNames(&.{ "A", "B" }, try parse(a, "pub const declared_providers = .{\n    \"A\",\n    \"B\",\n};\n"));
-    try expectNames(&.{ "A", "B" }, try parse(a, "x\npub const declared_providers =\n    .{ \"A\", \"B\" } ;\n"));
-    try expectNames(&.{}, try parse(a, "x\npub const declared_providers = .{};\n"));
-    try std.testing.expectError(error.MissingDeclaration, parse(a, "declared_providers = [\"A\"]\n"));
-    try std.testing.expectError(error.MissingDeclaration, parse(a, "pub fn rule() void {\n    pub const declared_providers = .{\"A\"};\n}\n"));
+    try expectNames(&.{ "A", "B" }, try parse(a, "const x = 1;\npub const declared_providers =\n    .{ \"A\", \"B\" } ;\n"));
+    try expectNames(&.{}, try parse(a, "pub const declared_providers = .{};\n"));
+    try expectNames(&.{"DefaultInfo"}, try parse(a, "pub const declared_providers: []const []const u8 = &.{\"DefaultInfo\"};\n"));
+    try expectNames(&.{ "A", "B" }, try parse(a, "pub const declared_providers = [_][]const u8{ \"A\", \"B\" };\n"));
+    try expectNames(&.{ "A", "B" }, try parse(a, "pub const declared_providers = .{\n    \"A\", // first\n    // \"C\",\n    \"B\",\n};\n"));
+    try expectNames(&.{"esc\"aped"}, try parse(a, "  pub const declared_providers = .{\"esc\\\"aped\"};\n"));
+    try expectNames(&.{"A"}, try parse(a, "const s =\n    \\\\pub const declared_providers = .{\"B\"};\n;\npub const declared_providers = .{\"A\"};\n"));
+    try expectNames(&.{"A"}, try parse(a, "pub const declared_providers = .{\"A\"};\npub fn rule() void {\n    const x = ;\n}\n"));
+    try expectNames(&.{"A"}, try parse(a, "pub const declared_providers = .{\"A\"};\n{\"actions\":[]}"));
+    try std.testing.expectError(error.MissingDeclaration, parse(a, "pub fn rule() void {\n    const declared_providers = .{\"A\"};\n    _ = declared_providers;\n}\n"));
     try std.testing.expectError(error.MissingDeclaration, parse(a, "const declared_providers = .{\"A\"};\n"));
+    try std.testing.expectError(error.MissingDeclaration, parse(a, "pub var declared_providers = .{\"A\"};\n"));
     try std.testing.expectError(error.MissingDeclaration, parse(a, "pub const declared_providers_x = .{\"A\"};\n"));
+    try std.testing.expectError(error.MissingDeclaration, parse(a, "// pub const declared_providers = .{\"A\"};\n"));
     for ([_][]const u8{
+        "declared_providers = [\"A\"]\n",
         "pub const declared_providers = names;",
         "pub const declared_providers = .{names.a};",
-        "pub const declared_providers = [_][]const u8{\"A\"};",
-        "pub const declared_providers = .{\"A\" \"B\"};",
-        "pub const declared_providers = .{\"A\",, \"B\"};",
-        "pub const declared_providers = .{\"esc\\\"aped\"};",
+        "pub const declared_providers = .{ .a = \"A\" };",
+        "pub const declared_providers = .{\"A\" ++ \"B\"};",
         "pub const declared_providers = .{\"\"};",
-        "pub const declared_providers = .{\"A\"}",
+        "pub const declared_providers = .{\"bad \\q escape\"};",
+        "pub const declared_providers = .{\"A\"};\npub const declared_providers = .{\"B\"};\n",
+        "pub const declared_providers = .{\"A\" \"B\"};",
         "pub const declared_providers = .{\"A\"",
+        "pub const declared_providers: []const []const u8 = undefined;",
     }) |source| try std.testing.expectError(error.InvalidDeclaration, parse(a, source));
 }
