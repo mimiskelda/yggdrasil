@@ -93,4 +93,5 @@ test {
     _ = @import("bun_lock_test.zig");
     _ = @import("store_test.zig");
     _ = @import("affected_test.zig");
+    _ = @import("path.zig");
 }

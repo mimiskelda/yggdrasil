@@ -1,5 +1,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const paths = @import("path.zig");
+const dirname = paths.dirname;
+const basename = paths.basename;
+const lessThan = paths.lessThan;
+const sortedUnique = paths.sortedUnique;
 const kdl = @import("kdl");
 const scan = @import("scan.zig");
 const sdk = @import("sindri_plugin");
@@ -474,27 +479,6 @@ fn isSource(name: []const u8) bool {
     return false;
 }
 
-fn dirname(path: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |s| path[0..s] else "";
-}
-
-fn basename(path: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |s| path[s + 1 ..] else path;
-}
-
 fn relative(dir: []const u8, path: []const u8) []const u8 {
     return if (dir.len == 0) path else path[dir.len + 1 ..];
-}
-
-fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
-}
-
-fn sortedUnique(a: Allocator, items: [][]const u8) ![]const []const u8 {
-    std.mem.sort([]const u8, items, {}, lessThan);
-    var out: std.ArrayList([]const u8) = .empty;
-    for (items) |s| {
-        if (out.items.len == 0 or !std.mem.eql(u8, out.items[out.items.len - 1], s)) try out.append(a, s);
-    }
-    return out.items;
 }

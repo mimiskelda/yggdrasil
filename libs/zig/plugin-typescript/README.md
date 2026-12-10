@@ -145,6 +145,7 @@ The decision is Sindri's: a candidate is affected when its package is at or belo
 - `src/resolve.zig`: packages, targets and deps.
 - `src/bun_lock.zig`: the `bun.lock` parser (packages, and the workspace and dependency graph), platform matching and Bun's cache folder names.
 - `src/affected.zig`: the affected protocol and the lock and root manifest diffs.
+- `src/path.zig`: the workspace path and sorting helpers both share.
 - `src/store.zig`: the store protocol.
 - `src/root.zig`: the sync protocol (`declare` and `resolve`) and the capabilities.
 - `affected.test.ts`: the `--affected` end-to-end test.

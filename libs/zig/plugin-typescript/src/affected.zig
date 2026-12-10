@@ -1,5 +1,11 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const paths = @import("path.zig");
+const join = paths.join;
+const dirname = paths.dirname;
+const basename = paths.basename;
+const lessThan = paths.lessThan;
+const sortedUnique = paths.sortedUnique;
 const sdk = @import("sindri_plugin");
 const json = sdk.reply.json;
 const bun_lock = @import("bun_lock.zig");
@@ -254,30 +260,4 @@ pub fn joinNormalized(a: Allocator, dir: []const u8, rel: []const u8) Allocator.
         } else try parts.append(a, p);
     }
     return try std.mem.join(a, "/", parts.items);
-}
-
-fn join(a: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
-    if (dir.len == 0) return name;
-    return std.mem.concat(a, u8, &.{ dir, "/", name });
-}
-
-fn dirname(path: []const u8) []const u8 {
-    return if (std.mem.findScalarLast(u8, path, '/')) |s| path[0..s] else "";
-}
-
-fn basename(path: []const u8) []const u8 {
-    return if (std.mem.findScalarLast(u8, path, '/')) |s| path[s + 1 ..] else path;
-}
-
-fn lessThan(_: void, x: []const u8, y: []const u8) bool {
-    return std.mem.lessThan(u8, x, y);
-}
-
-fn sortedUnique(a: Allocator, items: [][]const u8) Allocator.Error![]const []const u8 {
-    std.mem.sort([]const u8, items, {}, lessThan);
-    var out: std.ArrayList([]const u8) = .empty;
-    for (items) |s| {
-        if (out.items.len == 0 or !std.mem.eql(u8, out.items[out.items.len - 1], s)) try out.append(a, s);
-    }
-    return out.items;
 }
