@@ -500,7 +500,7 @@ const Context = struct {
                     .jobs = args.jobs,
                     .bins = RuleBins.resolve(env),
                     .warn_writer = warn,
-                    .remote = remoteConfigOrDefault(args, env),
+                    .remote = try remoteConfig(args, env, diag),
                     .profile = .{},
                     .trace = trace,
                     .build_events = null,
@@ -698,7 +698,7 @@ fn runQueryExpression(
         .jobs = args.jobs,
         .bins = RuleBins.resolve(env),
         .warn_writer = shared_stderr,
-        .remote = remoteConfigOrDefault(args, env),
+        .remote = if (args.affected != null) try remoteConfig(args, env, diag) else .{},
         .profile = .{},
         .trace = trace,
         .build_events = null,
@@ -851,10 +851,10 @@ fn printError(io: Io, writer: *Io.Writer, err: anyerror, diag: *const sindri.Dia
     try writer.flush();
 }
 
-fn remoteConfigOrDefault(args: CliArgs, env: *const std.process.Environ.Map) sindri.pipeline.RemoteConfig {
-    var local = sindri.Diagnostic.init(std.heap.page_allocator);
-    defer local.deinit();
-    return remoteConfig(args, env, &local) catch .{};
+fn runExitCode(code: i32) u8 {
+    if (code > 0 and code <= 255) return @intCast(code);
+    if (code < 0 and code >= -127) return @intCast(128 - code);
+    return 1;
 }
 
 fn remoteConfig(args: CliArgs, env: *const std.process.Environ.Map, diag: *sindri.Diagnostic) error{ InvalidRemoteCacheTransport, CleartextBearerToken }!sindri.pipeline.RemoteConfig {
@@ -1711,13 +1711,13 @@ fn runCli(io: Io, gpa: Allocator, argv: []const []const u8, env: *const std.proc
             var summary = maybe_summary orelse break :blk 0;
             defer summary.deinit();
             if (summary.exit_code == 0) break :blk 0;
-            if (parsed.keep_going) if (diag.get()) |msg| {
+            if (diag.get()) |msg| {
                 try stderr_writer.writeAll("error: ");
                 try sindri.diagnostic.writeMessage(io, stderr_writer, msg);
                 try stderr_writer.writeByte('\n');
                 try stderr_writer.flush();
-            };
-            break :blk if (summary.exit_code > 0 and summary.exit_code <= 255) @intCast(summary.exit_code) else 1;
+            }
+            break :blk runExitCode(summary.exit_code);
         },
         .@"test" => blk: {
             const maybe_summary = runTest(io, gpa, parsed, env, bins, &diag, stderr_writer, shared_stderr, profile, trace_ptr, events_ptr, progress) catch |err| {
@@ -2142,6 +2142,13 @@ test "the --affected lockfile and plugin attribution appears in the JSON output 
     try std.testing.expectEqualStrings("//:go-download", plugins[0].object.get("named_targets").?.array.items[0].string);
     try std.testing.expectEqualStrings("//apps/api:test", plugins[0].object.get("targets").?.array.items[1].string);
     try std.testing.expectEqualStrings("the plugin failed: cannot parse deps.lock", plugins[2].object.get("fallback").?.string);
+}
+
+test "runExitCode passes an exit status through and reports a signal as 128 plus its number" {
+    try std.testing.expectEqual(@as(u8, 3), runExitCode(3));
+    try std.testing.expectEqual(@as(u8, 143), runExitCode(-15));
+    try std.testing.expectEqual(@as(u8, 137), runExitCode(-9));
+    try std.testing.expectEqual(@as(u8, 1), runExitCode(256));
 }
 
 test "parsePinArgs takes rules or plugin <name>, one source, --from, --cwd and --ci" {

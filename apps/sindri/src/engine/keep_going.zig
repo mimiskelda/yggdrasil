@@ -88,10 +88,12 @@ pub fn writeSummary(w: *Io.Writer, s: Summary) Io.Writer.Error!void {
     for (s.skipped_targets) |t| try w.print("  build skipped: {s} (a dependency failed)\n", .{t});
     for (s.incompatible_targets) |t| try w.print("  build incompatible: {s} (it or a dependency must run on the target platform)\n", .{t});
     for (s.failed_runs) |r| {
-        if (r.exit_code) |code|
-            try w.print("  run failed:    {s} (exit code {d})\n", .{ r.label, code })
-        else
-            try w.print("  run failed:    {s} (timed out)\n", .{r.label});
+        if (r.exit_code) |code| {
+            if (code < 0)
+                try w.print("  run failed:    {s} (killed by signal {d})\n", .{ r.label, -code })
+            else
+                try w.print("  run failed:    {s} (exit code {d})\n", .{ r.label, code });
+        } else try w.print("  run failed:    {s} (timed out)\n", .{r.label});
     }
     for (s.skipped_runs) |t| try w.print("  run skipped:   {s} (its build or a runnable dependency failed)\n", .{t});
     for (s.incompatible_runs) |t| try w.print("  run incompatible: {s} (it, its build or a runnable dependency is incompatible)\n", .{t});
@@ -184,4 +186,11 @@ test "writeSummary counts and lists incompatible builds and runs apart from skip
         \\  run incompatible: //n:smoke (it, its build or a runnable dependency is incompatible)
         \\
     , buf.written());
+}
+
+test "writeSummary names the signal that killed a run target" {
+    var buf: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer buf.deinit();
+    try writeSummary(&buf.writer, .{ .failed_runs = &.{.{ .label = "//r:k", .exit_code = -9 }} });
+    try std.testing.expect(std.mem.find(u8, buf.written(), "  run failed:    //r:k (killed by signal 9)\n") != null);
 }
