@@ -72,11 +72,28 @@ pub const PluginModule = union(enum) {
     http: RulesArchive,
 };
 
+pub const SyncSkip = struct {
+    rules: []const []const u8,
+    in: ?[]const u8 = null,
+};
+
+pub const SyncOptionValue = union(enum) {
+    string: []const u8,
+    bool: bool,
+};
+
+pub const SyncOption = struct {
+    name: []const u8,
+    values: []const SyncOptionValue,
+};
+
 pub const SyncResolverSpec = struct {
     name: []const u8,
     module: PluginModule,
     include: []const []const u8,
     exclude: []const []const u8 = &.{},
+    skips: []const SyncSkip = &.{},
+    options: []const SyncOption = &.{},
 };
 
 pub const PluginStoreSpec = struct {
@@ -620,17 +637,27 @@ fn parsePlugin(
     var has_affected = false;
     for (node.children) |child| {
         if (std.mem.eql(u8, child.name, "sync")) {
-            if (has_sync or child.args.len != 0 or child.properties.len != 0) return reject(diag, "plugin \"{s}\": `sync` appears once, with only `include` and `exclude` children", .{name});
+            if (has_sync or child.args.len != 0 or child.properties.len != 0) return reject(diag, "plugin \"{s}\": `sync` appears once, with only `include`, `exclude`, `skip` and `option` children", .{name});
             has_sync = true;
             var include: std.ArrayList([]const u8) = .empty;
             var exclude: std.ArrayList([]const u8) = .empty;
+            var skips: std.ArrayList(SyncSkip) = .empty;
+            var options: std.ArrayList(SyncOption) = .empty;
             for (child.children) |list| {
+                if (std.mem.eql(u8, list.name, "skip")) {
+                    try skips.append(a, try parseSyncSkip(a, name, list, diag));
+                    continue;
+                }
+                if (std.mem.eql(u8, list.name, "option")) {
+                    try options.append(a, try parseSyncOption(a, name, list, diag));
+                    continue;
+                }
                 const dest = if (std.mem.eql(u8, list.name, "include"))
                     &include
                 else if (std.mem.eql(u8, list.name, "exclude"))
                     &exclude
                 else
-                    return reject(diag, "plugin \"{s}\": unknown node \"{f}\" in `sync` (expected `include` or `exclude`)", .{ name, std.zig.fmtString(list.name) });
+                    return reject(diag, "plugin \"{s}\": unknown node \"{f}\" in `sync` (expected `include`, `exclude`, `skip` or `option`)", .{ name, std.zig.fmtString(list.name) });
                 const patterns = try stringArgs(a, list, diag);
                 try requireRelativeGlobs(diag, list.name, patterns);
                 try dest.appendSlice(a, patterns);
@@ -639,7 +666,7 @@ fn parsePlugin(
                 diagnostic.report(diag, "plugin \"{s}\": `sync` needs at least one `include` pattern", .{name});
                 return error.InvalidWorkspace;
             }
-            try resolvers.append(a, .{ .name = name, .module = module, .include = include.items, .exclude = exclude.items });
+            try resolvers.append(a, .{ .name = name, .module = module, .include = include.items, .exclude = exclude.items, .skips = skips.items, .options = options.items });
         } else if (std.mem.eql(u8, child.name, "store")) {
             try stores.append(a, try parsePluginStore(a, name, module, child, diag));
         } else if (std.mem.eql(u8, child.name, "affected")) {
@@ -660,6 +687,41 @@ fn parsePlugin(
             return error.InvalidWorkspace;
         }
     }
+}
+
+fn parseSyncSkip(a: Allocator, plugin: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!SyncSkip {
+    const usage = "`skip` takes one or more rule names and an optional in=\"<glob>\" of package directories, e.g. `skip \"terraform_apply\" in=\"infra/modules/**\"`";
+    if (node.args.len == 0 or node.children.len != 0) return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage });
+    const rules = try a.alloc([]const u8, node.args.len);
+    for (node.args, rules) |arg, *r| {
+        const rule = arg.asString() orelse return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage });
+        if (rule.len == 0) return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage });
+        r.* = try a.dupe(u8, rule);
+    }
+    var in: ?[]const u8 = null;
+    for (node.properties) |prop| {
+        if (!std.mem.eql(u8, prop.key, "in") or in != null) return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage });
+        const glob = prop.value.asString() orelse return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage });
+        try requireRelativeGlobs(diag, "skip", &.{glob});
+        in = try a.dupe(u8, glob);
+    }
+    return .{ .rules = rules, .in = in };
+}
+
+fn parseSyncOption(a: Allocator, plugin: []const u8, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!SyncOption {
+    const usage = "`option` takes the option's name and one or more string or boolean values, e.g. `option \"mode\" \"strict\"`";
+    if (node.args.len < 2 or node.properties.len != 0 or node.children.len != 0) return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage });
+    const name = node.args[0].asString() orelse return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage });
+    if (name.len == 0) return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage });
+    const values = try a.alloc(SyncOptionValue, node.args.len - 1);
+    for (node.args[1..], values) |arg, *v| {
+        v.* = switch (arg) {
+            .string => |str| .{ .string = try a.dupe(u8, str) },
+            .boolean => |b| .{ .bool = b },
+            else => return reject(diag, "plugin \"{s}\": {s}", .{ plugin, usage }),
+        };
+    }
+    return .{ .name = try a.dupe(u8, name), .values = values };
 }
 
 fn parsePluginStore(a: Allocator, plugin: []const u8, module: PluginModule, node: kdl.Node, diag: ?*diagnostic.Diagnostic) WorkspaceError!PluginStoreSpec {
@@ -1538,6 +1600,9 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
         \\plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" {
         \\    sync {
         \\        include "infra/**"
+        \\        skip "terraform_destroy"
+        \\        skip "terraform_apply" "terraform_plan" in="infra/modules/**"
+        \\        option "mode" "a" #true
         \\    }
         \\    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
         \\    store "tf_dev" lockfile="infra/dev/.terraform.lock.hcl"
@@ -1564,6 +1629,17 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
     try std.testing.expectEqualStrings("https://example.com/plugin-terraform.wasm", pinned.url);
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", pinned.sha256);
     try std.testing.expectEqualStrings("infra/**", ws.sync_resolvers[2].include[0]);
+    const tf_skips = ws.sync_resolvers[2].skips;
+    try std.testing.expectEqual(2, tf_skips.len);
+    try std.testing.expectEqualStrings("terraform_destroy", tf_skips[0].rules[0]);
+    try std.testing.expect(tf_skips[0].in == null);
+    try std.testing.expectEqualStrings("terraform_plan", tf_skips[1].rules[1]);
+    try std.testing.expectEqualStrings("infra/modules/**", tf_skips[1].in.?);
+    const tf_options = ws.sync_resolvers[2].options;
+    try std.testing.expectEqualStrings("mode", tf_options[0].name);
+    try std.testing.expectEqualStrings("a", tf_options[0].values[0].string);
+    try std.testing.expect(tf_options[0].values[1].bool);
+    try std.testing.expectEqual(0, ts.skips.len);
 
     try std.testing.expectEqual(2, ws.plugin_stores.len);
     const live = ws.findPluginStore("tf_live").?;
@@ -1579,6 +1655,15 @@ test "parse WORKSPACE.kdl plugins with sync and store capabilities" {
         "plugin \"a\" wasm=\"/abs.wasm\" { sync { include \"**\" } }",
         "plugin \"a\" wasm=\"a.wasm\" { sync { include \"/abs/**\" } }",
         "plugin \"a\" wasm=\"a.wasm\" { sync { only \"**\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; skip } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; skip \"\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; skip 1 } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; skip \"r\" at=\"x/**\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; skip \"r\" in=\"/abs/**\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; skip \"r\" in=\"a/**\" in=\"b/**\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; option \"x\" } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; option \"x\" 1 } }",
+        "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\"; option \"x\" \"v\" k=\"v\" } }",
         "plugin \"a\" wasm=\"a.wasm\" { sync { include \"**\" }; sync { include \"**\" } }",
         "plugin \"a\" wasm=\"a.wasm\"\nplugin \"a\" wasm=\"b.wasm\"",
         "plugin \"a\" wasm=\"a.wasm\" { other \"x\" }",
@@ -1800,7 +1885,8 @@ test "parse WORKSPACE.kdl names the fault of every rejected block, not only wher
         .{ .src = "external {\n    zip_archive \"a\"\n}", .msg = "unknown node \"zip_archive\" in `external` (expected `http_archive`)" },
         .{ .src = "external {\n    http_archive \"a\" url=\"u\" sha256=\"" ++ sha ++ "\"\n    http_archive \"a\" url=\"v\" sha256=\"" ++ sha ++ "\"\n}", .msg = "external \"a\" is declared more than once" },
         .{ .src = "plugin \"\" wasm=\"p.wasm\"", .msg = "`plugin \"<name>\"` takes one non-empty string name" },
-        .{ .src = "plugin \"p\" wasm=\"p.wasm\" {\n    sync {\n        only \"**\"\n    }\n}", .msg = "plugin \"p\": unknown node \"only\" in `sync` (expected `include` or `exclude`)" },
+        .{ .src = "plugin \"p\" wasm=\"p.wasm\" {\n    sync {\n        only \"**\"\n    }\n}", .msg = "plugin \"p\": unknown node \"only\" in `sync` (expected `include`, `exclude`, `skip` or `option`)" },
+        .{ .src = "plugin \"p\" wasm=\"p.wasm\" {\n    sync {\n        include \"**\"\n        skip \"r\" on=\"x\"\n    }\n}", .msg = "plugin \"p\": `skip` takes one or more rule names and an optional in=\"<glob>\" of package directories, e.g. `skip \"terraform_apply\" in=\"infra/modules/**\"`" },
         .{ .src = "plugin \"p\" wasm=\"/abs/p.wasm\"", .msg = "plugin \"p\": wasm=\"/abs/p.wasm\" must be a workspace-relative path or a //label" },
     };
     for (cases) |c| {

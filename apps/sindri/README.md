@@ -832,8 +832,8 @@ plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="<64 l
 ```
 
 - The module comes from `wasm=`, a workspace-relative `.wasm` file or the label of a target whose only `.wasm` output is the module, or from `url=` with `sha256=`, a released module. A plugin takes one or the other. Plugin names are unique.
-- The module says what it offers through a required export, `sindri_plugin(ptr: i32, len: i32) -> i64`, with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)). Sindri sends `{"protocol": 1, "request": "plugin"}` and the module answers `{"protocol": 1, "capabilities": {"sync": 1, "store": 3, "affected": 2}}`: each capability it offers and the protocol version it speaks for it. Sindri ignores a capability it does not know. A module without `sindri_plugin` fails with ``plugin "<name>" does not export `sindri_plugin`, so it is not a Sindri plugin`` ([decision](../../docs/decisions/2026-12-08-sindri-speaks-only-current-protocols.md)).
-- Each capability is versioned on its own. Before using one, Sindri checks that the module offers it at the version this Sindri speaks (`sync` 1 behind `sindri_resolve`, `store` 3 behind `sindri_store`, `affected` 2 behind `sindri_affected`), and otherwise fails naming both sides: ``plugin "tf" offers `sync` protocol 2, but this Sindri speaks sync protocol 1; update Sindri``, or ``plugin "tf" has no `sync` capability, which this Sindri needs at protocol 1``. `affected` is the exception: `--affected` never fails for a plugin, and falls back to the un-narrowed result instead ([Affected targets](#affected-targets)).
+- The module says what it offers through a required export, `sindri_plugin(ptr: i32, len: i32) -> i64`, with the ABI of `sindri_resolve` ([Writing a sync plugin](#writing-a-sync-plugin)). Sindri sends `{"protocol": 1, "request": "plugin"}` and the module answers `{"protocol": 1, "capabilities": {"sync": 2, "store": 3, "affected": 2}}`: each capability it offers and the protocol version it speaks for it. Sindri ignores a capability it does not know. A module without `sindri_plugin` fails with ``plugin "<name>" does not export `sindri_plugin`, so it is not a Sindri plugin`` ([decision](../../docs/decisions/2026-12-08-sindri-speaks-only-current-protocols.md)).
+- Each capability is versioned on its own. Before using one, Sindri checks that the module offers it at the version this Sindri speaks (`sync` 2 behind `sindri_resolve`, `store` 3 behind `sindri_store`, `affected` 2 behind `sindri_affected`), and otherwise fails naming both sides: ``plugin "tf" offers `sync` protocol 1, but this Sindri speaks sync protocol 2; update the plugin``, or ``plugin "tf" has no `sync` capability, which this Sindri needs at protocol 2``. `affected` is the exception: `--affected` never fails for a plugin, and falls back to the un-narrowed result instead ([Affected targets](#affected-targets)).
 - `affected`, at most once per plugin node, takes one or more workspace-relative [globs](#globs), the files the plugin **claims**; `**` matches zero or more segments, so `**/go.mod` also claims the root `go.mod`. It takes no properties or children, and an empty or absolute pattern is an error. Claims live in `WORKSPACE.kdl` so that `--affected` knows them without loading the module.
 - `sindri pin plugin <name>` moves a plugin pinned by `url=` to another release and prints the capabilities the new module offers ([Pin](#pin)).
 
@@ -982,7 +982,7 @@ The test plugin [`src/engine/testdata/affected_fixture_plugin.zig`](src/engine/t
 
 ## Sync
 
-`sindri sync [patterns] [--check] [remote cache flags]` brings `BUILD.kdl` deps in line with the sources: the [plugins](#plugins) with a `sync` capability read the code, return the targets that should exist and what each one depends on, and Sindri edits the `BUILD.kdl` files. Patterns are the ones `build` takes (`-<pattern>` and `--exclude` subtract); with none, `sync` covers `//...`. A pattern selects which targets are written; resolvers always read their whole scope, so a dep on a target outside the patterns still resolves. `sync` never runs as part of `build`, `run` or `query`. Rationale and rejected alternatives: [decision 0034](../../docs/decisions/0034-sindri-sync-resolvers.md).
+`sindri sync [patterns] [--check] [--strict] [remote cache flags]` brings `BUILD.kdl` deps in line with the sources: the [plugins](#plugins) with a `sync` capability read the code, return the targets that should exist and what each one depends on, and Sindri edits the `BUILD.kdl` files. Patterns are the ones `build` takes (`-<pattern>` and `--exclude` subtract); with none, `sync` covers `//...`. A pattern selects which targets are written; resolvers always read their whole scope, so a dep on a target outside the patterns still resolves. `sync` never runs as part of `build`, `run` or `query`. Rationale and rejected alternatives: [decision 0034](../../docs/decisions/0034-sindri-sync-resolvers.md).
 
 ```sh
 ./sindri sync                 # rewrite every BUILD.kdl that a sync plugin covers
@@ -1007,10 +1007,26 @@ plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
 
 - `wasm` is a workspace-relative `.wasm` file, or the label of a target whose only `.wasm` output is the module. `sync` first builds every label, together in one scheduler run (so the modules build concurrently), through the normal cached pipeline. It takes the remote cache configuration of `build` (`--remote-cache` and its flags, `SINDRI_REMOTE_CACHE*`), so a module another machine built is a remote cache hit, and an unreachable cache only means a local build. `SINDRI_PROFILE`, `SINDRI_PROFILE_JSON` and `--trace` cover that build and the rest of `sync` ([Profiling](#profiling), [Tracing](#tracing)). The module's compiled code is cached under `<store>/cache/modules/` like a rule's.
 - A repository without the resolver's sources pins a released module instead: `url="https://example.com/plugin-typescript.wasm" sha256="<64 lowercase hex>"` in place of `wasm`. The URL serves the `.wasm` file itself. `sync` downloads it (three attempts), checks its sha256 and keeps it in the store's CAS, so later runs, in every worktree sharing the store, read it from there without the network. A download that does not match its pin fails `sync` with the expected and actual sha256 and is neither used nor kept; a failed download names the plugin and the URL. A plugin takes either `wasm` or `url` with `sha256`.
-- Before asking for files, `sync` checks the module's capabilities ([Plugins](#plugins)): a module that does not offer `sync` at protocol 1 fails `sync`.
+- Before asking for files, `sync` checks the module's capabilities ([Plugins](#plugins)): a module that does not offer `sync` at protocol 2 fails `sync`.
+- `sync` needs the workspace's rules (`rules_dir`, a `rules` archive or `--rules-dir`), because it checks each plugin's rules against them; without a rules source it fails.
 - `include` and `exclude`, in the plugin's `sync` child, are workspace-relative globs. They limit both the files the resolver may read and the package directories whose `BUILD.kdl` it may edit; `exclude` wins. `**` covers the root package.
 - Files the workspace's `.gitignore` files ignore never reach a resolver, so git-ignored build output (`dist/*.d.ts` after a local build) cannot make `sync --check` drift. Sindri reads the `.gitignore` at the root and in every directory it enters, with gitignore(5)'s rules (negation, directory-only and anchored patterns, `**`, a deeper file overriding its parents), and does not enter an ignored directory. `.gitignore` files above the workspace root, `.git/info/exclude` and `core.excludesFile` are not read, and `git` is not run, so every clone gets the same answer; a tracked file a `.gitignore` matches is skipped too. Hidden directories, `node_modules` and `sindri-out` are never entered ([decision 0079](../../docs/decisions/0079-sindri-sync-skips-git-ignored-files.md)).
 - The repository declares two: `typescript` ([`libs/zig/plugin-typescript`](../../libs/zig/plugin-typescript/README.md)), which derives deps from imports, and `rust` ([`libs/zig/plugin-rust`](../../libs/zig/plugin-rust/README.md)), which derives the Rust targets' `srcs` and `deps` from `Cargo.toml`.
+- **Rules and skips** ([decision](../../docs/decisions/2026-12-10-sync-plugins-declare-their-rules.md)). Each plugin declares every rule it can emit ([Writing a sync plugin](#writing-a-sync-plugin)). The `sync` block can turn rules off, for the whole scope or in a glob of package directories (as `include` matches them, so `infra/modules/**` covers `infra/modules` itself), and set the options the plugin declares:
+
+  ```kdl
+  plugin "terraform" wasm="..." {
+      sync {
+          include "infra/**"
+          skip "terraform_apply"
+          skip "terraform_plan" "terraform_validate" in="infra/modules/**"
+          option "<name>" "<value>"
+      }
+  }
+  ```
+
+  A `skip` of a rule the plugin does not declare, a `skip` of a rule the plugin cannot work without (its `required` rules; use `exclude` instead), an option it does not declare, an option set twice or a value of the wrong type fails `sync`, naming the plugin. Before resolving, Sindri compares the declared rules with the workspace's rules (base plus [overlay](#rule-overlay)): a `required` rule the workspace lacks fails `sync`; a `default` rule it lacks is skipped everywhere with `warning: plugin "<plugin>" emits rule "<rule>", which the workspace's rules do not provide, so sync skips it; add the rule, or add `skip "<rule>"` to the plugin's `sync` block` on stderr; an `existing` rule it lacks, or any skipped rule, is skipped silently. Warnings never fail `sync` or `sync --check`; `--strict` turns them into an error before any plugin resolves.
+- The plugin receives the skip set and leaves skipped targets, and deps on them, out of its reply; Sindri fails `sync` naming the plugin when a reply holds a target whose rule the plugin did not declare or that is skipped in its directory. A target of a skipped rule that a `BUILD.kdl` already has is left alone, as if hand-written: `sync` neither updates nor removes it.
 - Resolvers run in the order of their `plugin` nodes. Two resolvers that return the same target, or two targets that `provide` the same key, are an error.
 - A plugin's `sync` children do not count as a `WORKSPACE.kdl` change for `--affected`, and neither does a plugin node that has nothing else. A plugin with `store` children counts, `url=` and `sha256=` included, because its stores feed actions. A change to a plugin's `affected` child counts like any other edit.
 
@@ -1049,20 +1065,33 @@ Any other annotation on a target, a dep, a `srcs` entry or a `glob` pattern (a m
 
 ### Writing a sync plugin
 
-A resolver is a Wasm module with no access to the disk, network, clock or environment. Sindri reads the files, and the resolver only computes. **Resolver protocol v1:**
+A resolver is a Wasm module with no access to the disk, network, clock or environment. Sindri reads the files, and the resolver only computes. **Sync protocol 2:**
 
-- **Exports:** `memory`; `sindri_alloc(len: i32) -> i32`, which returns a pointer to `len` writable bytes; and `sindri_resolve(ptr: i32, len: i32) -> i64`, which reads a UTF-8 JSON request at `[ptr, ptr + len)` and returns `(out_ptr << 32) | out_len` of a UTF-8 JSON response. It also exports `sindri_plugin` with the same ABI, listing `"sync": 1` among its capabilities ([Plugins](#plugins)).
+- **Exports:** `memory`; `sindri_alloc(len: i32) -> i32`, which returns a pointer to `len` writable bytes; and `sindri_resolve(ptr: i32, len: i32) -> i64`, which reads a UTF-8 JSON request at `[ptr, ptr + len)` and returns `(out_ptr << 32) | out_len` of a UTF-8 JSON response. It also exports `sindri_plugin` with the same ABI, listing `"sync": 2` among its capabilities ([Plugins](#plugins)).
 - **Imports:** only `sindri.rule_error(ptr: i32, len: i32)`, optional, called with a message just before trapping. Every other import traps when called.
 - **Errors:** any response may be `{"error": "<message>"}`. `sync` then fails with `resolver "<name>" failed: <message>`, and a trap after `rule_error` is reported the same way.
 - **In Zig:** [sindri-plugin](../../libs/zig/sindri-plugin/README.md) exports these entry points from a plugin's handlers, answers `sindri_plugin`, and reports a panic through `rule_error`.
 
 Sindri calls `sindri_resolve` twice, each time on a fresh instance:
 
-1. `{"protocol": 1, "request": "files"}`. Answer `{"protocol": 1, "files": ["**/package.json", "**/*.ts"]}` with the workspace-relative globs of the files you read.
-2. `{"protocol": 1, "request": "resolve", "files": [{"path": "libs/ts/a/package.json", "contents": "..."}]}`. The request carries every UTF-8 file that matches your globs and the declared `include`/`exclude`, sorted by path. A non-UTF-8 match fails `sync`. Answer:
+1. `{"protocol": 2, "request": "declare"}`. Answer with the workspace-relative globs of the files you read, every rule you can emit and the options you accept:
 
 ```json
-{"protocol": 1, "packages": [
+{"protocol": 2,
+ "files": ["**/package.json", "**/*.ts"],
+ "rules": [
+   {"rule": "ts_library", "kind": "required", "when": "every directory with a package.json"},
+   {"rule": "ts_fmt", "kind": "default", "name": "fmt", "when": "every library"},
+   {"rule": "*", "kind": "existing", "when": "an existing target whose srcs name TypeScript sources"}
+ ],
+ "options": [{"name": "mode", "type": "string", "about": "what it changes"}]}
+```
+
+   - `kind` is `required` (a rule you cannot work without, such as the source group other targets import through; it cannot be skipped, and a workspace without it cannot sync), `default` (a target you create by default) or `existing` (a rule you only maintain: you return its targets only when the `BUILD.kdl` already has them, and `sync` fails if one is missing there). `"rule": "*"` with kind `existing` covers targets of any rule that already exist. `name` is a `default` rule's target name, when it has a fixed one; `when` is for people. `options` may be omitted; a `type` is `string`, `strings` or `bool`.
+2. `{"protocol": 2, "request": "resolve", "files": [{"path": "libs/ts/a/package.json", "contents": "..."}], "skip": [{"rule": "ts_fmt", "in": ["**"]}], "options": {"mode": "fast"}}`. The request carries every UTF-8 file that matches your globs and the declared `include`/`exclude`, sorted by path; a non-UTF-8 match fails `sync`. `skip` lists each skipped rule with the globs of package directories it is skipped in (`**` for the whole scope; match them with [sindri-plugin](../../libs/zig/sindri-plugin/README.md)'s `sync.Skips`), and `options` the options the workspace set (a string, an array of strings or a boolean); both are always present. Leave every skipped target, and every dep on one, out of the answer. Answer:
+
+```json
+{"protocol": 2, "packages": [
   {"dir": "libs/ts/a", "targets": [
     {"rule": "ts_library", "name": "a",
      "srcs": ["package.json"], "globs": ["*.ts"],
@@ -1077,10 +1106,10 @@ Sindri calls `sindri_resolve` twice, each time on a fresh instance:
 - `srcs` (paths), `globs` and `files` (paths) are package-relative. `srcs` and `globs` are what a created target gets. `files`, every file the target owns, makes `sync` also keep an existing target's `srcs` in line (see [What sync edits](#what-sync-edits)); a resolver that omits it leaves `srcs` alone after creation. `provides`, `deps`, `srcs`, `globs`, `files` and `attrs` may be omitted.
 - `attrs`, an object of string values (`"attrs": {"providers": "tf_live"}`), are attributes a created target gets: one line each, `providers "tf_live"`, after `srcs` and before `deps`, in the object's order. Like `srcs` and `globs`, they are written only when `sync` creates the target; on an existing target they are never added, replaced or removed. A key is a bare KDL identifier other than `rule`, `name`, `srcs`, `glob`, `globs`, `files`, `provides` and `deps`; another key, or a value that is not a string, breaks the protocol. A resolver sends `attrs` only for what it learned from the request's `stores` field.
 - A dep `{"import": key}` resolves to whichever target, from any resolver, lists `key` in `provides`. An import that nothing provides is skipped, as a third-party package is. `{"dir", "name"}` names a target directly. Sindri maps both to labels and drops a target's dep on itself.
-- A response with another `protocol`, a missing field or a `dir` outside the scope fails `sync` with `resolver "<name>" broke protocol 1: ...`.
+- A response with another `protocol`, a missing field or a `dir` outside the scope fails `sync` with `resolver "<name>" broke protocol 2: ...`.
 - **Stores.** When the plugin node declares [stores](#store-capability), both requests also carry `"stores": [{"name": "tf_live", "lockfile": "infra/live/.terraform.lock.hcl", "lockfiles": ["infra/live/.terraform.lock.hcl"]}, …]`: the stores of that plugin node only, in `WORKSPACE.kdl` order, so a resolver can tell which lock files a store pins. `lockfiles` lists all of the store's workspace-relative lock files in declaration order, `lockfile=` first; `lockfile` repeats that first one. Without stores the field is absent.
 
-Any language that compiles to such a module works. The test resolver [`src/engine/testdata/sync_fixture_resolver.zig`](src/engine/testdata/sync_fixture_resolver.zig) is Zig built for `wasm32-freestanding` (`entry = .disabled`, `rdynamic = true` in `build.zig`), exports `sindri_plugin` reporting `{"sync":1}`, and is the smallest complete example. The protocol is the `sync` capability's version, separate from the rule protocol: an incompatible change bumps `protocol` and the number a plugin gives for `sync`, and Sindri rejects a plugin or a response from another version.
+Any language that compiles to such a module works. The test resolver [`src/engine/testdata/sync_fixture_resolver.zig`](src/engine/testdata/sync_fixture_resolver.zig) is Zig built for `wasm32-freestanding` (`entry = .disabled`, `rdynamic = true` in `build.zig`), exports `sindri_plugin` reporting `{"sync":2}`, and is the smallest complete example. The protocol is the `sync` capability's version, separate from the rule protocol: an incompatible change bumps `protocol` and the number a plugin gives for `sync`, and Sindri rejects a plugin or a response from another version.
 
 ## Pin
 

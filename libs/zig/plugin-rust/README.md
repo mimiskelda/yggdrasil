@@ -1,6 +1,6 @@
 # plugin-rust
 
-The `rust` plugin: the plugin for [`sindri sync`](../../../apps/sindri/README.md#sync). It is a Wasm module (resolver protocol v1) that derives the `srcs` and `deps` of the Rust targets of every crate in the root Cargo workspace, and the `srcs` of the root `cargo_lockfile` check, from the crates' `Cargo.toml` files, and the `cargo_crates` store of crates.io crates from `Cargo.lock`. It exports `sindri_plugin` (capabilities `sync` 1 and `store` 3), `sindri_resolve` and `sindri_store` ([decision](../../../docs/decisions/2026-12-07-sindri-plugins-sync-and-store.md)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Design: [decision 0083](../../../docs/decisions/0083-rust-in-sindri.md) (decision 2); the rules are in [`libs/zig/build-rules`](../build-rules/README.md#rust).
+The `rust` plugin: the plugin for [`sindri sync`](../../../apps/sindri/README.md#sync). It is a Wasm module (sync protocol 2) that derives the `srcs` and `deps` of the Rust targets of every crate in the root Cargo workspace, and the `srcs` of the root `cargo_lockfile` check, from the crates' `Cargo.toml` files, and the `cargo_crates` store of crates.io crates from `Cargo.lock`. It exports `sindri_plugin` (capabilities `sync` 2 and `store` 3), `sindri_resolve` and `sindri_store` ([decision](../../../docs/decisions/2026-12-07-sindri-plugins-sync-and-store.md), [sync protocol 2](../../../docs/decisions/2026-12-10-sync-plugins-declare-their-rules.md)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Design: [decision 0083](../../../docs/decisions/0083-rust-in-sindri.md) (decision 2); the rules are in [`libs/zig/build-rules`](../build-rules/README.md#rust).
 
 ```kdl
 // WORKSPACE.kdl
@@ -66,6 +66,34 @@ To move it to another release, run `sindri pin plugin rust <version> --from='htt
 - **The lockfile check:** every `cargo_lockfile` target in the root `BUILD.kdl` (or a created `cargo_lockfile "cargo-lock"`) depends on `//:cargo-workspace`, and its `srcs` cover every member's `Cargo.toml`, `build.rs` and `src/**/*.rs`, so it always covers the whole workspace. A glob such as `libs/rust/*/src/**/*.rs` stays while it matches; a crate outside it is added as `<dir>/src/**/*.rs`. It lists the files itself rather than depending on the crates' targets, because `rust_binary` and `rust_static_library` pass on their outputs, not their sources.
 - **The prebuilt dependencies:** every `rust_deps` target in the root `BUILD.kdl` gets `srcs` listing each member's `Cargo.toml` by name and deps on `//:cargo-workspace` and `//:zig-cc-runtime`; its other attributes stay hand-written, and `sync` never creates one.
 - Two targets of one crate with the same name (a binary called `test`) fail `sync`.
+
+## Rules and skips
+
+The plugin answers Sindri's `declare` request with the files it reads and every rule it can emit, so `sync` checks them against the workspace's rules before resolving ([Sindri README, Sync](../../../apps/sindri/README.md#sync)):
+
+| Rule | Kind | Default name | When |
+|:--|:--|:--|:--|
+| `rust_library` | required | the crate's name | every crate with a library |
+| `rust_static_library` | default | the crate's name | every crate whose `[lib] crate-type` is `staticlib` |
+| `rust_binary` | default | the binary's name | every binary of a crate |
+| `rust_test` | default | `test` | every crate with a library or a binary |
+| `rust_clippy` | default | `clippy` | every crate with a library or a binary |
+| `cargo_lockfile` | default | `cargo-lock` | the root Cargo workspace, or each `cargo_lockfile` target the root `BUILD.kdl` declares |
+| `rust_deps` | existing | | each `rust_deps` target the root `BUILD.kdl` declares |
+
+A `skip` in the plugin's `sync` block stops `sync` from creating or maintaining a rule's targets, in the whole scope or in the package directories `in=` matches:
+
+```kdl
+plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
+    sync {
+        include "**"
+        skip "rust_clippy"
+        skip "rust_static_library" in="libs/rust/ffi/**"
+    }
+}
+```
+
+The plugin returns no target of a skipped rule in a skipped directory, created or already in a `BUILD.kdl` (such a target stays as written, untouched by `sync`), and no other target keeps a dep on one: with `rust_deps` skipped, no `rust_test`, `rust_clippy`, `rust_binary` or `rust_static_library` depends on `//:cargo-deps-*`. `rust_library` is required and cannot be skipped; use `exclude` to keep the plugin out of a directory. A `default` rule the workspace does not provide is skipped with a warning, an `existing` one silently.
 
 ## Files
 

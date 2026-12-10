@@ -54,6 +54,7 @@ const CliArgs = struct {
     trace_path: ?[]const u8 = null,
     build_event_path: ?[]const u8 = null,
     check: bool = false,
+    strict: bool = false,
     all_rules: bool = false,
     list_rules: bool = false,
     run_args: []const []const u8,
@@ -126,6 +127,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, problem: *
     var build_event_path: ?[]const u8 = null;
     var allow_empty: bool = false;
     var check = false;
+    var strict = false;
     var all_rules = false;
     var list_rules = false;
     var output: OutputFormat = .label;
@@ -194,6 +196,9 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, problem: *
         } else if (std.mem.eql(u8, arg, "--check")) {
             if (cmd != .sync) return error.UnknownFlag;
             check = true;
+        } else if (std.mem.eql(u8, arg, "--strict")) {
+            if (cmd != .sync) return error.UnknownFlag;
+            strict = true;
         } else if (std.mem.eql(u8, arg, "--all-rules")) {
             if (cmd != .build) return error.UnknownFlag;
             all_rules = true;
@@ -352,6 +357,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, problem: *
         .trace_path = trace_path,
         .build_event_path = build_event_path,
         .check = check,
+        .strict = strict,
         .all_rules = all_rules,
         .list_rules = list_rules,
         .run_args = try run_args.toOwnedSlice(allocator),
@@ -1199,6 +1205,9 @@ fn runSync(
             .patterns = patterns.items,
             .cwd_package = cwd_package orelse "",
             .check = args.check,
+            .strict = args.strict,
+            .rules = &rules,
+            .warn = shared_stderr,
             .module_builder = builder.moduleBuilder(),
             .diagnostic = diag,
             .out = stdout_writer,
@@ -1886,7 +1895,7 @@ const usage_test =
 ;
 
 const usage_sync =
-    \\  sindri sync  [patterns...] [--check] [-j <N>|-j<N>|--jobs <N>] [remote cache flags] [config flags]
+    \\  sindri sync  [patterns...] [--check] [--strict] [-j <N>|-j<N>|--jobs <N>] [remote cache flags] [config flags]
     \\
 ;
 
@@ -2030,6 +2039,8 @@ const help_sync =
     \\  --check writes nothing, prints what would change and exits 1 on drift. Plugins
     \\  named by a label are built first, together, through the remote cache if one is set;
     \\  ones pinned by url= and sha256= are downloaded once, verified, into the store.
+    \\  A rule a plugin declares but the workspace's rules lack is skipped with a warning
+    \\  (`skip "<rule>"` in the plugin's `sync` block silences it); --strict fails on one.
     \\
 ;
 
@@ -2233,6 +2244,7 @@ test "parseArgs takes sync with no pattern, --check, --exclude, --trace and the 
         defer args.deinit(gpa);
         try std.testing.expectEqual(Command.sync, args.command);
         try std.testing.expect(args.check);
+        try std.testing.expect(!args.strict);
         try std.testing.expectEqual(0, args.patterns.len);
         try std.testing.expectEqualStrings("//libs/old/...", args.excludes[0]);
     }
@@ -2250,6 +2262,13 @@ test "parseArgs takes sync with no pattern, --check, --exclude, --trace and the 
         const argv = [_][]const u8{ "sindri", "sync", flag };
         try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &argv));
     }
+    {
+        var args = try parseArgs(gpa, &.{ "sindri", "sync", "--strict", "--check" });
+        defer args.deinit(gpa);
+        try std.testing.expect(args.strict);
+        try std.testing.expect(args.check);
+    }
+    try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", "build", "//a:b", "--strict" }));
     const build_check = [_][]const u8{ "sindri", "build", "//a:b", "--check" };
     try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &build_check));
 }

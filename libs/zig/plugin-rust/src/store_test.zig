@@ -119,6 +119,6 @@ test "a request in another protocol, of another kind or for a later round is ref
 test "sindri_plugin announces sync protocol 1 and store protocol 3" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":3}}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"plugin\"}"));
+    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3}}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"plugin\"}"));
     try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"unknown request\"}", try root.plugin(arena.allocator(), "{\"protocol\":1,\"request\":\"resolve\"}"));
 }

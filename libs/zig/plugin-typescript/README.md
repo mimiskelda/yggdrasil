@@ -1,6 +1,6 @@
 # plugin-typescript
 
-The `typescript` [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 1), which derives the deps of TypeScript `ts_library` targets, and of the targets that run TypeScript no library owns, from their imports; and `store` (store protocol 3), which turns a `bun.lock` into Bun's package cache ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Rationale: [decision 0034](../../../docs/decisions/0034-sindri-sync-resolvers.md), and [decision 0063](../../../docs/decisions/0063-sindri-sync-unowned-typescript.md) for TypeScript no library owns.
+The `typescript` [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 2), which derives the deps of TypeScript `ts_library` targets, and of the targets that run TypeScript no library owns, from their imports; and `store` (store protocol 3), which turns a `bun.lock` into Bun's package cache ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Rationale: [decision 0034](../../../docs/decisions/0034-sindri-sync-resolvers.md), and [decision 0063](../../../docs/decisions/0063-sindri-sync-unowned-typescript.md) for TypeScript no library owns.
 
 ```kdl
 // WORKSPACE.kdl
@@ -45,6 +45,31 @@ To move it to another release, run `sindri pin plugin typescript <version> --fro
 - **A source belongs to the nearest package above it.** The exceptions are a file that the package's `BUILD.kdl` names as an `entry_point` (of a `bun_run`, say) and the library does not list, and a file that a library `glob`'s `exclude` drops: neither is the library's. To keep any other TypeScript out of every library (and every target), add it to the resolver's `exclude` in `WORKSPACE.kdl`.
 - **A source no library owns** (one of those exceptions, or one with no package above it, such as `apps/sindri/bench/*.ts` or `apps/brokkr/vm-test.ts`) gives its deps to every other target in its directory's `BUILD.kdl` or one above it whose `srcs` (literal or `glob`) or `entry_point` names it, such as `bun_run "bench"` and `bun_test "bench-test"`. The resolver returns those targets with their derived deps, so `sync` manages their deps like a library's: a hand-written one such as `//:bun-workspace` is marked `deps (keep)"//:bun-workspace"`. Their `srcs` stay hand-written. A relative import of a file a library owns, in the same package or not, is a dep on that library. A source no library owns and no target names gets no deps; give it a target (`bun_run "vm-test" { entry_point "vm-test.ts" }`).
 - **Other Bun targets are not returned.** `bun_test`, `bun_compile`, `npm_package` and `bun_check` targets that name only library-owned sources depend on the package's library (`:<lib>`), and a `ts_library`'s files include its deps' files, so they get the derived deps transitively. Their deps (`//:bun-workspace`, `:<lib>`) stay hand-written, and `sync` leaves them alone.
+
+## Declared rules and skips
+
+The plugin answers Sindri's `declare` request with the rules it can emit ([decision `2026-12-10-sync-plugins-declare-their-rules`](../../../docs/decisions/2026-12-10-sync-plugins-declare-their-rules.md)):
+
+| Rule | Kind | Default name | When |
+|:--|:--|:--|:--|
+| `ts_library` | required | the directory name | every package ([above](#packages-and-targets)) |
+| `*` (any rule) | existing | | an existing target whose `srcs` or `entry_point` names TypeScript no library owns: the plugin returns it with its derived deps |
+
+A workspace without `ts_library` cannot sync with this plugin. A target the plugin returns under `*` must already be in the `BUILD.kdl`; the plugin never creates one. To stop `sync` from managing the deps of such targets, skip their rule in the plugin's `sync` block:
+
+```kdl
+plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
+    sync {
+        include "apps/**" "libs/ts/**"
+        skip "bun_test"
+        skip "bun_run" in="apps/sindri/**"
+    }
+}
+```
+
+- `skip "<rule>"` covers the whole scope; `in="<glob>"` covers the package directories it matches (`apps/sindri/**` covers `apps/sindri` itself). The rule is matched against the target's directory, the one whose `BUILD.kdl` holds it.
+- The plugin does not return a target of a skipped rule there, so `sync` treats it as hand-written and leaves its `deps` as they are. Nothing is removed.
+- `ts_library` cannot be skipped: use `exclude` to keep the plugin out of directories.
 
 ## Imports and deps
 
@@ -95,5 +120,5 @@ This repository builds the plugin from `wasm="//libs/zig/plugin-typescript:wasm"
 - `src/resolve.zig`: packages, targets and deps.
 - `src/bun_lock.zig`: the `bun.lock` parser, platform matching and Bun's cache folder names.
 - `src/store.zig`: the store protocol.
-- `src/root.zig`: the sync protocol and the capabilities.
+- `src/root.zig`: the sync protocol (`declare` and `resolve`) and the capabilities.
 - `src/wasm.zig`: the exports Sindri calls, through [sindri-plugin](../sindri-plugin/README.md).

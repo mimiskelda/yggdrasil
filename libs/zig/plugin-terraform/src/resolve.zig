@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
+const sync = @import("sindri_plugin").sync;
 const hcl = @import("hcl.zig");
 
 pub const rule = "terraform_module";
@@ -52,15 +53,27 @@ pub const Error = error{InvalidInput} || Allocator.Error;
 
 pub const When = enum { every, validate, root, vendor };
 
-pub const Companion = struct { rule: []const u8, name: []const u8, when: When };
+pub const Companion = struct { rule: []const u8, name: []const u8, when: When, about: []const u8 };
+
+const every_module = "every directory with Terraform files";
+const root_not_set_up = "a root module (one no other module calls) whose BUILD.kdl has no Terraform command target yet";
 
 pub const companions = [_]Companion{
-    .{ .rule = "terraform_fmt_check", .name = "fmt-check", .when = .every },
-    .{ .rule = "terraform_fmt", .name = "fmt", .when = .every },
-    .{ .rule = "terraform_validate", .name = "validate", .when = .validate },
-    .{ .rule = "terraform_plan", .name = "plan", .when = .root },
-    .{ .rule = "terraform_apply", .name = "apply", .when = .root },
-    .{ .rule = vendor_rule, .name = "modules-vendor", .when = .vendor },
+    .{ .rule = "terraform_fmt_check", .name = "fmt-check", .when = .every, .about = every_module },
+    .{ .rule = "terraform_fmt", .name = "fmt", .when = .every, .about = every_module },
+    .{ .rule = "terraform_validate", .name = "validate", .when = .validate, .about = "a module whose local module calls all resolve, whose providers are pinned by a store and whose remote modules are vendored" },
+    .{ .rule = "terraform_plan", .name = "plan", .when = .root, .about = root_not_set_up },
+    .{ .rule = "terraform_apply", .name = "apply", .when = .root, .about = root_not_set_up },
+    .{ .rule = vendor_rule, .name = "modules-vendor", .when = .vendor, .about = "a root module that calls a remote module, itself or through its local modules" },
+};
+
+pub const declaration: sync.Declaration = .{ .files = &file_globs, .rules = &declared_rules };
+
+const declared_rules = rules: {
+    var out: [companions.len + 1]sync.Rule = undefined;
+    out[0] = .{ .rule = rule, .kind = .required, .when = every_module };
+    for (companions, out[1..]) |c, *r| r.* = .{ .rule = c.rule, .kind = .default, .name = c.name, .when = c.about };
+    break :rules out;
 };
 
 const set_up_rules = [_][]const u8{ "terraform_fmt_check", "terraform_fmt", "terraform_validate", "terraform_plan", "terraform_apply", "terraform_destroy" };
@@ -91,7 +104,7 @@ const Module = struct {
     remote: State = .unknown,
 };
 
-pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message: *[]const u8) Error![]const Package {
+pub fn resolve(a: Allocator, files: []const File, stores: []const Store, skips: sync.Skips, message: *[]const u8) Error![]const Package {
     var builds: std.StringHashMapUnmanaged(File) = .empty;
     var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (files) |f| {
@@ -215,6 +228,7 @@ pub fn resolve(a: Allocator, files: []const File, stores: []const Store, message
         if (store) |name| try validate_attrs.append(a, .{ .key = "providers", .value = name });
         if (remote) try validate_attrs.append(a, .{ .key = "modules", .value = m.vendor });
         for (companions) |c| {
+            if (skips.has(c.rule, m.dir)) continue;
             const name = existing(m.targets, c.rule, c.name) orelse name: {
                 const wanted = switch (c.when) {
                     .every => true,

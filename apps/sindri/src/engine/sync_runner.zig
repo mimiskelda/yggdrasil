@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const sync = @import("sync.zig");
+const sync_rules = @import("sync_rules.zig");
+const rules_source = @import("rules_source.zig");
 const plugin = @import("plugin.zig");
 const diagnostic = @import("../diagnostic/diagnostic.zig");
 const workspace_mod = @import("../loader/workspace.zig");
@@ -25,6 +27,9 @@ pub const Options = struct {
     patterns: []const []const u8 = &.{},
     cwd_package: []const u8 = "",
     check: bool = false,
+    strict: bool = false,
+    rules: ?*rules_source.Resolver = null,
+    warn: ?*Io.Writer = null,
     module_builder: ?ModuleBuilder = null,
     diagnostic: ?*Diagnostic = null,
     out: *Io.Writer,
@@ -123,8 +128,10 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     clock.begin(.build_plugins, null);
     const module_paths = try modulePaths(a, ws.sync_resolvers, opts.module_builder, diag);
     clock.end();
-    var resolved: std.ArrayList(sync.Resolved) = .empty;
-    for (ws.sync_resolvers, scopes, module_paths) |r, scope, module_path| {
+    const Prepared = struct { module: *wasm_host.Module, decl: sync_rules.Declaration, eff: sync_rules.Effective, stores: []const sync.StoreInfo };
+    const prepared = try a.alloc(Prepared, ws.sync_resolvers.len);
+    var warnings: usize = 0;
+    for (ws.sync_resolvers, module_paths, prepared) |r, module_path, *p| {
         clock.begin(.load_plugins, r.name);
         const source: plugin.ModuleSource = if (module_path) |path| .{ .path = .{ .path = path } } else .{ .http = r.module.http };
         const module = try plugin.loadModule(io, a, root, &cas, &engine, .{ .plugin = r.name }, source, diag);
@@ -132,9 +139,29 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         try plugin.require(caps, r.name, .sync, sync.protocol_version, diag);
         const stores = try ownStores(a, ws.plugin_stores, r.name);
         clock.next(.resolve, r.name);
-        const files_json = try callResolver(a, &host, module, r.name, try sync.filesRequestJson(a, stores), diag);
-        const globs = try sync.parseFilesResponse(a, r.name, files_json, diag);
-        clock.next(.read_sources, r.name);
+        const declare_json = try callResolver(a, &host, module, r.name, try sync.declareRequestJson(a, stores), diag);
+        const decl = try sync_rules.parseDeclareResponse(a, r.name, declare_json, diag);
+        clock.end();
+        p.* = .{ .module = module, .decl = decl, .eff = undefined, .stores = stores };
+    }
+    const workspace_rules = try ruleNames(io, a, opts, &ws, diag);
+    for (ws.sync_resolvers, prepared) |r, *p| {
+        p.eff = try sync_rules.effective(a, r, p.decl, workspace_rules, diag);
+        warnings += p.eff.warnings.len;
+        if (opts.warn) |w| for (p.eff.warnings) |warning| {
+            try w.print("warning: {f}\n", .{warning});
+            try w.flush();
+        };
+    }
+    if (opts.strict and warnings > 0) {
+        diagnostic.report(diag, "sync --strict: {d} warning(s) above; add each rule to the workspace's rules or `skip` it in the plugin's `sync` block", .{warnings});
+        return error.SyncWarnings;
+    }
+
+    var resolved: std.ArrayList(sync.Resolved) = .empty;
+    for (ws.sync_resolvers, scopes, prepared) |r, scope, p| {
+        const globs = p.decl.files;
+        clock.begin(.read_sources, r.name);
 
         var inputs: std.ArrayList(sync.InputFile) = .empty;
         for (candidates) |path| {
@@ -148,8 +175,11 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
         }
         counters.source_files += inputs.items.len;
         clock.next(.resolve, r.name);
-        const out_json = try callResolver(a, &host, module, r.name, try sync.resolveRequestJson(a, inputs.items, stores), diag);
-        try resolved.appendSlice(a, try sync.parseResolveResponse(a, r.name, out_json, scope, diag));
+        const request = try sync.resolveRequestJson(a, .{ .files = inputs.items, .stores = p.stores, .skips = p.eff.skips, .options = p.eff.options });
+        const out_json = try callResolver(a, &host, p.module, r.name, request, diag);
+        const targets = try sync.parseResolveResponse(a, r.name, out_json, scope, diag);
+        try sync_rules.verify(a, r.name, p.decl, p.eff.skips, targets, diag);
+        try resolved.appendSlice(a, targets);
         clock.end();
     }
 
@@ -199,6 +229,22 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
     }
     if (opts.profile.enabled()) try profile_mod.emit(opts.profile, counters, clock.phases);
     return summary;
+}
+
+fn ruleNames(io: Io, a: Allocator, opts: Options, ws: *const workspace_mod.WorkspaceConfig, diag: ?*Diagnostic) ![]const []const u8 {
+    var own = rules_source.Resolver.init(a, opts.workspace_root, opts.store_root, null);
+    const resolver = opts.rules orelse &own;
+    const rules_root = try resolver.root(io, ws, diag) orelse {
+        diagnostic.report(diag, "sync checks each plugin's rules against the workspace's rules, and WORKSPACE.kdl names none: add `rules_dir \"<path>\"` or a `rules {{ http_archive ... }}` block, or pass {s}=<dir>", .{rules_source.override_flag});
+        return error.NoRulesSource;
+    };
+    const listing = rules_source.listRules(io, a, opts.workspace_root, rules_root) catch |err| {
+        diagnostic.report(diag, "cannot list the workspace's rules in {s}: {s}", .{ rules_root.dir, @errorName(err) });
+        return err;
+    };
+    const names = try a.alloc([]const u8, listing.len);
+    for (listing, names) |l, *n| n.* = l.name;
+    return names;
 }
 
 fn ownStores(a: Allocator, specs: []const workspace_mod.PluginStoreSpec, plugin_name: []const u8) ![]const sync.StoreInfo {

@@ -2,7 +2,7 @@
 
 The Go [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with three capabilities:
 
-- `sync` (protocol 1) derives every Go target, its `srcs` and its `deps` from `go.mod`, `go.work` and the `.go` files' imports ([Sync](#sync)).
+- `sync` (protocol 2) derives every Go target, its `srcs` and its `deps` from `go.mod`, `go.work` and the `.go` files' imports ([Sync](#sync)).
 - `store` (store protocol 3) turns the `go.sum` and `go.work.sum` files of a Go module or workspace into a read-only, fully extracted Go module cache (the `GOMODCACHE` layout), so `go build`, `go test` and the other commands that only read modules run offline inside a sandboxed action ([Declaring a store](#declaring-a-store)).
 - `affected` (protocol 2) narrows `--affected` for a change to `go.mod`, `go.sum`, `go.work` or `go.work.sum` to the Go targets whose packages' import closure reaches a module that changed, reading module sources from its own store ([Affected](#affected)).
 
@@ -73,6 +73,34 @@ Sync reads `**/*.go`, `**/go.mod`, `**/go.sum`, `**/go.work` and `**/go.work.sum
 - **Packages.** A package is a directory with `.go` files under a module's `go.mod`. Directories named `testdata` or `vendor`, or starting with `.` or `_`, and files starting with `.` or `_` are skipped, as Go skips them. A file whose `//go:build` constraint cannot hold without the `ignore` tag is skipped; other constraints (`windows`, `linux && arm64`) keep the file, so `srcs` cover every platform. Each package gets `go_library "<name>"`, or `go_binary "<name>"` for `package main`, named after the import path's last element (`-lib` / `-bin` appended for a name the other targets use), with the non-test files and `provides` its import path; `go_test "test"` when it has `_test.go` files; `go_vet "vet"`, `go_fmt "fmt"` and `go_fmt_check "fmt-check"`. Test and vet targets list every file of the package.
 - **Deps.** Every target but the fmt ones depends on its root's `go-workspace`. An import of a workspace package (across modules in a `go.work` too) becomes a dep on that package's library target; standard library and third-party imports are left to the store, and `import "C"` is ignored (cgo is not supported).
 - **Embedded files.** `//go:embed` patterns become `globs` of the created library, binary, test and vet targets (`p` and `p/**`, since sync sees only `.go` files). Sync then leaves those targets' `srcs` alone, so keep them in line by hand. The fmt targets list only `.go` files and stay in line.
+
+### Rules and skips
+
+The plugin answers Sindri's `declare` request with the files above and every rule it can emit, so `sync` checks them against the workspace's rules before resolving ([Sindri README, Sync](../../../apps/sindri/README.md#sync), [decision](../../../docs/decisions/2026-12-10-sync-plugins-declare-their-rules.md)):
+
+| Rule | Kind | Default name | When |
+|:--|:--|:--|:--|
+| `go_workspace` | required | `go-workspace` | every `go.work`, and every `go.mod` outside one; every Go target depends on it |
+| `go_library` | required | the import path's last element | every Go package other than `main` |
+| `go_binary` | default | the import path's last element | every `main` package |
+| `go_test` | default | `test` | every package with `_test.go` files |
+| `go_vet` | default | `vet` | every package |
+| `go_fmt` | default | `fmt` | every package |
+| `go_fmt_check` | default | `fmt-check` | every package |
+
+A `skip` in the plugin's `sync` block stops `sync` from creating or maintaining a rule's targets, in the whole scope or in the package directories `in=` matches:
+
+```kdl
+plugin "go" wasm="//libs/zig/plugin-go:wasm" {
+    sync {
+        include "**"
+        skip "go_fmt"
+        skip "go_vet" "go_test" in="libs/go/generated/**"
+    }
+}
+```
+
+The plugin returns no target of a skipped rule in a skipped directory, and no other target keeps a dep on one. A target of a skipped rule already in a `BUILD.kdl` stays as written, untouched by `sync`. The names stay the same: a package named `test` is still `test-lib` with `go_test` skipped. `go_workspace` and `go_library` are required and cannot be skipped; use `exclude` to keep the plugin out of a directory. A `default` rule the workspace does not provide is skipped with a warning.
 
 ## Affected
 

@@ -144,10 +144,10 @@ test "store refuses another protocol, request or round" {
     try testing.expectEqualStrings("malformed store request: MissingField", parsed.@"error");
 }
 
-test "plugin advertises sync protocol 1 and store protocol 3" {
+test "plugin advertises sync protocol 2 and store protocol 3" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":1,\"store\":3}}", try root.plugin(a, "{\"protocol\":1,\"request\":\"plugin\"}"));
+    try testing.expectEqualStrings("{\"protocol\":1,\"capabilities\":{\"sync\":2,\"store\":3}}", try root.plugin(a, "{\"protocol\":1,\"request\":\"plugin\"}"));
     try testing.expectEqualStrings("{\"protocol\":1,\"error\":\"unsupported protocol\"}", try root.plugin(a, "{\"protocol\":2,\"request\":\"plugin\"}"));
 }

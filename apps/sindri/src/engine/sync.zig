@@ -47,6 +47,7 @@ pub const Resolved = struct {
     provides: []const []const u8 = &.{},
     deps: []const Dep = &.{},
     attrs: []const Attr = &.{},
+    existing_only: bool = false,
 };
 
 pub const Desired = struct {
@@ -57,6 +58,7 @@ pub const Desired = struct {
     files: ?[]const []const u8 = null,
     attrs: []const Attr = &.{},
     deps: []const []const u8 = &.{},
+    existing_only: ?[]const u8 = null,
 };
 
 pub const DesiredPackage = struct {
@@ -81,32 +83,55 @@ pub const StoreInfo = struct {
     lockfiles: []const []const u8,
 };
 
-pub fn filesRequestJson(a: Allocator, stores: []const StoreInfo) Allocator.Error![]u8 {
-    return requestJson(a, "files", null, stores);
+pub const Skip = struct {
+    rule: []const u8,
+    in: []const []const u8,
+};
+
+pub const OptionValue = union(enum) {
+    string: []const u8,
+    bool: bool,
+    strings: []const []const u8,
+};
+
+pub const Option = struct {
+    name: []const u8,
+    value: OptionValue,
+};
+
+pub const ResolveInput = struct {
+    files: []const InputFile,
+    stores: []const StoreInfo = &.{},
+    skips: []const Skip = &.{},
+    options: []const Option = &.{},
+};
+
+pub fn declareRequestJson(a: Allocator, stores: []const StoreInfo) Allocator.Error![]u8 {
+    return requestJson(a, "declare", null, stores);
 }
 
-pub fn resolveRequestJson(a: Allocator, files: []const InputFile, stores: []const StoreInfo) Allocator.Error![]u8 {
-    return requestJson(a, "resolve", files, stores);
+pub fn resolveRequestJson(a: Allocator, input: ResolveInput) Allocator.Error![]u8 {
+    return requestJson(a, "resolve", input, input.stores);
 }
 
-fn requestJson(a: Allocator, request: []const u8, files: ?[]const InputFile, stores: []const StoreInfo) Allocator.Error![]u8 {
+fn requestJson(a: Allocator, request: []const u8, input: ?ResolveInput, stores: []const StoreInfo) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
     var jws: std.json.Stringify = .{ .writer = &out.writer };
-    writeRequest(&jws, request, files, stores) catch return error.OutOfMemory;
+    writeRequest(&jws, request, input, stores) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn writeRequest(jws: *std.json.Stringify, request: []const u8, files: ?[]const InputFile, stores: []const StoreInfo) std.Io.Writer.Error!void {
+fn writeRequest(jws: *std.json.Stringify, request: []const u8, input: ?ResolveInput, stores: []const StoreInfo) std.Io.Writer.Error!void {
     try jws.beginObject();
     try jws.objectField("protocol");
     try jws.write(protocol_version);
     try jws.objectField("request");
     try jws.write(request);
-    if (files) |fs| {
+    if (input) |in| {
         try jws.objectField("files");
         try jws.beginArray();
-        for (fs) |f| {
+        for (in.files) |f| {
             try jws.beginObject();
             try jws.objectField("path");
             try jws.write(f.path);
@@ -131,18 +156,22 @@ fn writeRequest(jws: *std.json.Stringify, request: []const u8, files: ?[]const I
         }
         try jws.endArray();
     }
-    try jws.endObject();
-}
-
-pub fn parseFilesResponse(a: Allocator, resolver: []const u8, json: []const u8, diag: ?*Diagnostic) SyncError![]const []const u8 {
-    const root = try parseResponse(a, resolver, json, diag);
-    const items = try array(root.get("files"), resolver, "files", diag);
-    const files = try a.alloc([]const u8, items.len);
-    for (items, files) |item, *f| f.* = try string(item, resolver, "a file glob", diag);
-    for (files) |f| {
-        if (f.len == 0 or f[0] == '/') return invalid(diag, resolver, "file glob \"{s}\" is not workspace-relative", .{f});
+    if (input) |in| {
+        try jws.objectField("skip");
+        try jws.beginArray();
+        for (in.skips) |sk| try jws.write(.{ .rule = sk.rule, .in = sk.in });
+        try jws.endArray();
+        try jws.objectField("options");
+        try jws.beginObject();
+        for (in.options) |o| {
+            try jws.objectField(o.name);
+            switch (o.value) {
+                inline else => |v| try jws.write(v),
+            }
+        }
+        try jws.endObject();
     }
-    return files;
+    try jws.endObject();
 }
 
 pub fn parseResolveResponse(
@@ -151,7 +180,7 @@ pub fn parseResolveResponse(
     json: []const u8,
     scope: Scope,
     diag: ?*Diagnostic,
-) SyncError![]const Resolved {
+) SyncError![]Resolved {
     const root = try parseResponse(a, resolver, json, diag);
     const packages = try array(root.get("packages"), resolver, "packages", diag);
     var out: std.ArrayList(Resolved) = .empty;
@@ -269,7 +298,7 @@ pub fn plan(a: Allocator, resolved: []const Resolved, diag: ?*Diagnostic) SyncEr
                 if (!path_mod.containsStr(deps.items, dep_label)) try deps.append(a, dep_label);
             }
             std.mem.sort([]const u8, deps.items, {}, path_mod.lessThanStr);
-            try targets.append(a, .{ .rule = r.rule, .name = r.name, .srcs = r.srcs, .globs = r.globs, .files = if (r.files) |f| try sortedUnique(a, f) else null, .attrs = r.attrs, .deps = deps.items });
+            try targets.append(a, .{ .rule = r.rule, .name = r.name, .srcs = r.srcs, .globs = r.globs, .files = if (r.files) |f| try sortedUnique(a, f) else null, .attrs = r.attrs, .deps = deps.items, .existing_only = if (r.existing_only) r.resolver else null });
         }
         try packages.append(a, .{ .dir = dir, .targets = targets.items });
     }
@@ -333,6 +362,10 @@ pub fn rewrite(
     for (desired) |want| {
         const label = try labelOf(a, dir, want.name);
         const node = findTarget(doc.nodes, want.name) orelse {
+            if (want.existing_only) |plugin| {
+                diagnostic.report(diag, "plugin \"{s}\" returned {s}, a {s} target {s} lacks; the plugin declares that it only maintains existing {s} targets", .{ plugin, label, want.rule, buildPath(a, dir), want.rule });
+                return error.InvalidResolverOutput;
+            }
             try writeTarget(&appended.writer, dir, want);
             try changes.append(a, .{ .kind = .create_target, .target = label, .detail = want.rule });
             for (want.deps) |d| try changes.append(a, .{ .kind = .add_dep, .target = label, .detail = d });
@@ -888,7 +921,7 @@ fn buildPath(a: Allocator, dir: []const u8) []const u8 {
     return std.fmt.allocPrint(a, "{s}/BUILD.kdl", .{dir}) catch dir;
 }
 
-fn validRule(rule: []const u8) bool {
+pub fn validRule(rule: []const u8) bool {
     if (rule.len == 0 or !(std.ascii.isAlphabetic(rule[0]) or rule[0] == '_')) return false;
     for (rule) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '-')) return false;
     return true;
@@ -927,7 +960,7 @@ fn indexOfStr(list: []const []const u8, s: []const u8) ?usize {
     return null;
 }
 
-fn parseResponse(a: Allocator, resolver: []const u8, json: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {
+pub fn parseResponse(a: Allocator, resolver: []const u8, json: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {
     const value = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return invalid(diag, resolver, "response is not valid JSON", .{}),
@@ -945,7 +978,7 @@ fn parseResponse(a: Allocator, resolver: []const u8, json: []const u8, diag: ?*D
     return root;
 }
 
-fn invalid(diag: ?*Diagnostic, resolver: []const u8, comptime fmt: []const u8, args: anytype) SyncError {
+pub fn invalid(diag: ?*Diagnostic, resolver: []const u8, comptime fmt: []const u8, args: anytype) SyncError {
     if (diag) |d| {
         const detail = std.fmt.allocPrint(d.allocator, fmt, args) catch return error.InvalidResolverOutput;
         defer d.allocator.free(detail);
@@ -954,14 +987,14 @@ fn invalid(diag: ?*Diagnostic, resolver: []const u8, comptime fmt: []const u8, a
     return error.InvalidResolverOutput;
 }
 
-fn object(v: std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {
+pub fn object(v: std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {
     return switch (v) {
         .object => |o| o,
         else => invalid(diag, resolver, "{s} is not an object", .{what}),
     };
 }
 
-fn array(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const std.json.Value {
+pub fn array(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const std.json.Value {
     const val = v orelse return invalid(diag, resolver, "\"{s}\" is missing", .{what});
     return switch (val) {
         .array => |x| x.items,
@@ -969,12 +1002,12 @@ fn array(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Dia
     };
 }
 
-fn optionalArray(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const std.json.Value {
+pub fn optionalArray(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const std.json.Value {
     if (v == null) return &.{};
     return array(v, resolver, what, diag);
 }
 
-fn string(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const u8 {
+pub fn string(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const u8 {
     const val = v orelse return invalid(diag, resolver, "{s} is missing", .{what});
     return switch (val) {
         .string => |s| s,
@@ -982,7 +1015,7 @@ fn string(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Di
     };
 }
 
-fn stringArray(a: Allocator, v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const []const u8 {
+pub fn stringArray(a: Allocator, v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const []const u8 {
     const items = try optionalArray(v, resolver, what, diag);
     const out = try a.alloc([]const u8, items.len);
     for (items, out) |item, *o| o.* = try string(item, resolver, what, diag);
@@ -1308,12 +1341,12 @@ test "parseResolveResponse reads files and rejects a path that is not package-re
     defer arena.deinit();
     const a = arena.allocator();
     const scope: Scope = .{ .include = &.{"**"} };
-    const with = try parseResolveResponse(a, "r", "{\"protocol\":1,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\",\"files\":[\"src/x.ts\"]}]}]}", scope, null);
+    const with = try parseResolveResponse(a, "r", "{\"protocol\":2,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\",\"files\":[\"src/x.ts\"]}]}]}", scope, null);
     try testing.expectEqualStrings("src/x.ts", with[0].files.?[0]);
-    const without = try parseResolveResponse(a, "r", "{\"protocol\":1,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\"}]}]}", scope, null);
+    const without = try parseResolveResponse(a, "r", "{\"protocol\":2,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\"}]}]}", scope, null);
     try testing.expectEqual(null, without[0].files);
     for ([_][]const u8{ "../x.ts", "/x.ts", "" }) |bad| {
-        const json = try std.fmt.allocPrint(a, "{{\"protocol\":1,\"packages\":[{{\"dir\":\"a\",\"targets\":[{{\"rule\":\"lib\",\"name\":\"a\",\"files\":[\"{s}\"]}}]}}]}}", .{bad});
+        const json = try std.fmt.allocPrint(a, "{{\"protocol\":2,\"packages\":[{{\"dir\":\"a\",\"targets\":[{{\"rule\":\"lib\",\"name\":\"a\",\"files\":[\"{s}\"]}}]}}]}}", .{bad});
         try testing.expectError(error.InvalidResolverOutput, parseResolveResponse(a, "r", json, scope, null));
     }
 }
@@ -1325,12 +1358,12 @@ test "parseResolveResponse reads attrs and rejects a bad key, a reserved key or 
     var diag = Diagnostic.init(testing.allocator);
     defer diag.deinit();
     const scope: Scope = .{ .include = &.{"**"} };
-    const ok = try parseResolveResponse(a, "r", "{\"protocol\":1,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\",\"attrs\":{\"providers\":\"tf_live\",\"mode\":\"x\"}}]}]}", scope, &diag);
+    const ok = try parseResolveResponse(a, "r", "{\"protocol\":2,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\",\"attrs\":{\"providers\":\"tf_live\",\"mode\":\"x\"}}]}]}", scope, &diag);
     try testing.expectEqual(2, ok[0].attrs.len);
     try testing.expectEqualStrings("providers", ok[0].attrs[0].key);
     try testing.expectEqualStrings("tf_live", ok[0].attrs[0].value);
     try testing.expectEqualStrings("mode", ok[0].attrs[1].key);
-    const without = try parseResolveResponse(a, "r", "{\"protocol\":1,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\"}]}]}", scope, &diag);
+    const without = try parseResolveResponse(a, "r", "{\"protocol\":2,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\"}]}]}", scope, &diag);
     try testing.expectEqual(0, without[0].attrs.len);
 
     const cases = [_]struct { attrs: []const u8, msg: []const u8 }{
@@ -1341,9 +1374,9 @@ test "parseResolveResponse reads attrs and rejects a bad key, a reserved key or 
         .{ .attrs = "{\"glob\":\"x\"}", .msg = "attr key \"glob\" is reserved" },
     };
     for (cases) |case| {
-        const json = try std.fmt.allocPrint(a, "{{\"protocol\":1,\"packages\":[{{\"dir\":\"a\",\"targets\":[{{\"rule\":\"lib\",\"name\":\"a\",\"attrs\":{s}}}]}}]}}", .{case.attrs});
+        const json = try std.fmt.allocPrint(a, "{{\"protocol\":2,\"packages\":[{{\"dir\":\"a\",\"targets\":[{{\"rule\":\"lib\",\"name\":\"a\",\"attrs\":{s}}}]}}]}}", .{case.attrs});
         try testing.expectError(error.InvalidResolverOutput, parseResolveResponse(a, "r", json, scope, &diag));
-        const want = try std.fmt.allocPrint(a, "resolver \"r\" broke protocol 1: {s}", .{case.msg});
+        const want = try std.fmt.allocPrint(a, "resolver \"r\" broke protocol 2: {s}", .{case.msg});
         try testing.expectEqualStrings(want, diag.get().?);
     }
 }
@@ -1469,21 +1502,6 @@ test "rewrite keeps comments inside an otherwise empty block" {
     }, "lib \"a\" {\n    // why\n    deps \"//q:q\"\n}\nlib \"b\" { /* why */ deps \"//q:q\" }\n");
 }
 
-test "parseFilesResponse requires workspace-relative globs" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var diag = Diagnostic.init(testing.allocator);
-    defer diag.deinit();
-    const globs = try parseFilesResponse(a, "r", "{\"protocol\":1,\"files\":[\"**/*.ts\",\"package.json\"]}", &diag);
-    try testing.expectEqual(2, globs.len);
-    try testing.expectEqualStrings("package.json", globs[1]);
-    for ([_][]const u8{ "{\"protocol\":1}", "{\"protocol\":1,\"files\":[\"/abs/**\"]}", "{\"protocol\":1,\"files\":[\"\"]}", "{\"protocol\":1,\"files\":[1]}", "{\"files\":[]}" }) |json| {
-        try testing.expectError(error.InvalidResolverOutput, parseFilesResponse(a, "r", json, &diag));
-    }
-    try testing.expectError(error.ResolverFailed, parseFilesResponse(a, "r", "{\"error\":\"no\"}", &diag));
-}
-
 test "plan maps imports through provides, skips unknown imports and self deps, and sorts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1535,7 +1553,7 @@ test "parseResolveResponse checks the protocol, the scope and the resolver's err
     defer diag.deinit();
     const scope: Scope = .{ .include = &.{"libs/**"}, .exclude = &.{"libs/vendor/**"} };
 
-    const ok = try parseResolveResponse(a, "r", "{\"protocol\":1,\"packages\":[{\"dir\":\"libs/a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\",\"srcs\":[\"a.ts\"],\"deps\":[{\"import\":\"k\"},{\"dir\":\"libs/b\",\"name\":\"b\"}]}]}]}", scope, &diag);
+    const ok = try parseResolveResponse(a, "r", "{\"protocol\":2,\"packages\":[{\"dir\":\"libs/a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"a\",\"srcs\":[\"a.ts\"],\"deps\":[{\"import\":\"k\"},{\"dir\":\"libs/b\",\"name\":\"b\"}]}]}]}", scope, &diag);
     try testing.expectEqual(1, ok.len);
     try testing.expectEqualStrings("a.ts", ok[0].srcs[0]);
     try testing.expectEqualStrings("k", ok[0].deps[0].import);
@@ -1545,24 +1563,28 @@ test "parseResolveResponse checks the protocol, the scope and the resolver's err
     try testing.expectEqualStrings("resolver \"r\" failed: cannot parse a.ts", diag.get().?);
 
     const cases = [_]struct { json: []const u8, msg: []const u8 }{
-        .{ .json = "{\"protocol\":2,\"packages\":[]}", .msg = "response protocol is not 1" },
-        .{ .json = "{\"protocol\":1,\"packages\":[{\"dir\":\"libs/vendor/x\",\"targets\":[]}]}", .msg = "package dir \"libs/vendor/x\" is outside the resolver's include/exclude" },
-        .{ .json = "{\"protocol\":1,\"packages\":[{\"dir\":\"libs/../x\",\"targets\":[]}]}", .msg = "package dir \"libs/../x\" is not a normalized workspace-relative path" },
-        .{ .json = "{\"protocol\":1,\"packages\":[{\"dir\":\"libs/a\",\"targets\":[{\"rule\":\"a b\",\"name\":\"a\"}]}]}", .msg = "rule \"a b\" is not a bare KDL identifier" },
+        .{ .json = "{\"protocol\":1,\"packages\":[]}", .msg = "response protocol is not 2" },
+        .{ .json = "{\"protocol\":2,\"packages\":[{\"dir\":\"libs/vendor/x\",\"targets\":[]}]}", .msg = "package dir \"libs/vendor/x\" is outside the resolver's include/exclude" },
+        .{ .json = "{\"protocol\":2,\"packages\":[{\"dir\":\"libs/../x\",\"targets\":[]}]}", .msg = "package dir \"libs/../x\" is not a normalized workspace-relative path" },
+        .{ .json = "{\"protocol\":2,\"packages\":[{\"dir\":\"libs/a\",\"targets\":[{\"rule\":\"a b\",\"name\":\"a\"}]}]}", .msg = "rule \"a b\" is not a bare KDL identifier" },
         .{ .json = "not json", .msg = "response is not valid JSON" },
     };
     for (cases) |case| {
         try testing.expectError(error.InvalidResolverOutput, parseResolveResponse(a, "r", case.json, scope, &diag));
-        const want = try std.fmt.allocPrint(a, "resolver \"r\" broke protocol 1: {s}", .{case.msg});
+        const want = try std.fmt.allocPrint(a, "resolver \"r\" broke protocol 2: {s}", .{case.msg});
         try testing.expectEqualStrings(want, diag.get().?);
     }
 }
 
-test "the resolve request carries each file's path and contents" {
+test "the resolve request carries each file's path and contents, the skip set and the options" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const json = try resolveRequestJson(arena.allocator(), &.{.{ .path = "a/x.ts", .contents = "import \"b\";\n" }}, &.{});
-    try testing.expectEqualStrings("{\"protocol\":1,\"request\":\"resolve\",\"files\":[{\"path\":\"a/x.ts\",\"contents\":\"import \\\"b\\\";\\n\"}]}", json);
+    const json = try resolveRequestJson(arena.allocator(), .{
+        .files = &.{.{ .path = "a/x.ts", .contents = "import \"b\";\n" }},
+        .skips = &.{.{ .rule = "fixture_test", .in = &.{ "**", "a/**" } }},
+        .options = &.{ .{ .name = "mode", .value = .{ .string = "fast" } }, .{ .name = "on", .value = .{ .bool = true } }, .{ .name = "dirs", .value = .{ .strings = &.{ "a", "b" } } } },
+    });
+    try testing.expectEqualStrings("{\"protocol\":2,\"request\":\"resolve\",\"files\":[{\"path\":\"a/x.ts\",\"contents\":\"import \\\"b\\\";\\n\"}],\"skip\":[{\"rule\":\"fixture_test\",\"in\":[\"**\",\"a/**\"]}],\"options\":{\"mode\":\"fast\",\"on\":true,\"dirs\":[\"a\",\"b\"]}}", json);
 }
 
 test "a request lists the plugin's stores only when it has some" {
@@ -1573,13 +1595,26 @@ test "a request lists the plugin's stores only when it has some" {
         .{ .name = "tf_live", .lockfile = "infra/live/.terraform.lock.hcl", .lockfiles = &.{"infra/live/.terraform.lock.hcl"} },
         .{ .name = "tf_dns", .lockfile = "infra/dns/.terraform.lock.hcl", .lockfiles = &.{ "infra/dns/.terraform.lock.hcl", "infra/dns/extra.lock.hcl" } },
     };
-    try testing.expectEqualStrings("{\"protocol\":1,\"request\":\"files\"}", try filesRequestJson(a, &.{}));
+    try testing.expectEqualStrings("{\"protocol\":2,\"request\":\"declare\"}", try declareRequestJson(a, &.{}));
     try testing.expectEqualStrings(
-        "{\"protocol\":1,\"request\":\"files\",\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\",\"lockfiles\":[\"infra/live/.terraform.lock.hcl\"]},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\",\"lockfiles\":[\"infra/dns/.terraform.lock.hcl\",\"infra/dns/extra.lock.hcl\"]}]}",
-        try filesRequestJson(a, stores),
+        "{\"protocol\":2,\"request\":\"declare\",\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\",\"lockfiles\":[\"infra/live/.terraform.lock.hcl\"]},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\",\"lockfiles\":[\"infra/dns/.terraform.lock.hcl\",\"infra/dns/extra.lock.hcl\"]}]}",
+        try declareRequestJson(a, stores),
     );
     try testing.expectEqualStrings(
-        "{\"protocol\":1,\"request\":\"resolve\",\"files\":[],\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\",\"lockfiles\":[\"infra/live/.terraform.lock.hcl\"]},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\",\"lockfiles\":[\"infra/dns/.terraform.lock.hcl\",\"infra/dns/extra.lock.hcl\"]}]}",
-        try resolveRequestJson(a, &.{}, stores),
+        "{\"protocol\":2,\"request\":\"resolve\",\"files\":[],\"stores\":[{\"name\":\"tf_live\",\"lockfile\":\"infra/live/.terraform.lock.hcl\",\"lockfiles\":[\"infra/live/.terraform.lock.hcl\"]},{\"name\":\"tf_dns\",\"lockfile\":\"infra/dns/.terraform.lock.hcl\",\"lockfiles\":[\"infra/dns/.terraform.lock.hcl\",\"infra/dns/extra.lock.hcl\"]}],\"skip\":[],\"options\":{}}",
+        try resolveRequestJson(a, .{ .files = &.{}, .stores = stores }),
     );
+}
+
+test "rewrite refuses to create a target the plugin may only maintain, and maintains an existing one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = Diagnostic.init(testing.allocator);
+    defer diag.deinit();
+    const want: []const Desired = &.{.{ .rule = "bun_test", .name = "test", .deps = &.{"//q:q"}, .existing_only = "ts" }};
+    try testing.expectError(error.InvalidResolverOutput, rewrite(a, "p", "lib \"a\"\n", want, &diag));
+    try testing.expectEqualStrings("plugin \"ts\" returned //p:test, a bun_test target p/BUILD.kdl lacks; the plugin declares that it only maintains existing bun_test targets", diag.get().?);
+    const kept = try rewrite(a, "p", "bun_test \"test\"\n", want, &diag);
+    try testing.expectEqualStrings("bun_test \"test\" {\n    deps \"//q:q\"\n}\n", kept.source);
 }

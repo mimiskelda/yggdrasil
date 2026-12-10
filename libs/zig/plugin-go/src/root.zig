@@ -12,31 +12,31 @@ pub const store = @import("store.zig");
 pub const sync = @import("sync.zig");
 pub const affected = @import("affected.zig");
 
-pub const protocol_version = sdk.reply.protocol_version;
+pub const protocol_version = sdk.sync.protocol_version;
 
 pub fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     return sdk.reply.handshake(a, input, .{ .sync = protocol_version, .store = store.protocol_version, .affected = affected.protocol_version });
 }
-
-const reply = sdk.reply.json;
 
 const ResolveRequest = struct {
     protocol: i64,
     request: []const u8,
     files: []const sync.File = &.{},
     stores: []const sync.Store = &.{},
+    skip: []const sdk.sync.Skip = &.{},
 };
 
 pub fn resolve(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     const request = std.json.parseFromSliceLeaky(ResolveRequest, a, input, .{ .ignore_unknown_fields = true }) catch
-        return reply(a, .{ .@"error" = "malformed resolve request" });
-    if (request.protocol != protocol_version) return reply(a, .{ .@"error" = "unsupported protocol" });
-    if (std.mem.eql(u8, request.request, "files")) return reply(a, .{ .protocol = protocol_version, .files = sync.file_globs });
-    if (!std.mem.eql(u8, request.request, "resolve")) return reply(a, .{ .@"error" = "unknown request" });
+        return sdk.sync.failure(a, "malformed resolve request");
+    if (request.protocol != protocol_version)
+        return sdk.sync.failure(a, try std.fmt.allocPrint(a, "unsupported sync protocol {d}", .{request.protocol}));
+    if (std.mem.eql(u8, request.request, "declare")) return sdk.sync.declare(a, sync.declaration);
+    if (!std.mem.eql(u8, request.request, "resolve")) return sdk.sync.failure(a, "unknown request");
 
     var message: []const u8 = "";
-    const targets = sync.resolve(a, request.files, request.stores, &message) catch |err| switch (err) {
-        error.InvalidInput => return reply(a, .{ .@"error" = message }),
+    const targets = sync.resolve(a, request.files, request.stores, .{ .list = request.skip }, &message) catch |err| switch (err) {
+        error.InvalidInput => return sdk.sync.failure(a, message),
         error.OutOfMemory => return error.OutOfMemory,
     };
     var out: std.Io.Writer.Allocating = .init(a);

@@ -2,11 +2,18 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const kdl = @import("kdl");
 const scan = @import("scan.zig");
-const glob = @import("sindri_plugin").glob;
+const sdk = @import("sindri_plugin");
+const glob = sdk.glob;
+const sync = sdk.sync;
 
 pub const rule = "ts_library";
 
 pub const file_globs = [_][]const u8{ "**/package.json", "**/BUILD.kdl", "**/tsconfig*.json", "**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts" };
+
+pub const declaration: sync.Declaration = .{ .files = &file_globs, .rules = &.{
+    .{ .rule = rule, .kind = .required, .when = "every directory with a package.json, and every directory whose BUILD.kdl has a ts_library that owns TypeScript sources" },
+    .{ .rule = sync.any_rule, .kind = .existing, .when = "an existing target whose srcs or entry_point name TypeScript sources no ts_library owns: its deps" },
+} };
 
 const source_extensions = [_][]const u8{ ".ts", ".tsx", ".mts", ".cts" };
 
@@ -119,7 +126,7 @@ const Candidate = struct {
 
 pub const Error = error{InvalidInput} || Allocator.Error;
 
-pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]const Package {
+pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[]const u8) Error![]const Package {
     var by_dir: std.StringHashMapUnmanaged(*Candidate) = .empty;
     var order: std.ArrayList(*Candidate) = .empty;
     var others: std.ArrayList(*Target) = .empty;
@@ -207,7 +214,7 @@ pub fn resolve(a: Allocator, files: []const File, message: *[]const u8) Error![]
         });
     }
     for (others.items) |t| {
-        if (t.sources.items.len == 0) continue;
+        if (t.sources.items.len == 0 or skips.has(t.rule, t.dir)) continue;
         try out.append(a, .{
             .dir = t.dir,
             .rule = t.rule,
