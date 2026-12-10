@@ -832,6 +832,7 @@ const StreamHost = struct {
     ac: action_cache.ActionCache,
     client: cache_client.CacheClient,
     caching: caching_executor.CachingExecutor,
+    layered: caching_executor.Layered,
     stdout: []const u8 = "",
     stderr: []const u8 = "",
 
@@ -860,7 +861,8 @@ const StreamHost = struct {
         h.client = try cache_client.CacheClient.init(gpa, server.transport(), .{});
         h.stdout = "";
         h.stderr = "";
-        h.caching = caching_executor.CachingExecutor.init(&h.client, .{ .ptr = h, .vtable = &.{ .execute = run } }, &h.cas, &h.ac, config);
+        h.caching = caching_executor.CachingExecutor.init(&h.client, &h.cas, &h.ac, config);
+        h.layered = h.caching.over(.{ .ptr = h, .vtable = &.{ .execute = run } });
         return h;
     }
 
@@ -882,7 +884,7 @@ const StreamHost = struct {
     }
 
     fn execute(self: *StreamHost, io: Io, gpa: Allocator) !void {
-        var r = try self.caching.execute(io, gpa, request());
+        var r = try self.layered.execute(io, gpa, request());
         r.deinit();
     }
 
