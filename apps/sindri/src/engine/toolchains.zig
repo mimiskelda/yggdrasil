@@ -675,9 +675,9 @@ test "Set.check rejects unknown toolchains and toolchains without a host platfor
 test "plugin stores key on the plugin module's sha256, the lockfile and the platform, and a label plugin needs its built module" {
     const gpa = testing.allocator;
     const pinned = "1111111111111111111111111111111111111111111111111111111111111111";
-    const src = "plugin \"reg\" url=\"https://example.invalid/reg.wasm\" sha256=\"" ++ pinned ++ "\" {\n    store \"pkgs\" lockfile=\"reg.lock\"\n}\n" ++
-        "plugin \"local\" wasm=\"tools/local.wasm\" {\n    store \"local_pkgs\" lockfile=\"local.lock\"\n}\n" ++
-        "plugin \"built\" wasm=\"//tools:plugin\" {\n    store \"built_pkgs\" lockfile=\"built.lock\"\n}\n";
+    const src = "plugin \"reg\" url=\"https://example.invalid/reg.wasm\" sha256=\"" ++ pinned ++ "\" {\n    store \"pkgs\" { lockfile \"reg.lock\" }\n}\n" ++
+        "plugin \"local\" wasm=\"tools/local.wasm\" {\n    store \"local_pkgs\" { lockfile \"local.lock\" }\n}\n" ++
+        "plugin \"built\" wasm=\"//tools:plugin\" {\n    store \"built_pkgs\" { lockfile \"built.lock\" }\n}\n";
     var ws = try workspace_mod.parse(gpa, src);
     defer ws.deinit();
     const lock_a: [32]u8 = @splat(1);
@@ -745,9 +745,9 @@ test "plugin stores key on the plugin module's sha256, the lockfile and the plat
 
 test "a store with several lock files keys on every path and sha256 in order, a single lock file keys on its sha256 alone, and an unreadable one is named" {
     const gpa = testing.allocator;
-    const src = "plugin \"go\" wasm=\"go.wasm\" {\n    store \"single\" lockfile=\"go.work.sum\"\n" ++
-        "    store \"multi\" lockfile=\"go.work.sum\" {\n        lockfile \"app/go.sum\"\n    }\n" ++
-        "    store \"swapped\" lockfile=\"app/go.sum\" {\n        lockfile \"go.work.sum\"\n    }\n}\n";
+    const src = "plugin \"go\" wasm=\"go.wasm\" {\n    store \"single\" { lockfile \"go.work.sum\" }\n" ++
+        "    store \"multi\" {\n        lockfile \"go.work.sum\" \"app/go.sum\"\n    }\n" ++
+        "    store \"swapped\" {\n        lockfile \"app/go.sum\" \"go.work.sum\"\n    }\n}\n";
     var ws = try workspace_mod.parse(gpa, src);
     defer ws.deinit();
     const module: [32]u8 = @splat(3);

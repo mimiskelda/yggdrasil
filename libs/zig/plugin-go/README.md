@@ -18,7 +18,9 @@ plugin "go" url="https://github.com/mimiskelda/yggdrasil/releases/download/plugi
     sync {
         include "**"
     }
-    store "go_modules" lockfile="go.sum"
+    store "go_modules" {
+        lockfile "go.sum"
+    }
     affected "**/go.work" "**/go.work.sum" "**/go.mod" "**/go.sum"
 }
 toolchain "go" version="1.27.5" strip_components=1 {
@@ -27,7 +29,7 @@ toolchain "go" version="1.27.5" strip_components=1 {
 }
 ```
 
-A `go.work` with modules `app` and `lib` uses the same node with `store "go_modules" lockfile="go.work.sum" { lockfile "app/go.sum" "lib/go.sum" }` (or, without a `go.work.sum`, `lockfile="app/go.sum" { lockfile "lib/go.sum" }`). The workspace also pins the [build rules](../build-rules/README.md#go), which provide the `go_*` rules. Then run `./sindri sync` and commit the `BUILD.kdl` files; nothing else is generated. Sync writes the root `BUILD.kdl`'s Go targets, for one root `go.mod`:
+A `go.work` with modules `app` and `lib` uses the same node with `store "go_modules" { lockfile "go.work.sum" "app/go.sum" "lib/go.sum" }` (or, without a `go.work.sum`, `{ lockfile "app/go.sum" "lib/go.sum" }`). The workspace also pins the [build rules](../build-rules/README.md#go), which provide the `go_*` rules. Then run `./sindri sync` and commit the `BUILD.kdl` files; nothing else is generated. Sync writes the root `BUILD.kdl`'s Go targets, for one root `go.mod`:
 
 ```kdl
 go_workspace "go-workspace" {
@@ -114,14 +116,16 @@ Every Go target reads its root's lock files through `go-workspace`, so without h
 
 ## Declaring a store
 
-A store lists every lock file whose pins it holds. The first is `lockfile=`; each `lockfile` child node adds more. The store name is free, and a workspace can declare several stores from this plugin.
+A store lists every lock file whose pins it holds, in order, as the arguments of its one `lockfile` child node. The store name is free, and a workspace can declare several stores from this plugin.
 
 A single module, `go.mod` and `go.sum` at the workspace root:
 
 ```kdl
 // WORKSPACE.kdl
 plugin "go" wasm="//libs/zig/plugin-go:wasm" {
-    store "go_modules" lockfile="go.sum"
+    store "go_modules" {
+        lockfile "go.sum"
+    }
 }
 ```
 
@@ -129,13 +133,13 @@ A Go workspace, `go.work` at the root with the modules `app` and `lib`:
 
 ```kdl
 plugin "go" wasm="//libs/zig/plugin-go:wasm" {
-    store "go_modules" lockfile="go.work.sum" {
-        lockfile "app/go.sum" "lib/go.sum"
+    store "go_modules" {
+        lockfile "go.work.sum" "app/go.sum" "lib/go.sum"
     }
 }
 ```
 
-Several independent modules without a `go.work` share one store that lists all their `go.sum` files (`lockfile="svc/a/go.sum" { lockfile "svc/b/go.sum" }`); a module version two lock files pin to the same hash is stored once.
+Several independent modules without a `go.work` share one store that lists all their `go.sum` files (`{ lockfile "svc/a/go.sum" "svc/b/go.sum" }`); a module version two lock files pin to the same hash is stored once.
 
 ## Store layout
 

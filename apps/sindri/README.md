@@ -284,7 +284,9 @@ The npm packages `bun.lock` pins come from a store of the typescript plugin, not
 
 ```kdl
 plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
-    store "bun_packages" lockfile="bun.lock"
+    store "bun_packages" {
+        lockfile "bun.lock"
+    }
 }
 ```
 
@@ -296,8 +298,12 @@ The crates.io crates `Cargo.lock` pins come from a store of the rust plugin, not
 
 ```kdl
 plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
-    store "cargo_crates" lockfile="Cargo.lock"
-    store "sindri_cargo_fixture" lockfile="apps/sindri/testdata/cargo-crates/Cargo.lock"
+    store "cargo_crates" {
+        lockfile "Cargo.lock"
+    }
+    store "sindri_cargo_fixture" {
+        lockfile "apps/sindri/testdata/cargo-crates/Cargo.lock"
+    }
 }
 ```
 
@@ -826,7 +832,9 @@ plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="<64 l
         include "infra/**"
         exclude "infra/vendor/**"
     }
-    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+    store "tf_live" {
+        lockfile "infra/live/.terraform.lock.hcl"
+    }
     affected "infra/**/.terraform.lock.hcl"
 }
 ```
@@ -843,16 +851,18 @@ A plugin with the `store` capability turns lock files into a package store witho
 
 ```kdl
 plugin "terraform" url="https://example.com/plugin-terraform.wasm" sha256="<64 lowercase hex>" {
-    store "tf_live" lockfile="infra/live/.terraform.lock.hcl"
+    store "tf_live" {
+        lockfile "infra/live/.terraform.lock.hcl"
+    }
 }
 plugin "go" url="https://example.com/plugin-go.wasm" sha256="<64 lowercase hex>" {
-    store "go_modules" lockfile="go.work.sum" {
-        lockfile "app/go.sum" "lib/go.sum"
+    store "go_modules" {
+        lockfile "go.work.sum" "app/go.sum" "lib/go.sum"
     }
 }
 ```
 
-`lockfile=` is required and names the store's first lock file. Optional `lockfile` children append more, each string argument one lock file, in order (a `lockfile` node needs at least one argument). Every path has the rules of `lockfile=`; a path listed twice, the property's included, and any other child fail naming them. A sync request lists every lock file of each store, in this order.
+A store has exactly one `lockfile` child, and each of its string arguments is one lock file, in order; the first is no different from the rest. Each path is workspace-relative, without empty, `.` or `..` components, `:`, `\` or NUL. A store with no `lockfile` child, a second `lockfile` child, a path listed twice, any other child and any property fail naming the store; the old `lockfile="<path>"` property fails with the form to write instead ([decision](../../docs/decisions/2026-12-10-store-lock-files-in-one-child-node.md)). A sync request lists every lock file of each store, in this order.
 
 An action requests the store by name, like a toolchain (`.toolchains = &.{"tf_live"}`), and sees it read-only at `<exec root>/_toolchains/tf_live`, with `SINDRI_TOOLCHAIN_TF_LIVE` set to it. Mounting, the action key and REAPI grafting work as for [toolchains](#what-actions-see), and nothing is added to `PATH`.
 
@@ -870,7 +880,7 @@ An action requests the store by name, like a toolchain (`.toolchains = &.{"tf_li
  "round": 0, "responses": []}
 ```
 
-`lockfiles` holds every lock file in declaration order, the `lockfile=` one first. `os` and `arch` are Zig's names (`linux` / `macos`, `x86_64` / `aarch64`). A lock file that is not UTF-8 fails the install, naming it. The plugin answers with exactly one of:
+`lockfiles` holds every lock file in declaration order. `os` and `arch` are Zig's names (`linux` / `macos`, `x86_64` / `aarch64`). A lock file that is not UTF-8 fails the install, naming it. The plugin answers with exactly one of:
 
 - `{"protocol": 3, "fetch": ["https://…", …]}`. Sindri GETs every URL (http or https only), up to 16 at a time with up to 3 attempts on a transport failure, and calls again with `round` + 1 and `responses: [{"url", "status", "body"}, …]` in the same order. A non-2xx status is passed to the plugin, not treated as an error; a transport failure after the retries fails the install, naming the store and the URL.
 - `{"protocol": 3, "store": {"archives": [{"url", "sha256" or "integrity" or "checked", "format", "strip_components", "dest", "normalize"}, …], "files": [{"path", "contents", "executable"}, …], "check": false, "read_only": true}}`. An archive is pinned by exactly one of `sha256` (64 lowercase hex digits), `integrity`, a W3C Subresource Integrity string of which only `sha512-<standard base64 of the 64-byte digest>` is accepted (npm's form), and `checked`, a non-empty string that the plugin verifies itself in the check round (Go's `h1:` hashes, which hash a module's unpacked files, not its zip); none or several, a malformed `integrity` or an empty `checked` breaks the protocol, and so does a `checked` archive in a plan without `"check": true` (`archive <url> is pinned by "checked", which needs "check": true`). `format` is `zip`, `tar`, `tar_gz`, `tar_xz`, `tar_zst` or `file`; `strip_components` (0 to 16, default 0) drops leading path components as for toolchains; `dest` is the directory, relative to the store, the archive is unpacked into. A `file` archive is not unpacked: the download is written unchanged to `dest`, which names a file (mode 0644 until the store is sealed), and it needs `strip_components` 0 and `normalize` false, else it breaks the protocol. With `"normalize": true` (default false) only regular files are unpacked (directory entries, symlinks and hard links are skipped), a later entry for the same path replaces an earlier one, and each file's mode becomes `((mode & 0o777) | 0o666) & 0o755` (0644 or 0755 under the usual umask), as npm and Cargo tarballs need. Each file is written after every archive is unpacked, with its UTF-8 `contents`, executable if `executable` is true, and replaces an unpacked file at the same path. `"read_only": false` (default true) keeps the unpacked modes: Sindri does not clear the write bits of the store's files and directories (the store root and its marker are still sealed, and the read-only bind mount still protects the store from actions). `archives`, `files`, `check` and `read_only` may be omitted.
@@ -971,7 +981,9 @@ Sindri calls `sindri_affected`:
 
 ```kdl
 plugin "go" wasm="//libs/zig/plugin-go:wasm" {
-    store "go_modules" lockfile="go.sum"
+    store "go_modules" {
+        lockfile "go.sum"
+    }
     affected "go.work" "go.work.sum" "**/go.mod" "**/go.sum"
 }
 ```
@@ -1107,7 +1119,7 @@ Sindri calls `sindri_resolve` twice, each time on a fresh instance:
 - `attrs`, an object of string values (`"attrs": {"providers": "tf_live"}`), are attributes a created target gets: one line each, `providers "tf_live"`, after `srcs` and before `deps`, in the object's order. Like `srcs` and `globs`, they are written only when `sync` creates the target; on an existing target they are never added, replaced or removed. A key is a bare KDL identifier other than `rule`, `name`, `srcs`, `glob`, `globs`, `files`, `provides` and `deps`; another key, or a value that is not a string, breaks the protocol. A resolver sends `attrs` only for what it learned from the request's `stores` field.
 - A dep `{"import": key}` resolves to whichever target, from any resolver, lists `key` in `provides`. An import that nothing provides is skipped, as a third-party package is. `{"dir", "name"}` names a target directly. Sindri maps both to labels and drops a target's dep on itself.
 - A response with another `protocol`, a missing field or a `dir` outside the scope fails `sync` with `resolver "<name>" broke protocol 2: ...`.
-- **Stores.** When the plugin node declares [stores](#store-capability), both requests also carry `"stores": [{"name": "tf_live", "lockfile": "infra/live/.terraform.lock.hcl", "lockfiles": ["infra/live/.terraform.lock.hcl"]}, …]`: the stores of that plugin node only, in `WORKSPACE.kdl` order, so a resolver can tell which lock files a store pins. `lockfiles` lists all of the store's workspace-relative lock files in declaration order, `lockfile=` first; `lockfile` repeats that first one. Without stores the field is absent.
+- **Stores.** When the plugin node declares [stores](#store-capability), both requests also carry `"stores": [{"name": "tf_live", "lockfile": "infra/live/.terraform.lock.hcl", "lockfiles": ["infra/live/.terraform.lock.hcl"]}, …]`: the stores of that plugin node only, in `WORKSPACE.kdl` order, so a resolver can tell which lock files a store pins. `lockfiles` lists all of the store's workspace-relative lock files in declaration order; `lockfile` repeats the first one. Without stores the field is absent.
 
 Any language that compiles to such a module works. The test resolver [`src/engine/testdata/sync_fixture_resolver.zig`](src/engine/testdata/sync_fixture_resolver.zig) is Zig built for `wasm32-freestanding` (`entry = .disabled`, `rdynamic = true` in `build.zig`), exports `sindri_plugin` reporting `{"sync":2}`, and is the smallest complete example. The protocol is the `sync` capability's version, separate from the rule protocol: an incompatible change bumps `protocol` and the number a plugin gives for `sync`, and Sindri rejects a plugin or a response from another version.
 

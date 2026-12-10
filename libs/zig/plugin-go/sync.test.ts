@@ -59,7 +59,7 @@ afterAll(() => {
 });
 
 const single: Record<string, string> = {
-  'WORKSPACE.kdl': workspaceKdl('    store "go_modules" lockfile="go.sum"\n'),
+  'WORKSPACE.kdl': workspaceKdl('    store "go_modules" { lockfile "go.sum" }\n'),
   'go.mod': 'module example.com/mono\n\ngo 1.24\n\nrequire (\n\texample.com/one v1.0.0\n\texample.com/two v1.0.0\n)\n',
   'go.sum': sum('example.com/one v1.0.0', 'example.com/two v1.0.0'),
   'apps/one/main.go':
@@ -137,7 +137,7 @@ test('sync --check reports drift in a single-module workspace, and sync writes i
 
 test('sync turns a cross-module import in a go.work workspace into a dep', () => {
   const files: Record<string, string> = {
-    'WORKSPACE.kdl': workspaceKdl('    store "go_work" lockfile="go.work.sum" {\n        lockfile "beta/go.sum"\n    }\n'),
+    'WORKSPACE.kdl': workspaceKdl('    store "go_work" {\n        lockfile "go.work.sum" "beta/go.sum"\n    }\n'),
     'go.work': 'go 1.24\n\nuse (\n\t./alpha\n\t./beta\n\t./gamma\n)\n',
     'go.work.sum': sum('example.com/extra v1.0.0'),
     'alpha/go.mod': 'module example.com/alpha\n\ngo 1.24\n',
@@ -170,7 +170,7 @@ test('sync turns a cross-module import in a go.work workspace into a dep', () =>
 
 test('sync fails when the store of a go.work workspace misses a module go.sum', () => {
   const dir = workspace({
-    'WORKSPACE.kdl': workspaceKdl('    store "go_work" lockfile="p/go.sum"\n'),
+    'WORKSPACE.kdl': workspaceKdl('    store "go_work" { lockfile "p/go.sum" }\n'),
     'go.work': 'go 1.24\n\nuse (\n\t./p\n\t./r\n)\n',
     'p/go.mod': 'module example.com/p\n\ngo 1.24\n\nrequire example.com/x v1.0.0\n',
     'p/go.sum': sum('example.com/x v1.0.0'),

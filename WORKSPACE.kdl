@@ -36,7 +36,9 @@ plugin "typescript" wasm="//libs/zig/plugin-typescript:wasm" {
     sync {
         include "apps/**" "scripts/**"
     }
-    store "bun_packages" lockfile="bun.lock"
+    store "bun_packages" {
+        lockfile "bun.lock"
+    }
 }
 // The root Cargo workspace's member crates and the root `cargo_lockfile`
 // (libs/zig/plugin-rust/README.md). `**` covers the root package; the crate-store
@@ -51,8 +53,12 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
         include "**"
         exclude "apps/sindri/testdata/**"
     }
-    store "cargo_crates" lockfile="Cargo.lock"
-    store "sindri_cargo_fixture" lockfile="apps/sindri/testdata/cargo-crates/Cargo.lock"
+    store "cargo_crates" {
+        lockfile "Cargo.lock"
+    }
+    store "sindri_cargo_fixture" {
+        lockfile "apps/sindri/testdata/cargo-crates/Cargo.lock"
+    }
 }
 
 // The Go plugin (libs/zig/plugin-go/README.md). `sync` derives the Go
@@ -71,13 +77,17 @@ plugin "go" wasm="//libs/zig/plugin-go:wasm" {
         include "**"
         exclude "apps/sindri/testdata/**"
     }
-    store "go_modules" lockfile="go.sum"
-    store "go_work_fixture" lockfile="libs/go/work-fixture/quote/go.sum" {
-        lockfile "libs/go/work-fixture/ids/go.sum"
+    store "go_modules" {
+        lockfile "go.sum"
     }
-    store "go_fixture_single" lockfile="libs/zig/plugin-go/testdata/single/go.sum"
-    store "go_fixture_work" lockfile="libs/zig/plugin-go/testdata/work/go.work.sum" {
-        lockfile "libs/zig/plugin-go/testdata/work/greet/go.sum"
+    store "go_work_fixture" {
+        lockfile "libs/go/work-fixture/quote/go.sum" "libs/go/work-fixture/ids/go.sum"
+    }
+    store "go_fixture_single" {
+        lockfile "libs/zig/plugin-go/testdata/single/go.sum"
+    }
+    store "go_fixture_work" {
+        lockfile "libs/zig/plugin-go/testdata/work/go.work.sum" "libs/zig/plugin-go/testdata/work/greet/go.sum"
     }
     affected "**/go.work" "**/go.work.sum" "**/go.mod" "**/go.sum"
 }

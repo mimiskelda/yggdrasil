@@ -1812,7 +1812,7 @@ test "--affected: a lockfile change reaches only the Bun targets of packages who
         \\
     ;
     const files = [_][2][]const u8{
-        .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\" {\n    store \"bun_packages\" lockfile=\"bun.lock\"\n}\n" },
+        .{ "WORKSPACE.kdl", "workspace \"t\"\nrules_dir \"rules\"\nplugin \"typescript\" wasm=\"tools/plugin-typescript.wasm\" {\n    store \"bun_packages\" { lockfile \"bun.lock\" }\n}\n" },
         .{ "rules/sindri-rule/src/protocol.zig", wat_fixture.zig_protocol_source },
         .{ "rules/bun_install.zig", "pub const declared_providers = .{\"DefaultInfo\", \"AllPackagesInfo\"};\n" },
         .{ "rules/bun_check.zig", "pub const declared_providers = .{\"DefaultInfo\", \"CheckInfo\"};\n" },
@@ -2197,7 +2197,7 @@ test "--affected: a plugin narrows a deleted claimed file that a target reads th
 fn storePluginFixture(module: []const u8) !Fixture {
     var fx = try Fixture.create();
     errdefer fx.deinit();
-    const ws = try std.fmt.allocPrint(std.testing.allocator, "workspace \"t\"\nrules_dir \"rules\"\nplugin \"deps\" wasm=\"{s}\" {{\n    store \"deps_store\" lockfile=\"store.lock\"\n    affected \"store.lock\"\n}}\n", .{module});
+    const ws = try std.fmt.allocPrint(std.testing.allocator, "workspace \"t\"\nrules_dir \"rules\"\nplugin \"deps\" wasm=\"{s}\" {{\n    store \"deps_store\" {{ lockfile \"store.lock\" }}\n    affected \"store.lock\"\n}}\n", .{module});
     defer std.testing.allocator.free(ws);
     const files = [_][2][]const u8{
         .{ "WORKSPACE.kdl", ws },

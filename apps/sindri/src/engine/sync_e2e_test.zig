@@ -360,14 +360,18 @@ test "the resolve request lists the stores of the resolver's own plugin" {
         \\rules_dir "rules"
         \\plugin "fixture" wasm="resolvers/fixture.wasm" {
         \\    sync { include "libs/**"; }
-        \\    store "s_live" lockfile="libs/a/a.lock"
-        \\    store "s_dns" lockfile="libs/dns/a.lock" {
-        \\        lockfile "libs/dns/b.lock" "libs/dns/c.lock"
+        \\    store "s_live" {
+        \\        lockfile "libs/a/a.lock"
+        \\    }
+        \\    store "s_dns" {
+        \\        lockfile "libs/dns/a.lock" "libs/dns/b.lock" "libs/dns/c.lock"
         \\    }
         \\}
         \\plugin "other" wasm="resolvers/fixture.wasm" {
         \\    sync { include "apps/**"; }
-        \\    store "s_other" lockfile="apps/x/x.lock"
+        \\    store "s_other" {
+        \\        lockfile "apps/x/x.lock"
+        \\    }
         \\}
         \\plugin "plain" wasm="resolvers/fixture.wasm" {
         \\    sync { include "tools/**"; }
