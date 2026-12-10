@@ -1170,4 +1170,3 @@ fn writeValue(w: *std.Io.Writer, value: Value) std.Io.Writer.Error!void {
         .null => try w.writeAll("#null"),
     }
 }
-
