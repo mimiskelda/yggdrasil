@@ -51,7 +51,7 @@ pub const ModuleBuilder = struct {
     buildFn: *const fn (ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*Diagnostic) anyerror![]const []const u8,
 };
 
-pub const PluginError = error{ PluginProtocol, PluginCapabilityMissing };
+pub const PluginError = error{ PluginProtocol, PluginCapabilityMissing, PluginFailed };
 
 pub const ModuleError = error{ PluginModuleMissing, PluginModuleChanged, PluginModuleCorrupt };
 
@@ -151,7 +151,7 @@ pub fn query(a: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Module,
     var local = Diagnostic.init(a);
     defer local.deinit();
     const out = host.callEntry(a, module, entry, try requestJson(a), &local) catch |err| {
-        if (err == error.WasmMissingExport and missesEntry(local.get())) {
+        if (err == error.WasmMissingEntry) {
             diagnostic.report(diag, "plugin \"{s}\" does not export `{s}`, so it is not a Sindri plugin", .{ name, entry });
             return error.PluginCapabilityMissing;
         }
@@ -161,11 +161,6 @@ pub fn query(a: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Module,
     return parseResponse(a, name, out, diag);
 }
 
-fn missesEntry(message: ?[]const u8) bool {
-    const m = message orelse return false;
-    return std.mem.endsWith(u8, m, "`" ++ entry ++ "`");
-}
-
 pub fn parseResponse(a: Allocator, name: []const u8, json: []const u8, diag: ?*Diagnostic) PluginError!Capabilities {
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch
         return invalid(diag, name, "reply is not JSON", .{});
@@ -173,6 +168,11 @@ pub fn parseResponse(a: Allocator, name: []const u8, json: []const u8, diag: ?*D
     const version = parsed.object.get("protocol") orelse return invalid(diag, name, "reply has no \"protocol\"", .{});
     if (version != .integer or version.integer != protocol_version)
         return invalid(diag, name, "reply protocol is not {d}", .{protocol_version});
+    if (parsed.object.get("error")) |msg| {
+        if (msg != .string) return invalid(diag, name, "\"error\" is not a string", .{});
+        diagnostic.report(diag, "plugin \"{s}\": {s} failed: {s}", .{ name, entry, msg.string });
+        return error.PluginFailed;
+    }
     const caps_val = parsed.object.get("capabilities") orelse return invalid(diag, name, "reply has no \"capabilities\"", .{});
     if (caps_val != .object) return invalid(diag, name, "\"capabilities\" is not an object", .{});
     var caps: Capabilities = .{};
@@ -226,6 +226,18 @@ test "parseResponse reads each capability's protocol and ignores capabilities th
         try std.testing.expectError(error.PluginProtocol, parseResponse(a, "p", json, &diag));
     }
     try std.testing.expectEqualStrings("plugin \"p\" broke the sindri_plugin protocol 1: capability \"sync\" has no positive protocol number", diag.get().?);
+}
+
+test "parseResponse reports a plugin's error reply instead of a missing \"capabilities\"" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var diag = Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    try std.testing.expectError(error.PluginFailed, parseResponse(a, "ts", "{\"protocol\":1,\"error\":\"unsupported protocol\"}", &diag));
+    try std.testing.expectEqualStrings("plugin \"ts\": sindri_plugin failed: unsupported protocol", diag.get().?);
+    try std.testing.expectError(error.PluginProtocol, parseResponse(a, "ts", "{\"protocol\":1,\"error\":7}", &diag));
+    try std.testing.expectEqualStrings("plugin \"ts\" broke the sindri_plugin protocol 1: \"error\" is not a string", diag.get().?);
 }
 
 test "require names the plugin, the capability and both protocol numbers" {
