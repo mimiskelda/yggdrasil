@@ -133,6 +133,24 @@ jobs:
           It runs \`./sindri test //apps/sindri:test\` under bwrap with \`SINDRI_REQUIRE_SANDBOX=1\`. Reproduce it on Linux arm64 (an \`ubuntu:24.04\` arm64 container with \`bwrap\`), fix main, and close this issue (decision 2026-12-07-linux-arm64-sindri-tests-on-main)."
           fi
 
+  ci-durations:
+    needs: [checks, macos-toolchains, linux-arm64-sindri]
+    if: ${{ always() }}
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/reusable-ci-durations.yaml
+    with:
+      workflow: on-push-main
+      save: true
+      exclude: |
+        ci-durations /
+        release /
+        checks-report
+        macos-toolchains-report
+        linux-arm64-sindri-report
+
   release:
     uses: ./.github/workflows/pipeline-release.yaml
     secrets:

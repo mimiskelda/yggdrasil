@@ -15,6 +15,8 @@ jobs:
   linux-arm64-sindri:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    env:
+      SINDRI_PROFILE: '1'
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/sindri-compile-cache
@@ -26,7 +28,6 @@ jobs:
           remote-cache-token: ${{ secrets.remote-cache-token }}
           remote-instance-name: yggdrasil
       - uses: ./.github/actions/sindri-compile-cache
-        if: steps.setup.outputs.prebuilt != 'true'
         with:
           phase: zig
       - name: Sindri's tests under bwrap
@@ -35,13 +36,20 @@ jobs:
         run: |
           set -euo pipefail
           test "${SINDRI_REQUIRE_SANDBOX:-}" = 1
-          mkdir -p "$RUNNER_TEMP/sindri-events"
-          ./sindri test --build-event-file "$RUNNER_TEMP/sindri-events/test.ndjson" //apps/sindri:test
+          mkdir -p "$RUNNER_TEMP/sindri-events" "$RUNNER_TEMP/sindri-profile"
+          SINDRI_PROFILE_JSON="$RUNNER_TEMP/sindri-profile/1-test.json" ./sindri test --build-event-file "$RUNNER_TEMP/sindri-events/test.ndjson" //apps/sindri:test
       - name: Sindri failures
         if: always()
         uses: ./.github/actions/sindri-build-events
         with:
           path: ${{ runner.temp }}/sindri-events
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: linux-arm64-sindri-profile-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sindri-profile
+          retention-days: 7
+          if-no-files-found: ignore
       - uses: ./.github/actions/sindri-compile-cache
         if: ${{ !cancelled() }}
         with:

@@ -11,7 +11,7 @@ name: Pull request
 run-name: Pull request checks on ${{ github.ref_name }}
 on:
   push:
-    branches-ignore: [main]
+    branches-ignore: [main, ci-durations]
   workflow_dispatch:
     inputs:
       affected:
@@ -148,6 +148,22 @@ jobs:
           BASE_SHA: ${{ needs.plan.outputs.base }}
         run: >-
           "$(mise which bun)" .github/actions/release-guard/release-guard.mjs pull-request
+
+  ci-durations:
+    needs: [plan, checks, sindri-bench, release-notes]
+    if: ${{ always() && !github.event.deleted && needs.plan.result == 'success' }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/reusable-ci-durations.yaml
+    with:
+      workflow: on-pull-request
+      base: ${{ needs.plan.outputs.base }}
+      pr: ${{ needs.plan.outputs.pr }}
+      exclude: |
+        ci-durations /
+        Required checks
 
   # Native builds and the macOS toolchain tests are checked locally on darwin
   # before pushing (AGENTS.md); releases build the native binaries and main

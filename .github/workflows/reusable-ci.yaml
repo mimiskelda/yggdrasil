@@ -212,6 +212,13 @@ jobs:
             ${{ runner.temp }}/sindri-profile
           retention-days: 7
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ inputs.trace-artifact }}-profile-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sindri-profile
+          retention-days: 7
+          if-no-files-found: ignore
       - uses: ./.github/actions/sindri-compile-cache
         if: ${{ !cancelled() }}
         with:

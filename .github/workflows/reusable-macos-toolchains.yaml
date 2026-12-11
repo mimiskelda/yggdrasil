@@ -18,55 +18,41 @@ jobs:
   macos-toolchains:
     runs-on: macos-15
     timeout-minutes: 30
+    env:
+      SINDRI_PROFILE: '1'
     steps:
       - uses: actions/checkout@v7
-      - name: Locate the launcher's binary cache
-        id: launcher
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "SINDRI_LAUNCHER_CACHE=$RUNNER_TEMP/sindri-launcher" >> "$GITHUB_ENV"
-          echo "dir=$RUNNER_TEMP/sindri-launcher" >> "$GITHUB_OUTPUT"
-          echo "key=sindri-launcher-darwin-arm64-$(./sindri --launcher-hash)" >> "$GITHUB_OUTPUT"
-      - name: Restore the Sindri binary for these sources
-        id: launcher-cache
-        uses: actions/cache/restore@v6
+      - uses: ./.github/actions/sindri-compile-cache
         with:
-          key: ${{ steps.launcher.outputs.key }}
-          path: ${{ steps.launcher.outputs.dir }}
+          phase: launcher
       - uses: ./.github/actions/setup-sindri
         with:
           compile-deps: always
           remote-cache-token: ${{ secrets.remote-cache-token }}
           remote-instance-name: yggdrasil
+      - uses: ./.github/actions/sindri-compile-cache
+        with:
+          phase: zig
       - name: Toolchain and sandbox tests
         shell: bash
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/sindri-events"
-          ./sindri run --build-event-file "$RUNNER_TEMP/sindri-events/toolchain.ndjson" //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox
+          mkdir -p "$RUNNER_TEMP/sindri-events" "$RUNNER_TEMP/sindri-profile"
+          SINDRI_PROFILE_JSON="$RUNNER_TEMP/sindri-profile/1-run.json" ./sindri run --build-event-file "$RUNNER_TEMP/sindri-events/toolchain.ndjson" //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox
       - name: Sindri failures
         if: always()
         uses: ./.github/actions/sindri-build-events
         with:
           path: ${{ runner.temp }}/sindri-events
-      - name: Find a Sindri binary to save
-        id: launcher-built
-        if: ${{ always() && steps.launcher-cache.outputs.cache-hit != 'true' }}
-        shell: bash
-        env:
-          DIR: ${{ steps.launcher.outputs.dir }}
-        run: |
-          set -euo pipefail
-          if compgen -G "$DIR/*/sindri-*" >/dev/null; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "found=false" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Save the Sindri binary for these sources
-        if: ${{ always() && steps.launcher-built.outputs.found == 'true' }}
-        uses: actions/cache/save@v6
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          key: ${{ steps.launcher.outputs.key }}
-          path: ${{ steps.launcher.outputs.dir }}
+          name: macos-toolchains-profile-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sindri-profile
+          retention-days: 7
+          if-no-files-found: ignore
+      - uses: ./.github/actions/sindri-compile-cache
+        if: ${{ !cancelled() }}
+        with:
+          phase: save

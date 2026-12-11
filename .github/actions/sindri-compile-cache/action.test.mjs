@@ -52,7 +52,7 @@ test('an unknown launcher mode fails the launcher phase', (t) => {
   assert.match(result.stdout, /SINDRI_LAUNCHER_OPTIMIZE must be ReleaseFast or Debug/);
 });
 
-function runSavePhase(t, { binaries = [], binary, launcherHit, zigHit, zigWrites }) {
+function runSavePhase(t, { binaries = [], binary, launcherHit, zigHit, zigWrites, ref = 'refs/heads/main' }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sindri-compile-cache-save-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const entry = path.join(dir, 'launcher', 'abc123-linux-x64');
@@ -73,6 +73,7 @@ function runSavePhase(t, { binaries = [], binary, launcherHit, zigHit, zigWrites
   const env = {
     PATH: process.env.PATH,
     GITHUB_OUTPUT: output,
+    GITHUB_REF: ref,
     SINDRI_COMPILE_CACHE_LAUNCHER_ENTRY: path.join(dir, 'launcher', 'abc123-*'),
     SINDRI_COMPILE_CACHE_LAUNCHER_HIT: String(launcherHit),
     ...(binary ? { SINDRI_COMPILE_CACHE_LAUNCHER_BINARY: binary } : {}),
@@ -102,6 +103,12 @@ test('the Zig caches are saved only when a build in apps/sindri wrote to them af
   assert.equal(runSavePhase(t, { launcherHit: true, zigHit: false, zigWrites: false }).zig, 'false');
   assert.equal(runSavePhase(t, { launcherHit: false, binaries: ['sindri-compiled'], zigHit: true, zigWrites: true }).zig, 'false');
   assert.equal(runSavePhase(t, { launcherHit: false, binaries: ['sindri-compiled'], zigWrites: true }).zig, 'false');
+});
+
+test('only main saves the Zig caches, so branches read its entries instead of evicting them; branches still save their binary', (t) => {
+  const branch = { ref: 'refs/heads/some/fix', launcherHit: false, binaries: ['sindri-compiled'], zigHit: false, zigWrites: true };
+  assert.deepEqual(runSavePhase(t, branch), { launcher: 'true', zig: 'false' });
+  assert.deepEqual(runSavePhase(t, { ...branch, ref: 'refs/heads/main' }), { launcher: 'true', zig: 'true' });
 });
 
 test('a job that moves the launcher cache fails instead of hiding the binary from tests', (t) => {

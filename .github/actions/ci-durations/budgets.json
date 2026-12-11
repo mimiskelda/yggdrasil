@@ -1,0 +1,11 @@
+{
+  "on-push-main": {
+    "checks / checks": { "docs": 10, "other": 14, "sindri": 14 },
+    "macos-toolchains / macos-toolchains": { "docs": 12, "other": 15, "sindri": 15 },
+    "linux-arm64-sindri / linux-arm64-sindri": { "docs": 6, "other": 10, "sindri": 10 }
+  },
+  "on-pull-request": {
+    "checks / checks": { "docs": 8, "other": 14, "sindri": 12 },
+    "sindri-bench / sindri-bench": { "other": 9, "sindri": 12 }
+  }
+}
