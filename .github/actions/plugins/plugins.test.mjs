@@ -244,3 +244,17 @@ test('a manifest version without its release tag is refused', (t) => {
   const { gh } = fakeGh({});
   assert.throws(() => planPlugins({ repo, root: ws.root, gh, git: tagsAt({}) }), /release tag plugin-rust-v1.2.0 .* does not exist/);
 });
+
+test('a rebuild of every release plans the plugins that carry their module too', (t) => {
+  const ws = workspace(t);
+  const { gh } = fakeGh({
+    'plugin-typescript-v1.4.0': ['plugin-typescript.wasm', 'plugin-typescript.wasm.sha256'],
+    'plugin-rust-v1.2.0': ['plugin-rust.wasm', 'plugin-rust.wasm.sha256'],
+    'plugin-terraform-v0.1.0': [],
+  });
+  const git = tagsAt({ 'plugin-typescript-v1.4.0': head, 'plugin-rust-v1.2.0': head, 'plugin-terraform-v0.1.0': head });
+  assert.deepEqual(planPlugins({ repo, root: ws.root, gh, git }).groups, [{ sha: head, paths: [terraform.path] }]);
+  const plan = planPlugins({ repo, all: true, root: ws.root, gh, git });
+  assert.deepEqual(plan.groups, [{ sha: head, paths: [rust.path, terraform.path, typescript.path] }]);
+  assert.deepEqual(plan.pending.find((r) => r.path === rust.path).missing, []);
+});

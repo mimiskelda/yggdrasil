@@ -11,6 +11,10 @@ on:
         description: Rebuild the prebuilt Sindri binaries for the open release PR even if they are already recorded
         type: boolean
         default: false
+      rebuild-plugins:
+        description: Rebuild every plugin release's module at its tag and check it against the published one
+        type: boolean
+        default: false
 
 permissions:
   actions: write
@@ -492,8 +496,10 @@ jobs:
         id: plan
         shell: bash
         working-directory: ${{ github.workspace }}
+        env:
+          ALL: ${{ github.event_name == 'workflow_dispatch' && inputs.rebuild-plugins && 'true' || 'false' }}
         run: >-
-          "$(mise which bun)" .github/actions/plugins/plugins.mjs plan
+          "$(mise which bun)" .github/actions/plugins/plugins.mjs plan --all "$ALL"
 
   plugins-publish:
     needs: [verify, plugins-plan]
@@ -501,7 +507,7 @@ jobs:
       always() && needs.plugins-plan.result == 'success' && needs.plugins-plan.outputs.groups != '[]' &&
       needs.verify.result != 'failure' && needs.verify.result != 'cancelled'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -516,11 +522,12 @@ jobs:
           ref: ${{ matrix.sha }}
           fetch-depth: 0
       - uses: ./.github/actions/setup-sindri
-      - name: Build the plugin modules twice from fresh stores
+      - name: Build the plugin modules, then re-execute every action in the same store
         shell: bash
         working-directory: ${{ github.workspace }}
         env:
           PATHS: ${{ toJSON(matrix.paths) }}
+          REMOTE_CACHE_TOKEN: ${{ secrets.DRAUPNIR_TOKEN_CI_MAIN }}
         run: |
           set -euo pipefail
           mapfile -t paths < <(jq -r '.[]' <<<"$PATHS")
@@ -528,13 +535,27 @@ jobs:
           for path in "${paths[@]}"; do
             targets+=("//$path:wasm")
           done
-          SINDRI_CACHE_DIR="$RUNNER_TEMP/plugins-store" ./sindri build --ci "${targets[@]}"
+          export SINDRI_CACHE_DIR="$RUNNER_TEMP/plugins-store"
+          if [ -n "$REMOTE_CACHE_TOKEN" ]; then
+            SINDRI_REMOTE_CACHE=https://draupnir.mimiskelda.dev SINDRI_REMOTE_CACHE_TRANSPORT=grpc-web \
+              SINDRI_REMOTE_INSTANCE_NAME=yggdrasil SINDRI_REMOTE_CACHE_TOKEN="$REMOTE_CACHE_TOKEN" \
+              ./sindri build --ci "${targets[@]}"
+          else
+            echo "::warning::DRAUPNIR_TOKEN_CI_MAIN is not set; the first build runs every action locally"
+            ./sindri build --ci "${targets[@]}"
+          fi
           for path in "${paths[@]}"; do
             name="${path##*/}"
             mkdir -p "$RUNNER_TEMP/plugins-built/$path"
             cp -L "sindri-out/$path/$name.wasm" "$RUNNER_TEMP/plugins-built/$path/"
           done
-          SINDRI_CACHE_DIR="$RUNNER_TEMP/plugins-store-check" ./sindri build --ci "${targets[@]}"
+          rm -rf sindri-out
+          unset SINDRI_REMOTE_CACHE SINDRI_REMOTE_CACHE_TOKEN SINDRI_REMOTE_INSTANCE_NAME
+          ./sindri build --ci "${targets[@]}" 2>&1 | tee "$RUNNER_TEMP/plugins-check.log"
+          if ! grep -qE ' \([0-9]+ actions: [0-9]+ executed, 0 cached\)$' "$RUNNER_TEMP/plugins-check.log"; then
+            echo "::error::the check build reused cached action results, so it cannot check that the modules are reproducible"
+            exit 1
+          fi
       - name: Attach the plugin modules to their releases
         shell: bash
         working-directory: ${{ github.workspace }}
