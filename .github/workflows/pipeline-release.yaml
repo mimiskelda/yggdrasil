@@ -507,7 +507,7 @@ jobs:
       always() && needs.plugins-plan.result == 'success' && needs.plugins-plan.outputs.groups != '[]' &&
       needs.verify.result != 'failure' && needs.verify.result != 'cancelled'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
