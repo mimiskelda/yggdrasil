@@ -1792,7 +1792,6 @@ pub fn analyzeStores(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions) a
     defer ac.deinit(io);
     var analysis = opts;
     analysis.analysis_only = true;
-    analysis.building_label_plugins = true;
     analysis.tests_only = false;
     analysis.all_rules = false;
     analysis.remote = .{};

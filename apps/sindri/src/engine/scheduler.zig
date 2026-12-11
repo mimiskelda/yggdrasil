@@ -757,6 +757,9 @@ fn executeOne(
         .diag = diag,
     };
 
+    if (!retry) if (opts.invocation) |inv| if (try inv.heldResult(state.io, allocator, action_digest)) |held| {
+        return .{ .result = held, .cache_hit = true, .cache = .remote };
+    };
     const produced_here = if (opts.invocation) |inv| inv.contains(state.io, action_digest) else false;
     const local_ok = (!opts.skip_local_action_cache or produced_here) and !retry;
     const local_first = opts.local_action_cache_first or state.scheduler.executor.vtable.check_cache == null;
@@ -767,7 +770,7 @@ fn executeOne(
     }
     _ = try built_tree.storeInto(state.io, state.scheduler.cas);
     if (!retry) if (try state.scheduler.executor.checkCache(state.io, allocator, req)) |remote_cached| {
-        if (opts.invocation) |inv| inv.recordProduced(state.io, action_digest) catch {};
+        if (opts.invocation) |inv| inv.recordProduced(state.io, action_digest, if (opts.remote_execution) &remote_cached else null) catch {};
         return .{ .result = remote_cached, .cache_hit = true, .cache = .remote };
     };
     if (local_ok and !local_first) {
@@ -783,7 +786,7 @@ fn executeOne(
     if (opts.child_progress) |tree| req.progress = tree.childPipe(slot);
     var result = try state.scheduler.executor.execute(state.io, allocator, req);
     errdefer result.deinit();
-    if (result.exit_code == 0) if (opts.invocation) |inv| try inv.recordExecuted(state.io, action_digest);
+    if (result.exit_code == 0) if (opts.invocation) |inv| try inv.recordExecuted(state.io, action_digest, if (opts.remote_execution) &result else null);
 
     return .{
         .result = result,
