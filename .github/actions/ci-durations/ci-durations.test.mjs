@@ -85,10 +85,24 @@ test('steps before the first work step are setup, and the same cache action afte
   assert.equal(job.queuedSeconds, 20);
 });
 
-test('a named step before any work that only restores a cache counts as setup', () => {
-  assert.equal(stepPhase('Restore the Sindri binary for these sources', false), 'setup');
-  assert.equal(stepPhase('Save the Sindri binary for these sources', true), 'teardown');
-  assert.equal(stepPhase('Toolchain and sandbox tests', false), 'work');
+test('setup steps count as setup wherever they run, and the compile cache action after the last work step is teardown', () => {
+  const job = jobRecord({
+    ...CHECKS_JOB,
+    steps: [
+      step('Find the pull request', 0, 5),
+      step('Run actions/checkout@v7', 5, 10),
+      step('Run ./.github/actions/sindri-compile-cache', 10, 20),
+      step('Run ./.github/actions/setup-sindri', 20, 50),
+      step('Benchmark base and head', 50, 300),
+      step('Run ./.github/actions/sindri-compile-cache', 300, 310),
+    ],
+  });
+  assert.deepEqual(
+    job.steps.map((s) => s.phase),
+    ['work', 'setup', 'setup', 'setup', 'work', 'teardown'],
+  );
+  assert.equal(stepPhase('Restore the Sindri binary for these sources'), 'setup');
+  assert.equal(stepPhase('Save the Sindri binary for these sources'), 'teardown');
 });
 
 test('skipped, unfinished and excluded jobs, matched by name prefix, are left out of the run', () => {

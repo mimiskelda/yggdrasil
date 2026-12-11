@@ -8,10 +8,10 @@ export const COMMENT_MARKER = '<!-- ci-durations -->';
 export const BASELINE_RUNS = 20;
 export const HISTORY_LIMIT = 2000;
 
-const SETUP_STEP = /actions\/checkout|setup-sindri|mise-action|sync-cache|sindri-compile-cache|^Locate |^Restore |^Install |^Expose |^Ensure /i;
+const SETUP_STEP = /actions\/checkout|setup-sindri|mise-action|sync-cache|^Locate |^Restore |^Install |^Expose |^Ensure /i;
 const TEARDOWN_STEP = /^Post |upload-artifact|cache\/save|^Save |^Stage |^Find a Sindri binary to save|^Sindri profile$|^Sindri failures$/i;
 const RUNNER_STEP = /^(Set up job|Complete job)$/;
-const EITHER_STEP = /sindri-compile-cache/i;
+const CACHE_STEP = /sindri-compile-cache/i;
 
 function seconds(start, end) {
   if (!start || !end) return null;
@@ -19,26 +19,25 @@ function seconds(start, end) {
   return Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-export function stepPhase(name, seenWork) {
+export function stepPhase(name, afterLastWork = false) {
   if (RUNNER_STEP.test(name)) return 'runner';
-  if (EITHER_STEP.test(name)) return seenWork ? 'teardown' : 'setup';
+  if (CACHE_STEP.test(name)) return afterLastWork ? 'teardown' : 'setup';
   if (TEARDOWN_STEP.test(name)) return 'teardown';
-  if (SETUP_STEP.test(name)) return seenWork ? 'teardown' : 'setup';
+  if (SETUP_STEP.test(name)) return 'setup';
   return 'work';
 }
 
 export function jobRecord(job) {
-  const steps = [];
+  const ran = (job.steps ?? [])
+    .map((step) => ({ name: step.name, seconds: seconds(step.started_at, step.completed_at), conclusion: step.conclusion }))
+    .filter((step) => step.seconds !== null && step.conclusion !== 'skipped');
+  const lastWork = ran.findLastIndex((step) => stepPhase(step.name) === 'work');
   const phases = { runner: 0, setup: 0, work: 0, teardown: 0 };
-  let seenWork = false;
-  for (const step of job.steps ?? []) {
-    const secs = seconds(step.started_at, step.completed_at);
-    if (secs === null || step.conclusion === 'skipped') continue;
-    const phase = stepPhase(step.name, seenWork);
-    if (phase === 'work') seenWork = true;
-    phases[phase] += secs;
-    steps.push({ name: step.name, phase, seconds: secs });
-  }
+  const steps = ran.map((step, index) => {
+    const phase = stepPhase(step.name, index > lastWork);
+    phases[phase] += step.seconds;
+    return { name: step.name, phase, seconds: step.seconds };
+  });
   return {
     name: job.name,
     conclusion: job.conclusion,
@@ -58,9 +57,9 @@ export function jobRecords(jobs, exclude = []) {
     .filter((job) => job.seconds !== null);
 }
 
-export function category(changedFiles, sindriChanged) {
-  if (sindriChanged) return 'sindri';
-  if (changedFiles.length > 0 && changedFiles.every((file) => file.endsWith('.md') || file.startsWith('docs/'))) return 'docs';
+export function category(files, sindri) {
+  if (sindri) return 'sindri';
+  if (files.length > 0 && files.every((file) => file.endsWith('.md') || file.startsWith('docs/'))) return 'docs';
   return 'other';
 }
 
@@ -135,8 +134,8 @@ export function baseline(history, { workflow, job, category: cat, before, runs =
 }
 
 export function budgetFor(budgets, workflow, job, cat) {
-  const minutes = budgets?.[workflow]?.[job]?.[cat];
-  return typeof minutes === 'number' ? minutes * 60 : null;
+  const value = budgets?.[workflow]?.[job]?.[cat];
+  return typeof value === 'number' ? value * 60 : null;
 }
 
 export function compare(record, history, budgets) {
