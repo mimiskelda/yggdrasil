@@ -1,0 +1,157 @@
+name: CI duration
+on:
+  workflow_call:
+    inputs:
+      workflow:
+        description: "The calling workflow's history name: on-push-main or on-pull-request."
+        required: true
+        type: string
+      base:
+        description: The commit the change is measured against; empty is the run's parent commit.
+        required: false
+        type: string
+        default: ''
+      pr:
+        description: The pull request to comment on; empty posts no comment.
+        required: false
+        type: string
+        default: ''
+      exclude:
+        description: Job names of the calling run to leave out (jobs that run beside or after this one), one per line.
+        required: false
+        type: string
+        default: ''
+      save:
+        description: Append the run, and on main the merged pull request's last run, to the ci-durations branch.
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  ci-durations:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Name the data directory
+        shell: bash
+        run: echo "DATA=$RUNNER_TEMP/ci-durations" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Fetch the duration history
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$DATA/profiles"
+          if git fetch --quiet origin ci-durations; then
+            git show FETCH_HEAD:history.ndjson > "$DATA/history.ndjson"
+          else
+            : > "$DATA/history.ndjson"
+          fi
+          echo "History: $(wc -l < "$DATA/history.ndjson") runs."
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          pattern: '*-profile-${{ github.run_attempt }}'
+          path: ${{ runner.temp }}/ci-durations/profiles
+      - name: Record this run
+        shell: bash
+        env:
+          WORKFLOW: ${{ inputs.workflow }}
+          BASE: ${{ inputs.base }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          set -euo pipefail
+          base=${BASE:-$(git rev-parse HEAD^)}
+          args=()
+          while IFS= read -r name; do
+            [ -n "$name" ] && args+=(--exclude "$name")
+          done <<<"$EXCLUDE"
+          "$(mise which bun)" .github/actions/ci-durations/ci-durations.mjs record --run-id "$GITHUB_RUN_ID" \
+            --workflow "$WORKFLOW" --base "$base" --head HEAD \
+            --pathspec .github/actions/sindri-bench-reuse/inputs.pathspec \
+            --profiles "$DATA/profiles" --out "$DATA/run.json" "${args[@]}"
+      - name: Report against the history and the budgets
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$(mise which bun)" .github/actions/ci-durations/ci-durations.mjs report --record "$DATA/run.json" \
+            --history "$DATA/history.ndjson" --budgets .github/actions/ci-durations/budgets.json \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --out "$DATA/comment.md"
+      - name: Post or update the PR comment
+        if: inputs.pr != ''
+        shell: bash
+        env:
+          PR: ${{ inputs.pr }}
+        run: |
+          set -euo pipefail
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- ci-durations -->"))) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$DATA/comment.md" >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$DATA/comment.md" >/dev/null
+          fi
+      - name: Record the merged pull request's last run
+        if: inputs.save
+        shell: bash
+        run: |
+          set -euo pipefail
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].head.sha // empty')
+          if [ -z "$head" ]; then
+            echo "No pull request for $GITHUB_SHA."
+            exit 0
+          fi
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/on-pull-request.yaml/runs?head_sha=$head&status=completed&per_page=1" \
+            --jq '.workflow_runs[0] | select(. != null) | "\(.id) \(.run_attempt)"')
+          if [ -z "$run" ]; then
+            echo "No completed pull request run for $head."
+            exit 0
+          fi
+          read -r id attempt <<<"$run"
+          mkdir -p "$DATA/pr-profiles"
+          gh run download "$id" -p "*-profile-$attempt" -D "$DATA/pr-profiles" || true
+          "$(mise which bun)" .github/actions/ci-durations/ci-durations.mjs record --run-id "$id" \
+            --workflow on-pull-request --base "$(git rev-parse HEAD^)" --head HEAD \
+            --pathspec .github/actions/sindri-bench-reuse/inputs.pathspec \
+            --profiles "$DATA/pr-profiles" --out "$DATA/pr-run.json" \
+            --exclude "ci-durations /" --exclude "Required checks"
+      - name: Append to the ci-durations branch
+        if: inputs.save
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tree="$RUNNER_TEMP/ci-durations-tree"
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$tree"
+            if git fetch --quiet origin ci-durations; then
+              git worktree add --quiet --detach "$tree" FETCH_HEAD
+            else
+              git worktree add --quiet --detach "$tree" HEAD
+              git -C "$tree" checkout --quiet --orphan ci-durations-new
+              git -C "$tree" rm -rq --cached .
+              git -C "$tree" clean -fdq
+            fi
+            "$(mise which bun)" .github/actions/ci-durations/ci-durations.mjs append --history "$tree/history.ndjson" \
+              --records "$DATA/run.json,$DATA/pr-run.json"
+            git -C "$tree" add history.ndjson
+            git -C "$tree" commit --quiet -m "ci: record run $GITHUB_RUN_ID"
+            if git -C "$tree" push --quiet origin HEAD:refs/heads/ci-durations; then
+              echo "Appended to ci-durations."
+              exit 0
+            fi
+            git worktree remove --force "$tree"
+            sleep $((attempt * 5))
+          done
+          echo "::error::Could not push to ci-durations."
+          exit 1

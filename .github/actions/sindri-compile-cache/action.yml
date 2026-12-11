@@ -13,8 +13,9 @@ description: >-
   minutes), keyed by the runner's CPU model because Zig builds the build
   runner and the translate-c tool for the native CPU. `phase: save`, last:
   saves the launcher's binary when this job compiled it (a restored binary
-  does not count), and the Zig caches when a build in apps/sindri wrote to
-  them after the restore, each only into an entry it did not restore exactly.
+  does not count), and, on main only, the Zig caches when a build in
+  apps/sindri wrote to them after the restore, each only into an entry it did
+  not restore exactly (decision 2026-12-10-ci-duration-record-and-budgets).
 inputs:
   phase:
     description: "'launcher', 'zig' or 'save'."
@@ -135,7 +136,7 @@ runs:
           written=true
         fi
         zig=false
-        if [ "$written" = true ] && [ "${SINDRI_COMPILE_CACHE_ZIG_HIT:-}" = false ]; then
+        if [ "$written" = true ] && [ "${SINDRI_COMPILE_CACHE_ZIG_HIT:-}" = false ] && [ "${GITHUB_REF:-}" = refs/heads/main ]; then
           zig=true
         fi
         echo "launcher=$launcher" >> "$GITHUB_OUTPUT"
