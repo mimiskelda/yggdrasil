@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.0.1](https://github.com/mimiskelda/yggdrasil/compare/sindri-v7.0.0...sindri-v7.0.1) (2026-12-11)
+
+
+### Performance Improvements
+
+* **sindri:** build label plugins only for requested stores and run each action once per invocation ([#186](https://github.com/mimiskelda/yggdrasil/issues/186)) ([166ec0f](https://github.com/mimiskelda/yggdrasil/commit/166ec0f76209f1879c3c795fc96b0254f148fd1c))
+
 ## [7.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v6.0.0...sindri-v7.0.0) (2026-12-10)
 
 
