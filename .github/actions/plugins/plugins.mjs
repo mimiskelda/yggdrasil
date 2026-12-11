@@ -130,6 +130,33 @@ export function publishPlugins({
   });
 }
 
+export function planPlugins({ repo, root = process.cwd(), gh = defaultGh, git = defaultGit(root) }) {
+  const config = readConfig(root);
+  const manifest = readManifest(root);
+  const rgh = repoGh(gh, repo);
+  const pending = [];
+  for (const plugin of plugins(root)) {
+    const version = manifest[plugin.path];
+    if (!STABLE_VERSION_RE.test(version || '')) continue;
+    const tag = tagFor(config.packages[plugin.path].component, version);
+    let sha;
+    try {
+      sha = git(['rev-parse', '-q', '--verify', `${tag}^{commit}`]).trim();
+    } catch (error) {
+      throw new Error(`release tag ${tag} for ${plugin.path} ${version} does not exist (${error.message})`);
+    }
+    const assets = new Set(listAssets(rgh, tag));
+    const missing = [plugin.asset, `${plugin.asset}.sha256`].filter((name) => !assets.has(name));
+    if (missing.length > 0) pending.push({ path: plugin.path, tag, sha, missing });
+  }
+  const groups = new Map();
+  for (const release of pending) {
+    if (!groups.has(release.sha)) groups.set(release.sha, { sha: release.sha, paths: [] });
+    groups.get(release.sha).paths.push(release.path);
+  }
+  return { pending, groups: [...groups.values()] };
+}
+
 export function pinLine(name, { url, sha256 }) {
   return `plugin "${name}" url="${url}" sha256="${sha256}"`;
 }
@@ -142,6 +169,13 @@ function parseArgs(argv, known) {
     opts[key] = argv[++i] ?? '';
   }
   return opts;
+}
+
+function writeOutputs(values) {
+  const lines = Object.entries(values)
+    .map(([key, value]) => `${key}=${value}\n`)
+    .join('');
+  if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, lines);
 }
 
 function writeSummary(lines) {
@@ -161,6 +195,20 @@ export function main(argv, env = process.env) {
       const staged = stageModule({ plugin, builtDir: opts['built-dir'], checkDir: opts['check-dir'], assetsDir: opts['assets-dir'] });
       console.log(`plugins: ${staged.file} sha256 ${staged.sha256}`);
     }
+  } else if (command === 'plan' || command === 'check') {
+    parseArgs(rest, []);
+    const plan = planPlugins({ repo: env.GITHUB_REPOSITORY });
+    const lines = plan.pending.map((r) => `${r.tag} at ${r.sha} lacks ${r.missing.join(' and ')}`);
+    for (const line of lines) console.log(`plugins: ${line}`);
+    if (command === 'plan') {
+      if (lines.length === 0) console.log('plugins: every plugin release at its manifest version carries its module');
+      writeOutputs({ groups: JSON.stringify(plan.groups) });
+    } else if (lines.length > 0) {
+      writeSummary(lines);
+      throw new Error(`${lines.length} plugin release(s) lack their module; the next release pipeline run publishes them (CONTRIBUTING.md, Releases)`);
+    } else {
+      console.log('plugins: every plugin release at its manifest version carries its module');
+    }
   } else if (command === 'publish') {
     const opts = parseArgs(rest, ['paths-released', 'built-dir', 'check-dir', 'assets-dir', 'download-dir']);
     const results = publishPlugins({
@@ -178,7 +226,7 @@ export function main(argv, env = process.env) {
     for (const line of lines) console.log(`plugins: ${line}`);
     writeSummary(lines);
   } else {
-    throw new Error('usage: plugins.mjs list | stage | publish [options]');
+    throw new Error('usage: plugins.mjs list | plan | check | stage | publish [options]');
   }
 }
 

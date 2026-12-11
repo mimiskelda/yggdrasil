@@ -467,14 +467,45 @@ jobs:
           "$(mise which bun)" .github/actions/sindri-rules/sindri-rules.mjs
           publish --hash "$RULES_HASH" --download-dir "$RUNNER_TEMP/rules-publish"
 
-  plugins-publish:
-    needs: [release-please, verify]
-    if: >-
-      always() && needs.release-please.result == 'success' && needs.verify.result == 'success' &&
-      needs.release-please.outputs.releases_created == 'true' &&
-      contains(needs.release-please.outputs.paths_released || '', '"libs/zig/plugin-')
+  plugins-plan:
+    needs: release-please
+    if: always() && needs.release-please.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Plan the plugin releases that lack their module
+        id: plan
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: >-
+          "$(mise which bun)" .github/actions/plugins/plugins.mjs plan
+
+  plugins-publish:
+    needs: [verify, plugins-plan]
+    if: >-
+      always() && needs.plugins-plan.result == 'success' && needs.plugins-plan.outputs.groups != '[]' &&
+      needs.verify.result != 'failure' && needs.verify.result != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plugins-plan.outputs.groups) }}
     permissions:
       contents: write
     env:
@@ -482,15 +513,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ matrix.sha }}
           fetch-depth: 0
       - uses: ./.github/actions/setup-sindri
       - name: Build the plugin modules twice from fresh stores
         shell: bash
         working-directory: ${{ github.workspace }}
+        env:
+          PATHS: ${{ toJSON(matrix.paths) }}
         run: |
           set -euo pipefail
-          paths_out="$(bun .github/actions/plugins/plugins.mjs list)"
-          mapfile -t paths <<<"$paths_out"
+          mapfile -t paths < <(jq -r '.[]' <<<"$PATHS")
           targets=()
           for path in "${paths[@]}"; do
             targets+=("//$path:wasm")
@@ -506,9 +539,34 @@ jobs:
         shell: bash
         working-directory: ${{ github.workspace }}
         env:
-          PATHS_RELEASED: ${{ needs.release-please.outputs.paths_released }}
+          PATHS: ${{ toJSON(matrix.paths) }}
         run: >-
           bun .github/actions/plugins/plugins.mjs
-          publish --paths-released "$PATHS_RELEASED" --built-dir "$RUNNER_TEMP/plugins-built"
+          publish --paths-released "$PATHS" --built-dir "$RUNNER_TEMP/plugins-built"
           --check-dir sindri-out --assets-dir "$RUNNER_TEMP/plugins-assets"
           --download-dir "$RUNNER_TEMP/plugins-published"
+
+  plugins-check:
+    needs: [release-please, plugins-plan, plugins-publish]
+    if: always() && needs.release-please.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: jdx/mise-action@v5
+        with:
+          install: true
+          install_args: http:bun
+          cache: true
+          github_token: ${{ github.token }}
+      - name: Require the module on every plugin release at its manifest version
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: >-
+          "$(mise which bun)" .github/actions/plugins/plugins.mjs check
