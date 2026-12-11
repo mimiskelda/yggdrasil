@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { publishPlugins, releasedPlugins, plugins, pluginsFrom, stageModule } from './plugins.mjs';
+import { planPlugins, publishPlugins, releasedPlugins, plugins, pluginsFrom, stageModule } from './plugins.mjs';
 
 const repo = 'acme/tools';
 const head = 'b'.repeat(40);
@@ -191,4 +191,56 @@ test('a plugin added to the release config is published without naming it anywhe
   assert.equal(r.tag, 'plugin-terraform-v0.1.0');
   assert.equal(r.url, `https://github.com/${repo}/releases/download/plugin-terraform-v0.1.0/plugin-terraform.wasm`);
   assert.deepEqual(releases['plugin-terraform-v0.1.0'].toSorted(), ['plugin-terraform.wasm', 'plugin-terraform.wasm.sha256']);
+});
+
+function tagsAt(commits) {
+  return (args) => {
+    const ref = args[args.length - 1].replace(/\^\{commit\}$/, '');
+    if (!(ref in commits)) throw new Error(`fatal: ${ref} is not a commit`);
+    return `${commits[ref]}\n`;
+  };
+}
+
+test('a plugin release at its manifest version that lacks its module or checksum is planned at its tag commit', (t) => {
+  const ws = workspace(t);
+  const release = 'a'.repeat(40);
+  const { gh, calls } = fakeGh({
+    'plugin-typescript-v1.4.0': ['plugin-typescript.wasm', 'plugin-typescript.wasm.sha256'],
+    'plugin-rust-v1.2.0': [],
+    'plugin-terraform-v0.1.0': ['plugin-terraform.wasm'],
+  });
+  const git = tagsAt({ 'plugin-typescript-v1.4.0': release, 'plugin-rust-v1.2.0': release, 'plugin-terraform-v0.1.0': release });
+  const plan = planPlugins({ repo, root: ws.root, gh, git });
+  assert.deepEqual(plan.pending, [
+    { path: rust.path, tag: 'plugin-rust-v1.2.0', sha: release, missing: ['plugin-rust.wasm', 'plugin-rust.wasm.sha256'] },
+    { path: terraform.path, tag: 'plugin-terraform-v0.1.0', sha: release, missing: ['plugin-terraform.wasm.sha256'] },
+  ]);
+  assert.deepEqual(plan.groups, [{ sha: release, paths: [rust.path, terraform.path] }]);
+  assert.ok(!calls.some((args) => args[1] !== 'view'));
+});
+
+test('releases cut at different commits are planned as one build per commit', (t) => {
+  const ws = workspace(t);
+  const older = 'c'.repeat(40);
+  const newer = 'd'.repeat(40);
+  const { gh } = fakeGh({ 'plugin-typescript-v1.4.0': [], 'plugin-rust-v1.2.0': [], 'plugin-terraform-v0.1.0': [] });
+  const git = tagsAt({ 'plugin-typescript-v1.4.0': newer, 'plugin-rust-v1.2.0': older, 'plugin-terraform-v0.1.0': newer });
+  assert.deepEqual(planPlugins({ repo, root: ws.root, gh, git }).groups, [
+    { sha: older, paths: [rust.path] },
+    { sha: newer, paths: [terraform.path, typescript.path] },
+  ]);
+});
+
+test('nothing is planned when every plugin release carries its module, or a plugin was never released', (t) => {
+  const ws = workspace(t);
+  fs.writeFileSync(path.join(ws.root, '.release-please-manifest.json'), JSON.stringify({ [rust.path]: '1.2.0', [typescript.path]: '1.5.0-rc.1' }));
+  const { gh } = fakeGh({ 'plugin-rust-v1.2.0': ['plugin-rust.wasm', 'plugin-rust.wasm.sha256'] });
+  const plan = planPlugins({ repo, root: ws.root, gh, git: tagsAt({ 'plugin-rust-v1.2.0': head }) });
+  assert.deepEqual(plan, { pending: [], groups: [] });
+});
+
+test('a manifest version without its release tag is refused', (t) => {
+  const ws = workspace(t);
+  const { gh } = fakeGh({});
+  assert.throws(() => planPlugins({ repo, root: ws.root, gh, git: tagsAt({}) }), /release tag plugin-rust-v1.2.0 .* does not exist/);
 });
