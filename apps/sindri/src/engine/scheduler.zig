@@ -19,6 +19,7 @@ const schedule_graph = @import("schedule_graph.zig");
 const progress = @import("progress.zig");
 const process_group = @import("process_group.zig");
 const Stream = @import("captured_stream.zig").Stream;
+const invocation = @import("invocation.zig");
 
 pub const Digest = digest_mod.Digest;
 pub const ActionDigest = action_cache.ActionDigest;
@@ -101,6 +102,7 @@ pub const ScheduleReport = struct {
 pub const SchedulerOptions = struct {
     max_jobs: ?usize = null,
     skip_local_action_cache: bool = false,
+    invocation: ?*invocation.Actions = null,
     local_action_cache_first: bool = false,
     diagnostic: ?*diagnostic.Diagnostic = null,
     log_root: ?[]const u8 = null,
@@ -755,7 +757,11 @@ fn executeOne(
         .diag = diag,
     };
 
-    const local_ok = !opts.skip_local_action_cache and !retry;
+    if (!retry) if (opts.invocation) |inv| if (try inv.heldResult(state.io, allocator, action_digest)) |held| {
+        return .{ .result = held, .cache_hit = true, .cache = .remote };
+    };
+    const produced_here = if (opts.invocation) |inv| inv.contains(state.io, action_digest) else false;
+    const local_ok = (!opts.skip_local_action_cache or produced_here) and !retry;
     const local_first = opts.local_action_cache_first or state.scheduler.executor.vtable.check_cache == null;
     if (local_ok and local_first) {
         if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, action_digest)) |cached| {
@@ -764,6 +770,7 @@ fn executeOne(
     }
     _ = try built_tree.storeInto(state.io, state.scheduler.cas);
     if (!retry) if (try state.scheduler.executor.checkCache(state.io, allocator, req)) |remote_cached| {
+        if (opts.invocation) |inv| inv.recordProduced(state.io, action_digest, if (opts.remote_execution) &remote_cached else null) catch {};
         return .{ .result = remote_cached, .cache_hit = true, .cache = .remote };
     };
     if (local_ok and !local_first) {
@@ -779,6 +786,7 @@ fn executeOne(
     if (opts.child_progress) |tree| req.progress = tree.childPipe(slot);
     var result = try state.scheduler.executor.execute(state.io, allocator, req);
     errdefer result.deinit();
+    if (result.exit_code == 0) if (opts.invocation) |inv| try inv.recordExecuted(state.io, action_digest, if (opts.remote_execution) &result else null);
 
     return .{
         .result = result,

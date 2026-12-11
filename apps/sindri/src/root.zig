@@ -125,6 +125,7 @@ test {
     _ = @import("engine/package_store.zig");
     _ = @import("engine/plugin.zig");
     _ = @import("engine/plugin_store.zig");
+    _ = @import("engine/invocation.zig");
     _ = @import("engine/plugin_sdk_e2e_test.zig");
     _ = affected;
     _ = affected_plugin;

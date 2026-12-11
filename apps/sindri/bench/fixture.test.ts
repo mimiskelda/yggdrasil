@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { generateFixture, layerSizes, prng } from './fixture.ts';
+import { generateFixture, layerSizes, pluginLabel, prng } from './fixture.ts';
 
 describe('generateFixture', () => {
   test('the same seed and size give the same workspace', () => {
@@ -16,13 +16,25 @@ describe('generateFixture', () => {
     assert.notDeepEqual(builds(1), builds(2));
   });
 
-  test('size sets the number of targets, two per package', () => {
+  test('size sets the number of targets, two per package, plus the label plugin', () => {
     const f = generateFixture({ seed: 1, targets: 3000 });
     const buildFiles = [...f.files.keys()].filter((p) => p.endsWith('/BUILD.kdl'));
-    assert.equal(f.stats.targets, 3000);
-    assert.equal(buildFiles.length, 1500);
+    assert.equal(f.stats.targets, 3001);
+    assert.equal(buildFiles.length, 1501);
     const declared = [...f.files.values()].join('').match(/^(ts_library|genrule) "/gm) ?? [];
-    assert.equal(declared.length, 3000);
+    assert.equal(declared.length, 3001);
+  });
+
+  test('WORKSPACE.kdl declares a label plugin whose module target exists and needs a fixture action', () => {
+    const f = generateFixture({ seed: 1, targets: 100 });
+    const label = /^plugin "bench" wasm="([^"]*)"$/m.exec(f.files.get('WORKSPACE.kdl')!)?.[1];
+    assert.equal(label, pluginLabel);
+    const [pkg, name] = label!.slice(2).split(':');
+    const build = f.files.get(`${pkg}/BUILD.kdl`)!;
+    assert.match(build, new RegExp(`^genrule "${name}" \\{`, 'm'));
+    assert.match(build, /outs "plugin\.wasm"/);
+    const dep = /deps "\/\/([^:]*):gen"/.exec(build)?.[1];
+    assert.equal(f.files.has(`${dep}/BUILD.kdl`), true);
   });
 
   test('every dependency points at an existing package of a lower layer', () => {

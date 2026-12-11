@@ -45,6 +45,8 @@ pub const BuildCounters = struct {
     remote_cache_uploads: usize = 0,
     remote_blobs_downloaded: usize = 0,
     remote_blobs_uploaded: usize = 0,
+    label_plugins_built: usize = 0,
+    actions_repeated: usize = 0,
 };
 
 pub const BuildPhases = struct {
@@ -112,7 +114,7 @@ pub fn writeBuildLine(w: *Io.Writer, phases: BuildPhases, c: BuildCounters, peak
 
 fn writeBuildFields(w: *Io.Writer, phases: BuildPhases, c: BuildCounters) !void {
     try w.print(
-        " targets={d} actions={d} load_graph_ms={d:.1} analysis_ms={d:.1} ingest_srcs_ms={d:.1} depset_files_ms={d:.1} rule_compile_ms={d:.1} rule_eval_ms={d:.1} externals_ms={d:.1} execute_ms={d:.1} compile_hits={d} compile_misses={d} compile_remote_hits={d} eval_hits={d} eval_misses={d} module_compiles={d} module_loads={d} executed={d} action_cache_hits={d} files_ingested={d} files_hashed={d} remote_cache_hits={d} remote_cache_uploads={d} remote_blobs_downloaded={d} remote_blobs_uploaded={d}",
+        " targets={d} actions={d} load_graph_ms={d:.1} analysis_ms={d:.1} ingest_srcs_ms={d:.1} depset_files_ms={d:.1} rule_compile_ms={d:.1} rule_eval_ms={d:.1} externals_ms={d:.1} execute_ms={d:.1} compile_hits={d} compile_misses={d} compile_remote_hits={d} eval_hits={d} eval_misses={d} module_compiles={d} module_loads={d} executed={d} action_cache_hits={d} files_ingested={d} files_hashed={d} remote_cache_hits={d} remote_cache_uploads={d} remote_blobs_downloaded={d} remote_blobs_uploaded={d} label_plugins_built={d} actions_repeated={d}",
         .{
             c.targets,                  c.actions,               ms(phases.load_graph),   ms(phases.analysis),
             ms(phases.ingest_srcs),     ms(phases.depset_files), ms(phases.rule_compile), ms(phases.rule_eval),
@@ -120,7 +122,7 @@ fn writeBuildFields(w: *Io.Writer, phases: BuildPhases, c: BuildCounters) !void 
             c.rule_compile_remote_hits, c.rule_eval_hits,        c.rule_eval_misses,      c.module_compiles,
             c.module_loads,             c.actions_executed,      c.action_cache_hits,     c.files_ingested,
             c.files_hashed,             c.remote_cache_hits,     c.remote_cache_uploads,  c.remote_blobs_downloaded,
-            c.remote_blobs_uploaded,
+            c.remote_blobs_uploaded,    c.label_plugins_built,   c.actions_repeated,
         },
     );
 }

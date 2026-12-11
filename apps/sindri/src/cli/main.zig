@@ -449,6 +449,7 @@ const Context = struct {
     rules: sindri.rules_source.Resolver,
     cfg: sindri.BuildConfig,
     selection: sindri.selection.Selection,
+    invocation: sindri.pipeline.InvocationActions,
 
     const Options = struct {
         only: ?sindri.rule_decl.Behaviour = null,
@@ -478,6 +479,8 @@ const Context = struct {
         const ctx = try gpa.create(Context);
         errdefer gpa.destroy(ctx);
         ctx.gpa = gpa;
+        ctx.invocation = .init(gpa);
+        errdefer ctx.invocation.deinit();
         ctx.workspace_root = workspace_root;
         ctx.store_root = try sindri.cas.store_dir.resolve(gpa, workspace_root, .fromMap(env), args.ci_mode);
         errdefer gpa.free(ctx.store_root);
@@ -510,6 +513,7 @@ const Context = struct {
                     .profile = .{},
                     .trace = trace,
                     .build_events = null,
+                    .invocation = &ctx.invocation,
                 };
                 aff.plugins.module_builder = builder.moduleBuilder();
                 aff.plugins.store_analyzer = builder.storeAnalyzer();
@@ -535,6 +539,7 @@ const Context = struct {
         self.selection.deinit();
         self.cfg.deinit();
         self.rules.deinit();
+        self.invocation.deinit();
         gpa.free(self.workspace_root);
         gpa.free(self.store_root);
         gpa.destroy(self);
@@ -695,6 +700,8 @@ fn runQueryExpression(
 
     const expression = try std.mem.join(gpa, " ", args.patterns);
     defer gpa.free(expression);
+    var invocation: sindri.pipeline.InvocationActions = .init(gpa);
+    defer invocation.deinit();
     var builder: ResolverBuilder = .{
         .io = io,
         .gpa = gpa,
@@ -709,6 +716,7 @@ fn runQueryExpression(
         .profile = .{},
         .trace = trace,
         .build_events = null,
+        .invocation = &invocation,
     };
     var result = sindri.query.run(io, gpa, workspace_root, cwd_abs, &cfg, env, .{
         .affected_plugins = .{ .store_root = store_root, .module_builder = builder.moduleBuilder(), .store_analyzer = builder.storeAnalyzer() },
@@ -971,6 +979,7 @@ fn runBuild(
         .keep_going = args.keep_going,
         .skip_incompatible = args.skip_incompatible,
         .all_rules = args.all_rules,
+        .invocation = &ctx.invocation,
     });
     errdefer summary.deinit();
     if (args.all_rules) try writeAllRulesSummary(stdout_writer, &summary);
@@ -1067,6 +1076,7 @@ fn runRun(
         .keep_going = args.keep_going,
         .dry_run = args.dry_run,
         .skip_incompatible = args.skip_incompatible,
+        .invocation = &ctx.invocation,
     });
 }
 
@@ -1118,6 +1128,7 @@ fn runTest(
         .action_output = if (args.no_action_output) null else shared_stderr,
         .flaky_attempts = args.flaky_attempts,
         .skip_incompatible = args.skip_incompatible,
+        .invocation = &ctx.invocation,
     });
     return summary;
 }
@@ -1164,6 +1175,8 @@ fn runSync(
     defer cfg.deinit();
     for (args.features) |feat| try cfg.addFeature(feat);
     var build_profile: sindri.profile.Capture = .{};
+    var invocation: sindri.pipeline.InvocationActions = .init(gpa);
+    defer invocation.deinit();
     var builder: ResolverBuilder = .{
         .io = io,
         .gpa = gpa,
@@ -1178,6 +1191,7 @@ fn runSync(
         .profile = .{ .capture = &build_profile },
         .trace = trace,
         .build_events = build_events,
+        .invocation = &invocation,
     };
 
     const t_sync = if (trace != null) sindri.trace.now(io) else 0;
@@ -1227,6 +1241,7 @@ const ResolverBuilder = struct {
     profile: sindri.profile.Sink,
     trace: ?*sindri.trace.Trace,
     build_events: ?*sindri.build_events.Log,
+    invocation: ?*sindri.pipeline.InvocationActions = null,
 
     fn moduleBuilder(self: *ResolverBuilder) sindri.sync_runner.ModuleBuilder {
         return .{ .ctx = self, .buildFn = build };
@@ -1249,6 +1264,7 @@ const ResolverBuilder = struct {
             .zig_search_path = self.bins.search_path,
             .diagnostic = diag,
             .warn_writer = self.warn_writer,
+            .invocation = self.invocation,
         });
     }
 
@@ -1271,6 +1287,7 @@ const ResolverBuilder = struct {
             .profile = self.profile,
             .trace = self.trace,
             .build_events = self.build_events,
+            .invocation = self.invocation,
         });
     }
 };
