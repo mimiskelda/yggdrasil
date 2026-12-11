@@ -117,6 +117,10 @@ const Fixture = struct {
     }
 
     fn build(self: *Fixture, labels: []const []const u8, diag: ?*pipeline.Diagnostic) !pipeline.BuildSummary {
+        return self.buildWith(labels, diag, false, null);
+    }
+
+    fn buildWith(self: *Fixture, labels: []const []const u8, diag: ?*pipeline.Diagnostic, ci: bool, invocation: ?*pipeline.InvocationActions) !pipeline.BuildSummary {
         const gpa = testing.allocator;
         var cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64");
         defer cfg.deinit();
@@ -130,6 +134,8 @@ const Fixture = struct {
             .rule_compiler = compiler.compiler(),
             .diagnostic = diag,
             .warn_writer = &warn.writer,
+            .remote = .{ .ci_mode = ci },
+            .invocation = invocation,
         });
     }
 
@@ -144,17 +150,21 @@ const Fixture = struct {
 const BuildCall = struct {
     fx: *Fixture,
     labels: []const []const u8,
+    ci: bool = false,
+    invocation: ?*pipeline.InvocationActions = null,
     executed: usize = 0,
+    cache_hits: usize = 0,
 
     fn run(c: *BuildCall) !void {
         var diag = pipeline.Diagnostic.init(testing.allocator);
         defer diag.deinit();
-        var summary = c.fx.build(c.labels, &diag) catch |err| {
+        var summary = c.fx.buildWith(c.labels, &diag, c.ci, c.invocation) catch |err| {
             std.debug.print("build failed: {s}\n", .{diag.get() orelse @errorName(err)});
             return err;
         };
         defer summary.deinit();
         c.executed = summary.stats.executed;
+        c.cache_hits = summary.stats.cache_hits;
     }
 };
 
@@ -380,7 +390,7 @@ test "a store with several lock files reads a pin from the second and is keyed a
     try testing.expectEqual(@as(usize, 1), rekeyed.executed);
 }
 
-test "every label plugin is built before a build, since any target may define a store it serves" {
+test "a label plugin is not built when no action of the build requests a store it serves" {
     const gpa = testing.allocator;
     const io = testing.io;
     var fx = try Fixture.init(io, gpa,
@@ -390,15 +400,58 @@ test "every label plugin is built before a build, since any target may define a 
         \\    sync { include "pkg/**"; }
         \\}
         \\
-    , "", "plain \"x\"\n", plugin_genrule);
+    , "", "plain \"x\"\n",
+        \\genrule "plugin" {
+        \\    outs "plugin.wasm"
+        \\    cmd "exit 1"
+        \\}
+        \\
+    );
     defer fx.deinit(gpa);
     try fx.tmp.dir.writeFile(io, .{ .sub_path = "lock/BUILD.kdl", .data = "plain \"plain\"\n" });
 
     var summary = try fx.build(&.{"//pkg:x"}, null);
     defer summary.deinit();
-    const built = try fx.tmp.dir.readFileAlloc(io, "sindri-out/tools/plugin.wasm", gpa, .limited(1 << 20));
-    defer gpa.free(built);
-    try testing.expectEqualSlices(u8, store_fixture.wasm, built);
+    try testing.expectEqual(@as(usize, 0), summary.stats.executed);
+    try testing.expectError(error.FileNotFound, fx.tmp.dir.statFile(io, "sindri-out/tools/plugin.wasm", .{}));
+}
+
+test "with --ci, no action runs twice in one invocation when the label plugin a store needs shares actions with the requested build" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var reg = try Registry.init(gpa);
+    defer reg.deinit(gpa);
+    var fx = try Fixture.init(io, gpa, label_plugin_workspace, reg.lock, consumer_build,
+        \\genrule "seed" {
+        \\    outs "seed.txt"
+        \\    cmd "echo seed > tools/seed.txt"
+        \\}
+        \\genrule "plugin" {
+        \\    srcs "fixture.wasm"
+        \\    deps ":seed"
+        \\    outs "plugin.wasm"
+        \\    cmd "cp tools/fixture.wasm tools/plugin.wasm"
+        \\}
+        \\
+    );
+    defer fx.deinit(gpa);
+    const routes = reg.routes();
+
+    var invocation: pipeline.InvocationActions = .init(gpa);
+    defer invocation.deinit();
+    var call: BuildCall = .{ .fx = &fx, .labels = &.{ "//tools:seed", "//tools:plugin", "//pkg:x" }, .ci = true, .invocation = &invocation };
+    try testing.expectEqual(@as(usize, 2), try serveWhile(reg.server, 2, &routes, &call));
+    try testing.expectEqual(@as(usize, 0), invocation.repeated);
+    try testing.expectEqual(@as(usize, 3), invocation.executions);
+    try testing.expectEqual(@as(usize, 1), call.executed);
+    try testing.expectEqual(@as(usize, 2), call.cache_hits);
+
+    var again: pipeline.InvocationActions = .init(gpa);
+    defer again.deinit();
+    var rerun: BuildCall = .{ .fx = &fx, .labels = &.{ "//tools:seed", "//tools:plugin", "//pkg:x" }, .ci = true, .invocation = &again };
+    _ = try serveWhile(reg.server, 0, &routes, &rerun);
+    try testing.expectEqual(@as(usize, 0), again.repeated);
+    try testing.expectEqual(@as(usize, 3), again.executions);
 }
 
 test "a build of only label plugins builds them once, in the build itself" {

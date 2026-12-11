@@ -47,6 +47,7 @@ const trace_mod = @import("trace.zig");
 const progress_mod = @import("progress.zig");
 const build_events = @import("build_events.zig");
 const events_mod = @import("events.zig");
+const invocation_mod = @import("invocation.zig");
 pub const DownloadOutputs = enum {
     toplevel,
     all,
@@ -169,6 +170,7 @@ pub const ArtifactId = depset_mod.ArtifactId;
 pub const ArtifactRegistry = scheduler_mod.ArtifactRegistry;
 pub const ScheduleStats = scheduler_mod.ScheduleStats;
 pub const BuildConfig = select_mod.BuildConfig;
+pub const InvocationActions = invocation_mod.Actions;
 pub const Target = build_file.Target;
 pub const Diagnostic = diagnostic.Diagnostic;
 
@@ -199,6 +201,7 @@ pub const BuildOptions = struct {
     all_rules: bool = false,
     building_label_plugins: bool = false,
     analysis_only: bool = false,
+    invocation: ?*InvocationActions = null,
 };
 
 pub const BuildSummary = struct {
@@ -250,6 +253,7 @@ pub const RunOptions = struct {
     flaky_attempts: ?u32 = null,
     dry_run: bool = false,
     skip_incompatible: bool = false,
+    invocation: ?*InvocationActions = null,
 };
 
 pub const RunResult = struct {
@@ -487,6 +491,7 @@ pub fn runTarget(io: Io, gpa: Allocator, opts: RunOptions) !RunSummary {
         .keep_going = opts.keep_going,
         .skip_incompatible = opts.skip_incompatible,
         .run_steps = true,
+        .invocation = opts.invocation,
     }, &cas, &ac, remote_ptr, backend.cachePtr(), &steps, &state);
     defer state.deinit();
 
@@ -1118,6 +1123,7 @@ pub fn runTests(io: Io, gpa: Allocator, opts: RunOptions) !TestSummary {
         .skip_incompatible = opts.skip_incompatible,
         .run_steps = true,
         .action_output = opts.action_output,
+        .invocation = opts.invocation,
     }, &cas, &ac, remote_ptr, backend.cachePtr(), &steps, &state);
     defer state.deinit();
     try steps.firstError();
@@ -1620,7 +1626,7 @@ const ToolchainSets = struct {
         ws_root: []const u8,
         cas: *LocalCas,
         own: *workspace_mod.WorkspaceConfig,
-        plugin_paths: PluginPaths,
+        defer_label_plugins: bool,
         is_remote: bool,
         remote_platform: ?toolchains_mod.Platform,
         target: toolchains_mod.Platform,
@@ -1634,19 +1640,13 @@ const ToolchainSets = struct {
         const execution = try execution_platform.select(own.arena.allocator(), executor, target, diag);
         const plugins = try gpa.alloc(?toolchains_mod.PluginModule, own.plugins.len);
         defer gpa.free(plugins);
-        for (own.plugins, plugins, 0..) |p, *dst, i| {
-            const built: ?[]const u8 = if (i < plugin_paths.plugins.len) plugin_paths.plugins[i] else null;
-            const file_path: ?[]const u8 = switch (p.module) {
-                .path => |path| path,
-                .label => built,
-                .http => null,
+        for (own.plugins, plugins) |p, *dst| {
+            const file_sha = switch (p.module) {
+                .path => |path| lockfileSha256(io, gpa, ws_root, path),
+                .label, .http => null,
             };
-            const file_sha = if (file_path) |path| lockfileSha256(io, gpa, ws_root, path) else null;
-            const sha = toolchains_mod.pluginModuleSha256(p.module, file_sha) orelse {
-                dst.* = null;
-                continue;
-            };
-            dst.* = .{ .module = if (p.module == .label) .{ .path = built.? } else p.module, .sha256 = sha };
+            const sha = if (p.module == .label) null else toolchains_mod.pluginModuleSha256(p.module, file_sha);
+            dst.* = if (sha) |h| .{ .module = p.module, .sha256 = h } else null;
         }
         const rs = try gpa.create(toolchains_mod.RuleScripts);
         errdefer gpa.destroy(rs);
@@ -1655,11 +1655,13 @@ const ToolchainSets = struct {
         errdefer gpa.destroy(host);
         host.* = try toolchains_mod.Set.init(gpa, own, toolchains_mod.Platform.host, plugins);
         errdefer host.deinit();
+        host.defer_label_plugins = defer_label_plugins;
         var remote: ?*toolchains_mod.Set = null;
         if (is_remote) {
             const r = try gpa.create(toolchains_mod.Set);
             errdefer gpa.destroy(r);
             r.* = try toolchains_mod.Set.init(gpa, own, execution.platform(), plugins);
+            r.defer_label_plugins = defer_label_plugins;
             remote = r;
         }
         host.attach(ws_root, cas);
@@ -1724,23 +1726,30 @@ fn reachableSourcePaths(a: Allocator, target_map: *const std.StringHashMapUnmana
     return paths.items;
 }
 
-const PluginPaths = struct {
-    plugins: []const ?[]const u8 = &.{},
-};
+fn buildRequestedLabelPlugins(io: Io, gpa: Allocator, opts: BuildOptions, toolchains: *ToolchainSets) !usize {
+    if (opts.building_label_plugins) return 0;
+    const ws = toolchains.ws_config;
+    var wanted = try std.DynamicBitSetUnmanaged.initEmpty(gpa, ws.plugins.len);
+    defer wanted.deinit(gpa);
+    toolchains.host.requestedLabelPlugins(io, &wanted);
+    if (toolchains.remote) |r| r.requestedLabelPlugins(io, &wanted);
+    if (wanted.count() == 0) return 0;
 
-fn buildLabelPlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, ws: *const workspace_mod.WorkspaceConfig) !PluginPaths {
-    if (opts.building_label_plugins) return .{};
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
     var labels: std.ArrayList([]const u8) = .empty;
-    for (ws.plugins) |p| {
-        if (p.module != .label) continue;
+    var it = wanted.iterator(.{});
+    while (it.next()) |i| {
+        const label = ws.plugins[i].module.label;
         for (labels.items) |l| {
-            if (std.mem.eql(u8, l, p.module.label)) break;
-        } else try labels.append(a, p.module.label);
+            if (std.mem.eql(u8, l, label)) break;
+        } else try labels.append(a, label);
     }
-    if (labels.items.len == 0) return .{};
-    if (!opts.all_rules and onlyPluginLabels(opts.target_labels, labels.items)) return .{};
     var remote = opts.remote;
     if (remote.download_outputs == .minimal) remote.download_outputs = .toplevel;
+    const t_start = trace_mod.now(io);
+    defer if (opts.trace) |t| t.span("label_plugins", .phase, t_start, trace_mod.now(io), .{});
     const built = try buildWasmModules(io, gpa, a, .{
         .workspace_root = opts.workspace_root,
         .store_root = opts.store_root,
@@ -1757,31 +1766,23 @@ fn buildLabelPlugins(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions, w
         .remote = remote,
         .trace = opts.trace,
         .building_label_plugins = true,
+        .invocation = opts.invocation,
     });
-    const builtPath = struct {
-        fn of(ls: []const []const u8, bs: []const []const u8, module: workspace_mod.PluginModule) ?[]const u8 {
-            if (module != .label) return null;
-            for (ls, bs) |l, p| {
-                if (std.mem.eql(u8, l, module.label)) return p;
-            }
-            return null;
-        }
-    }.of;
-    const plugins = try a.alloc(?[]const u8, ws.plugins.len);
-    for (ws.plugins, plugins) |p, *path| path.* = builtPath(labels.items, built, p.module);
-    return .{ .plugins = plugins };
-}
-
-fn onlyPluginLabels(targets: []const []const u8, plugin_labels: []const []const u8) bool {
-    if (targets.len == 0) return false;
-    for (targets) |t| {
-        const target = label_mod.Label.parseCanonical(t) catch return false;
-        for (plugin_labels) |l| {
-            const plugin_label = label_mod.Label.parseCanonical(l) catch continue;
-            if (target.eql(plugin_label)) break;
-        } else return false;
+    it = wanted.iterator(.{});
+    while (it.next()) |i| {
+        const label = ws.plugins[i].module.label;
+        const path = for (labels.items, built) |l, b| {
+            if (std.mem.eql(u8, l, label)) break b;
+        } else unreachable;
+        const sha = ToolchainSets.lockfileSha256(io, gpa, opts.workspace_root, path) orelse {
+            diagnostic.report(opts.diagnostic, "plugin \"{s}\" was built from {s}, but {s} cannot be read", .{ ws.plugins[i].name, label, path });
+            return error.PluginModuleMissing;
+        };
+        const pm: toolchains_mod.PluginModule = .{ .module = .{ .path = path }, .sha256 = sha };
+        try toolchains.host.resolveLabelPlugin(io, i, pm);
+        if (toolchains.remote) |r| try r.resolveLabelPlugin(io, i, pm);
     }
-    return true;
+    return labels.items.len;
 }
 
 pub fn analyzeStores(io: Io, gpa: Allocator, a: Allocator, opts: BuildOptions) anyerror![]const ?ir.StoreDef {
@@ -1906,7 +1907,7 @@ fn executeHermeticPhase(
 fn executeHermeticPhaseWith(
     io: Io,
     gpa: Allocator,
-    opts: BuildOptions,
+    given_opts: BuildOptions,
     cas: *LocalCas,
     ac: *ActionCache,
     remote_ptr: ?*remote_exec.RemoteExecutor,
@@ -1914,6 +1915,10 @@ fn executeHermeticPhaseWith(
     steps: ?*Steps,
     out: *HermeticState,
 ) !void {
+    var own_invocation: InvocationActions = .init(gpa);
+    defer own_invocation.deinit();
+    var opts = given_opts;
+    if (opts.invocation == null) opts.invocation = &own_invocation;
     var handed_over = false;
     const ws_path = try Io.Dir.path.join(gpa, &.{ opts.workspace_root, path_mod.workspace_filename });
     defer gpa.free(ws_path);
@@ -1921,19 +1926,13 @@ fn executeHermeticPhaseWith(
     defer gpa.free(ws_source);
 
     const own_ws = try ToolchainSets.parseWorkspace(gpa, ws_source, opts.diagnostic);
-    var label_plugins_arena = std.heap.ArenaAllocator.init(gpa);
-    defer label_plugins_arena.deinit();
-    const plugin_paths = buildLabelPlugins(io, gpa, label_plugins_arena.allocator(), opts, own_ws) catch |err| {
-        ToolchainSets.destroyWorkspace(gpa, own_ws);
-        return err;
-    };
     var toolchains = try ToolchainSets.init(
         io,
         gpa,
         opts.workspace_root,
         cas,
         own_ws,
-        plugin_paths,
+        !opts.building_label_plugins,
         remote_ptr != null,
         opts.remote.platform,
         .{ .os = opts.config.os, .arch = opts.config.arch },
@@ -2421,6 +2420,7 @@ fn executeHermeticPhaseWith(
     for (incompatible.run_steps) |t| try out.incompatible.put(gpa, t, {});
     for (incompatible.actions) |t| try out.incompatible.put(gpa, t, {});
     if (opts.analysis_only) return;
+    const label_plugins_built = try buildRequestedLabelPlugins(io, gpa, opts, &out.toolchains);
     const action_count = scheduled_nodes.items.len;
     if (steps) |st| try st.plan(out, &scheduled_nodes, &target_action_indices);
     const all_nodes: []const scheduler_mod.ScheduledAction = scheduled_nodes.items;
@@ -2450,6 +2450,7 @@ fn executeHermeticPhaseWith(
     var sched = scheduler_mod.Scheduler.init(gpa, cas, ac, exec_iface, .{
         .max_jobs = opts.max_jobs,
         .skip_local_action_cache = (remote_ptr != null) or opts.remote.ci_mode,
+        .invocation = opts.invocation,
         .local_action_cache_first = maybe_caching != null,
         .diagnostic = opts.diagnostic,
         .log_root = opts.workspace_root,
@@ -2499,6 +2500,8 @@ fn executeHermeticPhaseWith(
         .remote_cache_uploads = remote_cache.uploads,
         .remote_blobs_downloaded = remote_cache.blobs_downloaded,
         .remote_blobs_uploaded = remote_cache.blobs_uploaded,
+        .label_plugins_built = label_plugins_built,
+        .actions_repeated = opts.invocation.?.repeatedCount(io),
     }, prof);
 
     if (report.stats.failed > 0 or report.stats.incompatible > 0) {
@@ -3087,13 +3090,4 @@ test "computeRuleContextDigest asks zig for its version and reports a missing zi
     missing.zig_bin = "/nonexistent/sindri-test/zig";
     try std.testing.expectError(error.ZigNotFound, computeRuleContextDigest(io, gpa, missing, tmp.dir, .{ .dir = "rules", .origin = "test" }, rules_abs));
     try std.testing.expectEqualStrings(rule_cache.zig_not_found_message ++ " (tried `/nonexistent/sindri-test/zig`)", diag.get().?);
-}
-
-test "onlyPluginLabels holds only when every target is one of the plugins' labels" {
-    const plugins = [_][]const u8{ "//tools/go:wasm", "//tools/rust" };
-    try std.testing.expect(onlyPluginLabels(&.{"//tools/go:wasm"}, &plugins));
-    try std.testing.expect(onlyPluginLabels(&.{ "//tools/rust:rust", "//tools/go:wasm" }, &plugins));
-    try std.testing.expect(!onlyPluginLabels(&.{ "//tools/go:wasm", "//app:bin" }, &plugins));
-    try std.testing.expect(!onlyPluginLabels(&.{"//tools/..."}, &plugins));
-    try std.testing.expect(!onlyPluginLabels(&.{}, &plugins));
 }

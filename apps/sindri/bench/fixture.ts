@@ -5,6 +5,7 @@ interface FixtureOptions {
 }
 
 export const rulesLink = 'rules';
+export const pluginLabel = '//plugin:wasm';
 
 export interface Fixture {
   files: Map<string, string>;
@@ -76,7 +77,8 @@ export function generateFixture(opts: FixtureOptions): Fixture {
   );
 
   const files = new Map<string, string>();
-  files.set('WORKSPACE.kdl', `workspace "bench"\nrules_dir ${kdlString(rulesLink)}\n`);
+  files.set('WORKSPACE.kdl', `workspace "bench"\nrules_dir ${kdlString(rulesLink)}\nplugin "bench" wasm=${kdlString(pluginLabel)}\n`);
+  files.set('plugin/BUILD.kdl', pluginBuildFile(pkgPath(0, 0)));
   const fanIn = new Map<string, number>();
   let edges = 0;
   let maxFanOut = 0;
@@ -100,8 +102,8 @@ export function generateFixture(opts: FixtureOptions): Fixture {
       seed: opts.seed,
       layers: sizes.length,
       packages,
-      targets: packages * 2,
-      actions: packages,
+      targets: packages * 2 + 1,
+      actions: packages + 1,
       edges,
       maxFanIn: Math.max(0, ...fanIn.values()),
       maxFanOut,
@@ -116,6 +118,10 @@ function buildFile(pkg: string, deps: string[]): string {
     `ts_library "lib" {\n    srcs "src.txt"\n${depList('lib')}}\n\n` +
     `genrule "gen" {\n    srcs "src.txt"\n${depList('gen')}    outs "gen.out"\n    cmd ${kdlString(`cat ${inputs} | cksum > ${pkg}/gen.out`)}\n}\n`
   );
+}
+
+function pluginBuildFile(dep: string): string {
+  return `genrule "wasm" {\n    deps ${kdlString(`//${dep}:gen`)}\n    outs "plugin.wasm"\n    cmd ${kdlString(`cat ${dep}/gen.out > plugin/plugin.wasm`)}\n}\n`;
 }
 
 function kdlString(s: string): string {

@@ -116,6 +116,12 @@ pub const PluginModule = struct {
     sha256: [32]u8,
 };
 
+pub const Deferred = struct {
+    plugin: usize,
+    lockfiles: []const []const u8,
+    lockfile_sha256s: []const [32]u8,
+};
+
 pub const StoreDefinition = struct {
     plugin: []const u8,
     lockfiles: []const []const u8,
@@ -126,6 +132,8 @@ pub const TargetStore = struct {
     label: []const u8,
     resolved: ?Resolved,
     unavailable: []const u8 = "",
+    deferred: ?Deferred = null,
+    requested: bool = false,
     root: ?[]const u8 = null,
     tree: ?Digest = null,
     lock: Io.Mutex = .init,
@@ -388,7 +396,8 @@ pub const Set = struct {
     cas: ?*local_cas.LocalCas = null,
     rule_scripts: ?*RuleScripts = null,
     locks: []Io.Mutex,
-    plugins: []const ?PluginModule = &.{},
+    plugins: []?PluginModule = &.{},
+    defer_label_plugins: bool = false,
     target_stores: std.StringHashMapUnmanaged(*TargetStore) = .empty,
     target_stores_lock: Io.Mutex = .init,
 
@@ -457,7 +466,14 @@ pub const Set = struct {
             entry.unavailable = "the remote executor offers no execution platform; declare one in a WORKSPACE.kdl execution block or pass --remote-platform=<os>-<arch>";
             return;
         };
+        const lockfiles = try a.alloc([]const u8, def.lockfiles.len);
+        for (def.lockfiles, lockfiles) |src, *dst| dst.* = try a.dupe(u8, src);
+        const sums = try a.dupe([32]u8, def.lockfile_sha256s);
         const pm = (if (index < self.plugins.len) self.plugins[index] else null) orelse {
+            if (spec.module == .label and self.defer_label_plugins) {
+                entry.deferred = .{ .plugin = index, .lockfiles = lockfiles, .lockfile_sha256s = sums };
+                return;
+            }
             entry.unavailable = switch (spec.module) {
                 .label => |l| try std.fmt.allocPrint(a, "its plugin \"{s}\" is built from {s}, and building that label needs the store itself; pin the plugin by url=/sha256= or a workspace file path", .{ spec.name, l }),
                 .path => |path| try std.fmt.allocPrint(a, "its plugin module {s} cannot be read", .{path}),
@@ -465,9 +481,36 @@ pub const Set = struct {
             };
             return;
         };
-        const lockfiles = try a.alloc([]const u8, def.lockfiles.len);
-        for (def.lockfiles, lockfiles) |src, *dst| dst.* = try a.dupe(u8, src);
-        entry.resolved = try resolveTargetStore(a, owned_label, spec, pm, lockfiles, try a.dupe([32]u8, def.lockfile_sha256s), pl);
+        entry.resolved = try resolveTargetStore(a, owned_label, spec, pm, lockfiles, sums, pl);
+    }
+
+    pub fn requestedLabelPlugins(self: *Set, io: Io, out: *std.DynamicBitSetUnmanaged) void {
+        self.target_stores_lock.lockUncancelable(io);
+        defer self.target_stores_lock.unlock(io);
+        var it = self.target_stores.valueIterator();
+        while (it.next()) |entry| {
+            const d = entry.*.deferred orelse continue;
+            if (entry.*.requested) out.set(d.plugin);
+        }
+    }
+
+    pub fn resolveLabelPlugin(self: *Set, io: Io, index: usize, pm: PluginModule) Allocator.Error!void {
+        self.target_stores_lock.lockUncancelable(io);
+        defer self.target_stores_lock.unlock(io);
+        const a = self.arena.allocator();
+        const owned: PluginModule = .{ .module = switch (pm.module) {
+            .path => |path| .{ .path = try a.dupe(u8, path) },
+            else => pm.module,
+        }, .sha256 = pm.sha256 };
+        if (index < self.plugins.len) self.plugins[index] = owned;
+        const spec = self.ws_config.plugins[index];
+        var it = self.target_stores.valueIterator();
+        while (it.next()) |entry| {
+            const d = entry.*.deferred orelse continue;
+            if (d.plugin != index) continue;
+            entry.*.resolved = try resolveTargetStore(a, entry.*.label, spec, owned, d.lockfiles, d.lockfile_sha256s, self.platform.?);
+            entry.*.deferred = null;
+        }
     }
 
     pub fn targetStore(self: *Set, io: Io, label: []const u8) ?*TargetStore {
@@ -498,6 +541,12 @@ pub const Set = struct {
                 return error.UnknownStore;
             };
             if (entry.resolved == null) {
+                if (entry.deferred != null) {
+                    self.target_stores_lock.lockUncancelable(io);
+                    defer self.target_stores_lock.unlock(io);
+                    entry.requested = true;
+                    continue;
+                }
                 diagnostic.report(diag, "rule for {s} requested store {s} as role '{s}', but {s}", .{ requested_by, req.label, req.role, entry.unavailable });
                 return error.ToolchainUnavailableForPlatform;
             }
