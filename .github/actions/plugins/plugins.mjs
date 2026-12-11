@@ -130,7 +130,7 @@ export function publishPlugins({
   });
 }
 
-export function planPlugins({ repo, root = process.cwd(), gh = defaultGh, git = defaultGit(root) }) {
+export function planPlugins({ repo, all = false, root = process.cwd(), gh = defaultGh, git = defaultGit(root) }) {
   const config = readConfig(root);
   const manifest = readManifest(root);
   const rgh = repoGh(gh, repo);
@@ -147,7 +147,7 @@ export function planPlugins({ repo, root = process.cwd(), gh = defaultGh, git = 
     }
     const assets = new Set(listAssets(rgh, tag));
     const missing = [plugin.asset, `${plugin.asset}.sha256`].filter((name) => !assets.has(name));
-    if (missing.length > 0) pending.push({ path: plugin.path, tag, sha, missing });
+    if (all || missing.length > 0) pending.push({ path: plugin.path, tag, sha, missing });
   }
   const groups = new Map();
   for (const release of pending) {
@@ -196,9 +196,11 @@ export function main(argv, env = process.env) {
       console.log(`plugins: ${staged.file} sha256 ${staged.sha256}`);
     }
   } else if (command === 'plan' || command === 'check') {
-    parseArgs(rest, []);
-    const plan = planPlugins({ repo: env.GITHUB_REPOSITORY });
-    const lines = plan.pending.map((r) => `${r.tag} at ${r.sha} lacks ${r.missing.join(' and ')}`);
+    const opts = parseArgs(rest, command === 'plan' ? ['all'] : []);
+    const plan = planPlugins({ repo: env.GITHUB_REPOSITORY, all: opts.all === 'true' });
+    const lines = plan.pending.map((r) =>
+      r.missing.length > 0 ? `${r.tag} at ${r.sha} lacks ${r.missing.join(' and ')}` : `${r.tag} at ${r.sha} is rebuilt to check its module`,
+    );
     for (const line of lines) console.log(`plugins: ${line}`);
     if (command === 'plan') {
       if (lines.length === 0) console.log('plugins: every plugin release at its manifest version carries its module');
