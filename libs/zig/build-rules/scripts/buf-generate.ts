@@ -7,9 +7,17 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 
-import { type FileTree, ProtoScriptError, describePlan, isClean, planSync, routeGenerated } from './buf-generate-routing.ts';
+import { type FileTree, ProtoScriptError, STAGING_TS, type Tree, describePlan, isClean, parseTree, planSync, routeGenerated } from './buf-generate-routing.ts';
 
-type Options = { scope: string; header: string; genRoot: string; vendor: string | undefined; buildPlugins: readonly string[]; check: boolean };
+type Options = {
+  scope: string;
+  header: string;
+  genRoot: string;
+  vendor: string | undefined;
+  buildPlugins: readonly string[];
+  trees: readonly Tree[];
+  check: boolean;
+};
 
 const root = process.env.SINDRI_WORKSPACE_ROOT ?? process.cwd();
 
@@ -64,7 +72,7 @@ function protobufRange(): string {
   return `^${manifest.version}`;
 }
 
-function generate({ scope, header, genRoot, vendor, buildPlugins, check }: Options): number {
+function generate({ scope, header, genRoot, vendor, buildPlugins, trees, check }: Options): number {
   for (const plugin of buildPlugins) {
     if (run('bun', ['run', '--filter', `${plugin}...`, '--filter', `!${plugin}`, 'build'], { capture: true }).status !== 0) {
       throw new ProtoScriptError(`building the workspace dependencies of ${plugin} failed`);
@@ -73,12 +81,14 @@ function generate({ scope, header, genRoot, vendor, buildPlugins, check }: Optio
   const scratch = mkdtempSync(join(tmpdir(), 'proto-generate-'));
   try {
     if (run('buf', ['generate', '--output', scratch]).status !== 0) throw new ProtoScriptError('buf generate failed');
-    const generated: FileTree = routeGenerated(readTree(scratch, ['.']), {
+    const staging = readTree(scratch, ['.']);
+    const generated: FileTree = routeGenerated(staging, {
       scope,
-      protobufRange: protobufRange(),
+      protobufRange: [...staging.keys()].some((path) => path.startsWith(`${STAGING_TS}/`)) ? protobufRange() : '',
       header,
       genRoot,
       vendored: vendoredProtos(vendor),
+      trees,
     });
     const committed: FileTree = readTree(root, [genRoot]);
     const plan = planSync(generated, committed, genRoot);
@@ -102,7 +112,8 @@ function generate({ scope, header, genRoot, vendor, buildPlugins, check }: Optio
   }
 }
 
-const usage = 'usage: buf-generate.ts --scope <org> --header <text> --gen-root <dir> [--vendor <dir>] [--build-plugin <package>]... [--check]';
+const usage =
+  'usage: buf-generate.ts --scope <org> --header <text> --gen-root <dir> [--vendor <dir>] [--build-plugin <package>]... [--tree <lang>/<dir>=<rule>]... [--check]';
 
 function validGenRoot(dir: string): boolean {
   return dir !== '' && !dir.includes('\\') && dir.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
@@ -119,6 +130,7 @@ function main(argv: readonly string[]): number {
         'gen-root': { type: 'string' },
         vendor: { type: 'string' },
         'build-plugin': { type: 'string', multiple: true },
+        tree: { type: 'string', multiple: true },
         check: { type: 'boolean', default: false },
       },
     }));
@@ -139,6 +151,7 @@ function main(argv: readonly string[]): number {
     genRoot,
     vendor: values.vendor,
     buildPlugins: values['build-plugin'] ?? [],
+    trees: (values.tree ?? []).map(parseTree),
     check: values.check,
   });
 }

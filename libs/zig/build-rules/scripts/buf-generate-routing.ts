@@ -22,6 +22,7 @@ export interface RouteOptions {
   readonly header: string;
   readonly genRoot: string;
   readonly vendored?: ReadonlyMap<string, string>;
+  readonly trees?: readonly Tree[];
 }
 
 const SEGMENT = /^[a-z][a-z0-9_]*$/;
@@ -170,49 +171,114 @@ function luaPackageFiles(dir: string, packageName: string, files: Map<string, st
   return out;
 }
 
-export function routeGenerated(staging: FileTree, options: RouteOptions): Map<string, string> {
-  const ts = new Map<string, TsPackage>();
-  const lua = new Map<string, Map<string, string>>();
-  let runtime: string | undefined;
-  for (const [path, text] of staging) {
-    const [root, ...rest] = path.split('/');
-    if (root === STAGING_TS) {
-      const relativePath = rest.join('/');
-      const { pkg: name, vendored, dir, file } = locate(relativePath, options);
-      const pkg = ts.get(packageDir(name, 'proto')) ?? { name, vendored, dirs: new Map(), deps: new Set<string>() };
-      if (pkg.vendored !== vendored || pkg.name !== name) {
-        throw new ProtoScriptError(`${path}: ${pkg.name} and ${name} would both generate ${options.genRoot}/ts/${packageDir(name, 'proto')}`);
-      }
-      ts.set(packageDir(name, 'proto'), pkg);
-      const files = pkg.dirs.get(dir) ?? new Map<string, string>();
-      pkg.dirs.set(dir, files);
-      files.set(file, rewriteImports(text, relativePath, options, pkg.deps));
-    } else if (root === STAGING_LUA && rest.length === 1) {
-      const file = rest[0] ?? '';
-      if (file === LUA_RUNTIME) {
-        runtime = text;
-        continue;
-      }
-      const match = /^([a-z][a-z0-9_]*?)_(v\d+)_client\.lua$/.exec(file);
-      const clientName = match?.[1];
-      if (clientName === undefined) throw new ProtoScriptError(`${path}: expected <name>_v<N>_client.lua`);
-      const files = lua.get(clientName) ?? new Map<string, string>();
-      lua.set(clientName, files);
-      files.set(file, text);
-    } else {
-      throw new ProtoScriptError(`${path}: unexpected generated file`);
+export interface Tree {
+  readonly dir: string;
+  readonly rule: string;
+}
+
+const TREE = /^([a-z][a-z0-9_-]*\/[a-z][a-z0-9_-]*)=([a-z][a-z0-9_]*)$/;
+
+export function parseTree(spec: string): Tree {
+  const match = TREE.exec(spec);
+  if (match === null) throw new ProtoScriptError(`a tree is <lang>/<dir>=<rule>, such as zig/proto=zig_library, got '${spec}'`);
+  return { dir: match[1]!, rule: match[2]! };
+}
+
+type Router = (files: FileTree, options: RouteOptions) => Map<string, string>;
+
+function routeTs(files: FileTree, options: RouteOptions): Map<string, string> {
+  const packages = new Map<string, TsPackage>();
+  for (const [path, text] of files) {
+    const { pkg: name, vendored, dir, file } = locate(path, options);
+    const pkg = packages.get(packageDir(name, 'proto')) ?? { name, vendored, dirs: new Map(), deps: new Set<string>() };
+    if (pkg.vendored !== vendored || pkg.name !== name) {
+      throw new ProtoScriptError(`${STAGING_TS}/${path}: ${pkg.name} and ${name} would both generate ${options.genRoot}/ts/${packageDir(name, 'proto')}`);
     }
+    packages.set(packageDir(name, 'proto'), pkg);
+    const sources = pkg.dirs.get(dir) ?? new Map<string, string>();
+    pkg.dirs.set(dir, sources);
+    sources.set(file, rewriteImports(text, path, options, pkg.deps));
   }
   const routed = new Map<string, string>();
-  const add = (files: Map<string, string>): void => {
-    for (const [path, text] of files) routed.set(path, text);
+  for (const pkg of [...packages.values()].toSorted((a, b) => a.name.localeCompare(b.name))) {
+    for (const [path, text] of tsPackageFiles(pkg, options)) routed.set(path, text);
+  }
+  return routed;
+}
+
+function routeLua(files: FileTree, options: RouteOptions): Map<string, string> {
+  const clients = new Map<string, Map<string, string>>();
+  let runtime: string | undefined;
+  for (const [file, text] of files) {
+    if (file.includes('/')) throw new ProtoScriptError(`${STAGING_LUA}/${file}: unexpected generated file`);
+    if (file === LUA_RUNTIME) {
+      runtime = text;
+      continue;
+    }
+    const clientName = /^([a-z][a-z0-9_]*?)_(v\d+)_client\.lua$/.exec(file)?.[1];
+    if (clientName === undefined) throw new ProtoScriptError(`${STAGING_LUA}/${file}: expected <name>_v<N>_client.lua`);
+    const client = clients.get(clientName) ?? new Map<string, string>();
+    clients.set(clientName, client);
+    client.set(file, text);
+  }
+  const routed = new Map<string, string>();
+  const add = (packaged: Map<string, string>): void => {
+    for (const [path, text] of packaged) routed.set(path, text);
   };
-  for (const pkg of [...ts.values()].toSorted((a, b) => a.name.localeCompare(b.name))) add(tsPackageFiles(pkg, options));
-  for (const [name, files] of [...lua].toSorted(([a], [b]) => a.localeCompare(b)))
-    add(luaPackageFiles(packageDir(name, 'client'), `@${options.scope}/${packageDir(name, 'client')}`, files, options));
-  if (lua.size > 0) {
+  for (const [name, client] of [...clients].toSorted(([a], [b]) => a.localeCompare(b)))
+    add(luaPackageFiles(packageDir(name, 'client'), `@${options.scope}/${packageDir(name, 'client')}`, client, options));
+  if (clients.size > 0) {
     if (runtime === undefined) throw new ProtoScriptError(`generated Lua clients but no ${LUA_RUNTIME} runtime`);
     add(luaPackageFiles('exec-rpc', `@${options.scope}/exec-rpc-lua`, new Map([[LUA_RUNTIME, runtime]]), options));
+  }
+  return routed;
+}
+
+function routeTree(tree: Tree, files: FileTree, options: RouteOptions): Map<string, string> {
+  const root = `${options.genRoot}/${tree.dir}`;
+  const paths = [...files.keys()].toSorted();
+  if (paths.length === 0) throw new ProtoScriptError(`${tree.dir}: buf generate wrote no files there; a tree is the \`out\` of a plugin in buf.gen.yaml`);
+  const routed = new Map<string, string>();
+  for (const path of paths) {
+    if (path.split('/').at(-1) === 'BUILD.kdl') throw new ProtoScriptError(`${tree.dir}/${path}: a tree is one package, whose BUILD.kdl the generator writes`);
+    routed.set(`${root}/${path}`, files.get(path)!);
+  }
+  const srcs = paths.map((path) => JSON.stringify(path)).join(' \\\n        ');
+  routed.set(`${root}/BUILD.kdl`, `// ${options.header}\n${tree.rule} "${tree.dir.split('/')[1]}" {\n    srcs ${srcs}\n}\n`);
+  return routed;
+}
+
+const ROUTERS: ReadonlyMap<string, Router> = new Map([
+  [STAGING_TS, routeTs],
+  [STAGING_LUA, routeLua],
+]);
+
+export function routeGenerated(staging: FileTree, options: RouteOptions): Map<string, string> {
+  const routers = new Map<string, Router>();
+  for (const tree of options.trees ?? []) {
+    if (routers.has(tree.dir)) throw new ProtoScriptError(`${tree.dir}: declared as a tree twice`);
+    routers.set(tree.dir, (files, routeOptions) => routeTree(tree, files, routeOptions));
+  }
+  const trees = [...routers.keys()];
+  for (const [root, router] of ROUTERS) routers.set(root, router);
+  const claimed = new Map<string, Map<string, string>>(trees.map((dir) => [dir, new Map()]));
+  for (const [path, text] of staging) {
+    const root = trees.find((dir) => path.startsWith(`${dir}/`)) ?? path.split('/')[0]!;
+    if (!routers.has(root) || path === root) throw new ProtoScriptError(`${path}: unexpected generated file`);
+    const files = claimed.get(root) ?? new Map<string, string>();
+    claimed.set(root, files);
+    files.set(path.slice(root.length + 1), text);
+  }
+  const routed = new Map<string, string>();
+  for (const [root, router] of routers) {
+    const files = claimed.get(root);
+    if (files === undefined) continue;
+    for (const [path, text] of router(files, options)) {
+      if (routed.has(path)) throw new ProtoScriptError(`${path}: generated twice, by ${root}/ and by another plugin's output`);
+      if (!isGeneratedPath(path, options.genRoot))
+        throw new ProtoScriptError(`${path}: the generator leaves dist/, node_modules/ and *.tsbuildinfo in a package alone`);
+      routed.set(path, text);
+    }
   }
   routed.set(`${options.genRoot}/BUILD.kdl`, treeBuildFile(routed.keys(), options));
   return routed;

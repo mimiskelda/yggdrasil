@@ -48,3 +48,9 @@ test('buf-generate refuses a header of more than one line, and takes option valu
   const dashed = runScript(['--scope', 'acme', '--header=-- made --', '--gen-root=-gen', '--vendr', 'x']);
   assert.match(dashed.stderr, /Unknown option '--vendr'/);
 });
+
+test('buf-generate refuses a tree that is not <lang>/<dir>=<rule> before it runs anything', () => {
+  const result = runScript(['--scope', 'acme', '--header', 'H', '--gen-root', 'gen', '--tree', 'zig/proto', '--check']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /^buf_generate: a tree is <lang>\/<dir>=<rule>, such as zig\/proto=zig_library, got 'zig\/proto'/);
+});

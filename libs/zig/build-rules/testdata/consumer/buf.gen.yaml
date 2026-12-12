@@ -5,3 +5,6 @@ plugins:
     opt:
       - target=ts
       - import_extension=ts
+  - local: tools/protoc-gen-note
+    out: text/notes
+    strategy: all

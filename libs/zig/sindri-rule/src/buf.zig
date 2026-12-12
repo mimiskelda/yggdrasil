@@ -37,6 +37,24 @@ fn isWorkspaceDir(path: []const u8) bool {
     return true;
 }
 
+fn isName(name: []const u8, extra: []const u8) bool {
+    if (name.len == 0 or !std.ascii.isLower(name[0])) return false;
+    for (name[1..]) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and std.mem.indexOfScalar(u8, extra, c) == null) return false;
+    return true;
+}
+
+fn isTree(spec: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return false;
+    const slash = std.mem.indexOfScalar(u8, spec[0..eq], '/') orelse return false;
+    return isName(spec[0..slash], "_-") and isName(spec[slash + 1 .. eq], "_-") and isName(spec[eq + 1 ..], "_");
+}
+
+pub fn pluginBinaries(ctx: *Context, input: Input) Error![]const []const u8 {
+    const paths = try attr.optionalStringList(ctx, input, "plugin_binaries");
+    for (paths) |path| if (!isWorkspaceDir(path)) return ctx.fail("attribute 'plugin_binaries' names workspace-relative files that deps build, without '.' or '..' segments: {s}", .{path});
+    return paths;
+}
+
 fn optionalEq(ctx: *Context, c: Cmd, name: []const u8, value: ?[]const u8) Error!Cmd {
     return if (value) |v| c.optEq(ctx, name, v) else c;
 }
@@ -67,6 +85,10 @@ pub fn generator(ctx: *Context, input: Input) Error!Cmd {
     c = try optionalEq(ctx, c, "--gen-root", gen_root);
     if (vendor) |dir| c = try c.args(ctx, &.{Arg.optOf("--vendor", .{ .in = try target.workspacePath(ctx, input, dir) })});
     for (build_plugins) |p| c = try c.opt(ctx, "--build-plugin", p);
+    for (try attr.optionalStringList(ctx, input, "trees")) |tree| {
+        if (!isTree(tree)) return ctx.fail("attribute 'trees' takes <lang>/<dir>=<rule> entries such as \"zig/proto=zig_library\": {s}", .{tree});
+        c = try c.opt(ctx, "--tree", tree);
+    }
     return c;
 }
 
@@ -139,6 +161,15 @@ test "generator renders the packaged or the workspace generator with the layout 
         @as([]const []const u8, &(packaged ++ .{ "--vendor", "proto/vendor", "--build-plugin", "@acme/a", "--build-plugin", "@acme/b" })),
         try render(&t, proto, &.{ scope, header, gen, .{ "vendor", testing.str("vendor") }, .{ "build_plugins", try t.strs(&.{ "@acme/a", "@acme/b" }) } }),
     );
+    try std.testing.expectEqualDeep(
+        @as([]const []const u8, &(packaged ++ .{ "--tree", "zig/proto=zig_library", "--tree", "docs/api-v1=filegroup" })),
+        try render(&t, proto, &.{ scope, header, gen, .{ "trees", try t.strs(&.{ "zig/proto=zig_library", "docs/api-v1=filegroup" }) } }),
+    );
+    for ([_][]const u8{ "zig/proto", "zig=zig_library", "zig/a/b=filegroup", "../x=filegroup", "zig/proto=zig-library", "Zig/proto=filegroup" }) |bad| {
+        try expectRenderError(&t, &.{ scope, header, gen, .{ "trees", try t.strs(&.{bad}) } }, try t.ctx.print("attribute 'trees' takes <lang>/<dir>=<rule> entries such as \"zig/proto=zig_library\": {s}", .{bad}));
+    }
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"tools/gen/bin/protoc-gen-zig"}), try pluginBinaries(&t.ctx, try t.withAttrs(proto, &.{.{ "plugin_binaries", try t.strs(&.{"tools/gen/bin/protoc-gen-zig"}) }})));
+    try std.testing.expectError(error.RuleFailed, pluginBinaries(&t.ctx, try t.withAttrs(proto, &.{.{ "plugin_binaries", try t.strs(&.{"../protoc-gen-zig"}) }})));
     try expectRenderError(&t, &.{}, "missing required string attribute 'scope'");
     try expectRenderError(&t, &.{scope}, "missing required string attribute 'header'");
     try expectRenderError(&t, &.{ scope, header, .{ "gen_root", testing.str("gen/./ts") } }, "attribute 'gen_root' must be a workspace-relative directory such as \"gen\", without '.' or '..' segments: gen/./ts");

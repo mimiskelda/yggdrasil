@@ -1,0 +1,4 @@
+// Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT.
+filegroup "notes" {
+    srcs "note.txt"
+}

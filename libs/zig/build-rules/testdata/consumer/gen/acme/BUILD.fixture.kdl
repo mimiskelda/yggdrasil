@@ -12,5 +12,6 @@ ts_library "tree" {
             exclude "*/*/dist/**" "**/*.tsbuildinfo"
         }
     }
-    deps "//gen/acme/ts/greet-proto:greet-proto"
+    deps "//gen/acme/text/notes:notes" \
+        "//gen/acme/ts/greet-proto:greet-proto"
 }

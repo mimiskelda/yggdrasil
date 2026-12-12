@@ -1,0 +1,5 @@
+genrule "plugin" {
+    srcs "protoc-gen-note.sh"
+    cmd "cp tools/protoc-gen-note.sh tools/protoc-gen-note && chmod 755 tools/protoc-gen-note"
+    out "protoc-gen-note"
+}

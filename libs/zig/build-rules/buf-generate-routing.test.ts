@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 
-import { ProtoScriptError, describePlan, isClean, planSync, routeGenerated } from './scripts/buf-generate-routing.ts';
+import { ProtoScriptError, describePlan, isClean, parseTree, planSync, routeGenerated } from './scripts/buf-generate-routing.ts';
 
 const options = { scope: 'acme', protobufRange: '^2.17.0', header: 'Generated from proto/. DO NOT EDIT.', genRoot: 'gen' };
 
@@ -250,5 +250,53 @@ describe('a consumer-supplied header and gen root', () => {
     assert.equal(plan.write.size, routed.size);
     assert.deepEqual(plan.remove, ['out/gen/ts/old/v1/old.ts']);
     assert.throws(() => planSync(new Map([['gen/ts/a/a.ts', 'A']]), new Map(), 'out/gen'), /gen\/ts\/a\/a\.ts lies outside out\/gen\//);
+  });
+});
+
+describe('declared trees', () => {
+  const trees = [parseTree('zig/proto=zig_library'), parseTree('docs/api=filegroup')];
+  const staging = new Map([
+    ['zig/proto/acme/shop/v1.pb.zig', 'const validate = @import("../../buf/validate.pb.zig");\n'],
+    ['zig/proto/buf/validate.pb.zig', '// validate\n'],
+    ['zig/proto/build.zig.zon', '.{}\n'],
+    ['docs/api/index.md', '# API\n'],
+    ['ts/acme/shop/v1/shop_pb.ts', '// shop\n'],
+  ]);
+  const routed = routeGenerated(staging, { ...options, trees });
+
+  test('keeps a plugin output tree as one package whose BUILD.kdl names its files, beside the TypeScript packages', () => {
+    assert.equal(routed.get('gen/zig/proto/acme/shop/v1.pb.zig'), staging.get('zig/proto/acme/shop/v1.pb.zig'));
+    assert.equal(
+      routed.get('gen/zig/proto/BUILD.kdl'),
+      `// ${options.header}\nzig_library "proto" {\n    srcs "acme/shop/v1.pb.zig" \\\n        "buf/validate.pb.zig" \\\n        "build.zig.zon"\n}\n`,
+    );
+    assert.equal(routed.get('gen/docs/api/BUILD.kdl'), `// ${options.header}\nfilegroup "api" {\n    srcs "index.md"\n}\n`);
+    assert.equal(routed.get('gen/ts/shop-proto/v1/shop_pb.ts'), '// shop\n');
+    const deps = [...routed.get('gen/BUILD.kdl')!.matchAll(/"(\/\/gen\/[^"]+)"/g)].map((match) => match[1]);
+    assert.deepEqual(deps, ['//gen/docs/api:api', '//gen/ts/shop-proto:shop-proto', '//gen/zig/proto:proto']);
+    assert.deepEqual(planSync(routed, new Map([...routed, ['gen/zig/proto/stray.zig', '']]), 'gen').remove, ['gen/zig/proto/stray.zig']);
+  });
+
+  test('rejects output it cannot keep whole, and declarations that match no output', () => {
+    const route = (files: [string, string][], specs: string[]): unknown => routeGenerated(new Map(files), { ...options, trees: specs.map(parseTree) });
+    assert.throws(() => route([['zig/other/a.zig', '']], ['zig/proto=zig_library']), /zig\/other\/a\.zig: unexpected generated file/);
+    assert.throws(() => route([['ts/acme/shop/v1/shop_pb.ts', '']], ['zig/proto=zig_library']), /zig\/proto: buf generate wrote no files there/);
+    assert.throws(() => route([['zig/proto/sub/BUILD.kdl', '']], ['zig/proto=zig_library']), /a tree is one package/);
+    assert.throws(() => route([['zig/proto/dist/a.zig', '']], ['zig/proto=zig_library']), /gen\/zig\/proto\/dist\/a\.zig: the generator leaves dist\//);
+    assert.throws(
+      () =>
+        route(
+          [
+            ['ts/shop-proto/package.json', '{}'],
+            ['ts/acme/shop/v1/shop_pb.ts', ''],
+          ],
+          ['ts/shop-proto=filegroup'],
+        ),
+      /gen\/ts\/shop-proto\/(BUILD\.kdl|package\.json): generated twice/,
+    );
+    assert.throws(() => route([['zig/proto/a.zig', '']], ['zig/proto=zig_library', 'zig/proto=filegroup']), /declared as a tree twice/);
+    for (const spec of ['zig', 'zig/proto', 'zig/a/b=filegroup', '../x=filegroup', 'zig/proto=Zig Library', '=filegroup']) {
+      assert.throws(() => parseTree(spec), /a tree is <lang>\/<dir>=<rule>/, spec);
+    }
   });
 });

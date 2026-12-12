@@ -12,7 +12,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     try attr.alwaysChecks(ctx, input, "buf_generate_check");
     const generator = try buf.generator(ctx, input);
     const extra = try ctx.concat([]const u8, &.{ &buf.toolchains, try buf.generatorToolchains(ctx, generator) });
-    var out = try bun.cachedTarget(ctx, input, .{ .steps = try checkSteps(ctx, generator), .install = true });
+    var out = try bun.cachedTarget(ctx, input, .{ .steps = try checkSteps(ctx, generator, try buf.pluginBinaries(ctx, input)), .install = true });
     if (out.run_spec) |*spec| spec.toolchains = try bun.runToolchains(ctx, extra);
     const actions = try ctx.arena.dupe(sr.Action, out.actions);
     for (actions) |*a| a.toolchains = try ctx.concat([]const u8, &.{ a.toolchains, extra });
@@ -20,8 +20,9 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     return sr.target.asCheck(ctx, out);
 }
 
-fn checkSteps(ctx: *sr.Context, generator: Cmd) sr.Error![]const Step {
-    return ctx.list(Step, &.{ buf.require_workspace, .{ .run = try (try generator.flag(ctx, "--check")).rest(ctx) } });
+fn checkSteps(ctx: *sr.Context, generator: Cmd, binaries: []const []const u8) sr.Error![]const Step {
+    const built: []const Step = if (binaries.len == 0) &.{} else &.{.{ .require_files = .{ .files = binaries, .hint = "add the target that builds this plugin to this target's deps" } }};
+    return ctx.concat(Step, &.{ &.{buf.require_workspace}, built, &.{.{ .run = try (try generator.flag(ctx, "--check")).rest(ctx) }} });
 }
 
 const testing = sr.testing;
@@ -37,7 +38,7 @@ const layout = [_]struct { []const u8, std.json.Value }{
 fn expectAction(t: *testing.Fixture, attrs: []const struct { []const u8, std.json.Value }, generator: Cmd) !void {
     const ctx = &t.ctx;
     const commands = try bun.commandsOf(ctx, try t.run(@This(), try t.withAttrs(in_workspace, attrs)));
-    const steps = try ctx.concat(Step, &.{ try bun.actionPrelude(ctx, true), &.{ buf.require_workspace, .{ .run = try (try generator.flag(ctx, "--check")).rest(ctx) } } });
+    const steps = try ctx.concat(Step, &.{ try bun.actionPrelude(ctx, true), try checkSteps(ctx, generator, &.{}) });
     try std.testing.expectEqualDeep(try sr.action.render(ctx, steps, .sandbox), commands.action.?);
 }
 
@@ -67,4 +68,14 @@ test "requires the Buf workspace and adds buf and the generator's toolchains" {
     try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "bun_packages", .label = "//:bun-workspace" }}), out.actions[0].stores);
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "bun", "buf", "rule_scripts" }), out.run_spec.?.toolchains);
     try std.testing.expectEqualStrings("CheckInfo", out.providers[1].name);
+}
+
+test "stops with a hint when a declared plugin binary is not among the inputs" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const attrs = layout ++ .{.{ "plugin_binaries", try t.strs(&.{"tools/gen/bin/protoc-gen-zig"}) }};
+    const script = (try t.run(@This(), try t.withAttrs(in_workspace, &attrs))).actions[0].argv[2];
+    const require = std.mem.indexOf(u8, script, "for sindri_f in 'tools/gen/bin/protoc-gen-zig'; do").?;
+    try std.testing.expect(std.mem.indexOf(u8, script, "add the target that builds this plugin to this target'\\''s deps") != null);
+    try std.testing.expect(require < std.mem.indexOf(u8, script, "buf-generate.ts").?);
 }
