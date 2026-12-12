@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.1.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v8.0.0...build-rules-v8.1.0) (2026-12-12)
+
+
+### Features
+
+* **build-rules:** keep declared plugin output trees in buf_generate ([#188](https://github.com/mimiskelda/yggdrasil/issues/188)) ([6cea928](https://github.com/mimiskelda/yggdrasil/commit/6cea9289530dc0c41f85990386156d172b49415a))
+
 ## [8.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v7.0.2...build-rules-v8.0.0) (2026-12-10)
 
 
