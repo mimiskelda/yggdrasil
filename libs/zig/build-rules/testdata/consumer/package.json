@@ -3,7 +3,7 @@
   "private": true,
   "workspaces": [
     "greet",
-    "gen/acme/*/*"
+    "gen/acme/ts/*"
   ],
   "devDependencies": {
     "@bufbuild/protoc-gen-es": "^2.17.0"

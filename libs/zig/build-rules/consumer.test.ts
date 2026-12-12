@@ -97,6 +97,15 @@ test('a workspace elsewhere builds Bun, Buf and npm package targets with these r
 
   const generate = sindri(root, ['run', '//schema:generate', '--', '--check']);
   assert.equal(generate.status, 0, generate.output);
+
+  const notes = path.join(root, 'gen', 'acme', 'text', 'notes');
+  const committed = fs.readFileSync(path.join(notes, 'BUILD.kdl'), 'utf8');
+  fs.rmSync(notes, { recursive: true });
+  fs.rmSync(path.join(root, 'tools', 'protoc-gen-note'));
+  const regenerate = sindri(root, ['run', '//schema:generate']);
+  assert.equal(regenerate.status, 0, regenerate.output);
+  assert.equal(fs.readFileSync(path.join(notes, 'note.txt'), 'utf8'), 'note\n');
+  assert.equal(fs.readFileSync(path.join(notes, 'BUILD.kdl'), 'utf8'), committed);
 });
 
 test("a consumer's generated npm policy reaches the dry-run publish", { timeout: 15 * 60_000 }, (t) => {

@@ -9,17 +9,22 @@ buf_generate "generate" {
     srcs {
         glob "**/*.proto"
     }
+    deps "//tools:plugin"
     scope "acme"
     header "Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT."
     gen_root "gen/acme"
+    trees "text/notes=filegroup"
+    plugin_binaries "tools/protoc-gen-note"
 }
 
 buf_generate_check "generate-check" {
     srcs {
         glob "**/*.proto"
     }
-    deps "//:bun-workspace" "//:buf-workspace" "//gen/acme:tree"
+    deps "//:bun-workspace" "//:buf-workspace" "//gen/acme:tree" "//tools:plugin"
     scope "acme"
     header "Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT."
     gen_root "gen/acme"
+    trees "text/notes=filegroup"
+    plugin_binaries "tools/protoc-gen-note"
 }

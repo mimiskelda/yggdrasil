@@ -9,7 +9,10 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     try attr.checkMoved(ctx, input, "buf_generate_check");
     const generator = try buf.generator(ctx, input);
     const toolchains = try ctx.concat([]const u8, &.{ &buf.toolchains, try buf.generatorToolchains(ctx, generator) });
-    return sr.target.asFix(ctx, try sr.bun.runTargetWithToolchains(ctx, input, .{ .steps = &.{.{ .run = try generator.rest(ctx) }} }, toolchains));
+    const binaries = try buf.pluginBinaries(ctx, input);
+    const copy: []const sr.action.Step = if (binaries.len == 0) &.{} else &.{.{ .copy_to_workspace = binaries }};
+    const steps = try ctx.concat(sr.action.Step, &.{ copy, &.{.{ .run = try generator.rest(ctx) }} });
+    return sr.target.asFix(ctx, try sr.bun.runTargetWithToolchains(ctx, input, .{ .steps = steps }, toolchains));
 }
 
 const testing = sr.testing;
@@ -32,6 +35,13 @@ test "runs the generator in the workspace after an install" {
     try expectEntrypoint(&t, &layout, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' '--header=Made by //schema:generate. DO NOT EDIT.' '--gen-root=out/gen' \"$@\"");
     try expectEntrypoint(&t, &.{.{ "generator", try t.strs(&.{"tools/gen.ts"}) }}, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' \"$@\"");
     try expectEntrypoint(&t, &.{ .{ "generator", testing.str("tools/gen.ts") }, .{ "gen_root", testing.str("gen") } }, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' 'tools/gen.ts' '--gen-root=gen' \"$@\"");
+}
+
+test "copies the plugin binaries its deps built into the workspace before generating" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const attrs = layout ++ .{ .{ "trees", try t.strs(&.{"zig/proto=zig_library"}) }, .{ "plugin_binaries", try t.strs(&.{"tools/gen/bin/protoc-gen-zig"}) } };
+    try expectEntrypoint(&t, &attrs, "set -eu\nSINDRI_OUTPUTS=\"$PWD\"\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nmkdir -p \"$(dirname 'tools/gen/bin/protoc-gen-zig')\"\nrm -f 'tools/gen/bin/protoc-gen-zig'\ncp \"$SINDRI_OUTPUTS\"/'tools/gen/bin/protoc-gen-zig' 'tools/gen/bin/protoc-gen-zig'\nexec 'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' '--header=Made by //schema:generate. DO NOT EDIT.' '--gen-root=out/gen' '--tree' 'zig/proto=zig_library' \"$@\"");
 }
 
 test "fails on a missing or malformed layout and on the retired check attribute" {
