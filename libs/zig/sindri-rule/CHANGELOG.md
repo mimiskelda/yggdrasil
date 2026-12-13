@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v2.0.0...sindri-rule-v2.1.0) (2026-12-12)
+
+
+### Features
+
+* **build-rules:** keep declared plugin output trees in buf_generate ([#188](https://github.com/mimiskelda/yggdrasil/issues/188)) ([6cea928](https://github.com/mimiskelda/yggdrasil/commit/6cea9289530dc0c41f85990386156d172b49415a))
+
 ## [2.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v1.0.1...sindri-rule-v2.0.0) (2026-12-10)
 
 
