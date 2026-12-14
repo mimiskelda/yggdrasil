@@ -105,6 +105,7 @@ pub const Option = struct {
 
 pub const ResolveInput = struct {
     files: []const InputFile,
+    paths: ?[]const []const u8 = null,
     skips: []const Skip = &.{},
     options: []const Option = &.{},
 };
@@ -143,6 +144,10 @@ fn writeRequest(jws: *std.json.Stringify, request: []const u8, input: ?ResolveIn
             try jws.endObject();
         }
         try jws.endArray();
+        if (in.paths) |paths| {
+            try jws.objectField("paths");
+            try jws.write(paths);
+        }
     }
     if (input) |in| {
         try jws.objectField("skip");
@@ -1583,6 +1588,8 @@ test "the resolve request carries each file's path and contents, the skip set an
         .options = &.{ .{ .name = "mode", .value = .{ .string = "fast" } }, .{ .name = "on", .value = .{ .bool = true } }, .{ .name = "dirs", .value = .{ .strings = &.{ "a", "b" } } } },
     });
     try testing.expectEqualStrings("{\"protocol\":3,\"request\":\"resolve\",\"files\":[{\"path\":\"a/x.ts\",\"contents\":\"import \\\"b\\\";\\n\"}],\"skip\":[{\"rule\":\"fixture_test\",\"in\":[\"**\",\"a/**\"]}],\"options\":{\"mode\":\"fast\",\"on\":true,\"dirs\":[\"a\",\"b\"]}}", json);
+    const listed = try resolveRequestJson(arena.allocator(), .{ .files = &.{}, .paths = &.{ "a/data.json", "a/x.go" } });
+    try testing.expectEqualStrings("{\"protocol\":3,\"request\":\"resolve\",\"files\":[],\"paths\":[\"a/data.json\",\"a/x.go\"],\"skip\":[],\"options\":{}}", listed);
 }
 
 test "rewrite refuses to create a target the plugin may only maintain, and maintains an existing one" {

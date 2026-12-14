@@ -173,3 +173,61 @@ test('sync turns a cross-module import in a go.work workspace into a dep, and a 
   const clean = sindri(dir, 'sync', '--check');
   expect(clean.code).toBe(0);
 }, 120_000);
+
+test('sync keeps the .go files and the embedded files of every Go target in line, the hand-written ones included', () => {
+  const dir = workspace({
+    'WORKSPACE.kdl': workspaceKdl,
+    'go.mod': 'module example.com/mono\n\ngo 1.24\n',
+    'cmd/tool/main.go':
+      'package main\n\nimport (\n\t_ "embed"\n\t"fmt"\n)\n\n//go:embed version.json\nvar version []byte\n\nfunc main() {\n\tfmt.Println(string(version))\n}\n',
+    'cmd/tool/main_test.go': 'package main\n\nimport "testing"\n\nfunc TestMain(t *testing.T) {}\n',
+    'cmd/tool/version.json': '{"version":"1.0.0"}\n',
+    'cmd/tool/NOTES.md': 'notes\n',
+    'cmd/tool/BUILD.kdl': [
+      'go_binary "tool" {',
+      '    srcs "main.go" {',
+      '        glob "version.json" "version.json/**"',
+      '    }',
+      '    deps "//:go-workspace"',
+      '}',
+      'go_binary "native" {',
+      '    srcs "main.go" "version.json" (keep)"NOTES.md"',
+      '    deps "//:go-workspace"',
+      '    goos "linux"',
+      '}',
+      '(keep)go_binary "frozen" {',
+      '    srcs "main.go"',
+      '}',
+      '',
+    ].join('\n'),
+    'web/web.go': 'package web\n\nimport "embed"\n\n//go:embed static\nvar Static embed.FS\n',
+    'web/static/index.html': '<p>hi</p>\n',
+  });
+
+  expect(sindri(dir, 'sync')).toMatchObject({ code: 0 });
+  expect(sindri(dir, 'sync', '--check').code).toBe(0);
+  const synced = readFileSync(join(dir, 'cmd/tool/BUILD.kdl'), 'utf8');
+  expect(block(synced, 'go_binary "tool"')).toContain('srcs "main.go" {\n        glob "version.json" "version.json/**"\n    }');
+  expect(block(synced, 'go_test "test"')).toContain('srcs "main.go" "main_test.go" "version.json"');
+  expect(block(synced, 'go_binary "native"')).toContain('srcs "main.go" "version.json" (keep)"NOTES.md"');
+  expect(block(readFileSync(join(dir, 'web/BUILD.kdl'), 'utf8'), 'go_library "web"')).toContain('srcs "web.go" {\n        glob "static/**"\n    }');
+
+  writeFileSync(join(dir, 'cmd/tool/stale.go'), 'package main\n\nfunc stale() {}\n');
+  writeFileSync(join(dir, 'web/static/app.css'), 'p {}\n');
+  const drift = sindri(dir, 'sync', '--check');
+  expect(drift.code).toBe(1);
+  for (const label of ['tool', 'test', 'vet', 'fmt', 'fmt-check', 'native']) {
+    expect(drift.out).toContain(`//cmd/tool:${label}: + src stale.go`);
+  }
+  expect(drift.out).not.toContain('//cmd/tool:frozen');
+  expect(drift.out).not.toContain('//web:');
+
+  expect(sindri(dir, 'sync')).toMatchObject({ code: 0 });
+  expect(sindri(dir, 'sync', '--check').code).toBe(0);
+  const fixed = readFileSync(join(dir, 'cmd/tool/BUILD.kdl'), 'utf8');
+  expect(block(fixed, 'go_binary "tool"')).toContain('srcs "main.go" "stale.go" {\n        glob "version.json" "version.json/**"\n    }');
+  const native = block(fixed, 'go_binary "native"');
+  expect(native).toContain('srcs "main.go" "version.json" (keep)"NOTES.md" "stale.go"');
+  expect(native).toContain('goos "linux"');
+  expect(block(fixed, '(keep)go_binary "frozen"')).toContain('srcs "main.go"\n}');
+}, 120_000);

@@ -34,6 +34,13 @@ test "declare answers with the protocol, the file globs, the rules and the optio
     );
 }
 
+test "declare lists the path globs only when the plugin asks for paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try sync.declare(arena.allocator(), .{ .files = &.{"**/*.go"}, .paths = &.{"**"}, .rules = &.{} });
+    try std.testing.expectEqualStrings("{\"protocol\":3,\"files\":[\"**/*.go\"],\"paths\":[\"**\"],\"rules\":[],\"options\":[]}", got);
+}
+
 test "a resolve request's skip list parses into Skips" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

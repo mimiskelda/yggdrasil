@@ -43,6 +43,7 @@ pub const Skips = struct {
 
 pub const Declaration = struct {
     files: []const []const u8,
+    paths: ?[]const []const u8 = null,
     rules: []const Rule,
     options: []const Option = &.{},
 };
@@ -51,6 +52,7 @@ pub fn declare(a: Allocator, declaration: Declaration) Allocator.Error![]const u
     return reply.jsonOptions(a, .{
         .protocol = protocol_version,
         .files = declaration.files,
+        .paths = declaration.paths,
         .rules = declaration.rules,
         .options = declaration.options,
     }, .{ .emit_null_optional_fields = false });

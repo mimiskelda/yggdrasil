@@ -173,8 +173,16 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Summary {
             try inputs.append(a, .{ .path = path, .contents = contents });
         }
         counters.source_files += inputs.items.len;
+        var listed: ?[]const []const u8 = null;
+        if (p.decl.paths.len > 0) {
+            var paths: std.ArrayList([]const u8) = .empty;
+            for (candidates) |path| {
+                if (scope.covers(path) and matchesAny(p.decl.paths, path)) try paths.append(a, path);
+            }
+            listed = paths.items;
+        }
         clock.next(.resolve, r.name);
-        const request = try sync.resolveRequestJson(a, .{ .files = inputs.items, .skips = p.eff.skips, .options = p.eff.options });
+        const request = try sync.resolveRequestJson(a, .{ .files = inputs.items, .paths = listed, .skips = p.eff.skips, .options = p.eff.options });
         const out_json = try callResolver(a, &host, p.module, r.name, request, diag);
         const targets = try sync.parseResolveResponse(a, r.name, out_json, scope, diag);
         try sync_rules.verify(a, r.name, p.decl, p.eff.skips, targets, diag);

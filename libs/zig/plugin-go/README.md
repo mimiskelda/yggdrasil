@@ -72,14 +72,15 @@ go_fmt_check "fmt-check" {
 
 ## Sync
 
-Sync reads `**/*.go`, `**/go.mod`, `**/go.sum`, `**/go.work` and `**/go.work.sum` within the plugin's `include`/`exclude`.
+Sync reads `**/*.go`, `**/go.mod`, `**/go.sum`, `**/go.work`, `**/go.work.sum` and `**/BUILD.kdl` within the plugin's `include`/`exclude`, and asks Sindri for the path (not the contents) of every other file there, to resolve `//go:embed` patterns ([decision](../../../docs/decisions/2026-12-14-go-sync-keeps-embed-srcs-in-line.md)).
 
 - **Go workspace roots.** A root is the directory of a `go.work`, or of a `go.mod` that is not a `use` module of one. Each root gets `go_workspace "go-workspace"`, whose `srcs` are its lock inputs: the `go.work` and `go.work.sum`, each main module's `go.mod` and `go.sum`, and the `go.mod` of each local-directory `replace` target. A `use` directory or local `replace` target outside the root fails sync.
 - **Third-party packages.** Each root gets one `go_third_party` target, in the root's directory, for every third-party import path that a `.go` file (test files included) of a package under the root imports. An import is third-party when it is not `"C"`, its first path element contains a `.` (so it is not standard library), and it is not a workspace package: neither equal to nor under (at a `/` boundary) the module path of any `go.mod` sync read, other roots' modules and local `replace` targets included. The target is named after the import path with every `/` (and `:` or `\`) replaced by `_`, so `rsc.io/quote/v3` becomes `rsc.io_quote_v3`; a name that another target in that directory already has, or that two import paths share, gets `-2`, `-3`, ... in import path order. It has no `srcs` and no deps, and gets `importpath "<path>"` when sync creates it. The root's `go_workspace` target depends on all of them, so the third-party packages are known when the workspace is analysed.
 - **Store.** Sync writes no store: the `go_workspace` target defines it from the `go.sum` and `go.work.sum` files among its `srcs`. A module without dependencies has no `go.sum` and defines no store.
 - **Packages.** A package is a directory with `.go` files under a module's `go.mod`. Directories named `testdata` or `vendor`, or starting with `.` or `_`, and files starting with `.` or `_` are skipped, as Go skips them. A file whose `//go:build` constraint cannot hold without the `ignore` tag is skipped; other constraints (`windows`, `linux && arm64`) keep the file, so `srcs` cover every platform. Each package gets `go_library "<name>"`, or `go_binary "<name>"` for `package main`, named after the import path's last element (`-lib` / `-bin` appended for a name the other targets use), with the non-test files and `provides` its import path; `go_test "test"` when it has `_test.go` files; `go_vet "vet"`, `go_fmt "fmt"` and `go_fmt_check "fmt-check"`. Test and vet targets list every file of the package.
 - **Deps.** Every target but the fmt ones depends on its root's `go-workspace`. An import of a workspace package (across modules in a `go.work` too) becomes a dep on that package's library target, and a third-party import a dep on its root's `go_third_party` target for that import path; library and binary targets count only their non-test files' imports, test and vet targets every file's. Standard library imports are left to the toolchain, and `import "C"` is ignored (cgo is not supported).
-- **Embedded files.** `//go:embed` patterns become `globs` of the created library, binary, test and vet targets (`p` and `p/**`, since sync sees only `.go` files). Sync then leaves those targets' `srcs` alone, so keep them in line by hand. The fmt targets list only `.go` files and stay in line.
+- **Embedded files.** Sync resolves each `//go:embed` pattern against the package directory's files as Go does: a pattern matches files and directories by `path.Match`, a directory brings every file under it except names starting with `.` or `_` (unless the pattern starts with `all:`), and nothing below a nested `go.mod` counts. The library and binary targets own their non-test files' embedded files, the test and vet targets every file's; the fmt targets own only `.go` files. A pattern without wildcards that names a file becomes a literal in `srcs`, one that matches through a directory the glob `p/**`, and one with `*` the glob itself (a pattern with `?`, `[` or `\` lists its files as literals). A pattern that matches nothing adds nothing, and the build reports Go's error. Sync then keeps these targets' `srcs` in line like any other: a missing `.go` or embedded file is added, a stale entry removed, a hand-written glob that still matches a file kept, and an entry marked `(keep)` left alone. With a Sindri that sends no path listing (one before this change), the patterns become the globs `p` and `p/**` of a created target, and sync leaves those targets' `srcs` alone.
+- **Other Go targets.** A `go_library`, `go_binary`, `go_test`, `go_vet`, `go_fmt` or `go_fmt_check` target that a package's `BUILD.kdl` already has under another name (a hand-written `go_binary "native"` with `goos`/`goarch`, say) is maintained like its rule's own target: `srcs` and `deps` as above, `provides` never. A library or binary target in a directory with only `_test.go` files is left alone. Mark a target `(keep)` to keep sync out of it entirely; a skipped rule's targets are left alone too.
 
 ### Rules and skips
 
@@ -89,12 +90,12 @@ The plugin answers Sindri's `declare` request with the files above and every rul
 |:--|:--|:--|:--|
 | `go_workspace` | required | `go-workspace` | every `go.work`, and every `go.mod` outside one; every Go target depends on it |
 | `go_third_party` | required | the import path, `/` replaced by `_` | every third-party package a Go workspace's packages import, in the workspace root |
-| `go_library` | required | the import path's last element | every Go package other than `main` |
-| `go_binary` | default | the import path's last element | every `main` package |
-| `go_test` | default | `test` | every package with `_test.go` files |
-| `go_vet` | default | `vet` | every package |
-| `go_fmt` | default | `fmt` | every package |
-| `go_fmt_check` | default | `fmt-check` | every package |
+| `go_library` | required | the import path's last element | every Go package other than `main`, and every other `go_library` its `BUILD.kdl` has |
+| `go_binary` | default | the import path's last element | every `main` package, and every other `go_binary` its `BUILD.kdl` has |
+| `go_test` | default | `test` | every package with `_test.go` files, and every other `go_test` its `BUILD.kdl` has |
+| `go_vet` | default | `vet` | every package, and every other `go_vet` its `BUILD.kdl` has |
+| `go_fmt` | default | `fmt` | every package, and every other `go_fmt` its `BUILD.kdl` has |
+| `go_fmt_check` | default | `fmt-check` | every package, and every other `go_fmt_check` its `BUILD.kdl` has |
 
 A `skip` in the plugin's `sync` block stops `sync` from creating or maintaining a rule's targets, in the whole scope or in the package directories `in=` matches:
 
@@ -187,6 +188,7 @@ The fixture targets are the store's end-to-end proof: `testdata/single` (one go.
 - `src/module_path.zig`: module path and version checks and Go's escaping.
 - `src/store.zig`: the plan over all lock files and the check round's `h1:` verification.
 - `src/sync.zig`: the sync answer.
+- `src/embed.zig`: `//go:embed` patterns against the path listing, and Go's `path.Match`.
 - `src/go_root.zig`: Go workspace roots and their lock inputs.
 - `src/semver.zig`: Go's semantic version order.
 - `src/affected.zig`: the affected decision: the module graph, stable modules, import closures and the read rounds.
