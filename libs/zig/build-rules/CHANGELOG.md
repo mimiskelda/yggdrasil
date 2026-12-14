@@ -1,5 +1,12 @@
 # Changelog
 
+## [8.2.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v8.1.0...build-rules-v8.2.0) (2026-12-14)
+
+
+### Features
+
+* **build-rules:** route a language per directory with buf_generate pattern trees ([#189](https://github.com/mimiskelda/yggdrasil/issues/189)) ([acc4e7f](https://github.com/mimiskelda/yggdrasil/commit/acc4e7f4c9c5c8b7dfb3f8817e9529599f74e4f9))
+
 ## [8.1.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v8.0.0...build-rules-v8.1.0) (2026-12-12)
 
 
