@@ -106,6 +106,26 @@ test('a workspace elsewhere builds Bun, Buf and npm package targets with these r
   assert.equal(regenerate.status, 0, regenerate.output);
   assert.equal(fs.readFileSync(path.join(notes, 'note.txt'), 'utf8'), 'note\n');
   assert.equal(fs.readFileSync(path.join(notes, 'BUILD.kdl'), 'utf8'), committed);
+
+  const pages = path.join(root, 'gen', 'acme', 'pages');
+  const synced = 'filegroup "page" {\n    srcs "note.txt"\n}\n';
+  fs.writeFileSync(path.join(pages, 'greet', 'BUILD.kdl'), synced);
+  fs.rmSync(path.join(pages, 'greet', 'note.txt'));
+  const keep = sindri(root, ['run', '//schema:generate']);
+  assert.equal(keep.status, 0, keep.output);
+  assert.equal(fs.readFileSync(path.join(pages, 'greet', 'note.txt'), 'utf8'), 'note\n');
+  assert.equal(fs.readFileSync(path.join(pages, 'greet', 'BUILD.kdl'), 'utf8'), synced);
+  const kept = sindri(root, ['build', '//schema:generate-check']);
+  assert.equal(kept.status, 0, kept.output);
+
+  fs.mkdirSync(path.join(pages, 'gone'));
+  fs.writeFileSync(path.join(pages, 'gone', 'BUILD.kdl'), 'filegroup "gone" {}\n');
+  const stale = sindri(root, ['build', '//schema:generate-check']);
+  assert.notEqual(stale.status, 0, stale.output);
+  assert.match(stale.output, /- gen\/acme\/pages\/gone\/BUILD\.kdl/);
+  const prune = sindri(root, ['run', '//schema:generate']);
+  assert.equal(prune.status, 0, prune.output);
+  assert.equal(fs.existsSync(path.join(pages, 'gone')), false);
 });
 
 test("a consumer's generated npm policy reaches the dry-run publish", { timeout: 15 * 60_000 }, (t) => {

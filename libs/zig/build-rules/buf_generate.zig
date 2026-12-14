@@ -52,6 +52,14 @@ test "fails on a missing or malformed layout and on the retired check attribute"
     try t.expectFailure(@This(), try t.withAttrs(.{}, &.{ layout[0], layout[1], .{ "gen_root", testing.str("../gen") } }), "attribute 'gen_root' must be a workspace-relative directory such as \"gen\", without '.' or '..' segments: ../gen");
     try t.expectFailure(@This(), try t.withAttrs(.{}, &.{ layout[0], layout[1], .{ "gen_root", testing.str("/gen") } }), "attribute 'gen_root' must be a workspace-relative directory such as \"gen\", without '.' or '..' segments: /gen");
     try t.expectFailure(@This(), try t.withAttrs(.{}, &.{.{ "check", .{ .bool = true } }}), "attribute 'check' is gone: use the `buf_generate_check` rule for the check");
+    try t.expectFailure(@This(), try t.withAttrs(.{}, &(layout ++ .{.{ "trees", try t.strs(&.{"go/*=filegroup"}) }})), "attribute 'trees' takes <lang>/<dir>=<rule> entries such as \"zig/proto=zig_library\" and <lang>/* entries such as \"go/*\": go/*=filegroup");
+}
+
+test "passes a pattern tree beside a declared one to the generator" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const attrs = layout ++ .{.{ "trees", try t.strs(&.{ "zig/proto=zig_library", "go/*" }) }};
+    try expectEntrypoint(&t, &attrs, "set -eu\ncd \"$SINDRI_WORKSPACE_ROOT\"\n'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/workspace-lock.ts' 'bun' 'install' '--frozen-lockfile' >&2\nexec 'bun' \"$SINDRI_TOOLCHAIN_RULE_SCRIPTS\"'/buf-generate.ts' '--scope' 'acme' '--header=Made by //schema:generate. DO NOT EDIT.' '--gen-root=out/gen' '--tree' 'zig/proto=zig_library' '--tree' 'go/*' \"$@\"");
 }
 
 test "is an uncached fix with buf and the generator's toolchains" {

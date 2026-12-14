@@ -44,6 +44,7 @@ fn isName(name: []const u8, extra: []const u8) bool {
 }
 
 fn isTree(spec: []const u8) bool {
+    if (std.mem.endsWith(u8, spec, "/*")) return isName(spec[0 .. spec.len - 2], "_-");
     const eq = std.mem.indexOfScalar(u8, spec, '=') orelse return false;
     const slash = std.mem.indexOfScalar(u8, spec[0..eq], '/') orelse return false;
     return isName(spec[0..slash], "_-") and isName(spec[slash + 1 .. eq], "_-") and isName(spec[eq + 1 ..], "_");
@@ -86,7 +87,7 @@ pub fn generator(ctx: *Context, input: Input) Error!Cmd {
     if (vendor) |dir| c = try c.args(ctx, &.{Arg.optOf("--vendor", .{ .in = try target.workspacePath(ctx, input, dir) })});
     for (build_plugins) |p| c = try c.opt(ctx, "--build-plugin", p);
     for (try attr.optionalStringList(ctx, input, "trees")) |tree| {
-        if (!isTree(tree)) return ctx.fail("attribute 'trees' takes <lang>/<dir>=<rule> entries such as \"zig/proto=zig_library\": {s}", .{tree});
+        if (!isTree(tree)) return ctx.fail("attribute 'trees' takes <lang>/<dir>=<rule> entries such as \"zig/proto=zig_library\" and <lang>/* entries such as \"go/*\": {s}", .{tree});
         c = try c.opt(ctx, "--tree", tree);
     }
     return c;
@@ -162,11 +163,11 @@ test "generator renders the packaged or the workspace generator with the layout 
         try render(&t, proto, &.{ scope, header, gen, .{ "vendor", testing.str("vendor") }, .{ "build_plugins", try t.strs(&.{ "@acme/a", "@acme/b" }) } }),
     );
     try std.testing.expectEqualDeep(
-        @as([]const []const u8, &(packaged ++ .{ "--tree", "zig/proto=zig_library", "--tree", "docs/api-v1=filegroup" })),
-        try render(&t, proto, &.{ scope, header, gen, .{ "trees", try t.strs(&.{ "zig/proto=zig_library", "docs/api-v1=filegroup" }) } }),
+        @as([]const []const u8, &(packaged ++ .{ "--tree", "zig/proto=zig_library", "--tree", "docs/api-v1=filegroup", "--tree", "go/*" })),
+        try render(&t, proto, &.{ scope, header, gen, .{ "trees", try t.strs(&.{ "zig/proto=zig_library", "docs/api-v1=filegroup", "go/*" }) } }),
     );
-    for ([_][]const u8{ "zig/proto", "zig=zig_library", "zig/a/b=filegroup", "../x=filegroup", "zig/proto=zig-library", "Zig/proto=filegroup" }) |bad| {
-        try expectRenderError(&t, &.{ scope, header, gen, .{ "trees", try t.strs(&.{bad}) } }, try t.ctx.print("attribute 'trees' takes <lang>/<dir>=<rule> entries such as \"zig/proto=zig_library\": {s}", .{bad}));
+    for ([_][]const u8{ "zig/proto", "zig=zig_library", "zig/a/b=filegroup", "../x=filegroup", "zig/proto=zig-library", "Zig/proto=filegroup", "go/*=filegroup", "*/*", "go/*-proto", "/*" }) |bad| {
+        try expectRenderError(&t, &.{ scope, header, gen, .{ "trees", try t.strs(&.{bad}) } }, try t.ctx.print("attribute 'trees' takes <lang>/<dir>=<rule> entries such as \"zig/proto=zig_library\" and <lang>/* entries such as \"go/*\": {s}", .{bad}));
     }
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"tools/gen/bin/protoc-gen-zig"}), try pluginBinaries(&t.ctx, try t.withAttrs(proto, &.{.{ "plugin_binaries", try t.strs(&.{"tools/gen/bin/protoc-gen-zig"}) }})));
     try std.testing.expectError(error.RuleFailed, pluginBinaries(&t.ctx, try t.withAttrs(proto, &.{.{ "plugin_binaries", try t.strs(&.{"../protoc-gen-zig"}) }})));

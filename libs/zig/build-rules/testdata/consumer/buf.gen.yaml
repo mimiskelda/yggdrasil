@@ -8,3 +8,6 @@ plugins:
   - local: tools/protoc-gen-note
     out: text/notes
     strategy: all
+  - local: tools/protoc-gen-note
+    out: pages/greet
+    strategy: all

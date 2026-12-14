@@ -52,6 +52,13 @@ test "checks the generator's output in a cached action after an offline install"
         sr.cmd.Arg.optEqOf("--header", .{ .lit = "Generated. DO NOT EDIT." }),
         sr.cmd.Arg.optEqOf("--gen-root", .{ .lit = "gen" }),
     }));
+    try expectAction(&t, &(layout ++ .{.{ "trees", try t.strs(&.{"go/*"}) }}), try Cmd.init("bun").args(ctx, &.{
+        .{ .toolchain_path = .{ .name = "rule_scripts", .path = "buf-generate.ts" } },
+        sr.cmd.Arg.optOf("--scope", .{ .lit = "acme" }),
+        sr.cmd.Arg.optEqOf("--header", .{ .lit = "Generated. DO NOT EDIT." }),
+        sr.cmd.Arg.optEqOf("--gen-root", .{ .lit = "gen" }),
+        sr.cmd.Arg.optOf("--tree", .{ .lit = "go/*" }),
+    }));
     try expectAction(&t, &.{.{ "generator", testing.str("tools/gen.ts") }}, try Cmd.init("bun").input(ctx, "tools/gen.ts"));
     try t.expectFailure(@This(), try t.withAttrs(in_workspace, &.{.{ "check", .{ .bool = true } }}), "`buf_generate_check` always checks; remove `check`");
 }

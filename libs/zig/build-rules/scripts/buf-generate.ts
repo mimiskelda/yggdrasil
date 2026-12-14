@@ -91,7 +91,7 @@ function generate({ scope, header, genRoot, vendor, buildPlugins, trees, check }
       trees,
     });
     const committed: FileTree = readTree(root, [genRoot]);
-    const plan = planSync(generated, committed, genRoot);
+    const plan = planSync(generated, committed, genRoot, trees);
     if (isClean(plan)) return 0;
     if (check) {
       console.error(`Generated code under ${genRoot}/ is out of date:`);
@@ -113,7 +113,7 @@ function generate({ scope, header, genRoot, vendor, buildPlugins, trees, check }
 }
 
 const usage =
-  'usage: buf-generate.ts --scope <org> --header <text> --gen-root <dir> [--vendor <dir>] [--build-plugin <package>]... [--tree <lang>/<dir>=<rule>]... [--check]';
+  'usage: buf-generate.ts --scope <org> --header <text> --gen-root <dir> [--vendor <dir>] [--build-plugin <package>]... [--tree <lang>/<dir>=<rule> | --tree <lang>/*]... [--check]';
 
 function validGenRoot(dir: string): boolean {
   return dir !== '' && !dir.includes('\\') && dir.split('/').every((segment) => segment !== '' && segment !== '.' && segment !== '..');
