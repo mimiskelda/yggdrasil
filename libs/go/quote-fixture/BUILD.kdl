@@ -21,3 +21,16 @@ smoke_test "smoke" {
     deps ":quote-fixture"
     expected_output "quote: Hello, world."
 }
+
+go_binary "darwin-arm64" {
+    srcs "main.go"
+    deps "//:go-workspace" "//libs/go/greeting-fixture:greeting-fixture" "//:rsc.io_quote_v3"
+    output_path "dist/libs/go/quote-fixture/darwin-arm64/quote-fixture"
+    goos "darwin"
+    goarch "arm64"
+}
+
+run_test "darwin-arm64-check" {
+    deps ":darwin-arm64"
+    entrypoint "/bin/sh" "-c" "od -An -tx1 -N8 \"$1\" | tr -d ' \\n' | grep -qx 'cffaedfe0c000001'" "--" "dist/libs/go/quote-fixture/darwin-arm64/quote-fixture"
+}

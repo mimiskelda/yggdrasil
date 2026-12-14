@@ -206,6 +206,7 @@ run_test "rust-toolchain-check" {
 
 go_workspace "go-workspace" {
     srcs "go.mod" "go.sum"
+    platforms "darwin/arm64"
     deps ":github.com_google_uuid" ":rsc.io_quote_v3"
 }
 

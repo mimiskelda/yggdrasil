@@ -207,3 +207,105 @@ func TestCompileNamesAnImportNoDepCompiles(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func stdExportTar(t *testing.T, dest string, roots ...string) {
+	t.Helper()
+	stdTars(t, dest, "", roots...)
+}
+
+func stdTars(t *testing.T, dest, archives string, roots ...string) {
+	t.Helper()
+	pkgs, err := goList("", append([]string{"-export", "-deps", "-trimpath", "-json=ImportPath,Export"}, roots...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var xs, as []tarEntry
+	for _, p := range pkgs {
+		if p.Export == "" {
+			continue
+		}
+		x, err := exportData(p.Export)
+		if err != nil {
+			t.Fatal(err)
+		}
+		xs = append(xs, tarEntry{name: p.ImportPath + ".x", data: x})
+		as = append(as, tarEntry{name: p.ImportPath + ".a", path: p.Export})
+	}
+	if err := writeTar(dest, xs); err != nil {
+		t.Fatal(err)
+	}
+	if archives == "" {
+		return
+	}
+	if err := writeTar(archives, as); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVetSeesPrintfWrappersOfAnotherPackageThroughItsFacts(t *testing.T) {
+	ws := t.TempDir()
+	t.Chdir(ws)
+	stdExportTar(t, "std.x.tar", "fmt")
+	write(t, ws, "modinfo", "\texample.com/m\t1.25\t\n")
+	write(t, ws, "lib/lib.go", "package lib\n\nimport \"fmt\"\n\nfunc Logf(format string, args ...any) {\n\tfmt.Printf(format, args...)\n}\n")
+	write(t, ws, "good/good.go", "package good\n\nimport \"example.com/m/lib\"\n\nfunc Run() {\n\tlib.Logf(\"%d\", 1)\n}\n")
+	write(t, ws, "bad/bad.go", "package bad\n\nimport \"example.com/m/lib\"\n\nfunc Run() {\n\tlib.Logf(\"%d\", \"one\")\n}\n")
+	common := []string{"-modinfo", "modinfo", "-std-x", "std.x.tar"}
+	if err := runCompile(append(common, "-dir", "lib", "-o", "lib/lib.x", "-linkobj", "lib/lib.a", "-vetx-o", "lib/lib.vetx", "lib/lib.go")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := os.ReadFile("lib/lib.vetx")
+	if err != nil || len(first) == 0 {
+		t.Fatalf("lib has no facts: %v", err)
+	}
+	if err := runCompile(append(common, "-dir", "lib", "-o", "lib/again.x", "-vetx-o", "lib/again.vetx", "lib/lib.go")); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile("lib/again.vetx"); string(again) != string(first) {
+		t.Fatal("the same package gave other facts")
+	}
+	if err := runVet(append(common, "-x", "lib/lib.x", "-dir", "bad", "bad/bad.go")); err != nil {
+		t.Fatalf("without facts vet cannot see the wrapper, yet it failed: %v", err)
+	}
+	withFacts := append(common, "-x", "lib/lib.x", "-vetx", "lib/lib.vetx")
+	if err := runVet(append(withFacts, "-dir", "good", "good/good.go")); err != nil {
+		t.Fatalf("a correct call failed vet: %v", err)
+	}
+	if err := runVet(append(withFacts, "-dir", "bad", "bad/bad.go")); err == nil {
+		t.Fatal("vet missed a bad format passed to a printf wrapper in another package")
+	}
+}
+
+func TestCrossBuildsLinkForTheRequestedPlatformAndSkipPackagesItExcludes(t *testing.T) {
+	ws := t.TempDir()
+	t.Chdir(ws)
+	t.Setenv("GOOS", "darwin")
+	t.Setenv("GOARCH", "arm64")
+	cachedEnv = nil
+	t.Cleanup(func() { cachedEnv = nil })
+	stdTars(t, "std.x.tar", "std.a.tar", "fmt")
+	write(t, ws, "modinfo", "\texample.com/m\t1.25\t\n")
+	write(t, ws, "linuxonly/l_linux.go", "package linuxonly\n\nfunc X() {}\n")
+	write(t, ws, "cmd/main.go", "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hi\")\n}\n")
+	common := []string{"-modinfo", "modinfo", "-std-x", "std.x.tar"}
+	lib := append(append([]string{}, common...), "-dir", "linuxonly", "-o", "linuxonly/l.x", "-linkobj", "linuxonly/l.a", "linuxonly/l_linux.go")
+	if err := runCompile(lib); err == nil {
+		t.Fatal("a package with no files for the platform compiled without -optional")
+	}
+	if err := runCompile(append([]string{"-optional"}, lib...)); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat("linuxonly/l.x"); err != nil || info.Size() != 0 {
+		t.Fatalf("an excluded package gave export data: %v", err)
+	}
+	if err := runBinary(append(common, "-std-a", "std.a.tar", "-dir", "cmd", "-o", "bin/hello", "cmd/main.go")); err != nil {
+		t.Fatal(err)
+	}
+	bin, err := os.ReadFile("bin/hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bin) < 4 || string(bin[:4]) != "\xcf\xfa\xed\xfe" {
+		t.Fatalf("bin/hello is not a 64-bit Mach-O binary: % x", bin[:4])
+	}
+}

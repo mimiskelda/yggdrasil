@@ -6,5 +6,5 @@ import (
 )
 
 func Hello() string {
-	return shared.Shout(quote.HelloV3())
+	return shared.Shout(shared.Sayf("%s", quote.HelloV3()))
 }
