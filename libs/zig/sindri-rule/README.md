@@ -34,7 +34,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 - `rust`: the Rust and Cargo family's helpers: Cargo targets, the cached Cargo action and its prelude, the `RustDepsInfo`, `ZigCcRuntimeInfo` and `RustStaticLibInfo` providers.
 - `bun`: the Bun family's helpers (`runTarget`, `cachedTarget`, `cachedOrRun`, `scriptOrEntryTarget`, `scriptTarget`, `typeCheck`, `workspaceCheck`, `commandsOf`, ...) and the Bun workspace: the `BunWorkspaceInfo` provider (`workspaceProvider`, `workspaceOfTarget`), `workspaceStore`, `forwardWorkspace` and `installStores` (the `bun_packages` store request of an installing action).
 - `buf`: the Buf family's helpers (`generator`, `generatorToolchains`, `pluginBinaries`, `cachedTarget`, `require_workspace`).
-- `zig`: the Zig family's helpers: the shared `zig build` target of `zig_test`, `zig_cache` and `zig_install` (`target`), its commands and steps, the `ZigCacheInfo` and `ZigPrefixInfo` providers, and `nativeFlags`.
+- `zig`: the Zig family's helpers: the shared `zig build` target of `zig_test`, `zig_cache` and `zig_install` (`target`), its commands and steps, the `ZigCacheInfo` and `ZigPrefixInfo` providers, the seeds and prefix options a target gets from its deps (`seeds`, `prefixArgs`, which `zig_compile` with `target` also uses), and `nativeFlags`.
 - `npm`, `release`: the `NpmPackageInfo` and `ReleaseAssetInfo` providers (`provider`, `addProvider`, `fromDeps`).
 - `terraform`: the Terraform and OpenTofu rules' helpers (`moduleDir`, `tool`, `changeTarget`, `vendorTarget`, `validateStepsWith`, `cachedCheckWith`, ...).
 - `entry.zig`: the Wasm root module. It exports `sindri_alloc` and `sindri_eval`, imports only `sindri.rule_error`, runs the rule under `run`, and turns a panic into `rule_error`.

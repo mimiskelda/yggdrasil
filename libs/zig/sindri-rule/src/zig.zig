@@ -72,10 +72,8 @@ pub fn target(ctx: *Context, input: Input, spec: Spec) Error!Output {
     const zig_links = try rust.zigLinks(ctx, input);
     const links = try ctx.arena.alloc(Arg, zig_links.len);
     for (zig_links, links) |l, *a| a.* = Arg.optEqOf(try ctx.print("-D{s}", .{l.option}), .{ .in = l.archive });
-    const prefix_infos = try target_mod.depProviders(ctx, PrefixInfo, input, prefix_info_name, decodePrefixInfo);
-    const prefixes = try ctx.arena.alloc(Arg, prefix_infos.len);
-    for (prefix_infos, prefixes) |p, *a| a.* = Arg.optEqOf(try ctx.print("-D{s}", .{p.option}), .{ .in = p.prefix });
-    const seeds = try target_mod.depProviders(ctx, []const u8, input, cache_info_name, decodeCacheInfo);
+    const prefixes = try prefixArgs(ctx, input);
+    const cache_seeds = try seeds(ctx, input);
     const toolchain_args = try ctx.arena.alloc(Arg, options.len);
     for (options, toolchain_args) |o, *a| a.* = Arg.optEqOf(try ctx.print("-D{s}", .{o.option}), .{ .toolchain = o.tool });
     const zig_build = try (try build(ctx, input.pkg, spec.step)).args(ctx, links);
@@ -90,7 +88,7 @@ pub fn target(ctx: *Context, input: Input, spec: Spec) Error!Output {
     const cache_steps: []const Step = if (spec.archive.len == 0) &.{} else try archiveSteps(ctx, spec.archive);
     const action_cmd = try (try (try zig_build.args(ctx, prefixes)).args(ctx, toolchain_args)).args(ctx, install.args);
     const steps = try ctx.concat(Step, &.{
-        try prelude(ctx, seeds),
+        try prelude(ctx, cache_seeds),
         &.{ .{ .run = try fetch(ctx, input.pkg) }, .{ .run = action_cmd } },
         cache_steps,
     });
@@ -110,6 +108,17 @@ pub fn target(ctx: *Context, input: Input, spec: Spec) Error!Output {
     return out;
 }
 
+pub fn seeds(ctx: *Context, input: Input) Error![]const []const u8 {
+    return target_mod.depProviders(ctx, []const u8, input, cache_info_name, decodeCacheInfo);
+}
+
+pub fn prefixArgs(ctx: *Context, input: Input) Error![]const Arg {
+    const infos = try target_mod.depProviders(ctx, PrefixInfo, input, prefix_info_name, decodePrefixInfo);
+    const args = try ctx.arena.alloc(Arg, infos.len);
+    for (infos, args) |p, *a| a.* = Arg.optEqOf(try ctx.print("-D{s}", .{p.option}), .{ .in = p.prefix });
+    return args;
+}
+
 pub fn build(ctx: *Context, pkg: []const u8, step: []const u8) Error!Cmd {
     return (try (try (try Cmd.init("zig").arg(ctx, "build")).arg(ctx, step)).opt(ctx, "--summary", "all")).inDir(pkg);
 }
@@ -118,10 +127,10 @@ pub fn fetch(ctx: *Context, pkg: []const u8) Error!Cmd {
     return (try (try Cmd.init("zig").arg(ctx, "build")).flag(ctx, "--fetch")).inDir(pkg);
 }
 
-pub fn prelude(ctx: *Context, seeds: []const []const u8) Error![]const Step {
-    const out = try ctx.arena.alloc(Step, seeds.len + 1);
+pub fn prelude(ctx: *Context, archives: []const []const u8) Error![]const Step {
+    const out = try ctx.arena.alloc(Step, archives.len + 1);
     out[0] = .{ .scratch = &.{ "HOME", "ZIG_GLOBAL_CACHE_DIR" } };
-    for (seeds, out[1..]) |archive, *s| s.* = .{ .untar = .{ .archive = .{ .in = archive }, .dir = "$ZIG_GLOBAL_CACHE_DIR" } };
+    for (archives, out[1..]) |archive, *s| s.* = .{ .untar = .{ .archive = .{ .in = archive }, .dir = "$ZIG_GLOBAL_CACHE_DIR" } };
     return out;
 }
 

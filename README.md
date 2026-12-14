@@ -16,6 +16,7 @@ Reusable infrastructure components (Pulumi component packages) will live under `
 
 ### Zig (`libs/zig/`)
 
+- [Cross fixture](libs/zig/cross-fixture/README.md) (test fixture of cross-compiling Zig binaries with `zig_compile`'s `target`; not released)
 - [curl](libs/zig/curl/README.md)
 - [KDL](libs/zig/kdl/README.md)
 - [Sindri rule library](libs/zig/sindri-rule/README.md)

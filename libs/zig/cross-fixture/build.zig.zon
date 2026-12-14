@@ -1,0 +1,12 @@
+.{
+    .name = .cross_fixture,
+    .version = "0.0.0",
+    .fingerprint = 0x77cf32f68b2dfaa3,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}
