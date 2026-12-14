@@ -6,6 +6,7 @@ fn pluginModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .target = target,
         .optimize = optimize,
         .imports = &.{
+            .{ .name = "kdl", .module = b.createModule(.{ .root_source_file = b.path("../kdl/src/root.zig"), .target = target, .optimize = optimize }) },
             .{ .name = "sindri_plugin", .module = sdk },
         },
     });

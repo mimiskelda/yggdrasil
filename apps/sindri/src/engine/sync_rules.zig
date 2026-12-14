@@ -30,6 +30,7 @@ pub const OptionDecl = struct {
 
 pub const Declaration = struct {
     files: []const []const u8,
+    paths: []const []const u8 = &.{},
     rules: []const RuleDecl,
     options: []const OptionDecl = &.{},
 
@@ -66,6 +67,10 @@ pub fn parseDeclareResponse(a: Allocator, plugin: []const u8, json: []const u8, 
     for (files) |f| {
         if (f.len == 0 or f[0] == '/') return sync.invalid(diag, plugin, "file glob \"{s}\" is not workspace-relative", .{f});
     }
+    const paths = try sync.stringArray(a, root.get("paths"), plugin, "paths", diag);
+    for (paths) |f| {
+        if (f.len == 0 or f[0] == '/') return sync.invalid(diag, plugin, "path glob \"{s}\" is not workspace-relative", .{f});
+    }
     const rule_vals = try sync.array(root.get("rules"), plugin, "rules", diag);
     const rules = try a.alloc(RuleDecl, rule_vals.len);
     for (rule_vals, rules, 0..) |val, *r, i| {
@@ -95,7 +100,7 @@ pub fn parseDeclareResponse(a: Allocator, plugin: []const u8, json: []const u8, 
             return sync.invalid(diag, plugin, "option \"{s}\" has type \"{s}\" (expected \"string\", \"strings\" or \"bool\")", .{ name, type_name });
         o.* = .{ .name = name, .type = t, .about = try sync.string(obj.get("about"), plugin, "option \"about\"", diag) };
     }
-    return .{ .files = files, .rules = rules, .options = option_decls };
+    return .{ .files = files, .paths = paths, .rules = rules, .options = option_decls };
 }
 
 fn requireField(root: std.json.ObjectMap, field: []const u8, plugin: []const u8, diag: ?*Diagnostic) Error!std.json.Value {
@@ -299,6 +304,9 @@ test "parseDeclareResponse reads the file globs, the rules and the options" {
     try testing.expect(decl.coversAny());
     try testing.expectEqual(OptionType.strings, decl.options[0].type);
     try testing.expectEqual(0, (try parseDeclareResponse(a, "tf", "{\"protocol\":3,\"files\":[],\"rules\":[]}", null)).options.len);
+    try testing.expectEqual(0, decl.paths.len);
+    const listed = try parseDeclareResponse(a, "go", "{\"protocol\":3,\"files\":[\"**/*.go\"],\"paths\":[\"**\"],\"rules\":[]}", null);
+    try testing.expectEqualStrings("**", listed.paths[0]);
 }
 
 test "parseDeclareResponse rejects a malformed declaration, naming the plugin" {
@@ -313,6 +321,8 @@ test "parseDeclareResponse rejects a malformed declaration, naming the plugin" {
         .{ .json = "{\"protocol\":3,\"rules\":[]}", .msg = "\"files\" is missing" },
         .{ .json = "{\"protocol\":3,\"files\":[\"/abs/**\"],\"rules\":[]}", .msg = "file glob \"/abs/**\" is not workspace-relative" },
         .{ .json = "{\"protocol\":3,\"files\":[]}", .msg = "\"rules\" is missing" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"paths\":[\"\"],\"rules\":[]}", .msg = "path glob \"\" is not workspace-relative" },
+        .{ .json = "{\"protocol\":3,\"files\":[],\"paths\":\"**\",\"rules\":[]}", .msg = "\"paths\" is not an array" },
         .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"a\",\"kind\":\"maybe\"," ++ r ++ "}]}", .msg = "rule \"a\" has kind \"maybe\" (expected \"required\", \"default\" or \"existing\")" },
         .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"a b\",\"kind\":\"default\"," ++ r ++ "}]}", .msg = "rule \"a b\" is not a bare KDL identifier" },
         .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[{\"rule\":\"*\",\"kind\":\"default\"," ++ r ++ "}]}", .msg = "rule \"*\" must have kind \"existing\"" },

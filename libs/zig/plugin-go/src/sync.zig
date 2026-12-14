@@ -4,9 +4,13 @@ const sdk = @import("sindri_plugin");
 const go_mod = @import("go_mod.zig");
 const go_source = @import("go_source.zig");
 const go_root = @import("go_root.zig");
+const embed = @import("embed.zig");
+const kdl = @import("kdl");
 const path = @import("path.zig");
 
-pub const file_globs = [_][]const u8{ "**/*.go", "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum" };
+pub const file_globs = [_][]const u8{ "**/*.go", "**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/BUILD.kdl" };
+
+pub const path_globs = [_][]const u8{"**"};
 
 pub const workspace_target = "go-workspace";
 
@@ -33,17 +37,17 @@ const companions = [_]Companion{
 const rules = [_]sdk.sync.Rule{
     .{ .rule = workspace_rule, .kind = .required, .name = workspace_target, .when = "every go.work, and every go.mod outside one; every Go target depends on it" },
     .{ .rule = third_party_rule, .kind = .required, .when = "every third-party package a Go workspace's packages import, in the workspace root, named after its import path" },
-    .{ .rule = library_rule, .kind = .required, .when = "every Go package other than main, named after its import path" },
-    .{ .rule = binary_rule, .kind = .default, .when = "every main package, named after its import path" },
+    .{ .rule = library_rule, .kind = .required, .when = "every Go package other than main, named after its import path, and every other go_library its BUILD.kdl has" },
+    .{ .rule = binary_rule, .kind = .default, .when = "every main package, named after its import path, and every other go_binary its BUILD.kdl has" },
 } ++ companionRules();
 
 fn companionRules() [companions.len]sdk.sync.Rule {
     var out: [companions.len]sdk.sync.Rule = undefined;
-    for (companions, &out) |c, *r| r.* = .{ .rule = c.rule, .kind = .default, .name = c.name, .when = c.when };
+    for (companions, &out) |c, *r| r.* = .{ .rule = c.rule, .kind = .default, .name = c.name, .when = c.when ++ ", and every other " ++ c.rule ++ " its BUILD.kdl has" };
     return out;
 }
 
-pub const declaration: sdk.sync.Declaration = .{ .files = &file_globs, .rules = &rules };
+pub const declaration: sdk.sync.Declaration = .{ .files = &file_globs, .paths = &path_globs, .rules = &rules };
 
 const reserved = blk: {
     var names: [companions.len + 1][]const u8 = undefined;
@@ -91,9 +95,14 @@ pub fn isGoFile(p: []const u8) bool {
     return std.mem.endsWith(u8, base, ".go") and base.len > 3 and base[0] != '.' and base[0] != '_' and !path.ignoredDir(path.dirname(p));
 }
 
-pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message: *[]const u8) Error![]const Target {
+pub fn resolve(a: Allocator, files: []const File, paths: ?[]const []const u8, skips: sdk.sync.Skips, message: *[]const u8) Error![]const Target {
     var fm: go_root.FileMap = .empty;
+    var builds: std.StringHashMapUnmanaged(File) = .empty;
     for (files) |f| {
+        if (std.mem.eql(u8, path.basename(f.path), "BUILD.kdl")) {
+            try builds.put(a, path.dirname(f.path), f);
+            continue;
+        }
         if (!path.ignoredDir(path.dirname(f.path))) try fm.put(a, f.path, f.contents);
     }
 
@@ -173,6 +182,11 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
         const root_dir = root_of.get(module_dir).?;
 
         const ws: Dep = .{ .target = .{ .dir = root_dir, .name = workspace_target } };
+        const embeds = for (all.items) |s| {
+            if (s.source.embeds.len > 0) break true;
+        } else false;
+        const listing: ?embed.Listing = if (paths) |p| (if (embeds) try listingOf(a, dir, p) else .{ .paths = &.{} }) else null;
+        var derived: std.ArrayList([]const u8) = .empty;
         const root_imports = third_party.getPtr(root_dir).?;
         for (all.items) |s| for (s.source.imports) |imp| {
             if (isThirdParty(imp, module_paths)) try root_imports.put(a, imp, {});
@@ -188,9 +202,10 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
                     break;
                 }
             }
-            var t = try fileTarget(a, dir, if (binary) binary_rule else library_rule, name, non_test.items, ws, true);
+            var t = try fileTarget(a, dir, if (binary) binary_rule else library_rule, name, non_test.items, ws, listing, true);
             t.provides = try a.dupe([]const u8, &.{import_path});
             try out.append(a, t);
+            try derived.append(a, name);
         }
         var has_tests = false;
         for (all.items) |s| {
@@ -198,7 +213,18 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
         }
         for (companions) |c| {
             if (c.tests_only and !has_tests) continue;
-            try out.append(a, try fileTarget(a, dir, c.rule, c.name, all.items, if (c.reads_deps) ws else null, c.reads_deps));
+            try out.append(a, try fileTarget(a, dir, c.rule, c.name, all.items, if (c.reads_deps) ws else null, listing, c.reads_deps));
+            try derived.append(a, c.name);
+        }
+        const build = builds.get(dir) orelse continue;
+        for (try existingTargets(a, build, message)) |e| {
+            if (containsStr(derived.items, e.name)) continue;
+            const is_package = std.mem.eql(u8, e.rule, library_rule) or std.mem.eql(u8, e.rule, binary_rule);
+            if (is_package and package_name == null) continue;
+            const reads_deps = for (companions) |c| {
+                if (std.mem.eql(u8, c.rule, e.rule)) break c.reads_deps;
+            } else true;
+            try out.append(a, try fileTarget(a, dir, e.rule, e.name, if (is_package) non_test.items else all.items, if (reads_deps) ws else null, listing, reads_deps));
         }
     }
 
@@ -325,13 +351,62 @@ fn nearestModule(modules: *const std.StringHashMapUnmanaged([]const u8), dir: []
     }
 }
 
-fn fileTarget(a: Allocator, dir: []const u8, rule: []const u8, name: []const u8, scanned: []const Scanned, ws: ?Dep, embeds: bool) Allocator.Error!Target {
+const Existing = struct { rule: []const u8, name: []const u8 };
+
+const go_rules = [_][]const u8{ library_rule, binary_rule } ++ blk: {
+    var names: [companions.len][]const u8 = undefined;
+    for (companions, &names) |c, *n| n.* = c.rule;
+    break :blk names;
+};
+
+fn existingTargets(a: Allocator, build: File, message: *[]const u8) Error![]const Existing {
+    const doc = kdl.parse(a, build.contents) catch {
+        message.* = try std.fmt.allocPrint(a, "{s}: not valid KDL", .{build.path});
+        return error.InvalidInput;
+    };
+    var found: std.ArrayList(Existing) = .empty;
+    for (doc.nodes) |node| {
+        if (!containsStr(&go_rules, node.name) or node.args.len == 0) continue;
+        if (node.args[0].asString()) |n| try found.append(a, .{ .rule = node.name, .name = n });
+    }
+    return found.items;
+}
+
+fn containsStr(items: []const []const u8, s: []const u8) bool {
+    for (items) |item| {
+        if (std.mem.eql(u8, item, s)) return true;
+    }
+    return false;
+}
+
+fn listingOf(a: Allocator, dir: []const u8, paths: []const []const u8) Allocator.Error!embed.Listing {
+    var rels: std.ArrayList([]const u8) = .empty;
+    var nested: std.ArrayList([]const u8) = .empty;
+    for (paths) |p| {
+        const rel = path.under(dir, p) orelse continue;
+        if (rel.len == 0) continue;
+        try rels.append(a, rel);
+        if (std.mem.eql(u8, path.basename(rel), "go.mod") and path.dirname(rel).len > 0) try nested.append(a, path.dirname(rel));
+    }
+    return .{ .paths = rels.items, .modules = nested.items };
+}
+
+fn fileTarget(a: Allocator, dir: []const u8, rule: []const u8, name: []const u8, scanned: []const Scanned, ws: ?Dep, listing: ?embed.Listing, embeds: bool) Allocator.Error!Target {
     var srcs: std.ArrayList([]const u8) = .empty;
     var globs: std.ArrayList([]const u8) = .empty;
+    var owned: std.ArrayList([]const u8) = .empty;
     var imports: std.ArrayList([]const u8) = .empty;
     for (scanned) |s| {
         try srcs.append(a, s.name);
+        try owned.append(a, s.name);
         if (embeds) for (s.source.embeds) |pattern| {
+            if (listing) |l| {
+                const m = try embed.resolve(a, pattern, l);
+                try owned.appendSlice(a, m.files);
+                try srcs.appendSlice(a, m.literals);
+                try globs.appendSlice(a, m.globs);
+                continue;
+            }
             const p = std.mem.cutPrefix(u8, pattern, "all:") orelse pattern;
             try globs.append(a, p);
             try globs.append(a, try std.mem.concat(a, u8, &.{ p, "/**" }));
@@ -352,7 +427,7 @@ fn fileTarget(a: Allocator, dir: []const u8, rule: []const u8, name: []const u8,
         .name = name,
         .srcs = sorted_srcs,
         .globs = try path.sortedUnique(a, globs.items),
-        .files = if (globs.items.len == 0) sorted_srcs else null,
+        .files = if (listing != null or globs.items.len == 0) try path.sortedUnique(a, owned.items) else null,
         .deps = deps.items,
     };
 }

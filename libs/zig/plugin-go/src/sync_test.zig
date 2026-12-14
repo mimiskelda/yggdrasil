@@ -37,7 +37,7 @@ fn summary(a: std.mem.Allocator, targets: []const sync.Target) ![]const []const 
 }
 
 fn run(a: std.mem.Allocator, files: []const File, message: *[]const u8) ![]const sync.Target {
-    return sync.resolve(a, files, .{}, message);
+    return sync.resolve(a, files, null, .{}, message);
 }
 
 fn expectSummary(files: []const File, expected: []const []const u8) !void {
@@ -45,11 +45,15 @@ fn expectSummary(files: []const File, expected: []const []const u8) !void {
 }
 
 fn expectSkippedSummary(files: []const File, skip: []const sdk.sync.Skip, expected: []const []const u8) !void {
+    try expectListedSummary(files, null, skip, expected);
+}
+
+fn expectListedSummary(files: []const File, paths: ?[]const []const u8, skip: []const sdk.sync.Skip, expected: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var message: []const u8 = "";
-    const targets = sync.resolve(a, files, .{ .list = skip }, &message) catch |err| {
+    const targets = sync.resolve(a, files, paths, .{ .list = skip }, &message) catch |err| {
         std.debug.print("{s}\n", .{message});
         return err;
     };
@@ -153,7 +157,7 @@ test "go.work errors: a use without go.mod, a replace outside the workspace, a m
     }, "svc/go.mod:2: require block is not closed");
 }
 
-test "embeds become globs and drop files except on fmt targets; reserved names get a suffix; import C is skipped" {
+test "without a path listing (an older Sindri), embeds become globs and drop files except on fmt targets; reserved names get a suffix; import C is skipped" {
     try expectSummary(&.{
         .{ .path = "go.mod", .contents = "module example.com/m\n" },
         .{ .path = "web/web.go", .contents = "package web\n\nimport (\n\t\"C\"\n\t\"embed\"\n)\n\n//go:embed static all:tmpl\nvar fs embed.FS\n" },
@@ -169,6 +173,118 @@ test "embeds become globs and drop files except on fmt targets; reserved names g
         "web:fmt go_fmt srcs=web.go",
         "web:fmt-check go_fmt_check srcs=web.go",
     });
+}
+
+const embedding = [_]File{
+    .{ .path = "go.mod", .contents = "module example.com/m\n" },
+    .{ .path = "web/web.go", .contents = "package web\n\nimport \"embed\"\n\n//go:embed version.json static all:tmpl *.txt gone.json\nvar fs embed.FS\n" },
+    .{ .path = "web/web_test.go", .contents = "package web\n\nimport _ \"embed\"\n\n//go:embed testdata/f[a-z].json\nvar fixture []byte\n" },
+    .{ .path = "web/mod/go.mod", .contents = "module example.com/m/web/mod\n" },
+};
+
+const embedding_paths = [_][]const u8{
+    "go.mod",               "other/version.json", "web/BUILD.kdl",      "web/a.txt",
+    "web/b.txt",            "web/mod/go.mod",     "web/mod/static.txt", "web/static/.keep",
+    "web/static/_x/y",      "web/static/app.css", "web/static/js/a.js", "web/testdata/fa.json",
+    "web/testdata/f1.json", "web/tmpl/.hidden",   "web/tmpl/page.html", "web/version.json",
+    "web/web.go",           "web/web_test.go",
+};
+
+test "with a path listing, embeds resolve to the files Go embeds, so every target keeps its files" {
+    try expectListedSummary(&embedding, &embedding_paths, &.{}, &.{
+        ":go-workspace go_workspace srcs=go.mod",
+        "web:web go_library srcs=version.json,web.go globs=*.txt,static/**,tmpl/** files=a.txt,b.txt,static/app.css,static/js/a.js,tmpl/.hidden,tmpl/page.html,version.json,web.go provides=example.com/m/web deps=//:go-workspace,embed",
+        "web:test go_test srcs=testdata/fa.json,version.json,web.go,web_test.go globs=*.txt,static/**,tmpl/** files=a.txt,b.txt,static/app.css,static/js/a.js,testdata/fa.json,tmpl/.hidden,tmpl/page.html,version.json,web.go,web_test.go deps=//:go-workspace,embed",
+        "web:vet go_vet srcs=testdata/fa.json,version.json,web.go,web_test.go globs=*.txt,static/**,tmpl/** files=a.txt,b.txt,static/app.css,static/js/a.js,testdata/fa.json,tmpl/.hidden,tmpl/page.html,version.json,web.go,web_test.go deps=//:go-workspace,embed",
+        "web:fmt go_fmt srcs=web.go,web_test.go",
+        "web:fmt-check go_fmt_check srcs=web.go,web_test.go",
+        "web/mod:go-workspace go_workspace srcs=go.mod",
+    });
+}
+
+const with_native = [_]File{
+    .{ .path = "go.mod", .contents = "module example.com/m\n" },
+    .{ .path = "cmd/tool/main.go", .contents = "package main\n\nimport (\n\t_ \"embed\"\n\t\"example.com/m/lib\"\n)\n\n//go:embed version.json\nvar v []byte\n" },
+    .{ .path = "cmd/tool/extra.go", .contents = "package main\n" },
+    .{ .path = "cmd/tool/main_test.go", .contents = "package main\n\nimport \"testing\"\n" },
+    .{ .path = "cmd/tool/BUILD.kdl", .contents =
+    \\go_binary "tool" { srcs "main.go" }
+    \\go_binary "native" {
+    \\    srcs "main.go" "version.json"
+    \\    goos "linux"
+    \\}
+    \\go_test "integration" { srcs "main_test.go" }
+    \\go_fmt_check "lint"
+    \\genrule "gen" { outs "x" }
+    \\
+    },
+    .{ .path = "lib/lib.go", .contents = "package lib\n" },
+    .{ .path = "lib/BUILD.kdl", .contents = "go_binary \"stray\"\ngo_library \"lib\"\n" },
+    .{ .path = "tests/only_test.go", .contents = "package tests\n" },
+    .{ .path = "tests/BUILD.kdl", .contents = "go_library \"tests\"\ngo_vet \"vet2\"\n" },
+};
+
+const native_paths = [_][]const u8{ "cmd/tool/BUILD.kdl", "cmd/tool/extra.go", "cmd/tool/main.go", "cmd/tool/main_test.go", "cmd/tool/version.json", "go.mod", "lib/lib.go", "tests/only_test.go" };
+
+test "every other Go target a package's BUILD.kdl has is maintained like the target of its rule" {
+    try expectListedSummary(&with_native, &native_paths, &.{}, &.{
+        ":go-workspace go_workspace srcs=go.mod",
+        "cmd/tool:tool go_binary srcs=extra.go,main.go,version.json provides=example.com/m/cmd/tool deps=//:go-workspace,embed,example.com/m/lib",
+        "cmd/tool:test go_test srcs=extra.go,main.go,main_test.go,version.json deps=//:go-workspace,embed,example.com/m/lib,testing",
+        "cmd/tool:vet go_vet srcs=extra.go,main.go,main_test.go,version.json deps=//:go-workspace,embed,example.com/m/lib,testing",
+        "cmd/tool:fmt go_fmt srcs=extra.go,main.go,main_test.go",
+        "cmd/tool:fmt-check go_fmt_check srcs=extra.go,main.go,main_test.go",
+        "cmd/tool:native go_binary srcs=extra.go,main.go,version.json deps=//:go-workspace,embed,example.com/m/lib",
+        "cmd/tool:integration go_test srcs=extra.go,main.go,main_test.go,version.json deps=//:go-workspace,embed,example.com/m/lib,testing",
+        "cmd/tool:lint go_fmt_check srcs=extra.go,main.go,main_test.go",
+        "lib:lib go_library srcs=lib.go provides=example.com/m/lib deps=//:go-workspace",
+        "lib:vet go_vet srcs=lib.go deps=//:go-workspace",
+        "lib:fmt go_fmt srcs=lib.go",
+        "lib:fmt-check go_fmt_check srcs=lib.go",
+        "lib:stray go_binary srcs=lib.go deps=//:go-workspace",
+        "tests:test go_test srcs=only_test.go deps=//:go-workspace",
+        "tests:vet go_vet srcs=only_test.go deps=//:go-workspace",
+        "tests:fmt go_fmt srcs=only_test.go",
+        "tests:fmt-check go_fmt_check srcs=only_test.go",
+        "tests:vet2 go_vet srcs=only_test.go deps=//:go-workspace",
+    });
+}
+
+test "a skipped rule drops its other targets too" {
+    try expectListedSummary(&with_native, &native_paths, &.{ .{ .rule = "go_binary", .in = &.{"**"} }, .{ .rule = "go_test", .in = &.{"**"} }, .{ .rule = "go_vet", .in = &.{"**"} }, .{ .rule = "go_fmt", .in = &.{"**"} }, .{ .rule = "go_fmt_check", .in = &.{"**"} } }, &.{
+        ":go-workspace go_workspace srcs=go.mod",
+        "lib:lib go_library srcs=lib.go provides=example.com/m/lib deps=//:go-workspace",
+    });
+}
+
+test "a package's BUILD.kdl that is not KDL fails naming it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var message: []const u8 = "";
+    try testing.expectError(error.InvalidInput, sync.resolve(arena.allocator(), &.{
+        .{ .path = "go.mod", .contents = "module example.com/m\n" },
+        .{ .path = "a/a.go", .contents = "package a\n" },
+        .{ .path = "a/BUILD.kdl", .contents = "go_library \"a\" {" },
+        .{ .path = "b/BUILD.kdl", .contents = "not { kdl" },
+    }, null, .{}, &message));
+    try testing.expectEqualStrings("a/BUILD.kdl: not valid KDL", message);
+}
+
+test "Go's path.Match: stars, single characters, classes and escapes within one name" {
+    const m = root.embed.matchName;
+    try testing.expect(m("*.txt", "a.txt"));
+    try testing.expect(m("*.txt", ".txt"));
+    try testing.expect(!m("*.txt", "a.txt.bak"));
+    try testing.expect(m("a?c", "abc"));
+    try testing.expect(m("a?c", "a\u{e9}c"));
+    try testing.expect(!m("a?c", "ac"));
+    try testing.expect(m("f[a-c].json", "fb.json"));
+    try testing.expect(!m("f[a-c].json", "fd.json"));
+    try testing.expect(m("f[^a-c].json", "fd.json"));
+    try testing.expect(m("f[xa-cz]", "fz"));
+    try testing.expect(m("a\\*b", "a*b"));
+    try testing.expect(!m("a\\*b", "axb"));
+    try testing.expect(!m("[a-", "a"));
 }
 
 test "a local replace target without go.mod fails naming the file and line" {
@@ -208,15 +324,15 @@ test "the declare request lists the file globs and every rule sync can emit" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     try testing.expectEqualStrings(
-        "{\"protocol\":3,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\"],\"rules\":[" ++
+        "{\"protocol\":3,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\",\"**/BUILD.kdl\"],\"paths\":[\"**\"],\"rules\":[" ++
             "{\"rule\":\"go_workspace\",\"kind\":\"required\",\"name\":\"go-workspace\",\"when\":\"every go.work, and every go.mod outside one; every Go target depends on it\"}," ++
             "{\"rule\":\"go_third_party\",\"kind\":\"required\",\"when\":\"every third-party package a Go workspace's packages import, in the workspace root, named after its import path\"}," ++
-            "{\"rule\":\"go_library\",\"kind\":\"required\",\"when\":\"every Go package other than main, named after its import path\"}," ++
-            "{\"rule\":\"go_binary\",\"kind\":\"default\",\"when\":\"every main package, named after its import path\"}," ++
-            "{\"rule\":\"go_test\",\"kind\":\"default\",\"name\":\"test\",\"when\":\"every package with _test.go files\"}," ++
-            "{\"rule\":\"go_vet\",\"kind\":\"default\",\"name\":\"vet\",\"when\":\"every package\"}," ++
-            "{\"rule\":\"go_fmt\",\"kind\":\"default\",\"name\":\"fmt\",\"when\":\"every package\"}," ++
-            "{\"rule\":\"go_fmt_check\",\"kind\":\"default\",\"name\":\"fmt-check\",\"when\":\"every package\"}" ++
+            "{\"rule\":\"go_library\",\"kind\":\"required\",\"when\":\"every Go package other than main, named after its import path, and every other go_library its BUILD.kdl has\"}," ++
+            "{\"rule\":\"go_binary\",\"kind\":\"default\",\"when\":\"every main package, named after its import path, and every other go_binary its BUILD.kdl has\"}," ++
+            "{\"rule\":\"go_test\",\"kind\":\"default\",\"name\":\"test\",\"when\":\"every package with _test.go files, and every other go_test its BUILD.kdl has\"}," ++
+            "{\"rule\":\"go_vet\",\"kind\":\"default\",\"name\":\"vet\",\"when\":\"every package, and every other go_vet its BUILD.kdl has\"}," ++
+            "{\"rule\":\"go_fmt\",\"kind\":\"default\",\"name\":\"fmt\",\"when\":\"every package, and every other go_fmt its BUILD.kdl has\"}," ++
+            "{\"rule\":\"go_fmt_check\",\"kind\":\"default\",\"name\":\"fmt-check\",\"when\":\"every package, and every other go_fmt_check its BUILD.kdl has\"}" ++
             "],\"options\":[]}",
         try root.resolve(arena.allocator(), "{\"protocol\":3,\"request\":\"declare\"}"),
     );
