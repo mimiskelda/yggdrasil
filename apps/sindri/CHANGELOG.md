@@ -1,5 +1,12 @@
 # Changelog
 
+## [7.1.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v7.0.1...sindri-v7.1.0) (2026-12-14)
+
+
+### Features
+
+* **plugin-go:** keep srcs of embedding and hand-written Go targets in line ([#193](https://github.com/mimiskelda/yggdrasil/issues/193)) ([1016049](https://github.com/mimiskelda/yggdrasil/commit/1016049647701a6d2aa234f76dfeda8a4ea0175c))
+
 ## [7.0.1](https://github.com/mimiskelda/yggdrasil/compare/sindri-v7.0.0...sindri-v7.0.1) (2026-12-12)
 
 
