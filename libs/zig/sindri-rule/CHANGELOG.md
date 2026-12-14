@@ -1,5 +1,16 @@
 # Changelog
 
+## [4.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v3.0.0...sindri-rule-v4.0.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **build-rules:** GoToolsInfo, GoThirdPartyInfo and GoPackageInfo carry vet facts; go_workspace, go_library, go_binary, go_test and go_vet must come from the same rules release.
+
+### Features
+
+* **build-rules:** Go vet facts between packages and per-package cross builds ([#194](https://github.com/mimiskelda/yggdrasil/issues/194)) ([c6f7564](https://github.com/mimiskelda/yggdrasil/commit/c6f75646e103aadf1d42df5bb748895bc5ec5463))
+
 ## [3.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v2.2.0...sindri-rule-v3.0.0) (2026-12-14)
 
 
