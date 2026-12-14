@@ -26,31 +26,39 @@ toolchain "go" version="1.27.5" strip_components=1 {
 }
 ```
 
-The plugin node declares no store: each `go_workspace` target defines the store of its own lock files ([Declaring a store](#declaring-a-store)), so a `go.work` with modules `app` and `lib` uses the same node. The workspace also pins the [build rules](../build-rules/README.md#go), which provide the `go_*` rules. Then run `./sindri sync` and commit the `BUILD.kdl` files; nothing else is generated. Sync writes the root `BUILD.kdl`'s Go targets, for one root `go.mod`:
+The plugin node declares no store: each `go_workspace` target defines the store of its own lock files ([Declaring a store](#declaring-a-store)), so a `go.work` with modules `app` and `lib` uses the same node. The workspace also pins the [build rules](../build-rules/README.md#go), which provide the `go_*` rules. Then run `./sindri sync` and commit the `BUILD.kdl` files; nothing else is generated. Sync writes the root `BUILD.kdl`'s Go targets, for one root `go.mod` whose packages import `rsc.io/quote/v3` and `github.com/google/uuid`:
 
 ```kdl
 go_workspace "go-workspace" {
     srcs "go.mod" "go.sum"
+    deps ":github.com_google_uuid" ":rsc.io_quote_v3"
 }
 
+go_third_party "github.com_google_uuid" {
+    importpath "github.com/google/uuid"
+}
+
+go_third_party "rsc.io_quote_v3" {
+    importpath "rsc.io/quote/v3"
+}
 ```
 
-and, in each package directory, for example `apps/a` (`package main`, with tests):
+and, in each package directory, for example `apps/a` (`package main`, with tests, importing `rsc.io/quote/v3` from `main.go` and `github.com/google/uuid` only from `main_test.go`):
 
 ```kdl
 go_binary "a" {
     srcs "main.go"
-    deps "//:go-workspace" "//libs/go/x"
+    deps "//:go-workspace" "//:rsc.io_quote_v3" "//libs/go/x"
 }
 
 go_test "test" {
     srcs "main.go" "main_test.go"
-    deps "//:go-workspace" "//libs/go/x"
+    deps "//:github.com_google_uuid" "//:go-workspace" "//:rsc.io_quote_v3" "//libs/go/x"
 }
 
 go_vet "vet" {
     srcs "main.go" "main_test.go"
-    deps "//:go-workspace" "//libs/go/x"
+    deps "//:github.com_google_uuid" "//:go-workspace" "//:rsc.io_quote_v3" "//libs/go/x"
 }
 
 go_fmt "fmt" {
@@ -67,9 +75,10 @@ go_fmt_check "fmt-check" {
 Sync reads `**/*.go`, `**/go.mod`, `**/go.sum`, `**/go.work` and `**/go.work.sum` within the plugin's `include`/`exclude`.
 
 - **Go workspace roots.** A root is the directory of a `go.work`, or of a `go.mod` that is not a `use` module of one. Each root gets `go_workspace "go-workspace"`, whose `srcs` are its lock inputs: the `go.work` and `go.work.sum`, each main module's `go.mod` and `go.sum`, and the `go.mod` of each local-directory `replace` target. A `use` directory or local `replace` target outside the root fails sync.
+- **Third-party packages.** Each root gets one `go_third_party` target, in the root's directory, for every third-party import path that a `.go` file (test files included) of a package under the root imports. An import is third-party when it is not `"C"`, its first path element contains a `.` (so it is not standard library), and it is not a workspace package: neither equal to nor under (at a `/` boundary) the module path of any `go.mod` sync read, other roots' modules and local `replace` targets included. The target is named after the import path with every `/` (and `:` or `\`) replaced by `_`, so `rsc.io/quote/v3` becomes `rsc.io_quote_v3`; a name that another target in that directory already has, or that two import paths share, gets `-2`, `-3`, ... in import path order. It has no `srcs` and no deps, and gets `importpath "<path>"` when sync creates it. The root's `go_workspace` target depends on all of them, so the third-party packages are known when the workspace is analysed.
 - **Store.** Sync writes no store: the `go_workspace` target defines it from the `go.sum` and `go.work.sum` files among its `srcs`. A module without dependencies has no `go.sum` and defines no store.
 - **Packages.** A package is a directory with `.go` files under a module's `go.mod`. Directories named `testdata` or `vendor`, or starting with `.` or `_`, and files starting with `.` or `_` are skipped, as Go skips them. A file whose `//go:build` constraint cannot hold without the `ignore` tag is skipped; other constraints (`windows`, `linux && arm64`) keep the file, so `srcs` cover every platform. Each package gets `go_library "<name>"`, or `go_binary "<name>"` for `package main`, named after the import path's last element (`-lib` / `-bin` appended for a name the other targets use), with the non-test files and `provides` its import path; `go_test "test"` when it has `_test.go` files; `go_vet "vet"`, `go_fmt "fmt"` and `go_fmt_check "fmt-check"`. Test and vet targets list every file of the package.
-- **Deps.** Every target but the fmt ones depends on its root's `go-workspace`. An import of a workspace package (across modules in a `go.work` too) becomes a dep on that package's library target; standard library and third-party imports are left to the store, and `import "C"` is ignored (cgo is not supported).
+- **Deps.** Every target but the fmt ones depends on its root's `go-workspace`. An import of a workspace package (across modules in a `go.work` too) becomes a dep on that package's library target, and a third-party import a dep on its root's `go_third_party` target for that import path; library and binary targets count only their non-test files' imports, test and vet targets every file's. Standard library imports are left to the toolchain, and `import "C"` is ignored (cgo is not supported).
 - **Embedded files.** `//go:embed` patterns become `globs` of the created library, binary, test and vet targets (`p` and `p/**`, since sync sees only `.go` files). Sync then leaves those targets' `srcs` alone, so keep them in line by hand. The fmt targets list only `.go` files and stay in line.
 
 ### Rules and skips
@@ -79,6 +88,7 @@ The plugin answers Sindri's `declare` request with the files above and every rul
 | Rule | Kind | Default name | When |
 |:--|:--|:--|:--|
 | `go_workspace` | required | `go-workspace` | every `go.work`, and every `go.mod` outside one; every Go target depends on it |
+| `go_third_party` | required | the import path, `/` replaced by `_` | every third-party package a Go workspace's packages import, in the workspace root |
 | `go_library` | required | the import path's last element | every Go package other than `main` |
 | `go_binary` | default | the import path's last element | every `main` package |
 | `go_test` | default | `test` | every package with `_test.go` files |
@@ -98,7 +108,7 @@ plugin "go" wasm="//libs/zig/plugin-go:wasm" {
 }
 ```
 
-The plugin returns no target of a skipped rule in a skipped directory, and no other target keeps a dep on one. A target of a skipped rule already in a `BUILD.kdl` stays as written, untouched by `sync`. The names stay the same: a package named `test` is still `test-lib` with `go_test` skipped. `go_workspace` and `go_library` are required and cannot be skipped; use `exclude` to keep the plugin out of a directory. A `default` rule the workspace does not provide is skipped with a warning.
+The plugin returns no target of a skipped rule in a skipped directory, and no other target keeps a dep on one. A target of a skipped rule already in a `BUILD.kdl` stays as written, untouched by `sync`. The names stay the same: a package named `test` is still `test-lib` with `go_test` skipped. `go_workspace`, `go_third_party` and `go_library` are required and cannot be skipped; use `exclude` to keep the plugin out of a directory. A `default` rule the workspace does not provide is skipped with a warning.
 
 ## Affected
 
@@ -107,7 +117,7 @@ Every Go target reads its root's lock files through `go-workspace`, so without h
 - **Inputs.** The plugin asks for every `.go` file, `go.mod`, `go.sum`, `go.work` and `go.work.sum` at the merge base and in the working tree. For each Go workspace root whose lock files changed, it uses the store that lists the root's lock files (the one its `go_workspace` target defines), and reads from it round by round ([affected protocol 3](../../../apps/sindri/README.md#writing-an-affected-plugin)): the `go.mod` of each module the module graph loads (`cache/download/<esc mod>/@v/<esc ver>.mod`), each reached module's `.ziphash`, and the `.go` files of each package directory its imports reach (`<esc mod>@<esc ver>/<dir>/*.go`). Sindri materialises the store for the working-tree lock files if it is not on disk yet. Only that store is read; the merge base's modules are never fetched.
 - **Closure.** A candidate's closure starts at its package's non-test files, plus its `_test.go` files for `go_test` and `go_vet`, and follows imports through workspace packages and through the non-test files of third-party packages. Build constraints are ignored, except that a file that needs the `ignore` tag is skipped, so the closure covers every platform and custom tag. Each import is checked against every module path that is a path prefix of it (nested modules included), and read from each such module's single pinned version.
 - **Stable modules.** A module is unchanged when its `go.sum` / `go.work.sum` zip pins are the same at both revisions and name one version `v`, the module graph the plugin rebuilds from the store selects `v`, and either the workspace's `require` lines for it are unchanged with `v` as their highest version, or no module whose requirement changed can reach it in the module graph. Graph pruning follows Go: a pruned module (`go` 1.17 or later) contributes only its own requirements, and an unpruned one its whole requirement graph. A module that is replaced by another module, or excluded, never counts as unchanged.
-- **Decision.** The plugin keeps a `go_library`, `go_binary`, `go_test` or `go_vet` candidate when its closure touches a module that is not unchanged, when its module's `go.mod` changed a directive other than `require`, `exclude`, `replace` and `retract` (`go`, `toolchain`, `godebug`, `tool`, `ignore` or an unknown one), or when its package cannot be read. It keeps every Go candidate of a root when `go.work` changed, when a `replace` or `exclude` directive changed, when a local replacement's `go.mod` changed, when a `go.mod` hash changed for the same version, when the root cannot be read at either revision, or when a `go.mod` the module graph needs is missing from the store or no store lists the root's lock files. It also keeps every candidate of another rule and every reader of a lock file that no root covers, and never names a `go_workspace` target. Dependents follow as usual. So a `go.sum`-only change that no closure reaches affects no Go target, and a bump of a module that only one app reaches, directly or transitively, affects only that app.
+- **Decision.** The plugin keeps a `go_library`, `go_binary`, `go_test` or `go_vet` candidate when its closure touches a module that is not unchanged, when its module's `go.mod` changed a directive other than `require`, `exclude`, `replace` and `retract` (`go`, `toolchain`, `godebug`, `tool`, `ignore` or an unknown one), or when its package cannot be read. It keeps every Go candidate of a root when `go.work` changed, when a `replace` or `exclude` directive changed, when a local replacement's `go.mod` changed, when a `go.mod` hash changed for the same version, when the root cannot be read at either revision, or when a `go.mod` the module graph needs is missing from the store or no store lists the root's lock files. It also keeps every candidate of another rule and every reader of a lock file that no root covers, and never names a `go_workspace` or `go_third_party` target. Dependents follow as usual. So a `go.sum`-only change that no closure reaches affects no Go target, and a bump of a module that only one app reaches, directly or transitively, affects only that app.
 - **Fallback.** A module that the closure reaches, pinned by one zip line, whose sources or `.ziphash` are missing from the store makes the plugin answer `global`, and Sindri falls back to every target that reads the changed file; so does a store that cannot be installed. Sindri falls back the same way when a read breaks one of its caps. An import of a module with no zip pin at either revision is not a change: Go builds neither revision.
 
 ## Declaring a store

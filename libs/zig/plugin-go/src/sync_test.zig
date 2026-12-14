@@ -30,6 +30,7 @@ fn summary(a: std.mem.Allocator, targets: []const sync.Target) ![]const []const 
             .target => |x| try std.fmt.allocPrint(a, "//{s}:{s}", .{ x.dir, x.name }),
         });
         try list(a, &line, "deps", deps.items);
+        for (t.attrs) |attr| try line.print(a, " {s}={s}", .{ attr.key, attr.value });
         try out.append(a, line.items);
     }
     return out.items;
@@ -80,14 +81,15 @@ const single = [_]File{
 
 test "one root go.mod with two apps and a shared library" {
     try expectSummary(&single, &.{
-        ":go-workspace go_workspace srcs=go.mod,go.sum",
+        ":go-workspace go_workspace srcs=go.mod,go.sum deps=//:rsc.io_quote_v3",
+        ":rsc.io_quote_v3 go_third_party importpath=rsc.io/quote/v3",
         "apps/a:a go_binary srcs=main.go provides=example.com/mono/apps/a deps=//:go-workspace,example.com/mono/libs/greet,fmt",
         "apps/a:test go_test srcs=main.go,main_test.go deps=//:go-workspace,example.com/mono/libs/greet,fmt,testing",
         "apps/a:vet go_vet srcs=main.go,main_test.go deps=//:go-workspace,example.com/mono/libs/greet,fmt,testing",
         "apps/a:fmt go_fmt srcs=main.go,main_test.go",
         "apps/a:fmt-check go_fmt_check srcs=main.go,main_test.go",
-        "apps/b:b go_binary srcs=main.go provides=example.com/mono/apps/b deps=//:go-workspace,example.com/mono/libs/greet,rsc.io/quote/v3",
-        "apps/b:vet go_vet srcs=main.go deps=//:go-workspace,example.com/mono/libs/greet,rsc.io/quote/v3",
+        "apps/b:b go_binary srcs=main.go provides=example.com/mono/apps/b deps=//:go-workspace,example.com/mono/libs/greet,//:rsc.io_quote_v3",
+        "apps/b:vet go_vet srcs=main.go deps=//:go-workspace,example.com/mono/libs/greet,//:rsc.io_quote_v3",
         "apps/b:fmt go_fmt srcs=main.go",
         "apps/b:fmt-check go_fmt_check srcs=main.go",
         "libs/greet:greet go_library srcs=greet.go,greet_windows.go provides=example.com/mono/libs/greet deps=//:go-workspace,syscall",
@@ -112,9 +114,10 @@ const work = [_]File{
 
 test "a go.work with three modules: cross-module imports become deps, every module's go.mod is a lock input" {
     try expectSummary(&work, &.{
-        ":go-workspace go_workspace srcs=app/go.mod,app/go.sum,go.work,go.work.sum,greet/go.mod,util/go.mod",
-        "app:app go_binary srcs=main.go provides=example.com/app deps=//:go-workspace,example.com/greet,rsc.io/quote/v3",
-        "app:vet go_vet srcs=main.go deps=//:go-workspace,example.com/greet,rsc.io/quote/v3",
+        ":go-workspace go_workspace srcs=app/go.mod,app/go.sum,go.work,go.work.sum,greet/go.mod,util/go.mod deps=//:rsc.io_quote_v3",
+        ":rsc.io_quote_v3 go_third_party importpath=rsc.io/quote/v3",
+        "app:app go_binary srcs=main.go provides=example.com/app deps=//:go-workspace,example.com/greet,//:rsc.io_quote_v3",
+        "app:vet go_vet srcs=main.go deps=//:go-workspace,example.com/greet,//:rsc.io_quote_v3",
         "app:fmt go_fmt srcs=main.go",
         "app:fmt-check go_fmt_check srcs=main.go",
         "greet:greet go_library srcs=greet.go provides=example.com/greet deps=//:go-workspace,example.com/util/strs",
@@ -128,14 +131,14 @@ test "a go.work with three modules: cross-module imports become deps, every modu
     });
 }
 
-test "the go_workspace target has no attributes" {
+test "the go_workspace target has no attributes, and a go_third_party target has only its import path" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const files = try std.json.Stringify.valueAlloc(a, work, .{});
     const request = try std.fmt.allocPrint(a, "{{\"protocol\":3,\"request\":\"resolve\",\"files\":{s},\"skip\":[],\"options\":{{}}}}", .{files});
     const out = try root.resolve(a, request);
-    try testing.expect(std.mem.startsWith(u8, out, "{\"protocol\":3,\"packages\":[{\"dir\":\"\",\"targets\":[{\"rule\":\"go_workspace\",\"name\":\"go-workspace\",\"srcs\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"globs\":[],\"files\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"provides\":[],\"deps\":[]}"));
+    try testing.expect(std.mem.startsWith(u8, out, "{\"protocol\":3,\"packages\":[{\"dir\":\"\",\"targets\":[{\"rule\":\"go_workspace\",\"name\":\"go-workspace\",\"srcs\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"globs\":[],\"files\":[\"app/go.mod\",\"app/go.sum\",\"go.work\",\"go.work.sum\",\"greet/go.mod\",\"util/go.mod\"],\"provides\":[],\"deps\":[{\"dir\":\"\",\"name\":\"rsc.io_quote_v3\"}]},{\"rule\":\"go_third_party\",\"name\":\"rsc.io_quote_v3\",\"srcs\":[],\"globs\":[],\"files\":[],\"provides\":[],\"deps\":[],\"attrs\":{\"importpath\":\"rsc.io/quote/v3\"}}"));
 }
 
 test "go.work errors: a use without go.mod, a replace outside the workspace, a malformed go.mod" {
@@ -207,6 +210,7 @@ test "the declare request lists the file globs and every rule sync can emit" {
     try testing.expectEqualStrings(
         "{\"protocol\":3,\"files\":[\"**/*.go\",\"**/go.mod\",\"**/go.sum\",\"**/go.work\",\"**/go.work.sum\"],\"rules\":[" ++
             "{\"rule\":\"go_workspace\",\"kind\":\"required\",\"name\":\"go-workspace\",\"when\":\"every go.work, and every go.mod outside one; every Go target depends on it\"}," ++
+            "{\"rule\":\"go_third_party\",\"kind\":\"required\",\"when\":\"every third-party package a Go workspace's packages import, in the workspace root, named after its import path\"}," ++
             "{\"rule\":\"go_library\",\"kind\":\"required\",\"when\":\"every Go package other than main, named after its import path\"}," ++
             "{\"rule\":\"go_binary\",\"kind\":\"default\",\"when\":\"every main package, named after its import path\"}," ++
             "{\"rule\":\"go_test\",\"kind\":\"default\",\"name\":\"test\",\"when\":\"every package with _test.go files\"}," ++
@@ -232,8 +236,9 @@ test "a rule skipped in the whole scope is never emitted" {
         .{ .rule = "go_vet", .in = &.{"**"} },
         .{ .rule = "go_fmt_check", .in = &.{"**"} },
     }, &.{
-        ":go-workspace go_workspace srcs=app/go.mod,app/go.sum,go.work,go.work.sum,greet/go.mod,util/go.mod",
-        "app:app go_binary srcs=main.go provides=example.com/app deps=//:go-workspace,example.com/greet,rsc.io/quote/v3",
+        ":go-workspace go_workspace srcs=app/go.mod,app/go.sum,go.work,go.work.sum,greet/go.mod,util/go.mod deps=//:rsc.io_quote_v3",
+        ":rsc.io_quote_v3 go_third_party importpath=rsc.io/quote/v3",
+        "app:app go_binary srcs=main.go provides=example.com/app deps=//:go-workspace,example.com/greet,//:rsc.io_quote_v3",
         "app:fmt go_fmt srcs=main.go",
         "greet:greet go_library srcs=greet.go provides=example.com/greet deps=//:go-workspace,example.com/util/strs",
         "greet:fmt go_fmt srcs=greet.go",
@@ -249,11 +254,12 @@ test "a rule skipped in a directory glob is dropped there and kept elsewhere" {
         .{ .rule = "go_fmt", .in = &.{ "apps/**", "libs/greet" } },
         .{ .rule = "go_fmt_check", .in = &.{"apps/**"} },
     }, &.{
-        ":go-workspace go_workspace srcs=go.mod,go.sum",
+        ":go-workspace go_workspace srcs=go.mod,go.sum deps=//:rsc.io_quote_v3",
+        ":rsc.io_quote_v3 go_third_party importpath=rsc.io/quote/v3",
         "apps/a:a go_binary srcs=main.go provides=example.com/mono/apps/a deps=//:go-workspace,example.com/mono/libs/greet,fmt",
         "apps/a:test go_test srcs=main.go,main_test.go deps=//:go-workspace,example.com/mono/libs/greet,fmt,testing",
         "apps/a:vet go_vet srcs=main.go,main_test.go deps=//:go-workspace,example.com/mono/libs/greet,fmt,testing",
-        "apps/b:vet go_vet srcs=main.go deps=//:go-workspace,example.com/mono/libs/greet,rsc.io/quote/v3",
+        "apps/b:vet go_vet srcs=main.go deps=//:go-workspace,example.com/mono/libs/greet,//:rsc.io_quote_v3",
         "libs/greet:greet go_library srcs=greet.go,greet_windows.go provides=example.com/mono/libs/greet deps=//:go-workspace,syscall",
         "libs/greet:vet go_vet srcs=greet.go,greet_test.go,greet_windows.go deps=//:go-workspace,example.com/mono/libs/greet,syscall",
         "libs/greet:fmt-check go_fmt_check srcs=greet.go,greet_test.go,greet_windows.go",
@@ -285,5 +291,64 @@ test "no target keeps a dep on a target the skip set drops" {
     }, &.{
         "lib:lib go_library srcs=lib.go provides=example.com/m/lib",
         "lib:vet go_vet srcs=lib.go",
+    });
+}
+
+test "third-party imports become go_third_party targets in the root, named after the import path with a suffix on a clash" {
+    try expectSummary(&.{
+        .{ .path = "go.mod", .contents = "module example.com/rsc.io_x\n" },
+        .{ .path = "x.go", .contents = "package x\n" },
+        .{ .path = "lib/lib.go", .contents = "package lib\n\nimport (\n\t\"C\"\n\t\"fmt\"\n\t\"github.com/google/uuid\"\n\t\"example.com/rsc.io_x/sub\"\n\t\"example.com/rsc.io_xyz\"\n\t\"example.com/other/pkg\"\n)\n" },
+        .{ .path = "lib/lib_test.go", .contents = "package lib\n\nimport (\n\t\"testing\"\n\t\"rsc.io/x\"\n\t\"rsc.io_x\"\n)\n" },
+        .{ .path = "sub/sub.go", .contents = "package sub\n" },
+        .{ .path = "other/go.mod", .contents = "module example.com/other\n" },
+        .{ .path = "other/pkg/pkg.go", .contents = "package pkg\n\nimport \"github.com/google/uuid\"\n" },
+    }, &.{
+        ":rsc.io_x go_library srcs=x.go provides=example.com/rsc.io_x deps=//:go-workspace",
+        ":vet go_vet srcs=x.go deps=//:go-workspace",
+        ":fmt go_fmt srcs=x.go",
+        ":fmt-check go_fmt_check srcs=x.go",
+        ":go-workspace go_workspace srcs=go.mod deps=//:example.com_rsc.io_xyz,//:github.com_google_uuid,//:rsc.io_x-2,//:rsc.io_x-3",
+        ":example.com_rsc.io_xyz go_third_party importpath=example.com/rsc.io_xyz",
+        ":github.com_google_uuid go_third_party importpath=github.com/google/uuid",
+        ":rsc.io_x-2 go_third_party importpath=rsc.io/x",
+        ":rsc.io_x-3 go_third_party importpath=rsc.io_x",
+        "lib:lib go_library srcs=lib.go provides=example.com/rsc.io_x/lib deps=//:go-workspace,example.com/other/pkg,example.com/rsc.io_x/sub,//:example.com_rsc.io_xyz,fmt,//:github.com_google_uuid",
+        "lib:test go_test srcs=lib.go,lib_test.go deps=//:go-workspace,example.com/other/pkg,example.com/rsc.io_x/sub,//:example.com_rsc.io_xyz,fmt,//:github.com_google_uuid,//:rsc.io_x-2,//:rsc.io_x-3,testing",
+        "lib:vet go_vet srcs=lib.go,lib_test.go deps=//:go-workspace,example.com/other/pkg,example.com/rsc.io_x/sub,//:example.com_rsc.io_xyz,fmt,//:github.com_google_uuid,//:rsc.io_x-2,//:rsc.io_x-3,testing",
+        "lib:fmt go_fmt srcs=lib.go,lib_test.go",
+        "lib:fmt-check go_fmt_check srcs=lib.go,lib_test.go",
+        "other:go-workspace go_workspace srcs=go.mod deps=//other:github.com_google_uuid",
+        "other:github.com_google_uuid go_third_party importpath=github.com/google/uuid",
+        "other/pkg:pkg go_library srcs=pkg.go provides=example.com/other/pkg deps=//other:go-workspace,//other:github.com_google_uuid",
+        "other/pkg:vet go_vet srcs=pkg.go deps=//other:go-workspace,//other:github.com_google_uuid",
+        "other/pkg:fmt go_fmt srcs=pkg.go",
+        "other/pkg:fmt-check go_fmt_check srcs=pkg.go",
+        "sub:sub go_library srcs=sub.go provides=example.com/rsc.io_x/sub deps=//:go-workspace",
+        "sub:vet go_vet srcs=sub.go deps=//:go-workspace",
+        "sub:fmt go_fmt srcs=sub.go",
+        "sub:fmt-check go_fmt_check srcs=sub.go",
+    });
+}
+
+test "a go.work module importing another module of the workspace gets no go_third_party target for it" {
+    try expectSummary(&.{
+        .{ .path = "go.work", .contents = "go 1.23\n\nuse (\n\t./a\n\t./b\n)\n" },
+        .{ .path = "a/go.mod", .contents = "module example.com/a\n" },
+        .{ .path = "a/a.go", .contents = "package a\n\nimport \"github.com/google/uuid\"\n" },
+        .{ .path = "b/go.mod", .contents = "module example.com/b\n" },
+        .{ .path = "b/main.go", .contents = "package main\n\nimport (\n\t\"example.com/a\"\n\t\"example.com/a/missing\"\n\t\"rsc.io/quote/v3\"\n)\n" },
+    }, &.{
+        ":go-workspace go_workspace srcs=a/go.mod,b/go.mod,go.work deps=//:github.com_google_uuid,//:rsc.io_quote_v3",
+        ":github.com_google_uuid go_third_party importpath=github.com/google/uuid",
+        ":rsc.io_quote_v3 go_third_party importpath=rsc.io/quote/v3",
+        "a:a go_library srcs=a.go provides=example.com/a deps=//:go-workspace,//:github.com_google_uuid",
+        "a:vet go_vet srcs=a.go deps=//:go-workspace,//:github.com_google_uuid",
+        "a:fmt go_fmt srcs=a.go",
+        "a:fmt-check go_fmt_check srcs=a.go",
+        "b:b go_binary srcs=main.go provides=example.com/b deps=//:go-workspace,example.com/a,example.com/a/missing,//:rsc.io_quote_v3",
+        "b:vet go_vet srcs=main.go deps=//:go-workspace,example.com/a,example.com/a/missing,//:rsc.io_quote_v3",
+        "b:fmt go_fmt srcs=main.go",
+        "b:fmt-check go_fmt_check srcs=main.go",
     });
 }

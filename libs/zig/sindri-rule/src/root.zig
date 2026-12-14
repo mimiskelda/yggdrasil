@@ -17,6 +17,7 @@ pub const npm = @import("npm.zig");
 pub const release = @import("release.zig");
 pub const terraform = @import("terraform.zig");
 pub const go = @import("go.zig");
+pub const go_pkg = @import("go_pkg.zig");
 pub const store = @import("store.zig");
 
 pub const protocol_version = protocol.protocol_version;

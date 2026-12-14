@@ -2,24 +2,26 @@ const std = @import("std");
 const sr = @import("sindri_rule");
 const go = sr.go;
 
-pub const declared_providers = .{ "DefaultInfo", "GoWorkspaceInfo", "StoreInfo" };
+pub const declared_providers = .{ "DefaultInfo", "GoWorkspaceInfo", "StoreInfo", "GoToolsInfo", "GoThirdPartyInfo" };
 
 pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
-    return go.workspaceOfTarget(ctx, input);
+    return sr.go_pkg.workspaceOutput(ctx, input);
 }
 
 const testing = sr.testing;
 
 const module: sr.Input = .{ .label = "//libs/go:go-workspace", .pkg = "libs/go", .name = "go-workspace", .srcs = &.{ "go.mod", "go.sum" }, .src_artifact_ids = &.{ 1, 2 } };
 
-test "groups the lock files, names the workspace root and mode, and defines the store over its go.sum" {
+test "groups the lock files, names the workspace root and mode, defines the store over its go.sum and builds the builder, module info and standard library" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const out = try t.run(@This(), module);
-    try std.testing.expectEqual(@as(usize, 0), out.actions.len);
-    try std.testing.expectEqualStrings(
-        \\{"depsets":[{"direct":[1,2],"generated":[],"transitive":[]}],"actions":[],"run_spec":null,"providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":0}}]},{"name":"GoWorkspaceInfo","fields":[{"key":"dir","value":{"type":"string","value":"libs/go"}},{"key":"work","value":{"type":"boolean","value":false}},{"key":"store","value":{"type":"string","value":"//libs/go:go-workspace"}}]},{"name":"StoreInfo","fields":[{"key":"label","value":{"type":"string","value":"//libs/go:go-workspace"}},{"key":"plugin","value":{"type":"string","value":"go"}}]}],"externals":[],"store":{"plugin":"go","lockfiles":["libs/go/go.sum"]}}
-    , try t.encode(out));
+    try std.testing.expectEqual(@as(usize, 3), out.actions.len);
+    try std.testing.expectEqualDeep(sr.StoreDef{ .plugin = "go", .lockfiles = &.{"libs/go/go.sum"} }, out.store.?);
+    try std.testing.expectEqualDeep(go.Workspace{ .dir = "libs/go", .work = false, .store = "//libs/go:go-workspace" }, try go.workspace(&t.ctx, .{ .pkg = "libs/go", .deps = &.{.{ .label = module.label, .providers = out.providers }} }));
+    for (out.actions) |a| try std.testing.expectEqual(@as(usize, 0), a.stores.len);
+    try std.testing.expectEqualStrings("GoToolsInfo", out.providers[3].name);
+    try std.testing.expectEqualStrings("GoThirdPartyInfo", out.providers[4].name);
 }
 
 test "a go.work makes it a workspace whose store takes every go.sum and go.work.sum in srcs order" {

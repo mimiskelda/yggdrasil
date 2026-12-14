@@ -69,7 +69,7 @@ plugin "rust" wasm="//libs/zig/plugin-rust:wasm" {
 plugin "go" wasm="//libs/zig/plugin-go:wasm" {
     sync {
         include "**"
-        exclude "apps/sindri/testdata/**"
+        exclude "apps/sindri/testdata/**" "libs/zig/sindri-rule/src/go_builder/**"
     }
     affected "**/go.work" "**/go.work.sum" "**/go.mod" "**/go.sum"
 }

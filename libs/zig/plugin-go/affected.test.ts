@@ -175,12 +175,12 @@ test('the base commit has every expected Go target', () => {
   const labels = all.out.split('\n').filter((line) => line.startsWith('//'));
   expect(labels).toEqual(
     sorted([
-      ...pkg('', 'go-workspace', 'lock-digest'),
+      ...pkg('', 'go-workspace', 'lock-digest', 'github.com_google_uuid', 'rsc.io_quote_v3'),
       ...pkg('apps/a', 'a', 'test', 'vet', 'fmt', 'fmt-check'),
       ...pkg('apps/b', 'b', 'test', 'vet', 'fmt', 'fmt-check'),
       ...pkg('libs/greet', 'greet', 'vet', 'fmt', 'fmt-check'),
       ...pkg('libs/s', 's', 'test', 'vet', 'fmt', 'fmt-check'),
-      ...pkg('work', 'go-workspace'),
+      ...pkg('work', 'go-workspace', 'github.com_google_uuid', 'rsc.io_quote_v3'),
       ...pkg('work/q', 'q', 'test', 'vet', 'fmt', 'fmt-check'),
       ...pkg('work/i', 'i', 'vet', 'fmt', 'fmt-check'),
       ...pkg('work/sh', 'sh', 'vet', 'fmt', 'fmt-check'),

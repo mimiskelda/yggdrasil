@@ -492,7 +492,7 @@ pub fn decide(a: Allocator, changed: []const []const u8, files: []const FileEntr
     var named: std.ArrayList([]const u8) = .empty;
     var pending = false;
     for (targets) |t| {
-        if (std.mem.eql(u8, t.rule, "go_workspace")) continue;
+        if (std.mem.eql(u8, t.rule, "go_workspace") or std.mem.eql(u8, t.rule, "go_third_party")) continue;
         switch (try keeps(a, t, &covering, &uncovered)) {
             .yes => try named.append(a, t.label),
             .no => {},

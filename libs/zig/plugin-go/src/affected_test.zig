@@ -169,6 +169,7 @@ const root_reads = &[_][]const u8{ "go.mod", "go.sum" };
 
 const single_targets = [_]affected.Candidate{
     .{ .label = "//:go-workspace", .package = "", .rule = "go_workspace", .reads = root_reads },
+    .{ .label = "//:rsc.io_quote_v3", .package = "", .rule = "go_third_party", .reads = root_reads },
     .{ .label = "//:lock-digest", .package = "", .rule = "genrule", .reads = &.{"go.sum"} },
     .{ .label = "//apps/a:a", .package = "apps/a", .rule = "go_binary", .reads = root_reads },
     .{ .label = "//apps/a:test", .package = "apps/a", .rule = "go_test", .reads = root_reads },

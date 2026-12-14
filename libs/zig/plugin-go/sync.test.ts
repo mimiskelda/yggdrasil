@@ -99,19 +99,26 @@ test('sync --check reports drift in a single-module workspace, and sync writes i
   const rootBuild = readFileSync(join(dir, 'BUILD.kdl'), 'utf8');
   const ws = block(rootBuild, 'go_workspace "go-workspace"');
   expect(ws).toContain('srcs "go.mod" "go.sum"');
+  expect(ws).toContain('deps ":example.com_one_greet" ":example.com_two_words"');
   expect(ws).not.toContain('store');
+  expect(block(rootBuild, 'go_third_party "example.com_one_greet"')).toBe(
+    'go_third_party "example.com_one_greet" {\n    importpath "example.com/one/greet"\n}\n',
+  );
+  expect(block(rootBuild, 'go_third_party "example.com_two_words"')).toContain('importpath "example.com/two/words"');
+  expect(rootBuild).not.toContain('go_third_party "fmt"');
+  expect(rootBuild).not.toContain('example.com_mono');
 
   const one = readFileSync(join(dir, 'apps/one/BUILD.kdl'), 'utf8');
   const oneBin = block(one, 'go_binary "one"');
   expect(oneBin).toContain('srcs "main.go"');
-  expect(oneBin).toContain('deps "//:go-workspace" "//libs/shared:shared"');
+  expect(oneBin).toContain('deps "//:example.com_one_greet" "//:go-workspace" "//libs/shared:shared"');
   expect(block(one, 'go_test "test"')).toContain('srcs "main.go" "main_test.go"');
   expect(one).toContain('go_vet "vet"');
   expect(one).toContain('go_fmt "fmt"');
   expect(one).toContain('go_fmt_check "fmt-check"');
 
   const two = readFileSync(join(dir, 'apps/two/BUILD.kdl'), 'utf8');
-  expect(block(two, 'go_binary "two"')).toContain('deps "//:go-workspace" "//libs/shared:shared"');
+  expect(block(two, 'go_binary "two"')).toContain('deps "//:example.com_two_words" "//:go-workspace" "//libs/shared:shared"');
   expect(two).not.toContain('go_test');
 
   const shared = readFileSync(join(dir, 'libs/shared/BUILD.kdl'), 'utf8');
@@ -133,7 +140,7 @@ test('sync --check reports drift in a single-module workspace, and sync writes i
   expect(clean.code).toBe(0);
 }, 120_000);
 
-test('sync turns a cross-module import in a go.work workspace into a dep', () => {
+test('sync turns a cross-module import in a go.work workspace into a dep, and a third-party import into a go_third_party dep', () => {
   const files: Record<string, string> = {
     'WORKSPACE.kdl': workspaceKdl,
     'go.work': 'go 1.24\n\nuse (\n\t./alpha\n\t./beta\n\t./gamma\n)\n',
@@ -155,9 +162,10 @@ test('sync turns a cross-module import in a go.work workspace into a dep', () =>
 
   const ws = block(readFileSync(join(dir, 'BUILD.kdl'), 'utf8'), 'go_workspace "go-workspace"');
   expect(ws).toContain('srcs "alpha/go.mod" "beta/go.mod" "beta/go.sum" "gamma/go.mod" "go.work" "go.work.sum"');
+  expect(ws).toContain('deps ":example.com_dep"\n');
   expect(ws).not.toContain('store');
   const beta = block(readFileSync(join(dir, 'beta/cmd/beta/BUILD.kdl'), 'utf8'), 'go_binary "beta"');
-  expect(beta).toContain('deps "//:go-workspace" "//alpha:alpha"');
+  expect(beta).toContain('deps "//:example.com_dep" "//:go-workspace" "//alpha:alpha"');
   const gamma = block(readFileSync(join(dir, 'gamma/BUILD.kdl'), 'utf8'), 'go_library "gamma"');
   expect(gamma).toContain('deps "//:go-workspace"\n');
   expect(existsSync(join(dir, 'alpha/BUILD.kdl'))).toBe(true);

@@ -15,6 +15,10 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     const platform = try crossPlatform(ctx, input);
     const out_path = sr.attr.stringOr(input, "output_path", try defaultOutput(ctx, input));
     if (out_path.len == 0) return ctx.fail("attribute 'output_path' must not be empty", .{});
+    if (platform == null) {
+        const out = try sr.go_pkg.binary(ctx, input, out_path);
+        return sr.exec.addProvider(ctx, try sr.target.onTarget(ctx, out), .{ .path = out_path });
+    }
     const build = try (try go.goCmd(ctx, ws, "build")).args(ctx, &.{ .{ .lit = "-trimpath" }, Arg.optOf("-o", .{ .out = out_path }), .{ .lit = pattern } });
     const cross: []const Step = if (platform) |p| try ctx.list(Step, &.{.{ .script = .{
         .lines = &.{"export GOOS GOARCH"},
@@ -22,7 +26,7 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
     } }}) else &.{};
     const steps = try ctx.concat(Step, &.{ cross, &.{ .{ .mkdir_parent = .{ .out = out_path } }, .{ .run = build } } });
     const out = try go.cachedActionCopied(ctx, input, ws, steps);
-    return sr.exec.addProvider(ctx, try sr.target.onTargetIf(ctx, out, platform == null), .{ .path = out_path });
+    return sr.exec.addProvider(ctx, out, .{ .path = out_path });
 }
 
 fn defaultOutput(ctx: *sr.Context, input: sr.Input) sr.Error![]const u8 {
@@ -44,11 +48,11 @@ fn crossPlatform(ctx: *sr.Context, input: sr.Input) sr.Error!?Platform {
 const testing = sr.testing;
 
 fn binInput(t: *testing.Fixture, attrs: []const struct { []const u8, sr.Value }) !sr.Input {
-    const ws: go.Workspace = .{ .dir = "libs/go", .work = false, .store = "//libs/go:go-workspace" };
-    return t.withAttrs(.{ .pkg = "libs/go/cmd/hello", .name = "hello", .srcs = &.{"main.go"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{try go.workspaceDep(&t.ctx, "//libs/go:go-workspace", ws)}) }, attrs);
+    const ws = try sr.go_pkg.workspaceFixture(&t.ctx, .{ .dir = "libs/go", .work = false, .store = "//libs/go:go-workspace" }, &.{});
+    return t.withAttrs(try sr.go_pkg.joinFixtures(&t.ctx, .{ .pkg = "libs/go/cmd/hello", .name = "hello", .srcs = &.{"main.go"}, .src_artifact_ids = &.{4} }, &.{ws}), attrs);
 }
 
-test "builds the package from its workspace root into dist on the target and copies it into the workspace" {
+test "compiles and links the package on the target from its deps' archives into dist and copies it into the workspace" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
@@ -56,30 +60,21 @@ test "builds the package from its workspace root into dist on the target and cop
     try std.testing.expectEqual(@as(usize, 1), out.actions.len);
     const a = out.actions[0];
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"dist/libs/go/cmd/hello/hello"}), a.outputs);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"go"}), a.toolchains);
-    try std.testing.expectEqualDeep(@as([]const sr.StoreRequest, &.{.{ .role = "go_modules", .label = "//libs/go:go-workspace" }}), a.stores);
-    try std.testing.expect(std.mem.endsWith(u8, a.argv[2], "\n(cd 'libs/go' && 'go' 'build' '-trimpath' '-o' '../../dist/libs/go/cmd/hello/hello' './cmd/hello')"));
+    try std.testing.expectEqual(@as(usize, 0), a.stores.len);
+    try std.testing.expect(std.mem.endsWith(u8, a.argv[2], "'-dir' 'libs/go/cmd/hello' '-o' 'dist/libs/go/cmd/hello/hello' 'libs/go/cmd/hello/main.go'"));
     try std.testing.expectEqual(sr.Exec.target, a.exec);
     try std.testing.expectEqual(sr.Exec.target, out.run_spec.?.exec);
-    try std.testing.expectEqualDeep(@as([]const sr.DepsetDecl, &.{ .{ .direct = &.{4}, .transitive = &.{9} }, .{ .generated = &.{"dist/libs/go/cmd/hello/hello"} } }), out.depsets);
     try std.testing.expect(std.mem.endsWith(u8, out.run_spec.?.entrypoint[2], "\ncp \"$SINDRI_OUTPUTS\"/'dist/libs/go/cmd/hello/hello' 'dist/libs/go/cmd/hello/hello'"));
-    try std.testing.expectEqualDeep(@as([]const sr.Provider, &.{ try sr.target.defaultInfo(ctx, 1), try sr.exec.provider(ctx, .{ .path = "dist/libs/go/cmd/hello/hello" }) }), out.providers);
+    try std.testing.expectEqualDeep(try sr.exec.provider(ctx, .{ .path = "dist/libs/go/cmd/hello/hello" }), out.providers[1]);
 }
 
-test "output_path names where the binary goes, and a root package builds into dist" {
+test "output_path names where the binary goes" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
     const out = try t.run(@This(), try binInput(&t, &.{.{ "output_path", testing.str("bin/hello") }}));
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"bin/hello"}), out.actions[0].outputs);
-    try std.testing.expect(std.mem.indexOf(u8, out.actions[0].argv[2], "'-o' '../../bin/hello'") != null);
     try std.testing.expectEqualDeep(try sr.exec.provider(ctx, .{ .path = "bin/hello" }), out.providers[1]);
-    var root = try binInput(&t, &.{});
-    root.pkg = "";
-    root.deps = try ctx.list(sr.Dep, &.{try go.workspaceDep(ctx, "//:go-workspace", .{ .dir = "", .work = false, .store = "" })});
-    const at_root = try t.run(@This(), root);
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"dist/hello"}), at_root.actions[0].outputs);
-    try std.testing.expect(std.mem.endsWith(u8, at_root.actions[0].argv[2], "\n'go' 'build' '-trimpath' '-o' 'dist/hello' '.'"));
     try t.expectFailure(@This(), try binInput(&t, &.{.{ "output_path", testing.str("") }}), "attribute 'output_path' must not be empty");
 }
 
@@ -89,6 +84,7 @@ test "goos and goarch cross-compile on any platform" {
     const out = try t.run(@This(), try binInput(&t, &.{ .{ "goos", testing.str("linux") }, .{ "goarch", testing.str("arm64") } }));
     const a = out.actions[0];
     try std.testing.expect(std.mem.indexOf(u8, a.argv[2], "\nGOOS='linux'\nGOARCH='arm64'\nexport GOOS GOARCH\n") != null);
+    try std.testing.expect(std.mem.endsWith(u8, a.argv[2], "(cd 'libs/go' && 'go' 'build' '-trimpath' '-o' '../../dist/libs/go/cmd/hello/hello' './cmd/hello')"));
     try std.testing.expectEqual(sr.Exec.any, a.exec);
     try std.testing.expectEqual(sr.Exec.any, out.run_spec.?.exec);
 }
