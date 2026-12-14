@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/build"
 	"go/parser"
@@ -462,6 +463,10 @@ func runCompile(args []string) error {
 	}
 	defer w.close()
 	p, err := listPackage(o.dir, o.srcs)
+	var noGo *build.NoGoError
+	if o.optional && errors.As(err, &noGo) {
+		return writeEmpty(o.out, o.linkobj)
+	}
 	if err != nil {
 		return err
 	}
@@ -483,6 +488,21 @@ func runCompile(args []string) error {
 		err = ferr
 	}
 	return err
+}
+
+func writeEmpty(paths ...string) error {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if err := mkdirFor(p); err != nil {
+			return err
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func packageFacts(w *world, ip, dir string, goFiles, imps []string, goVer string, available map[string]string, out string) error {

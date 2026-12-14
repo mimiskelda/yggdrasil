@@ -36,6 +36,7 @@ type options struct {
 	a        multi
 	srcs     []string
 	external string
+	optional bool
 }
 
 func main() {
@@ -83,6 +84,7 @@ func parse(name string, args []string) (*options, error) {
 	fs.StringVar(&o.stdX, "std-x", "", "")
 	fs.StringVar(&o.external, "external", "", "")
 	fs.StringVar(&o.stdVetx, "std-vetx", "", "")
+	fs.BoolVar(&o.optional, "optional", false, "")
 	fs.StringVar(&o.vetxOut, "vetx-o", "", "")
 	fs.Var(&o.vetx, "vetx", "")
 	fs.Var(&o.extVetx, "ext-vetx", "")

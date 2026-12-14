@@ -1,32 +1,17 @@
 const std = @import("std");
 const sr = @import("sindri_rule");
 const go = sr.go;
-const Arg = sr.cmd.Arg;
-const Step = sr.action.Step;
-const ScriptVar = sr.action.ScriptVar;
 
 pub const declared_providers = .{ "DefaultInfo", "ExecutableInfo" };
 
-const Platform = struct { goos: []const u8, goarch: []const u8 };
+const Platform = sr.go_pkg.Platform;
 
 pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
-    const ws = try go.workspace(ctx, input);
-    const pattern = try go.packagePattern(ctx, input, ws);
     const platform = try crossPlatform(ctx, input);
     const out_path = sr.attr.stringOr(input, "output_path", try defaultOutput(ctx, input));
     if (out_path.len == 0) return ctx.fail("attribute 'output_path' must not be empty", .{});
-    if (platform == null) {
-        const out = try sr.go_pkg.binary(ctx, input, out_path);
-        return sr.exec.addProvider(ctx, try sr.target.onTarget(ctx, out), .{ .path = out_path });
-    }
-    const build = try (try go.goCmd(ctx, ws, "build")).args(ctx, &.{ .{ .lit = "-trimpath" }, Arg.optOf("-o", .{ .out = out_path }), .{ .lit = pattern } });
-    const cross: []const Step = if (platform) |p| try ctx.list(Step, &.{.{ .script = .{
-        .lines = &.{"export GOOS GOARCH"},
-        .vars = try ctx.list(ScriptVar, &.{ .{ .name = "GOOS", .value = .{ .lit = p.goos } }, .{ .name = "GOARCH", .value = .{ .lit = p.goarch } } }),
-    } }}) else &.{};
-    const steps = try ctx.concat(Step, &.{ cross, &.{ .{ .mkdir_parent = .{ .out = out_path } }, .{ .run = build } } });
-    const out = try go.cachedActionCopied(ctx, input, ws, steps);
-    return sr.exec.addProvider(ctx, out, .{ .path = out_path });
+    const out = if (platform) |p| try sr.go_pkg.crossBinary(ctx, input, out_path, p) else try sr.go_pkg.binary(ctx, input, out_path);
+    return sr.exec.addProvider(ctx, try sr.target.onTarget(ctx, out), .{ .path = out_path });
 }
 
 fn defaultOutput(ctx: *sr.Context, input: sr.Input) sr.Error![]const u8 {
@@ -78,15 +63,17 @@ test "output_path names where the binary goes" {
     try t.expectFailure(@This(), try binInput(&t, &.{.{ "output_path", testing.str("") }}), "attribute 'output_path' must not be empty");
 }
 
-test "goos and goarch cross-compile on any platform" {
+test "goos and goarch link per package on the target, from the host's archives or the workspace platform's" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const out = try t.run(@This(), try binInput(&t, &.{ .{ "goos", testing.str("linux") }, .{ "goarch", testing.str("arm64") } }));
     const a = out.actions[0];
-    try std.testing.expect(std.mem.indexOf(u8, a.argv[2], "\nGOOS='linux'\nGOARCH='arm64'\nexport GOOS GOARCH\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, a.argv[2], "(cd 'libs/go' && 'go' 'build' '-trimpath' '-o' '../../dist/libs/go/cmd/hello/hello' './cmd/hello')"));
-    try std.testing.expectEqual(sr.Exec.any, a.exec);
-    try std.testing.expectEqual(sr.Exec.any, out.run_spec.?.exec);
+    try std.testing.expectEqual(@as(usize, 1), out.actions.len);
+    try std.testing.expectEqual(@as(usize, 0), a.stores.len);
+    try std.testing.expect(std.mem.indexOf(u8, a.argv[2], "if [ \"$(go env GOOS)/$(go env GOARCH)\" = 'linux/arm64' ]; then\n'go-builder' 'binary' ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, a.argv[2], "add \"linux/arm64\" to the platforms attribute of its go_workspace") != null);
+    try std.testing.expectEqual(sr.Exec.target, a.exec);
+    try std.testing.expectEqual(sr.Exec.target, out.run_spec.?.exec);
 }
 
 test "rejects half a platform and needs the workspace" {

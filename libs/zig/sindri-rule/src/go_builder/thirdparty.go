@@ -44,10 +44,21 @@ func runThirdParty(args []string) error {
 	if err != nil {
 		return err
 	}
+	roots := map[string]bool{}
+	for _, imp := range o.srcs {
+		roots[imp] = true
+	}
 	byPath := map[string]*listedPackage{}
+	excluded := map[string]bool{}
 	var problems []string
+	var kept []*listedPackage
 	for _, p := range pkgs {
 		byPath[p.ImportPath] = p
+		if o.optional && roots[p.ImportPath] && p.Error != nil && strings.Contains(p.Error.Err, "build constraints exclude all Go files") {
+			excluded[p.ImportPath] = true
+			continue
+		}
+		kept = append(kept, p)
 		if p.Error != nil {
 			problems = append(problems, p.ImportPath+": "+p.Error.Err)
 		}
@@ -58,6 +69,7 @@ func runThirdParty(args []string) error {
 			problems = append(problems, p.ImportPath+" is a package of the workspace, not a third-party package")
 		}
 	}
+	pkgs = kept
 	if len(problems) > 0 {
 		sort.Strings(problems)
 		return fmt.Errorf("cannot load the third-party packages:\n  %s", strings.Join(dedupe(problems), "\n  "))
@@ -123,7 +135,7 @@ func runThirdParty(args []string) error {
 				prefix = p.Module.Path + "@" + p.Module.Version + strings.TrimPrefix(p.ImportPath, p.Module.Path)
 			}
 			r.err = compile(compileSpec{importPath: p.ImportPath, dir: p.Dir, goFiles: inDir(p.Dir, p.GoFiles), sFiles: inDir(p.Dir, p.SFiles), embeds: p.EmbedPatterns, goVer: goVer, trimPrefix: prefix, imports: imports, out: r.x, linkobj: r.a})
-			if r.err == nil {
+			if r.err == nil && o.stdVetx != "" {
 				r.vetx = base + ".vetx"
 				importMap := map[string]string{}
 				packageFile := map[string]string{}
@@ -159,6 +171,12 @@ func runThirdParty(args []string) error {
 			return fmt.Errorf("%s is a standard library package", imp)
 		}
 		dest := filepath.Join(o.out, filepath.FromSlash(imp))
+		if excluded[imp] {
+			if err := writeExcluded(dest); err != nil {
+				return err
+			}
+			continue
+		}
 		data, err := os.ReadFile(results[imp].x)
 		if err != nil {
 			return err
@@ -178,6 +196,9 @@ func runThirdParty(args []string) error {
 		if err := writeTar(dest+".a.tar", entries); err != nil {
 			return err
 		}
+		if o.stdVetx == "" {
+			continue
+		}
 		facts, err := os.ReadFile(results[imp].vetx)
 		if err != nil {
 			return err
@@ -187,6 +208,16 @@ func runThirdParty(args []string) error {
 		}
 	}
 	return nil
+}
+
+func writeExcluded(dest string) error {
+	if err := mkdirFor(dest + ".x"); err != nil {
+		return err
+	}
+	if err := os.WriteFile(dest+".x", nil, 0o644); err != nil {
+		return err
+	}
+	return writeTar(dest+".a.tar", nil)
 }
 
 func dedupe(items []string) []string {
