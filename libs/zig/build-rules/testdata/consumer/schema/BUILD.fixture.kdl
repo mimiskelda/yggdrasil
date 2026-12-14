@@ -13,7 +13,7 @@ buf_generate "generate" {
     scope "acme"
     header "Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT."
     gen_root "gen/acme"
-    trees "text/notes=filegroup"
+    trees "text/notes=filegroup" "pages/*"
     plugin_binaries "tools/protoc-gen-note"
 }
 
@@ -25,6 +25,6 @@ buf_generate_check "generate-check" {
     scope "acme"
     header "Generated from schema/ by ./sindri run //schema:generate. DO NOT EDIT."
     gen_root "gen/acme"
-    trees "text/notes=filegroup"
+    trees "text/notes=filegroup" "pages/*"
     plugin_binaries "tools/protoc-gen-note"
 }

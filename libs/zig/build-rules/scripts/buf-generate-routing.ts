@@ -173,15 +173,26 @@ function luaPackageFiles(dir: string, packageName: string, files: Map<string, st
 
 export interface Tree {
   readonly dir: string;
-  readonly rule: string;
+  readonly rule: string | undefined;
 }
 
 const TREE = /^([a-z][a-z0-9_-]*\/[a-z][a-z0-9_-]*)=([a-z][a-z0-9_]*)$/;
+const PATTERN_TREE = /^([a-z][a-z0-9_-]*)\/\*$/;
 
 export function parseTree(spec: string): Tree {
+  const pattern = PATTERN_TREE.exec(spec);
+  if (pattern !== null) return { dir: `${pattern[1]!}/*`, rule: undefined };
   const match = TREE.exec(spec);
-  if (match === null) throw new ProtoScriptError(`a tree is <lang>/<dir>=<rule>, such as zig/proto=zig_library, got '${spec}'`);
+  if (match === null) throw new ProtoScriptError(`a tree is <lang>/<dir>=<rule>, such as zig/proto=zig_library, or <lang>/*, such as go/*, got '${spec}'`);
   return { dir: match[1]!, rule: match[2]! };
+}
+
+function isPattern(tree: Tree): boolean {
+  return tree.rule === undefined;
+}
+
+function patternLang(tree: Tree): string {
+  return tree.dir.slice(0, -'/*'.length);
 }
 
 type Router = (files: FileTree, options: RouteOptions) => Map<string, string>;
@@ -248,6 +259,31 @@ function routeTree(tree: Tree, files: FileTree, options: RouteOptions): Map<stri
   return routed;
 }
 
+function routeAsIs(tree: Tree, files: FileTree, options: RouteOptions): Map<string, string> {
+  const lang = patternLang(tree);
+  if (files.size === 0) throw new ProtoScriptError(`${tree.dir}: buf generate wrote no files there; a tree is the \`out\` of a plugin in buf.gen.yaml`);
+  const routed = new Map<string, string>();
+  for (const path of [...files.keys()].toSorted()) {
+    if (!path.includes('/'))
+      throw new ProtoScriptError(`${lang}/${path}: ${tree.dir} keeps the directories under ${lang}/ as packages, not files directly in it`);
+    if (path.split('/').at(-1) === 'BUILD.kdl')
+      throw new ProtoScriptError(`${lang}/${path}: the packages of ${tree.dir} get their BUILD.kdl from \`sindri sync\`, not from a plugin`);
+    routed.set(`${options.genRoot}/${lang}/${path}`, files.get(path)!);
+  }
+  return routed;
+}
+
+function unrouted(path: string): ProtoScriptError {
+  const [lang, dir] = path.split('/');
+  const declare =
+    dir !== undefined && path.split('/').length > 2
+      ? `"${lang}/*" (each directory under ${lang}/ a package whose BUILD.kdl \`sindri sync\` writes) or "${lang}/${dir}=<rule>" (one package)`
+      : '"<lang>/*" or "<lang>/<dir>=<rule>", after moving the plugin\'s `out:` in buf.gen.yaml to such a directory';
+  return new ProtoScriptError(
+    `${path}: unexpected generated file; no tree takes it. Add ${declare} to the \`trees\` attribute of both buf_generate and buf_generate_check`,
+  );
+}
+
 const ROUTERS: ReadonlyMap<string, Router> = new Map([
   [STAGING_TS, routeTs],
   [STAGING_LUA, routeLua],
@@ -255,19 +291,26 @@ const ROUTERS: ReadonlyMap<string, Router> = new Map([
 
 export function routeGenerated(staging: FileTree, options: RouteOptions): Map<string, string> {
   const routers = new Map<string, Router>();
+  const patterns = new Map<string, Tree>();
   for (const tree of options.trees ?? []) {
-    if (routers.has(tree.dir)) throw new ProtoScriptError(`${tree.dir}: declared as a tree twice`);
-    routers.set(tree.dir, (files, routeOptions) => routeTree(tree, files, routeOptions));
+    if (routers.has(tree.dir) || patterns.has(tree.dir)) throw new ProtoScriptError(`${tree.dir}: declared as a tree twice`);
+    if (isPattern(tree)) patterns.set(tree.dir, tree);
+    else routers.set(tree.dir, (files, routeOptions) => routeTree(tree, files, routeOptions));
   }
   const trees = [...routers.keys()];
+  for (const [dir, tree] of patterns) routers.set(dir, (files, routeOptions) => routeAsIs(tree, files, routeOptions));
   for (const [root, router] of ROUTERS) routers.set(root, router);
-  const claimed = new Map<string, Map<string, string>>(trees.map((dir) => [dir, new Map()]));
+  const claimed = new Map<string, Map<string, string>>([...trees, ...patterns.keys()].map((dir) => [dir, new Map()]));
   for (const [path, text] of staging) {
-    const root = trees.find((dir) => path.startsWith(`${dir}/`)) ?? path.split('/')[0]!;
-    if (!routers.has(root) || path === root) throw new ProtoScriptError(`${path}: unexpected generated file`);
+    const tree = trees.find((dir) => path.startsWith(`${dir}/`));
+    const lang = path.split('/')[0]!;
+    const pattern = tree === undefined && patterns.has(`${lang}/*`) ? `${lang}/*` : undefined;
+    const root = tree ?? pattern ?? lang;
+    const prefix = pattern === undefined ? root : lang;
+    if (!routers.has(root) || path === root) throw unrouted(path);
     const files = claimed.get(root) ?? new Map<string, string>();
     claimed.set(root, files);
-    files.set(path.slice(root.length + 1), text);
+    files.set(path.slice(prefix.length + 1), text);
   }
   const routed = new Map<string, string>();
   for (const [root, router] of routers) {
@@ -287,8 +330,8 @@ export function routeGenerated(staging: FileTree, options: RouteOptions): Map<st
 function treeBuildFile(paths: Iterable<string>, options: RouteOptions): string {
   const packages = new Set<string>();
   for (const path of paths) {
-    const [lang, dir] = path.slice(options.genRoot.length + 1).split('/');
-    if (lang !== undefined && dir !== undefined) packages.add(`${lang}/${dir}`);
+    const [lang, dir, file, ...rest] = path.slice(options.genRoot.length + 1).split('/');
+    if (lang !== undefined && dir !== undefined && file === 'BUILD.kdl' && rest.length === 0) packages.add(`${lang}/${dir}`);
   }
   const deps = [...packages].toSorted().map((pkg) => `"//${options.genRoot}/${pkg}:${pkg.split('/')[1]}"`);
   return [
@@ -324,13 +367,26 @@ export function isGeneratedPath(path: string, genRoot: string): boolean {
   return inPackage === undefined || !NOT_GENERATED.has(inPackage);
 }
 
-export function planSync(generated: FileTree, committed: FileTree, genRoot: string): SyncPlan {
+export function isSyncedBuildFile(path: string, generated: FileTree, genRoot: string, trees: readonly Tree[]): boolean {
+  if (!isUnder(path, genRoot)) return false;
+  const parts = path.slice(genRoot.length + 1).split('/');
+  if (parts.length < 3 || parts.at(-1) !== 'BUILD.kdl') return false;
+  const [lang, dir] = parts;
+  if (!trees.some((tree) => isPattern(tree) && patternLang(tree) === lang)) return false;
+  if (trees.some((tree) => !isPattern(tree) && tree.dir === `${lang}/${dir}`)) return false;
+  const base = path.slice(0, -'/BUILD.kdl'.length);
+  return [...generated.keys()].some((file) => file.startsWith(`${base}/`));
+}
+
+export function planSync(generated: FileTree, committed: FileTree, genRoot: string, trees: readonly Tree[] = []): SyncPlan {
   const write = new Map<string, string>();
   for (const [path, text] of [...generated].toSorted(([a], [b]) => a.localeCompare(b))) {
     if (!isUnder(path, genRoot)) throw new ProtoScriptError(`generated ${path} lies outside ${genRoot}/`);
     if (committed.get(path) !== text) write.set(path, text);
   }
-  const remove = [...committed.keys()].filter((path) => isGeneratedPath(path, genRoot) && !generated.has(path)).toSorted();
+  const remove = [...committed.keys()]
+    .filter((path) => isGeneratedPath(path, genRoot) && !generated.has(path) && !isSyncedBuildFile(path, generated, genRoot, trees))
+    .toSorted();
   return { write, remove };
 }
 

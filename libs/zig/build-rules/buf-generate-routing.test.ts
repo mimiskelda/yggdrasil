@@ -295,8 +295,88 @@ describe('declared trees', () => {
       /gen\/ts\/shop-proto\/(BUILD\.kdl|package\.json): generated twice/,
     );
     assert.throws(() => route([['zig/proto/a.zig', '']], ['zig/proto=zig_library', 'zig/proto=filegroup']), /declared as a tree twice/);
-    for (const spec of ['zig', 'zig/proto', 'zig/a/b=filegroup', '../x=filegroup', 'zig/proto=Zig Library', '=filegroup']) {
-      assert.throws(() => parseTree(spec), /a tree is <lang>\/<dir>=<rule>/, spec);
+    for (const spec of [
+      'zig',
+      'zig/proto',
+      'zig/a/b=filegroup',
+      '../x=filegroup',
+      'zig/proto=Zig Library',
+      '=filegroup',
+      'go/*=filegroup',
+      '*/*',
+      'go/*-proto',
+      'go/**',
+    ]) {
+      assert.throws(() => parseTree(spec), /a tree is <lang>\/<dir>=<rule>, such as zig\/proto=zig_library, or <lang>\/\*/, spec);
     }
+  });
+});
+
+describe('pattern trees', () => {
+  const trees = [parseTree('go/*'), parseTree('go/shared=filegroup')];
+  const staging = new Map([
+    ['go/shop-proto/v1/shop.pb.go', 'package shopv1\n'],
+    ['go/shop-proto/v1/shopv1connect/shop.connect.go', 'package shopv1connect\n'],
+    ['go/rpc-proto/v1/rpc.pb.go', 'package rpcv1\n'],
+    ['go/shared/doc.go', 'package shared\n'],
+    ['ts/acme/shop/v1/shop_pb.ts', '// shop\n'],
+  ]);
+  const routed = routeGenerated(staging, { ...options, trees });
+  const synced = new Map([
+    ['gen/go/shop-proto/v1/BUILD.kdl', 'go_library "v1" {}\n'],
+    ['gen/go/shop-proto/v1/shopv1connect/BUILD.kdl', 'go_library "shopv1connect" {}\n'],
+    ['gen/go/rpc-proto/BUILD.kdl', 'filegroup "rpc-proto" {}\n'],
+  ]);
+
+  test('routes each directory under the language as is and writes no BUILD.kdl there', () => {
+    assert.equal(routed.get('gen/go/shop-proto/v1/shop.pb.go'), 'package shopv1\n');
+    assert.equal(routed.get('gen/go/shop-proto/v1/shopv1connect/shop.connect.go'), 'package shopv1connect\n');
+    assert.equal(routed.get('gen/go/rpc-proto/v1/rpc.pb.go'), 'package rpcv1\n');
+    assert.deepEqual(
+      [...routed.keys()].filter((path) => path.startsWith('gen/go/') && path.endsWith('/BUILD.kdl')),
+      ['gen/go/shared/BUILD.kdl'],
+    );
+    const deps = [...routed.get('gen/BUILD.kdl')!.matchAll(/"(\/\/gen\/[^"]+)"/g)].map((match) => match[1]);
+    assert.deepEqual(deps, ['//gen/go/shared:shared', '//gen/ts/shop-proto:shop-proto']);
+  });
+
+  test('leaves the BUILD.kdl files sync writes alone while generated files sit at or below them', () => {
+    const committed = new Map([
+      ...routed,
+      ...synced,
+      ['gen/go/shared/sub/BUILD.kdl', ''],
+      ['gen/go/gone-proto/v1/BUILD.kdl', ''],
+      ['gen/go/shop-proto/v1/stray.go', ''],
+    ]);
+    const plan = planSync(routed, committed, 'gen', trees);
+    assert.equal(plan.write.size, 0);
+    assert.deepEqual(plan.remove, ['gen/go/gone-proto/v1/BUILD.kdl', 'gen/go/shared/sub/BUILD.kdl', 'gen/go/shop-proto/v1/stray.go']);
+    assert.ok(isClean(planSync(routed, new Map([...routed, ...synced]), 'gen', trees)));
+    assert.deepEqual(planSync(routed, new Map([...routed, ...synced]), 'gen').remove, [...synced.keys()].toSorted());
+  });
+
+  test('rejects BUILD.kdl and loose files from plugins, a pattern with no output and a pattern declared twice', () => {
+    const route = (files: [string, string][], specs: string[]): unknown => routeGenerated(new Map(files), { ...options, trees: specs.map(parseTree) });
+    assert.throws(
+      () => route([['go/a-proto/v1/BUILD.kdl', '']], ['go/*']),
+      /go\/a-proto\/v1\/BUILD\.kdl: the packages of go\/\* get their BUILD\.kdl from `sindri sync`/,
+    );
+    assert.throws(() => route([['go/a.go', '']], ['go/*']), /go\/a\.go: go\/\* keeps the directories under go\/ as packages/);
+    assert.throws(() => route([['go/a-proto/dist/a.go', '']], ['go/*']), /the generator leaves dist\//);
+    assert.throws(() => route([['ts/acme/shop/v1/shop_pb.ts', '']], ['go/*']), /go\/\*: buf generate wrote no files there/);
+    assert.throws(() => route([['go/a-proto/a.go', '']], ['go/*', 'go/*']), /go\/\*: declared as a tree twice/);
+  });
+
+  test('names the trees attribute and the entries to add when no tree takes a file', () => {
+    assert.throws(
+      () => routeGenerated(new Map([['go/a-proto/v1/a.pb.go', '']]), options),
+      (error: Error) =>
+        error.message ===
+        'go/a-proto/v1/a.pb.go: unexpected generated file; no tree takes it. Add "go/*" (each directory under go/ a package whose BUILD.kdl `sindri sync` writes) or "go/a-proto=<rule>" (one package) to the `trees` attribute of both buf_generate and buf_generate_check',
+    );
+    assert.throws(
+      () => routeGenerated(new Map([['notes.txt', '']]), options),
+      /notes\.txt: unexpected generated file; no tree takes it\. Add "<lang>\/\*" or "<lang>\/<dir>=<rule>", after moving the plugin's `out:`/,
+    );
   });
 });
