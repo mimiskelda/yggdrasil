@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v2.2.0...sindri-rule-v3.0.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **build-rules:** Go targets need the new plugin-go and a fresh `./sindri sync` (go_third_party targets and deps). Every Go package a target imports must be a go_library: a generated Go package kept as a filegroup must move to a buf_generate pattern tree `go/*` with sync deriving its go_library. See the build-rules README, "Migrating across a breaking release".
+
+### Features
+
+* **build-rules:** compile each Go package once through the CAS ([#191](https://github.com/mimiskelda/yggdrasil/issues/191)) ([9117b9c](https://github.com/mimiskelda/yggdrasil/commit/9117b9c7efc6640d1f437ba44dd7fc3b63cd8405))
+
 ## [2.2.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v2.1.0...sindri-rule-v2.2.0) (2026-12-14)
 
 
