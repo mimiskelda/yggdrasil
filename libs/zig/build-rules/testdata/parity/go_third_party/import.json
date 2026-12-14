@@ -1,0 +1,1 @@
+{"label":"//:rsc.io_quote_v3","package":"","name":"rsc.io_quote_v3","rule":"go_third_party","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"importpath":"rsc.io/quote/v3"},"externals":{},"depset_files":{}}

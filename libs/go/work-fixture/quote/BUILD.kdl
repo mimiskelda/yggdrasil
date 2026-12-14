@@ -1,14 +1,14 @@
 go_library "quote" {
     srcs "quote.go"
-    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace" "//libs/go/work-fixture:rsc.io_quote_v3"
 }
 go_test "test" {
     srcs "quote.go" "quote_test.go"
-    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace" "//libs/go/work-fixture:rsc.io_quote_v3"
 }
 go_vet "vet" {
     srcs "quote.go" "quote_test.go"
-    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace" "//libs/go/work-fixture:rsc.io_quote_v3"
 }
 go_fmt "fmt" {
     srcs "quote.go" "quote_test.go"

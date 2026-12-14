@@ -11,6 +11,7 @@ pub const file_globs = [_][]const u8{ "**/*.go", "**/go.mod", "**/go.sum", "**/g
 pub const workspace_target = "go-workspace";
 
 const workspace_rule = "go_workspace";
+const third_party_rule = "go_third_party";
 const library_rule = "go_library";
 const binary_rule = "go_binary";
 
@@ -31,6 +32,7 @@ const companions = [_]Companion{
 
 const rules = [_]sdk.sync.Rule{
     .{ .rule = workspace_rule, .kind = .required, .name = workspace_target, .when = "every go.work, and every go.mod outside one; every Go target depends on it" },
+    .{ .rule = third_party_rule, .kind = .required, .when = "every third-party package a Go workspace's packages import, in the workspace root, named after its import path" },
     .{ .rule = library_rule, .kind = .required, .when = "every Go package other than main, named after its import path" },
     .{ .rule = binary_rule, .kind = .default, .when = "every main package, named after its import path" },
 } ++ companionRules();
@@ -60,6 +62,11 @@ pub const Dep = union(enum) {
     target: struct { dir: []const u8, name: []const u8 },
 };
 
+pub const Attr = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
 pub const Target = struct {
     dir: []const u8,
     rule: []const u8,
@@ -69,6 +76,7 @@ pub const Target = struct {
     files: ?[]const []const u8 = null,
     provides: []const []const u8 = &.{},
     deps: []const Dep = &.{},
+    attrs: []const Attr = &.{},
 };
 
 pub const Error = error{InvalidInput} || Allocator.Error;
@@ -95,6 +103,11 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
         const mod = try go_mod.parse(a, f.path, f.contents, message);
         try modules.put(a, path.dirname(f.path), mod.module);
     }
+
+    var module_list: std.ArrayList([]const u8) = .empty;
+    var module_it = modules.valueIterator();
+    while (module_it.next()) |m| try module_list.append(a, m.*);
+    const module_paths = module_list.items;
 
     var root_of: std.StringHashMapUnmanaged([]const u8) = .empty;
     var roots: std.StringArrayHashMapUnmanaged(go_root.Root) = .empty;
@@ -129,6 +142,8 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
     }
 
     var out: std.ArrayList(Target) = .empty;
+    var third_party: std.StringArrayHashMapUnmanaged(std.StringArrayHashMapUnmanaged(void)) = .empty;
+    for (roots.keys()) |r| try third_party.put(a, r, .empty);
     for (by_dir.keys(), by_dir.values()) |dir, dir_files| {
         var all: std.ArrayList(Scanned) = .empty;
         var non_test: std.ArrayList(Scanned) = .empty;
@@ -158,6 +173,10 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
         const root_dir = root_of.get(module_dir).?;
 
         const ws: Dep = .{ .target = .{ .dir = root_dir, .name = workspace_target } };
+        const root_imports = third_party.getPtr(root_dir).?;
+        for (all.items) |s| for (s.source.imports) |imp| {
+            if (isThirdParty(imp, module_paths)) try root_imports.put(a, imp, {});
+        };
         if (package_name) |pkg| {
             const sub = path.under(module_dir, dir).?;
             const import_path = try path.join(a, module, sub);
@@ -183,14 +202,51 @@ pub fn resolve(a: Allocator, files: []const File, skips: sdk.sync.Skips, message
         }
     }
 
-    for (roots.values()) |r| {
+    var third_party_names: std.StringHashMapUnmanaged(Dep) = .empty;
+    for (roots.values(), third_party.values()) |r, imports| {
+        var used: std.StringHashMapUnmanaged(void) = .empty;
+        try used.put(a, workspace_target, {});
+        for (out.items) |t| {
+            if (std.mem.eql(u8, t.dir, r.dir)) try used.put(a, t.name, {});
+        }
+        const sorted = try path.sortedUnique(a, imports.keys());
+        var ws_deps: std.ArrayList(Dep) = .empty;
+        var third_party_targets: std.ArrayList(Target) = .empty;
+        for (sorted) |imp| {
+            const name = try uniqueName(a, &used, try targetName(a, imp));
+            try third_party_names.put(a, try label(a, r.dir, imp), .{ .target = .{ .dir = r.dir, .name = name } });
+            try third_party_targets.append(a, .{
+                .dir = r.dir,
+                .rule = third_party_rule,
+                .name = name,
+                .files = &.{},
+                .attrs = try a.dupe(Attr, &.{.{ .key = "importpath", .value = imp }}),
+            });
+        }
+        std.mem.sort(Target, third_party_targets.items, {}, nameLessThan);
+        for (third_party_targets.items) |t| try ws_deps.append(a, .{ .target = .{ .dir = t.dir, .name = t.name } });
         try out.append(a, .{
             .dir = r.dir,
             .rule = workspace_rule,
             .name = workspace_target,
             .srcs = r.inputs,
             .files = r.inputs,
+            .deps = ws_deps.items,
         });
+        try out.appendSlice(a, third_party_targets.items);
+    }
+
+    for (out.items) |*t| {
+        if (t.deps.len == 0 or std.mem.eql(u8, t.rule, workspace_rule)) continue;
+        const root_dir = t.deps[0].target.dir;
+        const deps = try a.dupe(Dep, t.deps);
+        for (deps) |*d| switch (d.*) {
+            .import => |imp| if (third_party_names.get(try label(a, root_dir, imp))) |dep| {
+                d.* = dep;
+            },
+            .target => {},
+        };
+        t.deps = deps;
     }
 
     std.mem.sort(Target, out.items, {}, targetLessThan);
@@ -220,6 +276,36 @@ fn withoutSkipped(a: Allocator, targets: []const Target, skips: sdk.sync.Skips) 
 
 fn label(a: Allocator, dir: []const u8, name: []const u8) Allocator.Error![]const u8 {
     return std.mem.concat(a, u8, &.{ dir, ":", name });
+}
+
+fn nameLessThan(_: void, x: Target, y: Target) bool {
+    return std.mem.lessThan(u8, x.name, y.name);
+}
+
+fn isThirdParty(imp: []const u8, module_paths: []const []const u8) bool {
+    if (std.mem.eql(u8, imp, "C")) return false;
+    const first = imp[0 .. std.mem.findScalar(u8, imp, '/') orelse imp.len];
+    if (std.mem.findScalar(u8, first, '.') == null) return false;
+    for (module_paths) |m| {
+        if (path.under(m, imp) != null) return false;
+    }
+    return true;
+}
+
+fn targetName(a: Allocator, imp: []const u8) Allocator.Error![]const u8 {
+    const name = try a.dupe(u8, imp);
+    for (name) |*c| {
+        if (c.* == '/' or c.* == ':' or c.* == '\\') c.* = '_';
+    }
+    return name;
+}
+
+fn uniqueName(a: Allocator, used: *std.StringHashMapUnmanaged(void), base: []const u8) Allocator.Error![]const u8 {
+    var name = base;
+    var n: usize = 2;
+    while (used.contains(name)) : (n += 1) name = try std.fmt.allocPrint(a, "{s}-{d}", .{ base, n });
+    try used.put(a, name, {});
+    return name;
 }
 
 fn targetLessThan(_: void, x: Target, y: Target) bool {

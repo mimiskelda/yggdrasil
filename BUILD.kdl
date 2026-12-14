@@ -206,4 +206,12 @@ run_test "rust-toolchain-check" {
 
 go_workspace "go-workspace" {
     srcs "go.mod" "go.sum"
+    deps ":github.com_google_uuid" ":rsc.io_quote_v3"
+}
+
+go_third_party "github.com_google_uuid" {
+    importpath "github.com/google/uuid"
+}
+go_third_party "rsc.io_quote_v3" {
+    importpath "rsc.io/quote/v3"
 }

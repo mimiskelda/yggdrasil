@@ -1,14 +1,14 @@
 go_library "ids" {
     srcs "ids.go"
-    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace" "//libs/go/work-fixture:github.com_google_uuid"
 }
 go_test "test" {
     srcs "ids.go" "ids_test.go"
-    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace" "//libs/go/work-fixture:github.com_google_uuid"
 }
 go_vet "vet" {
     srcs "ids.go" "ids_test.go"
-    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace"
+    deps "//libs/go/work-fixture/shared:shared" "//libs/go/work-fixture:go-workspace" "//libs/go/work-fixture:github.com_google_uuid"
 }
 go_fmt "fmt" {
     srcs "ids.go" "ids_test.go"

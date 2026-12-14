@@ -2,33 +2,29 @@ const std = @import("std");
 const sr = @import("sindri_rule");
 const go = sr.go;
 
-pub const declared_providers = .{"DefaultInfo"};
+pub const declared_providers = .{ "DefaultInfo", "GoPackageInfo" };
 
 pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
-    _ = try go.packagePattern(ctx, input, try go.workspace(ctx, input));
-    return sr.target.sourceGroup(ctx, input);
+    return sr.go_pkg.library(ctx, input);
 }
 
 const testing = sr.testing;
 
-fn libInput(t: *testing.Fixture, pkg: []const u8) !sr.Input {
-    return .{ .pkg = pkg, .name = "greeting", .srcs = &.{"greeting.go"}, .src_artifact_ids = &.{4}, .deps = try t.ctx.list(sr.Dep, &.{try go.workspaceDep(&t.ctx, "//:go-workspace", .{ .dir = "", .work = false, .store = "//:go-workspace" })}) };
-}
-
-test "groups the package's sources with the workspace files and the imported packages" {
+test "compiles the package into export data and a link archive" {
     var t = testing.Fixture.init();
     defer t.deinit();
-    const out = try t.run(@This(), try libInput(&t, "libs/go/greeting"));
-    try std.testing.expectEqual(@as(usize, 0), out.actions.len);
-    try std.testing.expectEqual(@as(?sr.RunSpec, null), out.run_spec);
-    try std.testing.expectEqualDeep(@as([]const sr.DepsetDecl, &.{.{ .direct = &.{4}, .transitive = &.{9} }}), out.depsets);
-    try std.testing.expectEqualDeep(@as([]const sr.Provider, &.{try sr.target.defaultInfo(&t.ctx, 0)}), out.providers);
+    const ctx = &t.ctx;
+    const ws = try sr.go_pkg.workspaceFixture(ctx, .{ .dir = "", .work = false, .store = "//:go-workspace" }, &.{});
+    const out = try t.run(@This(), try sr.go_pkg.joinFixtures(ctx, .{ .pkg = "libs/go/greeting", .name = "greeting", .srcs = &.{"greeting.go"}, .src_artifact_ids = &.{4} }, &.{ws}));
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "libs/go/greeting/greeting.x", "libs/go/greeting/greeting.a" }), out.actions[0].outputs);
+    try std.testing.expectEqualStrings("GoPackageInfo", out.providers[1].name);
 }
 
-test "needs the workspace of its root" {
+test "needs the workspace of its root, which must contain it" {
     var t = testing.Fixture.init();
     defer t.deinit();
-    var lone = try libInput(&t, "libs/go/greeting");
-    lone.deps = &.{};
-    try t.expectFailure(@This(), lone, "no dep provides GoWorkspaceInfo: add //<R>:go-workspace to this target's deps, where <R> is the directory of the go.work or go.mod of this package's Go workspace");
+    const ctx = &t.ctx;
+    try t.expectFailure(@This(), .{ .pkg = "a", .name = "a", .srcs = &.{"a.go"}, .src_artifact_ids = &.{4} }, "no dep provides GoWorkspaceInfo: add //<R>:go-workspace to this target's deps, where <R> is the directory of the go.work or go.mod of this package's Go workspace");
+    const ws = try sr.go_pkg.workspaceFixture(ctx, .{ .dir = "libs/go", .work = false, .store = "" }, &.{});
+    try t.expectFailure(@This(), try sr.go_pkg.joinFixtures(ctx, .{ .pkg = "apps/a", .name = "a", .srcs = &.{"a.go"}, .src_artifact_ids = &.{4} }, &.{ws}), "package 'apps/a' is outside the Go workspace at libs/go");
 }

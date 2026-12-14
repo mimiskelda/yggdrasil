@@ -82,6 +82,15 @@ fn writePackages(jws: *std.json.Stringify, targets: []const sync.Target) std.Io.
                 .target => |target| try jws.write(.{ .dir = target.dir, .name = target.name }),
             };
             try jws.endArray();
+            if (t.attrs.len > 0) {
+                try jws.objectField("attrs");
+                try jws.beginObject();
+                for (t.attrs) |attr| {
+                    try jws.objectField(attr.key);
+                    try jws.write(attr.value);
+                }
+                try jws.endObject();
+            }
             try jws.endObject();
         }
         try jws.endArray();
