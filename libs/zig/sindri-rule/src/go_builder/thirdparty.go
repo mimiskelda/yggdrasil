@@ -30,6 +30,16 @@ func runThirdParty(args []string) error {
 	if err != nil {
 		return err
 	}
+	stdNames := map[string]bool{}
+	for k := range std {
+		stdNames[k] = true
+	}
+	var stdVetx map[string]string
+	if o.stdVetx != "" {
+		if stdVetx, err = packagesIn(o.stdVetx, filepath.Join(work, "stdvetx"), ".vetx"); err != nil {
+			return err
+		}
+	}
 	pkgs, err := goList(dirOrDot(o.dir), append([]string{"-e", "-deps", "-json=ImportPath,Dir,Standard,GoFiles,SFiles,EmbedPatterns,Imports,ImportMap,Deps,Module,Error,DepsErrors"}, o.srcs...)...)
 	if err != nil {
 		return err
@@ -58,9 +68,9 @@ func runThirdParty(args []string) error {
 		}
 	}
 	type result struct {
-		x, a string
-		err  error
-		done chan struct{}
+		x, a, vetx string
+		err        error
+		done       chan struct{}
 	}
 	results := map[string]*result{}
 	for _, p := range pkgs {
@@ -83,6 +93,10 @@ func runThirdParty(args []string) error {
 			for k, v := range std {
 				imports[k] = v
 			}
+			vetx := map[string]string{}
+			for k, v := range stdVetx {
+				vetx[k] = v
+			}
 			for _, imp := range p.Imports {
 				dep, ok := results[imp]
 				if !ok {
@@ -94,6 +108,7 @@ func runThirdParty(args []string) error {
 					return
 				}
 				imports[imp] = dep.x
+				vetx[imp] = dep.vetx
 			}
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -108,6 +123,21 @@ func runThirdParty(args []string) error {
 				prefix = p.Module.Path + "@" + p.Module.Version + strings.TrimPrefix(p.ImportPath, p.Module.Path)
 			}
 			r.err = compile(compileSpec{importPath: p.ImportPath, dir: p.Dir, goFiles: inDir(p.Dir, p.GoFiles), sFiles: inDir(p.Dir, p.SFiles), embeds: p.EmbedPatterns, goVer: goVer, trimPrefix: prefix, imports: imports, out: r.x, linkobj: r.a})
+			if r.err == nil {
+				r.vetx = base + ".vetx"
+				importMap := map[string]string{}
+				packageFile := map[string]string{}
+				for _, imp := range p.Imports {
+					importMap[imp] = imp
+					if f, ok := imports[imp]; ok {
+						packageFile[imp] = f
+					}
+				}
+				for k, v := range p.ImportMap {
+					importMap[k] = v
+				}
+				r.err = runVetTool(vetSpec{importPath: p.ImportPath, dir: p.Dir, goFiles: inDir(p.Dir, p.GoFiles), importMap: importMap, packageFile: packageFile, packageVetx: vetx, standard: stdNames, goVersion: goVersionOf(goVer), vetxOnly: true, vetxOutput: r.vetx, cfg: base + ".vet.cfg"})
+			}
 			if r.err != nil {
 				r.err = fmt.Errorf("%s: %w", p.ImportPath, r.err)
 			}
@@ -146,6 +176,13 @@ func runThirdParty(args []string) error {
 			}
 		}
 		if err := writeTar(dest+".a.tar", entries); err != nil {
+			return err
+		}
+		facts, err := os.ReadFile(results[imp].vetx)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(dest+".vetx", facts, 0o644); err != nil {
 			return err
 		}
 	}

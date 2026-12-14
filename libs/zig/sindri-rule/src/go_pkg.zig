@@ -37,6 +37,7 @@ const builder_sources = [_]struct { []const u8, []const u8 }{
     .{ "stdlib.go", @embedFile("go_builder/stdlib.go") },
     .{ "testmain.go", @embedFile("go_builder/testmain.go") },
     .{ "thirdparty.go", @embedFile("go_builder/thirdparty.go") },
+    .{ "vetx.go", @embedFile("go_builder/vetx.go") },
 };
 
 const heredoc_end = "SINDRI_GO_BUILDER_EOF";
@@ -63,24 +64,27 @@ pub const Tools = struct {
     modinfo: u64,
     std_x: u64,
     std_a: u64,
+    std_vetx: u64,
     third_party_dir: []const u8,
 };
 
 pub const Package = struct {
     x: u64,
+    vetx: u64,
     xs: u64,
     link: u64,
     srcs: u64,
     ext: u64,
 };
 
-pub const ThirdParty = struct { path: []const u8, x: u64, a: u64 };
+pub const ThirdParty = struct { path: []const u8, x: u64, a: u64, vetx: u64 };
 
 pub const Paths = struct {
     builder: []const u8,
     modinfo: []const u8,
     std_x: []const u8,
     std_a: [std_archive_chunks][]const u8,
+    std_vetx: []const u8,
     third_party_dir: []const u8,
 
     pub fn of(ctx: *Context, input: Input) Error!Paths {
@@ -92,6 +96,7 @@ pub const Paths = struct {
             .modinfo = try ctx.print("{s}.modinfo", .{base}),
             .std_x = try ctx.print("{s}.std.x.tar", .{base}),
             .std_a = std_a,
+            .std_vetx = try ctx.print("{s}.std.vetx.tar", .{base}),
             .third_party_dir = try ctx.print("{s}.third_party", .{base}),
         };
     }
@@ -102,6 +107,10 @@ pub const Paths = struct {
 
     pub fn thirdPartyA(self: Paths, ctx: *Context, path: []const u8) Error![]const u8 {
         return ctx.print("{s}/{s}.a.tar", .{ self.third_party_dir, path });
+    }
+
+    pub fn thirdPartyVetx(self: Paths, ctx: *Context, path: []const u8) Error![]const u8 {
+        return ctx.print("{s}/{s}.vetx", .{ self.third_party_dir, path });
     }
 };
 
@@ -182,6 +191,7 @@ pub fn workspaceOutput(ctx: *Context, input: Input) Error!Output {
     const modinfo_d = try d.add(ctx, .{ .generated = try ctx.list([]const u8, &.{paths.modinfo}) });
     const std_x_d = try d.add(ctx, .{ .generated = try ctx.list([]const u8, &.{paths.std_x}) });
     const std_a_d = try d.add(ctx, .{ .generated = try ctx.list([]const u8, &paths.std_a) });
+    const std_vetx_d = try d.add(ctx, .{ .generated = try ctx.list([]const u8, &.{paths.std_vetx}) });
     const builder_in = try d.add(ctx, .{});
     const modinfo_in = try d.add(ctx, .{ .direct = try srcIdsWhere(ctx, input, isModFile), .generated = try ctx.list([]const u8, &.{paths.builder}) });
     const std_in = try d.add(ctx, .{ .generated = try ctx.list([]const u8, &.{paths.builder}) });
@@ -206,23 +216,27 @@ pub fn workspaceOutput(ctx: *Context, input: Input) Error!Output {
     var std_args: std.ArrayList(Arg) = .empty;
     try std_args.append(ctx.arena, Arg.optOf("-std-x", .{ .out = paths.std_x }));
     for (paths.std_a) |p| try std_args.append(ctx.arena, Arg.optOf("-std-a", .{ .out = p }));
+    try std_args.append(ctx.arena, Arg.optOf("-std-vetx", .{ .out = paths.std_vetx }));
     try actions.append(ctx.arena, try goActionOf(ctx, std_in, plain, &.{ try useBuilder(ctx, paths.builder), .{ .run = try (try Cmd.init(builder_program).arg(ctx, "stdlib")).args(ctx, std_args.items) } }, &.{}));
 
     var fields: std.ArrayList(ProviderField) = .empty;
     if (imports.len > 0) {
-        const tp_in = try d.add(ctx, .{ .direct = input.src_artifact_ids, .generated = try ctx.list([]const u8, &.{ paths.builder, paths.std_x }) });
+        const tp_in = try d.add(ctx, .{ .direct = input.src_artifact_ids, .generated = try ctx.list([]const u8, &.{ paths.builder, paths.std_x, paths.std_vetx }) });
         var outs: std.ArrayList([]const u8) = .empty;
         var tp_args: std.ArrayList(Arg) = .empty;
-        try tp_args.appendSlice(ctx.arena, &.{ Arg.optOf("-std-x", .{ .in = paths.std_x }), Arg.optOf("-o", .{ .lit = try ctx.print("{s}.third_party", .{input.name}) }) });
+        try tp_args.appendSlice(ctx.arena, &.{ Arg.optOf("-std-x", .{ .in = paths.std_x }), Arg.optOf("-std-vetx", .{ .in = paths.std_vetx }), Arg.optOf("-o", .{ .lit = try ctx.print("{s}.third_party", .{input.name}) }) });
         for (imports) |imp| {
             const x = try paths.thirdPartyX(ctx, imp);
             const a = try paths.thirdPartyA(ctx, imp);
-            try outs.appendSlice(ctx.arena, &.{ x, a });
+            const vetx = try paths.thirdPartyVetx(ctx, imp);
+            try outs.appendSlice(ctx.arena, &.{ x, a, vetx });
             try tp_args.append(ctx.arena, .{ .lit = imp });
             const x_d = try d.add(ctx, .{ .generated = try ctx.list([]const u8, &.{x}) });
             const a_d = try d.add(ctx, .{ .generated = try ctx.list([]const u8, &.{a}) });
+            const vetx_d = try d.add(ctx, .{ .generated = try ctx.list([]const u8, &.{vetx}) });
             try fields.append(ctx.arena, .{ .key = try ctx.print("x:{s}", .{imp}), .value = .{ .depset = x_d } });
             try fields.append(ctx.arena, .{ .key = try ctx.print("a:{s}", .{imp}), .value = .{ .depset = a_d } });
+            try fields.append(ctx.arena, .{ .key = try ctx.print("vetx:{s}", .{imp}), .value = .{ .depset = vetx_d } });
         }
         const run = (try Cmd.init(builder_program).arg(ctx, "thirdparty")).args(ctx, tp_args.items);
         try actions.append(ctx.arena, try goActionOf(ctx, tp_in, ws, &.{ try useBuilder(ctx, paths.builder), .{ .run = (try run).inDir(ws.dir) } }, outs.items));
@@ -231,7 +245,7 @@ pub fn workspaceOutput(ctx: *Context, input: Input) Error!Output {
     out.depsets = d.items.items;
     out.actions = actions.items;
     out.providers = try ctx.concat(Provider, &.{ out.providers, &.{
-        try toolsProvider(ctx, .{ .builder = builder_d, .modinfo = modinfo_d, .std_x = std_x_d, .std_a = std_a_d, .third_party_dir = paths.third_party_dir }),
+        try toolsProvider(ctx, .{ .builder = builder_d, .modinfo = modinfo_d, .std_x = std_x_d, .std_a = std_a_d, .std_vetx = std_vetx_d, .third_party_dir = paths.third_party_dir }),
         .{ .name = third_party_provider_name, .fields = fields.items },
     } });
     return out;
@@ -243,6 +257,7 @@ pub fn toolsProvider(ctx: *Context, t: Tools) Error!Provider {
         .{ .key = "modinfo", .value = .{ .depset = t.modinfo } },
         .{ .key = "std_x", .value = .{ .depset = t.std_x } },
         .{ .key = "std_a", .value = .{ .depset = t.std_a } },
+        .{ .key = "std_vetx", .value = .{ .depset = t.std_vetx } },
         .{ .key = "third_party_dir", .value = .{ .string = t.third_party_dir } },
     }) };
 }
@@ -250,6 +265,7 @@ pub fn toolsProvider(ctx: *Context, t: Tools) Error!Provider {
 pub fn packageProvider(ctx: *Context, p: Package) Error!Provider {
     return .{ .name = package_provider_name, .fields = try ctx.list(ProviderField, &.{
         .{ .key = "x", .value = .{ .depset = p.x } },
+        .{ .key = "vetx", .value = .{ .depset = p.vetx } },
         .{ .key = "xs", .value = .{ .depset = p.xs } },
         .{ .key = "link", .value = .{ .depset = p.link } },
         .{ .key = "srcs", .value = .{ .depset = p.srcs } },
@@ -274,6 +290,7 @@ fn decodeTools(p: Provider) ?Tools {
         .modinfo = depsetField(p, "modinfo") orelse return null,
         .std_x = depsetField(p, "std_x") orelse return null,
         .std_a = depsetField(p, "std_a") orelse return null,
+        .std_vetx = depsetField(p, "std_vetx") orelse return null,
         .third_party_dir = dir.string,
     };
 }
@@ -281,6 +298,7 @@ fn decodeTools(p: Provider) ?Tools {
 fn decodePackage(p: Provider) ?Package {
     return .{
         .x = depsetField(p, "x") orelse return null,
+        .vetx = depsetField(p, "vetx") orelse return null,
         .xs = depsetField(p, "xs") orelse return null,
         .link = depsetField(p, "link") orelse return null,
         .srcs = depsetField(p, "srcs") orelse return null,
@@ -315,8 +333,9 @@ pub fn deps(ctx: *Context, input: Input) Error!Deps {
         const tp = tp_provider orelse return ctx.fail("third-party import {s} is not compiled by the Go workspace: run ./sindri sync", .{imp});
         const x = depsetField(tp, try ctx.print("x:{s}", .{imp}));
         const a = depsetField(tp, try ctx.print("a:{s}", .{imp}));
-        if (x == null or a == null) return ctx.fail("third-party import {s} is not among the Go workspace's deps: run ./sindri sync", .{imp});
-        try third.append(ctx.arena, .{ .path = imp, .x = x.?, .a = a.? });
+        const vetx = depsetField(tp, try ctx.print("vetx:{s}", .{imp}));
+        if (x == null or a == null or vetx == null) return ctx.fail("third-party import {s} is not among the Go workspace's deps: run ./sindri sync", .{imp});
+        try third.append(ctx.arena, .{ .path = imp, .x = x.?, .a = a.?, .vetx = vetx.? });
     }
     return .{ .ws = ws, .tools = tools.?, .packages = packages.items, .third_party = third.items };
 }
@@ -340,22 +359,31 @@ fn filesOf(ctx: *Context, input: Input, ids: []const u64) Error![]const []const 
 }
 
 fn importOfThirdParty(ctx: *Context, tools: Tools, file: []const u8) Error![]const u8 {
+    return importOfThirdPartyFile(ctx, tools, file, ".x");
+}
+
+fn importOfThirdPartyFile(ctx: *Context, tools: Tools, file: []const u8, suffix: []const u8) Error![]const u8 {
     const prefix = try ctx.print("{s}/", .{tools.third_party_dir});
-    if (!std.mem.startsWith(u8, file, prefix) or !std.mem.endsWith(u8, file, ".x")) return ctx.fail("third-party export data {s} is outside {s}", .{ file, tools.third_party_dir });
-    return file[prefix.len .. file.len - 2];
+    if (!std.mem.startsWith(u8, file, prefix) or !std.mem.endsWith(u8, file, suffix)) return ctx.fail("third-party file {s} is outside {s}", .{ file, tools.third_party_dir });
+    return file[prefix.len .. file.len - suffix.len];
 }
 
 pub fn plan(ctx: *Context, input: Input, d: Deps, kind: Kind) Error!Plan {
     var trans: std.ArrayList(u64) = .empty;
     try trans.appendSlice(ctx.arena, &.{ d.tools.builder, d.tools.modinfo, d.tools.std_x });
     const links = kind == .binary or kind == .test_binary;
+    const facts = kind == .library or kind == .vet;
     if (links) try trans.append(ctx.arena, d.tools.std_a);
+    if (facts) try trans.append(ctx.arena, d.tools.std_vetx);
     var x_ids: std.ArrayList(u64) = .empty;
     var ext_ids: std.ArrayList(u64) = .empty;
     var a_ids: std.ArrayList(u64) = .empty;
+    var vetx_ids: std.ArrayList(u64) = .empty;
+    var ext_vetx_ids: std.ArrayList(u64) = .empty;
     for (d.packages) |p| {
         try x_ids.append(ctx.arena, if (kind == .test_binary) p.xs else p.x);
         if (links) try a_ids.append(ctx.arena, p.link);
+        if (facts) try vetx_ids.append(ctx.arena, p.vetx);
         if (kind == .test_binary) {
             try ext_ids.append(ctx.arena, p.ext);
             try trans.append(ctx.arena, p.srcs);
@@ -364,10 +392,13 @@ pub fn plan(ctx: *Context, input: Input, d: Deps, kind: Kind) Error!Plan {
     for (d.third_party) |t| {
         try ext_ids.append(ctx.arena, t.x);
         if (links) try a_ids.append(ctx.arena, t.a);
+        if (facts) try ext_vetx_ids.append(ctx.arena, t.vetx);
     }
     try trans.appendSlice(ctx.arena, x_ids.items);
     try trans.appendSlice(ctx.arena, ext_ids.items);
     try trans.appendSlice(ctx.arena, a_ids.items);
+    try trans.appendSlice(ctx.arena, vetx_ids.items);
+    try trans.appendSlice(ctx.arena, ext_vetx_ids.items);
 
     var args: std.ArrayList(Arg) = .empty;
     try args.appendSlice(ctx.arena, &.{
@@ -378,6 +409,11 @@ pub fn plan(ctx: *Context, input: Input, d: Deps, kind: Kind) Error!Plan {
     for (try filesOf(ctx, input, x_ids.items)) |f| try args.append(ctx.arena, Arg.optOf("-x", .{ .in = f }));
     for (try filesOf(ctx, input, ext_ids.items)) |f| try args.append(ctx.arena, Arg.optOf("-ext", .{ .lit = try ctx.print("{s}={s}", .{ try importOfThirdParty(ctx, d.tools, f), f }) }));
     for (try filesOf(ctx, input, a_ids.items)) |f| try args.append(ctx.arena, Arg.optOf("-a", .{ .in = f }));
+    if (facts) {
+        try args.append(ctx.arena, Arg.optOf("-std-vetx", .{ .in = fileOf(input, d.tools.std_vetx) }));
+        for (try filesOf(ctx, input, vetx_ids.items)) |f| try args.append(ctx.arena, Arg.optOf("-vetx", .{ .in = f }));
+        for (try filesOf(ctx, input, ext_vetx_ids.items)) |f| try args.append(ctx.arena, Arg.optOf("-ext-vetx", .{ .lit = try ctx.print("{s}={s}", .{ try importOfThirdPartyFile(ctx, d.tools, f, ".vetx"), f }) }));
+    }
     try args.append(ctx.arena, Arg.optOf("-dir", .{ .lit = if (input.pkg.len == 0) "." else input.pkg }));
     return .{
         .input_depset = .{ .direct = input.src_artifact_ids, .transitive = try dedupIds(ctx, trans.items) },
@@ -442,6 +478,7 @@ pub fn library(ctx: *Context, input: Input) Error!Output {
     const p = try plan(ctx, input, d, .library);
     const x = try outputPath(ctx, input, ".x");
     const a = try outputPath(ctx, input, ".a");
+    const vetx = try outputPath(ctx, input, ".vetx");
     var ds: DepsetList = .{};
     const files_d = try ds.add(ctx, try dataDepset(ctx, input, &.{}));
     const in_d = try ds.add(ctx, p.input_depset);
@@ -460,18 +497,19 @@ pub fn library(ctx: *Context, input: Input) Error!Output {
         try pkg_ext.append(ctx.arena, t.x);
     }
     const x_d = try ds.add(ctx, .{ .generated = try ctx.list([]const u8, &.{x}) });
+    const vetx_d = try ds.add(ctx, .{ .generated = try ctx.list([]const u8, &.{vetx}) });
     const xs_d = try ds.add(ctx, .{ .generated = try ctx.list([]const u8, &.{x}), .transitive = pkg_x.items });
     const link_d = try ds.add(ctx, .{ .generated = try ctx.list([]const u8, &.{a}), .transitive = pkg_link.items });
     const srcs_d = try ds.add(ctx, .{ .direct = input.src_artifact_ids, .transitive = pkg_srcs.items });
     const ext_d = try ds.add(ctx, .{ .transitive = pkg_ext.items });
-    const args = try ctx.concat(Arg, &.{ p.args, &.{ Arg.optOf("-o", .{ .out = x }), Arg.optOf("-linkobj", .{ .out = a }) } });
+    const args = try ctx.concat(Arg, &.{ p.args, &.{ Arg.optOf("-o", .{ .out = x }), Arg.optOf("-linkobj", .{ .out = a }), Arg.optOf("-vetx-o", .{ .out = vetx }) } });
     const act = try buildAction(ctx, in_d, d, try builderSteps(ctx, input, d, "compile", args));
     return .{
         .depsets = ds.items.items,
         .actions = try ctx.list(root.Action, &.{act}),
         .providers = try ctx.list(Provider, &.{
             try target_mod.defaultInfo(ctx, files_d),
-            try packageProvider(ctx, .{ .x = x_d, .xs = xs_d, .link = link_d, .srcs = srcs_d, .ext = ext_d }),
+            try packageProvider(ctx, .{ .x = x_d, .vetx = vetx_d, .xs = xs_d, .link = link_d, .srcs = srcs_d, .ext = ext_d }),
         }),
     };
 }
@@ -556,7 +594,7 @@ pub fn thirdPartyTarget(ctx: *Context, input: Input) Error!Output {
 
 const testing = @import("testing.zig");
 
-pub const fixture_tools: Tools = .{ .builder = 20, .modinfo = 21, .std_x = 22, .std_a = 23, .third_party_dir = "go-workspace.third_party" };
+pub const fixture_tools: Tools = .{ .builder = 20, .modinfo = 21, .std_x = 22, .std_a = 23, .std_vetx = 24, .third_party_dir = "go-workspace.third_party" };
 
 pub const Fixture = struct {
     deps: []const root.Dep,
@@ -571,14 +609,17 @@ pub fn workspaceFixture(ctx: *Context, ws: go.Workspace, imports: []const []cons
         .{ .key = 21, .value = &.{"go-workspace.modinfo"} },
         .{ .key = 22, .value = &.{"go-workspace.std.x.tar"} },
         .{ .key = 23, .value = &.{ "go-workspace.std.a0.tar", "go-workspace.std.a1.tar", "go-workspace.std.a2.tar", "go-workspace.std.a3.tar" } },
+        .{ .key = 24, .value = &.{"go-workspace.std.vetx.tar"} },
     });
     var deps_list: std.ArrayList(root.Dep) = .empty;
     for (imports, 0..) |imp, i| {
-        const x: u64 = 30 + 2 * i;
+        const x: u64 = 30 + 3 * i;
         try fields.append(ctx.arena, .{ .key = try ctx.print("x:{s}", .{imp}), .value = .{ .depset = x } });
         try fields.append(ctx.arena, .{ .key = try ctx.print("a:{s}", .{imp}), .value = .{ .depset = x + 1 } });
+        try fields.append(ctx.arena, .{ .key = try ctx.print("vetx:{s}", .{imp}), .value = .{ .depset = x + 2 } });
         try files.append(ctx.arena, .{ .key = x, .value = try ctx.list([]const u8, &.{try ctx.print("go-workspace.third_party/{s}.x", .{imp})}) });
         try files.append(ctx.arena, .{ .key = x + 1, .value = try ctx.list([]const u8, &.{try ctx.print("go-workspace.third_party/{s}.a.tar", .{imp})}) });
+        try files.append(ctx.arena, .{ .key = x + 2, .value = try ctx.list([]const u8, &.{try ctx.print("go-workspace.third_party/{s}.vetx", .{imp})}) });
         try deps_list.append(ctx.arena, .{ .label = try ctx.print("//:{s}", .{imp}), .providers = try ctx.list(Provider, &.{ try target_mod.defaultInfo(ctx, 8), try importProvider(ctx, imp) }) });
     }
     try deps_list.append(ctx.arena, .{ .label = "//:go-workspace", .providers = try ctx.list(Provider, &.{
@@ -596,7 +637,7 @@ pub fn libraryFixture(ctx: *Context, dir: []const u8, name: []const u8, first: u
     return .{
         .deps = try ctx.list(root.Dep, &.{.{ .label = try ctx.print("//{s}:{s}", .{ dir, name }), .providers = try ctx.list(Provider, &.{
             try target_mod.defaultInfo(ctx, first),
-            try packageProvider(ctx, .{ .x = first + 1, .xs = first + 2, .link = first + 3, .srcs = first + 4, .ext = first + 5 }),
+            try packageProvider(ctx, .{ .x = first + 1, .xs = first + 2, .link = first + 3, .srcs = first + 4, .ext = first + 5, .vetx = first + 6 }),
         }) }}),
         .files = try ctx.list(root.DepsetFiles, &.{
             .{ .key = first + 1, .value = try ctx.list([]const u8, &.{x}) },
@@ -604,6 +645,7 @@ pub fn libraryFixture(ctx: *Context, dir: []const u8, name: []const u8, first: u
             .{ .key = first + 3, .value = try ctx.list([]const u8, &.{ a, "go-workspace.third_party/rsc.io/quote/v3.a.tar" }) },
             .{ .key = first + 4, .value = try ctx.list([]const u8, &.{try ctx.print("{s}/{s}.go", .{ dir, name })}) },
             .{ .key = first + 5, .value = try ctx.list([]const u8, &.{"go-workspace.third_party/rsc.io/quote/v3.x"}) },
+            .{ .key = first + 6, .value = try ctx.list([]const u8, &.{try ctx.print("{s}/{s}.vetx", .{ dir, name })}) },
         }),
     };
 }
@@ -656,17 +698,19 @@ test "a workspace builds the builder, its modules' info and the standard library
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"go-workspace.go-builder"}), out.actions[0].outputs);
     try expectContains(scriptOf(out.actions[1]), "'go-builder' 'modinfo' '-o' 'go-workspace.modinfo' 'go.mod'");
     try std.testing.expectEqualDeep(DepsetDecl{ .direct = &.{1}, .generated = &.{"go-workspace.go-builder"} }, out.depsets[out.actions[1].input_depset]);
-    try expectContains(scriptOf(out.actions[2]), "'go-builder' 'stdlib' '-std-x' 'go-workspace.std.x.tar' '-std-a' 'go-workspace.std.a0.tar' '-std-a' 'go-workspace.std.a1.tar' '-std-a' 'go-workspace.std.a2.tar' '-std-a' 'go-workspace.std.a3.tar'");
+    try expectContains(scriptOf(out.actions[2]), "'go-builder' 'stdlib' '-std-x' 'go-workspace.std.x.tar' '-std-a' 'go-workspace.std.a0.tar' '-std-a' 'go-workspace.std.a1.tar' '-std-a' 'go-workspace.std.a2.tar' '-std-a' 'go-workspace.std.a3.tar' '-std-vetx' 'go-workspace.std.vetx.tar'");
     const tp = out.actions[3];
     try std.testing.expectEqualDeep(@as([]const root.StoreRequest, &.{.{ .role = "go_modules", .label = "//:go-workspace" }}), tp.stores);
-    try expectContains(scriptOf(tp), "'go-builder' 'thirdparty' '-std-x' 'go-workspace.std.x.tar' '-o' 'go-workspace.third_party' 'github.com/google/uuid' 'rsc.io/quote/v3'");
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "go-workspace.third_party/github.com/google/uuid.x", "go-workspace.third_party/github.com/google/uuid.a.tar", "go-workspace.third_party/rsc.io/quote/v3.x", "go-workspace.third_party/rsc.io/quote/v3.a.tar" }), tp.outputs);
-    try std.testing.expectEqualDeep(DepsetDecl{ .direct = &.{ 1, 2 }, .generated = &.{ "go-workspace.go-builder", "go-workspace.std.x.tar" } }, out.depsets[tp.input_depset]);
+    try expectContains(scriptOf(tp), "'go-builder' 'thirdparty' '-std-x' 'go-workspace.std.x.tar' '-std-vetx' 'go-workspace.std.vetx.tar' '-o' 'go-workspace.third_party' 'github.com/google/uuid' 'rsc.io/quote/v3'");
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "go-workspace.third_party/github.com/google/uuid.x", "go-workspace.third_party/github.com/google/uuid.a.tar", "go-workspace.third_party/github.com/google/uuid.vetx", "go-workspace.third_party/rsc.io/quote/v3.x", "go-workspace.third_party/rsc.io/quote/v3.a.tar", "go-workspace.third_party/rsc.io/quote/v3.vetx" }), tp.outputs);
+    try std.testing.expectEqualDeep(DepsetDecl{ .direct = &.{ 1, 2 }, .generated = &.{ "go-workspace.go-builder", "go-workspace.std.x.tar", "go-workspace.std.vetx.tar" } }, out.depsets[tp.input_depset]);
     const tools = decodeTools(target_mod.provider(.{ .label = "x", .providers = out.providers }, tools_provider_name).?).?;
     try std.testing.expectEqualStrings("go-workspace.third_party", tools.third_party_dir);
     try std.testing.expectEqualDeep(DepsetDecl{ .generated = &.{ "go-workspace.std.a0.tar", "go-workspace.std.a1.tar", "go-workspace.std.a2.tar", "go-workspace.std.a3.tar" } }, out.depsets[tools.std_a]);
     const third = target_mod.provider(.{ .label = "x", .providers = out.providers }, third_party_provider_name).?;
     try std.testing.expectEqualDeep(DepsetDecl{ .generated = &.{"go-workspace.third_party/rsc.io/quote/v3.x"} }, out.depsets[depsetField(third, "x:rsc.io/quote/v3").?]);
+    try std.testing.expectEqualDeep(DepsetDecl{ .generated = &.{"go-workspace.third_party/rsc.io/quote/v3.vetx"} }, out.depsets[depsetField(third, "vetx:rsc.io/quote/v3").?]);
+    try std.testing.expectEqualDeep(DepsetDecl{ .generated = &.{"go-workspace.std.vetx.tar"} }, out.depsets[tools.std_vetx]);
 }
 
 test "a go.work workspace passes go.work to modinfo, and a workspace without a store refuses third-party imports" {
@@ -685,7 +729,7 @@ test "a go.work workspace passes go.work to modinfo, and a workspace without a s
     try std.testing.expectEqualStrings("third-party imports need a store, but no go.sum or go.work.sum is among srcs: rsc.io/quote/v3", ctx.message);
 }
 
-test "a library compiles against its direct deps' export data and exposes its export data, link archives, sources and third-party exports" {
+test "a library compiles against its direct deps' export data and facts and exposes its export data, facts, link archives, sources and third-party exports" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
@@ -695,12 +739,13 @@ test "a library compiles against its direct deps' export data and exposes its ex
     const out = try library(ctx, input);
     try std.testing.expectEqual(@as(usize, 1), out.actions.len);
     const a = out.actions[0];
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "libs/go/quote/quote.x", "libs/go/quote/quote.a" }), a.outputs);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "libs/go/quote/quote.x", "libs/go/quote/quote.a", "libs/go/quote/quote.vetx" }), a.outputs);
     try std.testing.expectEqual(@as(usize, 0), a.stores.len);
-    try expectContains(scriptOf(a), "'go-builder' 'compile' '-modinfo' 'go-workspace.modinfo' '-std-x' 'go-workspace.std.x.tar' '-x' 'libs/go/greeting/greeting.x' '-ext' 'rsc.io/quote/v3=go-workspace.third_party/rsc.io/quote/v3.x' '-dir' 'libs/go/quote' '-o' 'libs/go/quote/quote.x' '-linkobj' 'libs/go/quote/quote.a' 'libs/go/quote/quote.go' 'libs/go/quote/data/q.txt'");
-    try std.testing.expectEqualDeep(DepsetDecl{ .direct = &.{ 4, 5 }, .transitive = &.{ 20, 21, 22, 41, 30 } }, out.depsets[a.input_depset]);
+    try expectContains(scriptOf(a), "'go-builder' 'compile' '-modinfo' 'go-workspace.modinfo' '-std-x' 'go-workspace.std.x.tar' '-x' 'libs/go/greeting/greeting.x' '-ext' 'rsc.io/quote/v3=go-workspace.third_party/rsc.io/quote/v3.x' '-std-vetx' 'go-workspace.std.vetx.tar' '-vetx' 'libs/go/greeting/greeting.vetx' '-ext-vetx' 'rsc.io/quote/v3=go-workspace.third_party/rsc.io/quote/v3.vetx' '-dir' 'libs/go/quote' '-o' 'libs/go/quote/quote.x' '-linkobj' 'libs/go/quote/quote.a' '-vetx-o' 'libs/go/quote/quote.vetx' 'libs/go/quote/quote.go' 'libs/go/quote/data/q.txt'");
+    try std.testing.expectEqualDeep(DepsetDecl{ .direct = &.{ 4, 5 }, .transitive = &.{ 20, 21, 22, 24, 41, 30, 46, 32 } }, out.depsets[a.input_depset]);
     const pkg = decodePackage(target_mod.provider(.{ .label = "x", .providers = out.providers }, package_provider_name).?).?;
     try std.testing.expectEqualDeep(DepsetDecl{ .generated = &.{"libs/go/quote/quote.x"}, .transitive = &.{42} }, out.depsets[pkg.xs]);
+    try std.testing.expectEqualDeep(DepsetDecl{ .generated = &.{"libs/go/quote/quote.vetx"} }, out.depsets[pkg.vetx]);
     try std.testing.expectEqualDeep(DepsetDecl{ .generated = &.{"libs/go/quote/quote.a"}, .transitive = &.{ 43, 31 } }, out.depsets[pkg.link]);
     try std.testing.expectEqualDeep(DepsetDecl{ .direct = &.{ 4, 5 }, .transitive = &.{44} }, out.depsets[pkg.srcs]);
     try std.testing.expectEqualDeep(DepsetDecl{ .transitive = &.{ 45, 30 } }, out.depsets[pkg.ext]);
@@ -729,16 +774,18 @@ test "a test links a binary from the closure's archives and runs it in the packa
     try std.testing.expectEqualStrings("TestInfo", out.providers[1].name);
 }
 
-test "vet reads its direct deps' export data and stamps the package" {
+test "vet reads its direct deps' export data and facts and stamps the package" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
     const ws = try workspaceFixture(ctx, .{ .dir = "", .work = false, .store = "//:go-workspace" }, &.{"rsc.io/quote/v3"});
-    const input = try joinFixtures(ctx, .{ .pkg = "", .name = "vet", .srcs = &.{"main.go"}, .src_artifact_ids = &.{4} }, &.{ws});
+    const dep = try libraryFixture(ctx, "libs/go/greeting", "greeting", 40);
+    const input = try joinFixtures(ctx, .{ .pkg = "", .name = "vet", .srcs = &.{"main.go"}, .src_artifact_ids = &.{4} }, &.{ ws, dep });
     const out = try vetTarget(ctx, input);
     const a = out.actions[0];
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"vet.stamp"}), a.outputs);
-    try expectContains(scriptOf(a), "'go-builder' 'vet' '-modinfo' 'go-workspace.modinfo' '-std-x' 'go-workspace.std.x.tar' '-ext' 'rsc.io/quote/v3=go-workspace.third_party/rsc.io/quote/v3.x' '-dir' '.' '-o' 'vet.stamp' 'main.go'");
+    try expectContains(scriptOf(a), "'go-builder' 'vet' '-modinfo' 'go-workspace.modinfo' '-std-x' 'go-workspace.std.x.tar' '-x' 'libs/go/greeting/greeting.x' '-ext' 'rsc.io/quote/v3=go-workspace.third_party/rsc.io/quote/v3.x' '-std-vetx' 'go-workspace.std.vetx.tar' '-vetx' 'libs/go/greeting/greeting.vetx' '-ext-vetx' 'rsc.io/quote/v3=go-workspace.third_party/rsc.io/quote/v3.vetx' '-dir' '.' '-o' 'vet.stamp' 'main.go'");
+    try std.testing.expectEqualDeep(DepsetDecl{ .direct = &.{4}, .transitive = &.{ 20, 21, 22, 24, 41, 30, 46, 32 } }, out.depsets[a.input_depset]);
     try std.testing.expectEqualStrings("CheckInfo", out.providers[1].name);
 }
 

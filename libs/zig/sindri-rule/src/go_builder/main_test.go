@@ -207,3 +207,59 @@ func TestCompileNamesAnImportNoDepCompiles(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func stdExportTar(t *testing.T, dest string, roots ...string) {
+	t.Helper()
+	pkgs, err := goList("", append([]string{"-export", "-deps", "-trimpath", "-json=ImportPath,Export"}, roots...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var xs []tarEntry
+	for _, p := range pkgs {
+		if p.Export == "" {
+			continue
+		}
+		x, err := exportData(p.Export)
+		if err != nil {
+			t.Fatal(err)
+		}
+		xs = append(xs, tarEntry{name: p.ImportPath + ".x", data: x})
+	}
+	if err := writeTar(dest, xs); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVetSeesPrintfWrappersOfAnotherPackageThroughItsFacts(t *testing.T) {
+	ws := t.TempDir()
+	t.Chdir(ws)
+	stdExportTar(t, "std.x.tar", "fmt")
+	write(t, ws, "modinfo", "\texample.com/m\t1.25\t\n")
+	write(t, ws, "lib/lib.go", "package lib\n\nimport \"fmt\"\n\nfunc Logf(format string, args ...any) {\n\tfmt.Printf(format, args...)\n}\n")
+	write(t, ws, "good/good.go", "package good\n\nimport \"example.com/m/lib\"\n\nfunc Run() {\n\tlib.Logf(\"%d\", 1)\n}\n")
+	write(t, ws, "bad/bad.go", "package bad\n\nimport \"example.com/m/lib\"\n\nfunc Run() {\n\tlib.Logf(\"%d\", \"one\")\n}\n")
+	common := []string{"-modinfo", "modinfo", "-std-x", "std.x.tar"}
+	if err := runCompile(append(common, "-dir", "lib", "-o", "lib/lib.x", "-linkobj", "lib/lib.a", "-vetx-o", "lib/lib.vetx", "lib/lib.go")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := os.ReadFile("lib/lib.vetx")
+	if err != nil || len(first) == 0 {
+		t.Fatalf("lib has no facts: %v", err)
+	}
+	if err := runCompile(append(common, "-dir", "lib", "-o", "lib/again.x", "-vetx-o", "lib/again.vetx", "lib/lib.go")); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := os.ReadFile("lib/again.vetx"); string(again) != string(first) {
+		t.Fatal("the same package gave other facts")
+	}
+	if err := runVet(append(common, "-x", "lib/lib.x", "-dir", "bad", "bad/bad.go")); err != nil {
+		t.Fatalf("without facts vet cannot see the wrapper, yet it failed: %v", err)
+	}
+	withFacts := append(common, "-x", "lib/lib.x", "-vetx", "lib/lib.vetx")
+	if err := runVet(append(withFacts, "-dir", "good", "good/good.go")); err != nil {
+		t.Fatalf("a correct call failed vet: %v", err)
+	}
+	if err := runVet(append(withFacts, "-dir", "bad", "bad/bad.go")); err == nil {
+		t.Fatal("vet missed a bad format passed to a printf wrapper in another package")
+	}
+}

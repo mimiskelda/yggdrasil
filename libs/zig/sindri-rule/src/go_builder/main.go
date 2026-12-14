@@ -26,6 +26,10 @@ type options struct {
 	out      string
 	linkobj  string
 	stdX     string
+	stdVetx  string
+	vetxOut  string
+	vetx     multi
+	extVetx  multi
 	stdA     multi
 	x        multi
 	ext      multi
@@ -78,6 +82,10 @@ func parse(name string, args []string) (*options, error) {
 	fs.StringVar(&o.linkobj, "linkobj", "", "")
 	fs.StringVar(&o.stdX, "std-x", "", "")
 	fs.StringVar(&o.external, "external", "", "")
+	fs.StringVar(&o.stdVetx, "std-vetx", "", "")
+	fs.StringVar(&o.vetxOut, "vetx-o", "", "")
+	fs.Var(&o.vetx, "vetx", "")
+	fs.Var(&o.extVetx, "ext-vetx", "")
 	fs.Var(&o.stdA, "std-a", "")
 	fs.Var(&o.x, "x", "")
 	fs.Var(&o.ext, "ext", "")

@@ -10,13 +10,13 @@ pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
 
 const testing = sr.testing;
 
-test "compiles the package into export data and a link archive" {
+test "compiles the package into export data, a link archive and vet facts" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const ctx = &t.ctx;
     const ws = try sr.go_pkg.workspaceFixture(ctx, .{ .dir = "", .work = false, .store = "//:go-workspace" }, &.{});
     const out = try t.run(@This(), try sr.go_pkg.joinFixtures(ctx, .{ .pkg = "libs/go/greeting", .name = "greeting", .srcs = &.{"greeting.go"}, .src_artifact_ids = &.{4} }, &.{ws}));
-    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "libs/go/greeting/greeting.x", "libs/go/greeting/greeting.a" }), out.actions[0].outputs);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "libs/go/greeting/greeting.x", "libs/go/greeting/greeting.a", "libs/go/greeting/greeting.vetx" }), out.actions[0].outputs);
     try std.testing.expectEqualStrings("GoPackageInfo", out.providers[1].name);
 }
 

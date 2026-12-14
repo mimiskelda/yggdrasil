@@ -330,6 +330,7 @@ type world struct {
 	stdA     map[string]string
 	stdNames map[string]bool
 	deps     map[string]string
+	vetx     map[string]string
 	work     string
 }
 
@@ -342,7 +343,7 @@ func loadWorld(o *options, withStdArchives bool) (*world, error) {
 	if err != nil {
 		return nil, err
 	}
-	w := &world{mods: mods, deps: map[string]string{}, work: work, stdNames: map[string]bool{}}
+	w := &world{mods: mods, deps: map[string]string{}, vetx: map[string]string{}, work: work, stdNames: map[string]bool{}}
 	if o.stdX == "" {
 		return nil, fmt.Errorf("-std-x is required")
 	}
@@ -377,6 +378,25 @@ func loadWorld(o *options, withStdArchives bool) (*world, error) {
 			return nil, fmt.Errorf("bad -ext %q", x)
 		}
 		w.deps[ip] = file
+	}
+	if o.stdVetx != "" {
+		if w.vetx, err = packagesIn(o.stdVetx, filepath.Join(work, "stdvetx"), ".vetx"); err != nil {
+			return nil, err
+		}
+	}
+	for _, f := range o.vetx {
+		_, ip, err := mods.of(pkgDirOf(f))
+		if err != nil {
+			return nil, err
+		}
+		w.vetx[ip] = f
+	}
+	for _, x := range o.extVetx {
+		ip, file, ok := strings.Cut(x, "=")
+		if !ok {
+			return nil, fmt.Errorf("bad -ext-vetx %q", x)
+		}
+		w.vetx[ip] = file
 	}
 	return w, nil
 }
@@ -449,7 +469,28 @@ func runCompile(args []string) error {
 	if err != nil {
 		return err
 	}
-	return compile(compileSpec{importPath: ip, dir: dirOrDot(o.dir), goFiles: inDir(o.dir, p.GoFiles), sFiles: inDir(o.dir, p.SFiles), embeds: p.EmbedPatterns, goVer: m.goVer, trimPrefix: ip, imports: w.importsFor(ip), main: p.Name == "main", out: o.out, linkobj: o.linkobj})
+	imports := w.importsFor(ip)
+	facts := make(chan error, 1)
+	if o.vetxOut != "" {
+		go func() {
+			facts <- packageFacts(w, ip, o.dir, p.GoFiles, p.Imports, m.goVer, imports, o.vetxOut)
+		}()
+	} else {
+		facts <- nil
+	}
+	err = compile(compileSpec{importPath: ip, dir: dirOrDot(o.dir), goFiles: inDir(o.dir, p.GoFiles), sFiles: inDir(o.dir, p.SFiles), embeds: p.EmbedPatterns, goVer: m.goVer, trimPrefix: ip, imports: imports, main: p.Name == "main", out: o.out, linkobj: o.linkobj})
+	if ferr := <-facts; err == nil {
+		err = ferr
+	}
+	return err
+}
+
+func packageFacts(w *world, ip, dir string, goFiles, imps []string, goVer string, available map[string]string, out string) error {
+	importMap, packageFile, err := importMapOf(ip, imps, available)
+	if err != nil {
+		return err
+	}
+	return runVetTool(vetSpec{importPath: ip, dir: dir, goFiles: inDir(dir, goFiles), importMap: importMap, packageFile: packageFile, packageVetx: w.vetx, standard: w.stdNames, goVersion: goVersionOf(goVer), vetxOnly: true, vetxOutput: out, cfg: filepath.Join(w.work, "facts.cfg")})
 }
 
 func runBinary(args []string) error {
@@ -606,12 +647,19 @@ func runVet(args []string) error {
 		return err
 	}
 	imports := w.importsFor(t.ip)
+	vetx := map[string]string{}
+	for k, v := range w.vetx {
+		if k != t.ip {
+			vetx[k] = v
+		}
+	}
 	internal := append(append([]string{}, t.pkg.GoFiles...), t.pkg.TestGoFiles...)
 	internalImports := append(append([]string{}, t.pkg.Imports...), t.pkg.TestImports...)
 	if len(internal) > 0 {
-		if err := vet(w, t, "internal", o.dir, t.ip, inDir(o.dir, internal), inDir(o.dir, t.pkg.SFiles), internalImports, imports); err != nil {
+		if err := vet(w, t, "internal", o.dir, t.ip, inDir(o.dir, internal), inDir(o.dir, t.pkg.SFiles), internalImports, imports, vetx); err != nil {
 			return err
 		}
+		vetx[t.ip] = filepath.Join(w.work, "vet-internal.out")
 	}
 	if t.hasX {
 		internalX := filepath.Join(w.work, "internal.x")
@@ -621,7 +669,7 @@ func runVet(args []string) error {
 			}
 			imports[t.ip] = internalX
 		}
-		if err := vet(w, t, "xtest", o.dir, t.ip+"_test", inDir(o.dir, t.pkg.XTestGoFiles), nil, t.pkg.XTestImports, imports); err != nil {
+		if err := vet(w, t, "xtest", o.dir, t.ip+"_test", inDir(o.dir, t.pkg.XTestGoFiles), nil, t.pkg.XTestImports, imports, vetx); err != nil {
 			return err
 		}
 	}
@@ -634,57 +682,12 @@ func runVet(args []string) error {
 	return os.WriteFile(o.out, []byte(t.ip+" is vetted\n"), 0o644)
 }
 
-func vet(w *world, t *testPkg, tag, dir, ip string, goFiles, sFiles, imps []string, available map[string]string) error {
-	importMap := map[string]string{}
-	packageFile := map[string]string{}
-	for _, imp := range imps {
-		if imp == "C" {
-			continue
-		}
-		if imp == "unsafe" {
-			importMap[imp] = imp
-			continue
-		}
-		file, ok := available[imp]
-		if !ok {
-			return fmt.Errorf("%s: import %q is not compiled by any dep of this target: depend on its go_library (./sindri sync derives it when the plugin go syncs its directory) or, for a third-party package, its go_third_party target", ip, imp)
-		}
-		importMap[imp] = imp
-		packageFile[imp] = abs(file)
-	}
-	standard := map[string]bool{}
-	for p := range w.stdNames {
-		standard[p] = true
-	}
-	cfg := map[string]any{
-		"ID":                        ip,
-		"Compiler":                  "gc",
-		"Dir":                       abs(dirOrDot(dir)),
-		"ImportPath":                ip,
-		"GoFiles":                   absAll(goFiles),
-		"NonGoFiles":                absAll(sFiles),
-		"ImportMap":                 importMap,
-		"PackageFile":               packageFile,
-		"Standard":                  standard,
-		"PackageVetx":               map[string]string{},
-		"VetxOnly":                  false,
-		"VetxOutput":                filepath.Join(w.work, "vet-"+tag+".out"),
-		"GoVersion":                 strings.TrimPrefix(langFlag(t.mod.goVer), "-lang="),
-		"SucceedOnTypecheckFailure": false,
-	}
-	data, err := json.Marshal(cfg)
+func vet(w *world, t *testPkg, tag, dir, ip string, goFiles, sFiles, imps []string, available, vetx map[string]string) error {
+	importMap, packageFile, err := importMapOf(ip, imps, available)
 	if err != nil {
 		return err
 	}
-	name := filepath.Join(w.work, "vet-"+tag+".cfg")
-	if err := os.WriteFile(name, data, 0o644); err != nil {
-		return err
-	}
-	vetTool, err := tool("vet")
-	if err != nil {
-		return err
-	}
-	return run(dirOrDot(dir), vetTool, name)
+	return runVetTool(vetSpec{importPath: ip, dir: dir, goFiles: goFiles, nonGoFiles: sFiles, importMap: importMap, packageFile: packageFile, packageVetx: vetx, standard: w.stdNames, goVersion: goVersionOf(t.mod.goVer), vetxOutput: filepath.Join(w.work, "vet-"+tag+".out"), cfg: filepath.Join(w.work, "vet-"+tag+".cfg")})
 }
 
 type variantDep struct {

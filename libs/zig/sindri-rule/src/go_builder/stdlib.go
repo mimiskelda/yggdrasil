@@ -75,7 +75,7 @@ func runStdlib(args []string) error {
 	if o.stdX == "" || len(o.stdA) == 0 {
 		return fmt.Errorf("stdlib needs -std-x and at least one -std-a")
 	}
-	pkgs, err := goList("", "-export", "-trimpath", "-json=ImportPath,Export,Standard", "std")
+	pkgs, err := goList("", "-export", "-trimpath", "-json=ImportPath,Dir,Export,Standard,GoFiles,Imports,ImportMap", "std")
 	if err != nil {
 		return err
 	}
@@ -103,6 +103,11 @@ func runStdlib(args []string) error {
 	if err := writeTar(o.stdX, xs); err != nil {
 		return err
 	}
+	if o.stdVetx != "" {
+		if err := writeStdFacts(o.stdVetx, pkgs); err != nil {
+			return err
+		}
+	}
 	sort.Slice(as, func(i, j int) bool {
 		if as[i].size != as[j].size {
 			return as[i].size > as[j].size
@@ -127,4 +132,21 @@ func runStdlib(args []string) error {
 		}
 	}
 	return nil
+}
+
+func writeStdFacts(dest string, pkgs []*listedPackage) error {
+	work, err := tempDir()
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	facts, err := stdFacts(work, pkgs)
+	if err != nil {
+		return err
+	}
+	var entries []tarEntry
+	for ip, f := range facts {
+		entries = append(entries, tarEntry{name: ip + ".vetx", path: f})
+	}
+	return writeTar(dest, entries)
 }
