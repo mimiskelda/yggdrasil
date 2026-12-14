@@ -1,0 +1,108 @@
+zig_library "src" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/*.zig"
+    }
+}
+
+zig_test "test" {
+    deps ":src" "//libs/zig/curl:zig-cache"
+}
+
+zig_compile "cross-fixture" {
+    deps ":src" "//libs/zig/curl:zig-cache"
+    optimize "ReleaseSafe"
+    target {
+        select {
+            os="linux" arch="x86_64" "x86_64-linux-musl"
+            os="linux" arch="aarch64" "aarch64-linux-musl"
+            os="macos" arch="aarch64" "aarch64-macos.15.0"
+        }
+    }
+    output_path "dist/libs/zig/cross-fixture/cross-fixture"
+}
+
+smoke_test "smoke" {
+    deps ":cross-fixture"
+    output_matches "^(x86_64|aarch64)-(linux|macos): 2 \\+ 3 = 5$"
+}
+
+release_asset "release-asset" {
+    deps ":cross-fixture"
+    asset_name "zig-cross-fixture"
+    os {
+        select {
+            os="linux" "linux"
+            os="macos" "darwin"
+        }
+    }
+    arch {
+        select {
+            arch="x86_64" "x64"
+            arch="aarch64" "arm64"
+        }
+    }
+}
+
+run_test "release-asset-check" {
+    deps ":release-asset"
+    entrypoint "/bin/sh" "-c" "set -eu; cd \"$SINDRI_WORKSPACE_ROOT/dist/release-assets\"; for f in zig-cross-fixture-*.sha256; do if command -v sha256sum >/dev/null; then sha256sum -c \"$f\"; else shasum -a 256 -c \"$f\"; fi; done"
+}
+
+zig_compile "linux-x64" {
+    deps ":src" "//libs/zig/curl:zig-cache"
+    optimize "ReleaseSmall"
+    target "x86_64-linux-musl"
+    binary "cross-fixture"
+    output_path "dist/libs/zig/cross-fixture/cross-fixture-linux-x64"
+}
+
+zig_compile "linux-arm64" {
+    deps ":src" "//libs/zig/curl:zig-cache"
+    optimize "ReleaseSmall"
+    target "aarch64-linux-musl"
+    binary "cross-fixture"
+    output_path "dist/libs/zig/cross-fixture/cross-fixture-linux-arm64"
+}
+
+zig_compile "darwin-arm64" {
+    deps ":src" "//libs/zig/curl:zig-cache"
+    optimize "ReleaseSmall"
+    target "aarch64-macos.15.0"
+    binary "cross-fixture"
+    output_path "dist/libs/zig/cross-fixture/cross-fixture-darwin-arm64"
+}
+
+zig_compile "linux-arm64-gnu-libc" {
+    deps ":src" "//libs/zig/curl:zig-cache"
+    optimize "ReleaseSmall"
+    target "aarch64-linux-gnu.2.31"
+    flags "-Dlibc=true"
+    binary "cross-fixture"
+    output_path "dist/libs/zig/cross-fixture/cross-fixture-linux-arm64-gnu-libc"
+}
+
+zig_compile "darwin-arm64-libc" {
+    deps ":src" "//libs/zig/curl:zig-cache"
+    optimize "ReleaseSmall"
+    target "aarch64-macos.15.0"
+    flags "-Dlibc=true"
+    binary "cross-fixture"
+    output_path "dist/libs/zig/cross-fixture/cross-fixture-darwin-arm64-libc"
+}
+
+run_test "check" {
+    deps ":linux-x64" ":linux-arm64" ":darwin-arm64" ":linux-arm64-gnu-libc" ":darwin-arm64-libc"
+    entrypoint "/bin/sh" "-c" "set -eu; while [ $# -gt 0 ]; do f=\"$SINDRI_WORKSPACE_ROOT/$1\"; case $2 in cffaedfe*) h=\"$(od -An -tx1 -N8 \"$f\" | tr -d ' \\n')\" ;; *) h=\"$(od -An -tx1 -N4 \"$f\" | tr -d ' \\n')$(od -An -tx1 -j18 -N2 \"$f\" | tr -d ' \\n')\" ;; esac; [ \"$h\" = \"$2\" ] || { echo \"$1 is not $3 ($h)\" >&2; exit 1; }; echo \"$1: $3\"; shift 3; done" "--" "dist/libs/zig/cross-fixture/cross-fixture-linux-x64" "7f454c463e00" "ELF x86_64" "dist/libs/zig/cross-fixture/cross-fixture-linux-arm64" "7f454c46b700" "ELF aarch64" "dist/libs/zig/cross-fixture/cross-fixture-darwin-arm64" "cffaedfe0c000001" "Mach-O arm64" "dist/libs/zig/cross-fixture/cross-fixture-linux-arm64-gnu-libc" "7f454c46b700" "ELF aarch64" "dist/libs/zig/cross-fixture/cross-fixture-darwin-arm64-libc" "cffaedfe0c000001" "Mach-O arm64"
+}
+
+zig_fmt "fmt" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/*.zig"
+    }
+}
+
+zig_fmt_check "fmt-check" {
+    srcs "build.zig" "build.zig.zon" {
+        glob "src/*.zig"
+    }
+}

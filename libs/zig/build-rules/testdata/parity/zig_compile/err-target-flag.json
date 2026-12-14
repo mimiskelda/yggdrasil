@@ -1,0 +1,1 @@
+{"label":"//apps/skuld-cli:native","package":"apps/skuld-cli","name":"native","rule":"zig_compile","srcs":[],"src_artifact_ids":[],"deps":[],"attrs":{"output_path":"dist/skuld","target":"aarch64-linux-musl","flags":["-Dcpu=baseline","-Dtarget=x86_64-linux-musl"]},"externals":{},"depset_files":{}}

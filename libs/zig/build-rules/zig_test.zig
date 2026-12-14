@@ -4,6 +4,7 @@ const sr = @import("sindri_rule");
 pub const declared_providers = .{ "DefaultInfo", "TestInfo" };
 
 pub fn rule(ctx: *sr.Context, input: sr.Input) sr.Error!sr.Output {
+    if (sr.attr.stringOr(input, "target", "").len != 0) return ctx.fail("zig_test runs the tests it builds, so it builds for the host only; build for another platform with zig_compile's 'target'", .{});
     const out = try sr.zig.target(ctx, input, .{ .step = "test", .archive = "", .install = .no_install });
     return sr.target.onTarget(ctx, try sr.target.asTest(ctx, out));
 }
@@ -38,4 +39,10 @@ test "zig_test is a test whether hermetic or not, and runs on the target" {
     try std.testing.expectEqual(@as(usize, 0), workspace.actions.len);
     try std.testing.expectEqualStrings("TestInfo", workspace.providers[1].name);
     try std.testing.expectEqual(sr.Exec.target, workspace.run_spec.?.exec);
+}
+
+test "zig_test refuses a target: its tests run where they are built" {
+    var t = sr.testing.Fixture.init();
+    defer t.deinit();
+    try t.expectFailure(@This(), try t.withAttrs(kdl, &.{.{ "target", sr.testing.str("aarch64-macos") }}), "zig_test runs the tests it builds, so it builds for the host only; build for another platform with zig_compile's 'target'");
 }
