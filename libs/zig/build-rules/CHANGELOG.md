@@ -1,5 +1,12 @@
 # Changelog
 
+## [10.1.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v10.0.0...build-rules-v10.1.0) (2026-12-14)
+
+
+### Features
+
+* **build-rules:** cross-compile Zig binaries with zig_compile's target ([#196](https://github.com/mimiskelda/yggdrasil/issues/196)) ([1657f6a](https://github.com/mimiskelda/yggdrasil/commit/1657f6a8ee2075fbcffa7fd590a5a5a73eb0cd4b))
+
 ## [10.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v9.0.0...build-rules-v10.0.0) (2026-12-14)
 
 
