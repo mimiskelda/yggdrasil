@@ -279,6 +279,7 @@ const Fill = struct {
 
     fn fetchOne(f: *const Fill, job: *FetchJob) !void {
         var fetcher = fetch_mod.Fetcher.init(f.io, f.gpa, f.cas);
+        fetcher.refuse_link_local = true;
         const res = fetcher.fetchResponse(job.url, max_body_bytes) catch |err| {
             job.failure = fetcher.last_failure;
             return err;
@@ -367,6 +368,7 @@ const Fill = struct {
         const io = f.io;
         const ar = job.archive;
         var fetcher = fetch_mod.Fetcher.init(io, f.gpa, f.cas);
+        fetcher.refuse_link_local = true;
         var file = if (checkedKey(ar)) |key| blk: {
             const got = try package_store.openCheckedOrFetch(&fetcher, ar.url, key, archive.unverified_limits.max_bytes, &job.step, &job.failure);
             job.blob = got.digest;
@@ -682,6 +684,17 @@ test "install refuses a fifth fetch round, a round of more than 64 URLs and a no
         try testing.expectEqualStrings(c.msg, diag.get().?);
         try testing.expect(!w.published());
     }
+}
+
+test "install refuses a fetch round URL on a link-local address and names the URL, the address and the reason" {
+    const gpa = testing.allocator;
+    var w = try Workspace.init(gpa, "base http://169.254.169.254\n", store_fixture.wasm);
+    defer w.deinit();
+    var diag = Diagnostic.init(gpa);
+    defer diag.deinit();
+    try testing.expectError(error.LinkLocalAddress, w.installStore(&diag));
+    try testing.expectEqualStrings("store \"pkgs\" (plugin \"fixture\"): failed to fetch http://169.254.169.254/index.json: LinkLocalAddress (refused to connect to 169.254.169.254:80: a store plugin's fetch may not reach a link-local address (169.254.0.0/16, fe80::/10), where cloud metadata services listen)", diag.get().?);
+    try testing.expect(!w.published());
 }
 
 test "a plugin error, an HTTP error status it reports and a failed check round reach the diagnostic" {

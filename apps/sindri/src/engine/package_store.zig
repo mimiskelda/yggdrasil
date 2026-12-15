@@ -204,7 +204,7 @@ fn retrying(fetcher: *fetch_mod.Fetcher, failure: *fetch_mod.Failure, comptime f
     while (true) : (attempt += 1) {
         if (@call(.auto, fetch, args)) |p| return p else |err| switch (err) {
             error.HashMismatch, error.OutOfMemory => return err,
-            error.ResponseTooLarge => {
+            error.ResponseTooLarge, error.LinkLocalAddress, error.RedirectRefused => {
                 failure.* = fetcher.last_failure;
                 failure.attempts = attempt;
                 return err;

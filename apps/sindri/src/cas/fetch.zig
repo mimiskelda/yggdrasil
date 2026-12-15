@@ -39,8 +39,21 @@ pub const Failure = struct {
     curl_code: c_int = 0,
     http_status: u16 = 0,
     max_bytes: u64 = 0,
+    from_https: bool = false,
+    refused_buf: [256]u8 = undefined,
+    refused_len: usize = 0,
 
-    pub const Kind = enum { none, connect_timeout, stalled, transport, http_status, too_large };
+    pub const Kind = enum { none, connect_timeout, stalled, transport, http_status, too_large, link_local, redirect };
+
+    pub fn refused(self: *const Failure) []const u8 {
+        return self.refused_buf[0..self.refused_len];
+    }
+
+    fn setRefused(self: *Failure, text: []const u8) void {
+        const n = @min(text.len, self.refused_buf.len);
+        @memcpy(self.refused_buf[0..n], text[0..n]);
+        self.refused_len = n;
+    }
 
     pub fn isClientError(self: Failure) bool {
         return self.kind == .http_status and self.http_status >= 400 and self.http_status < 500;
@@ -54,6 +67,11 @@ pub const Failure = struct {
             .transport => try w.print(" (curl {d}: {s}; {d} bytes received", .{ self.curl_code, std.mem.span(curl.curl_easy_strerror(@intCast(self.curl_code))), self.bytes }),
             .http_status => try w.print(" (HTTP {d}", .{self.http_status}),
             .too_large => try w.print(" (the response passed its {d}-byte limit", .{self.max_bytes}),
+            .link_local => try w.print(" (refused to connect to {s}: a store plugin's fetch may not reach a link-local address (169.254.0.0/16, fe80::/10), where cloud metadata services listen", .{self.refused()}),
+            .redirect => if (self.from_https)
+                try w.print(" (refused the redirect to {s}: a fetch that starts on https may only be redirected to https", .{self.refused()})
+            else
+                try w.print(" (refused the redirect to {s}: only http and https redirects are followed", .{self.refused()}),
         }
         if (self.attempts > 0) try w.print("; {d} attempt{s}", .{ self.attempts, if (self.attempts == 1) "" else "s" });
         try w.writeByte(')');
@@ -70,6 +88,7 @@ pub const Fetcher = struct {
     limits: Limits = .{},
     last_failure: Failure = .{},
     mismatch_actual: ?[32]u8 = null,
+    refuse_link_local: bool = false,
 
     pub fn init(io: Io, allocator: Allocator, cas: *LocalCas) Fetcher {
         return .{
@@ -184,7 +203,7 @@ pub const Fetcher = struct {
             const tmp_file = try self.cas.tmp_dir.createFile(self.io, tmp_name, .{ .truncate = true });
             if (self.download(url, tmp_file, Sha256, self.limits.max_download_bytes)) |got| return got.digest else |err| {
                 self.last_failure.attempts = attempt;
-                if (attempt == download_attempts or err == error.ResponseTooLarge) return err;
+                if (attempt == download_attempts or err == error.ResponseTooLarge or err == error.LinkLocalAddress or err == error.RedirectRefused) return err;
                 try self.backoff(attempt);
             }
         }
@@ -276,6 +295,8 @@ pub const Fetcher = struct {
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_WRITEFUNCTION, &Sink.write);
         _ = curl.curl_easy_setopt(easy, curl.CURLOPT_WRITEDATA, &sink);
         if (self.ca_bundle) |path| _ = curl.curl_easy_setopt(easy, curl.CURLOPT_CAINFO, path.ptr);
+        var guard: LinkLocalGuard = .{};
+        if (self.refuse_link_local) guard.install(easy);
 
         const rc = curl.curl_easy_perform(easy);
         if (sink.err) |err| {
@@ -287,6 +308,17 @@ pub const Fetcher = struct {
             return err;
         }
         self.last_failure.bytes = sink.bytes;
+        if (rc != curl.CURLE_OK and guard.refused_len > 0) {
+            self.last_failure.kind = .link_local;
+            self.last_failure.setRefused(guard.refused_buf[0..guard.refused_len]);
+            return error.LinkLocalAddress;
+        }
+        if (rc == curl.CURLE_UNSUPPORTED_PROTOCOL) if (refusedRedirect(easy)) |target| {
+            self.last_failure.kind = .redirect;
+            self.last_failure.from_https = isHttps(url);
+            self.last_failure.setRefused(target);
+            return error.RedirectRefused;
+        };
         switch (rc) {
             curl.CURLE_OK => {},
             curl.CURLE_OPERATION_TIMEDOUT => {
@@ -303,6 +335,15 @@ pub const Fetcher = struct {
         var status: c_long = 0;
         _ = curl.curl_easy_getinfo(easy, curl.CURLINFO_RESPONSE_CODE, &status);
         return status;
+    }
+
+    fn refusedRedirect(easy: *curl.CURL) ?[]const u8 {
+        var redirects: c_long = 0;
+        _ = curl.curl_easy_getinfo(easy, curl.CURLINFO_REDIRECT_COUNT, &redirects);
+        if (redirects == 0) return null;
+        var target: [*c]const u8 = null;
+        _ = curl.curl_easy_getinfo(easy, curl.CURLINFO_EFFECTIVE_URL, &target);
+        return if (target == null) "" else std.mem.span(target);
     }
 
     fn connected(easy: *curl.CURL) bool {
@@ -396,14 +437,198 @@ const LocalHttpFixture = struct {
     }
 };
 
-fn redirectProtocols(url: []const u8) [:0]const u8 {
-    return if (std.ascii.startsWithIgnoreCase(url, "https://")) "https" else "http,https";
+fn isHttps(url: []const u8) bool {
+    return std.ascii.startsWithIgnoreCase(url, "https://");
 }
+
+fn redirectProtocols(url: []const u8) [:0]const u8 {
+    return if (isHttps(url)) "https" else "http,https";
+}
+
+pub fn isLinkLocal(addr: Io.net.IpAddress) bool {
+    return switch (addr) {
+        .ip4 => |a| isLinkLocal4(a.bytes),
+        .ip6 => |a| a.isLinkLocal() or (std.mem.allEqual(u8, a.bytes[0..10], 0) and a.bytes[10] == 0xff and a.bytes[11] == 0xff and isLinkLocal4(a.bytes[12..16].*)),
+    };
+}
+
+fn isLinkLocal4(bytes: [4]u8) bool {
+    return bytes[0] == 169 and bytes[1] == 254;
+}
+
+fn sockaddrIp(family: c_int, sa: *const anyopaque) ?Io.net.IpAddress {
+    if (family == std.c.AF.INET) {
+        const in: *const std.c.sockaddr.in = @ptrCast(@alignCast(sa));
+        return .{ .ip4 = .{ .bytes = @bitCast(in.addr), .port = std.mem.bigToNative(u16, in.port) } };
+    }
+    if (family == std.c.AF.INET6) {
+        const in6: *const std.c.sockaddr.in6 = @ptrCast(@alignCast(sa));
+        return .{ .ip6 = .{ .bytes = in6.addr, .port = std.mem.bigToNative(u16, in6.port) } };
+    }
+    return null;
+}
+
+fn peerIp(text: []const u8, port: c_int) ?Io.net.IpAddress {
+    const bare = text[0 .. std.mem.indexOfScalar(u8, text, '%') orelse text.len];
+    return Io.net.IpAddress.parse(bare, std.math.cast(u16, port) orelse 0) catch null;
+}
+
+const LinkLocalGuard = struct {
+    refused_buf: [64]u8 = undefined,
+    refused_len: usize = 0,
+
+    fn install(g: *LinkLocalGuard, easy: *curl.CURL) void {
+        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_OPENSOCKETFUNCTION, &openSocket);
+        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_OPENSOCKETDATA, g);
+        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_PREREQFUNCTION, &preRequest);
+        _ = curl.curl_easy_setopt(easy, curl.CURLOPT_PREREQDATA, g);
+    }
+
+    fn refuses(g: *LinkLocalGuard, addr: ?Io.net.IpAddress) bool {
+        const a = addr orelse return false;
+        if (!isLinkLocal(a)) return false;
+        var w: Io.Writer = .fixed(&g.refused_buf);
+        a.format(&w) catch {};
+        g.refused_len = w.end;
+        return true;
+    }
+
+    fn openSocket(clientp: ?*anyopaque, purpose: curl.curlsocktype, address: [*c]curl.struct_curl_sockaddr) callconv(.c) curl.curl_socket_t {
+        _ = purpose;
+        const g: *LinkLocalGuard = @ptrCast(@alignCast(clientp orelse return curl.CURL_SOCKET_BAD));
+        const sa: *curl.struct_curl_sockaddr = address orelse return curl.CURL_SOCKET_BAD;
+        if (g.refuses(sockaddrIp(sa.family, &sa.addr))) return curl.CURL_SOCKET_BAD;
+        return std.c.socket(@bitCast(sa.family), @bitCast(sa.socktype), @bitCast(sa.protocol));
+    }
+
+    fn preRequest(clientp: ?*anyopaque, primary_ip: [*c]u8, local_ip: [*c]u8, primary_port: c_int, local_port: c_int) callconv(.c) c_int {
+        _ = local_ip;
+        _ = local_port;
+        const g: *LinkLocalGuard = @ptrCast(@alignCast(clientp orelse return curl.CURL_PREREQFUNC_ABORT));
+        if (primary_ip == null) return curl.CURL_PREREQFUNC_ABORT;
+        if (g.refuses(peerIp(std.mem.span(primary_ip), primary_port))) return curl.CURL_PREREQFUNC_ABORT;
+        g.refused_len = 0;
+        return curl.CURL_PREREQFUNC_OK;
+    }
+};
 
 test "a redirect from https stays on https, and one from http may only go to http or https" {
     try std.testing.expectEqualStrings("https", redirectProtocols("https://example.com/a.tar.gz"));
     try std.testing.expectEqualStrings("https", redirectProtocols("HTTPS://example.com/a.tar.gz"));
     try std.testing.expectEqualStrings("http,https", redirectProtocols("http://127.0.0.1:8080/a.tar.gz"));
+}
+
+test "isLinkLocal covers 169.254.0.0/16, fe80::/10 and their IPv4-mapped forms only" {
+    for ([_][]const u8{ "169.254.169.254", "169.254.0.1", "fe80::1", "febf::1", "::ffff:169.254.169.254" }) |text| {
+        try std.testing.expect(isLinkLocal(try Io.net.IpAddress.parse(text, 80)));
+    }
+    for ([_][]const u8{ "127.0.0.1", "10.0.0.1", "192.168.1.1", "169.253.255.255", "169.255.0.1", "::1", "fec0::1", "::ffff:127.0.0.1", "::169.254.169.254" }) |text| {
+        try std.testing.expect(!isLinkLocal(try Io.net.IpAddress.parse(text, 80)));
+    }
+}
+
+const RedirectServer = struct {
+    server: Io.net.Server,
+    io: Io,
+    location: []const u8,
+
+    fn serveOne(self: *RedirectServer) void {
+        var stream = self.server.accept(self.io) catch return;
+        defer stream.close(self.io);
+        var recv_buf: [4096]u8 = undefined;
+        var send_buf: [4096]u8 = undefined;
+        var net_reader = stream.reader(self.io, &recv_buf);
+        var net_writer = stream.writer(self.io, &send_buf);
+        var http_server = std.http.Server.init(&net_reader.interface, &net_writer.interface);
+        var req = http_server.receiveHead() catch return;
+        req.respond("moved", .{ .status = .found, .keep_alive = false, .extra_headers = &.{.{ .name = "location", .value = self.location }} }) catch return;
+    }
+};
+
+fn testFetchFailure(cas: *LocalCas, url: []const u8, refuse_link_local: bool, expected: anyerror, buf: []u8) ![]const u8 {
+    var fetcher = Fetcher.init(std.testing.io, std.testing.allocator, cas);
+    fetcher.retry_delay = .zero;
+    fetcher.limits.connect_timeout_ms = 2_000;
+    fetcher.refuse_link_local = refuse_link_local;
+    try std.testing.expectError(expected, fetcher.fetchResponse(url, 1024));
+    try std.testing.expectEqual(@as(usize, 1), fetcher.stats.http_requests);
+    return std.fmt.bufPrint(buf, "{f}", .{fetcher.last_failure});
+}
+
+test "a fetch that refuses link-local addresses refuses a link-local literal without connecting or retrying" {
+    var ws_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer ws_tmp.cleanup();
+    const ws_root = try ws_tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(ws_root);
+    var cas = try LocalCas.init(std.testing.io, std.testing.allocator, ws_root);
+    defer cas.deinit(std.testing.io);
+
+    const Case = struct { url: []const u8, address: []const u8 };
+    for ([_]Case{
+        .{ .url = "http://169.254.169.254/latest/meta-data/", .address = "169.254.169.254:80" },
+        .{ .url = "https://169.254.170.2:8443/v2/credentials", .address = "169.254.170.2:8443" },
+        .{ .url = "http://[fe80::a9fe:a9fe]/", .address = "[fe80::a9fe:a9fe]:80" },
+        .{ .url = "http://[::ffff:169.254.169.254]/", .address = "[::ffff:169.254.169.254]:80" },
+    }) |c| {
+        var buf: [512]u8 = undefined;
+        const text = try testFetchFailure(&cas, c.url, true, error.LinkLocalAddress, &buf);
+        const expected = try std.fmt.allocPrint(std.testing.allocator, " (refused to connect to {s}: a store plugin's fetch may not reach a link-local address (169.254.0.0/16, fe80::/10), where cloud metadata services listen)", .{c.address});
+        defer std.testing.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, text);
+    }
+}
+
+test "a fetch that refuses link-local addresses checks each redirect hop" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ws_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer ws_tmp.cleanup();
+    const ws_root = try ws_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws_root);
+    var cas = try LocalCas.init(io, gpa, ws_root);
+    defer cas.deinit(io);
+
+    const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv: RedirectServer = .{ .server = try listen_addr.listen(io, .{ .reuse_address = true }), .io = io, .location = "http://169.254.169.254/latest/meta-data/" };
+    defer srv.server.deinit(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/index.json", .{srv.server.socket.address.getPort()});
+    defer gpa.free(url);
+
+    const t = try std.Thread.spawn(.{}, RedirectServer.serveOne, .{&srv});
+    var buf: [512]u8 = undefined;
+    const text = testFetchFailure(&cas, url, true, error.LinkLocalAddress, &buf);
+    t.join();
+    try std.testing.expectEqualStrings(" (refused to connect to 169.254.169.254:80: a store plugin's fetch may not reach a link-local address (169.254.0.0/16, fe80::/10), where cloud metadata services listen)", try text);
+}
+
+test "a refused redirect fails without retrying and names its target" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var ws_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer ws_tmp.cleanup();
+    const ws_root = try ws_tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(ws_root);
+    var cas = try LocalCas.init(io, gpa, ws_root);
+    defer cas.deinit(io);
+
+    const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv: RedirectServer = .{ .server = try listen_addr.listen(io, .{ .reuse_address = true }), .io = io, .location = "ftp://127.0.0.1/index.json" };
+    defer srv.server.deinit(io);
+    const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/index.json", .{srv.server.socket.address.getPort()});
+    defer gpa.free(url);
+
+    const t = try std.Thread.spawn(.{}, RedirectServer.serveOne, .{&srv});
+    var buf: [512]u8 = undefined;
+    const text = testFetchFailure(&cas, url, false, error.RedirectRefused, &buf);
+    t.join();
+    try std.testing.expectEqualStrings(" (refused the redirect to ftp://127.0.0.1/index.json: only http and https redirects are followed)", try text);
+}
+
+test "a refused redirect from https names the https-only rule" {
+    var failure: Failure = .{ .kind = .redirect, .from_https = true };
+    failure.setRefused("http://registry.example/index.json");
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(" (refused the redirect to http://registry.example/index.json: a fetch that starts on https may only be redirected to https)", try std.fmt.bufPrint(&buf, "{f}", .{failure}));
 }
 
 test "Fetcher http_archive downloads, verifies sha256, caches, and rejects tampered sha256" {
