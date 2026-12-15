@@ -351,7 +351,7 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
                     }
                 }
             }
-            try re.ensureBlobsInLocalCas(io, gpa, wanted.items);
+            try re.ensureBlobsInLocalCas(io, gpa, wanted.items, opts.diagnostic);
         }
     }
 
@@ -406,11 +406,11 @@ pub fn buildTarget(io: Io, gpa: Allocator, opts: BuildOptions) !BuildSummary {
         var small: std.ArrayList(CasDigest) = .empty;
         defer small.deinit(gpa);
         for (stale.items) |o| if (re.batchable(o.digest)) try small.append(gpa, o.digest);
-        try re.ensureBlobsInLocalCas(io, gpa, small.items);
+        try re.ensureBlobsInLocalCas(io, gpa, small.items, opts.diagnostic);
     }
     for (stale.items) |o| {
         if (remote_ptr) |re| {
-            try re.downloadBlobToFile(io, gpa, o.digest, out_dir, o.path, o.is_executable);
+            try re.downloadBlobToFile(io, gpa, o.digest, out_dir, o.path, o.is_executable, opts.diagnostic);
         } else {
             try executor_mod.materializeFile(io, &cas, out_dir, o.path, o.digest, o.is_executable, .{
                 .read_only = false,
@@ -1531,7 +1531,7 @@ fn prepareRun(
         const digests = try gpa.alloc(CasDigest, entries.len);
         defer gpa.free(digests);
         for (digests, entries) |*d, e| d.* = e.digest;
-        try re.ensureBlobsInLocalCas(io, gpa, digests);
+        try re.ensureBlobsInLocalCas(io, gpa, digests, opts.diagnostic);
     }
 
     var run_tree = try merkle.buildTree(gpa, entries);
