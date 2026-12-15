@@ -6,7 +6,6 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 const LOCKED = 'HODDMIMIR_VALIDATE_LOCKED';
 const LOCK_FILE = '/tmp/hoddmimir-validate.lock';
-const SINDRI_TEST = '//apps/sindri:test';
 const MACOS_TOOLCHAIN_TEST = '//apps/sindri:toolchain-test';
 const MACOS_TOOLCHAIN_TESTS = ['./sindri', 'run', MACOS_TOOLCHAIN_TEST];
 
@@ -103,8 +102,8 @@ function output(argv: string[]): string {
 }
 
 function querySindriTestAffected(): boolean {
-  const query = spawnSync('./sindri', ['query', '--affected', '--allow-empty', SINDRI_TEST], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-  return query.status !== 0 || query.stdout.split('\n').includes(SINDRI_TEST);
+  const query = spawnSync('./sindri', ['query', '--affected', '--allow-empty', MACOS_TOOLCHAIN_TEST], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  return query.status !== 0 || query.stdout.split('\n').includes(MACOS_TOOLCHAIN_TEST);
 }
 
 function lockPath(): string {

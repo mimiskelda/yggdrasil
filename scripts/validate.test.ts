@@ -139,7 +139,7 @@ test.skipIf(!hasLockTool)('the CLI runs every step and exits 1 when one fails', 
 });
 
 test.skipIf(!hasLockTool || process.platform !== 'darwin').each([
-  ['names the Sindri test target', 'echo //apps/sindri:test', true],
+  ['names the toolchain test target', 'echo //apps/sindri:toolchain-test', true],
   ['names nothing', 'true', false],
   ['fails', 'exit 2', true],
 ])('on darwin the CLI runs the macOS toolchain tests when the affected query %s', (_, query, runs) => {
