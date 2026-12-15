@@ -87,7 +87,7 @@ pub const SyncOption = struct {
     values: []const SyncOptionValue,
 };
 
-pub const SyncResolverSpec = struct {
+pub const SyncPluginSpec = struct {
     name: []const u8,
     module: PluginModule,
     include: []const []const u8,
@@ -121,7 +121,7 @@ pub const WorkspaceConfig = struct {
     global_inputs: []const []const u8 = &.{},
     timeouts: timeout_mod.Timeouts = .{},
     flaky_attempts: attempts_mod.Attempts = .{},
-    sync_resolvers: []const SyncResolverSpec = &.{},
+    sync_plugins: []const SyncPluginSpec = &.{},
     affected_plugins: []const AffectedPluginSpec = &.{},
     plugins: []const PluginSpec = &.{},
     execution_platforms: []const ExecutionPlatform = &.{},
@@ -232,7 +232,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
     var global_inputs: ?[]const []const u8 = null;
     var timeouts: ?timeout_mod.Timeouts = null;
     var flaky_attempts: ?attempts_mod.Attempts = null;
-    var sync_resolvers: std.ArrayList(SyncResolverSpec) = .empty;
+    var sync_plugins: std.ArrayList(SyncPluginSpec) = .empty;
     var affected_plugins: std.ArrayList(AffectedPluginSpec) = .empty;
     var plugin_names: std.ArrayList([]const u8) = .empty;
     var plugins: std.ArrayList(PluginSpec) = .empty;
@@ -265,7 +265,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
             try once(diag, vocab != null, "tags");
             vocab = try parseTagsBlock(a, node, diag);
         } else if (std.mem.eql(u8, node.name, "plugin")) {
-            try plugins.append(a, try parsePlugin(a, node, &plugin_names, &sync_resolvers, &affected_plugins, diag));
+            try plugins.append(a, try parsePlugin(a, node, &plugin_names, &sync_plugins, &affected_plugins, diag));
         } else if (std.mem.eql(u8, node.name, "affected")) {
             try once(diag, global_inputs != null, "affected");
             global_inputs = try parseAffectedBlock(a, node, diag);
@@ -334,7 +334,7 @@ pub fn parseReporting(allocator: Allocator, source: []const u8, diag: ?*diagnost
         .global_inputs = global_inputs orelse &.{},
         .timeouts = timeouts orelse .{},
         .flaky_attempts = flaky_attempts orelse .{},
-        .sync_resolvers = try sync_resolvers.toOwnedSlice(a),
+        .sync_plugins = try sync_plugins.toOwnedSlice(a),
         .affected_plugins = try affected_plugins.toOwnedSlice(a),
         .plugins = try plugins.toOwnedSlice(a),
         .execution_platforms = execution_platforms orelse &.{},
@@ -601,7 +601,7 @@ fn parsePlugin(
     a: Allocator,
     node: kdl.Node,
     names: *std.ArrayList([]const u8),
-    resolvers: *std.ArrayList(SyncResolverSpec),
+    sync_plugins: *std.ArrayList(SyncPluginSpec),
     affected: *std.ArrayList(AffectedPluginSpec),
     diag: ?*diagnostic.Diagnostic,
 ) WorkspaceError!PluginSpec {
@@ -651,7 +651,7 @@ fn parsePlugin(
                 diagnostic.report(diag, "plugin \"{s}\": `sync` needs at least one `include` pattern", .{name});
                 return error.InvalidWorkspace;
             }
-            try resolvers.append(a, .{ .name = name, .module = module, .include = include.items, .exclude = exclude.items, .skips = skips.items, .options = options.items });
+            try sync_plugins.append(a, .{ .name = name, .module = module, .include = include.items, .exclude = exclude.items, .skips = skips.items, .options = options.items });
         } else if (std.mem.eql(u8, child.name, "store")) {
             const shown = if (child.args.len > 0) child.args[0].asString() orelse "<name>" else "<name>";
             diagnostic.report(diag, "plugin \"{s}\": WORKSPACE.kdl no longer declares stores; delete `store \"{f}\"` and let the target that owns the lock files define it in BUILD.kdl (go_workspace, cargo_workspace, bun_workspace, terraform_module, or `plugin_store \"<name>\" {{ plugin \"{s}\"; srcs \"<lock file>\" ... }}`), then request it by role and that target's label", .{ name, std.zig.fmtString(shown), name });
@@ -1549,24 +1549,24 @@ test "parse WORKSPACE.kdl plugins with sync and affected capabilities" {
     try std.testing.expectEqualStrings("tools/go.wasm", ws.affected_plugins[0].module.path);
     try std.testing.expectEqual(3, ws.affected_plugins[0].claims.len);
     try std.testing.expectEqualStrings("**/go.sum", ws.affected_plugins[0].claims[2]);
-    try std.testing.expectEqual(3, ws.sync_resolvers.len);
-    const ts = ws.sync_resolvers[0];
+    try std.testing.expectEqual(3, ws.sync_plugins.len);
+    const ts = ws.sync_plugins[0];
     try std.testing.expectEqualStrings("typescript", ts.name);
     try std.testing.expectEqualStrings("//libs/zig/plugin-ts:wasm", ts.module.label);
     try std.testing.expectEqualStrings("libs/ts/**", ts.include[1]);
     try std.testing.expectEqualStrings("apps/legacy/**", ts.exclude[0]);
-    try std.testing.expectEqualStrings("tools/fixture.wasm", ws.sync_resolvers[1].module.path);
-    const pinned = ws.sync_resolvers[2].module.http;
+    try std.testing.expectEqualStrings("tools/fixture.wasm", ws.sync_plugins[1].module.path);
+    const pinned = ws.sync_plugins[2].module.http;
     try std.testing.expectEqualStrings("https://example.com/plugin-terraform.wasm", pinned.url);
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", pinned.sha256);
-    try std.testing.expectEqualStrings("infra/**", ws.sync_resolvers[2].include[0]);
-    const tf_skips = ws.sync_resolvers[2].skips;
+    try std.testing.expectEqualStrings("infra/**", ws.sync_plugins[2].include[0]);
+    const tf_skips = ws.sync_plugins[2].skips;
     try std.testing.expectEqual(2, tf_skips.len);
     try std.testing.expectEqualStrings("terraform_destroy", tf_skips[0].rules[0]);
     try std.testing.expect(tf_skips[0].in == null);
     try std.testing.expectEqualStrings("terraform_plan", tf_skips[1].rules[1]);
     try std.testing.expectEqualStrings("infra/modules/**", tf_skips[1].in.?);
-    const tf_options = ws.sync_resolvers[2].options;
+    const tf_options = ws.sync_plugins[2].options;
     try std.testing.expectEqualStrings("mode", tf_options[0].name);
     try std.testing.expectEqualStrings("a", tf_options[0].values[0].string);
     try std.testing.expect(tf_options[0].values[1].bool);

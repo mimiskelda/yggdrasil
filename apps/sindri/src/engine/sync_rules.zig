@@ -109,7 +109,7 @@ fn requireField(root: std.json.ObjectMap, field: []const u8, plugin: []const u8,
 
 pub fn effective(
     a: Allocator,
-    spec: workspace_mod.SyncResolverSpec,
+    spec: workspace_mod.SyncPluginSpec,
     decl: Declaration,
     workspace_rules: []const []const u8,
     diag: ?*Diagnostic,
@@ -259,11 +259,11 @@ pub fn verify(a: Allocator, plugin: []const u8, decl: Declaration, skips: []cons
         const label = try sync.labelOf(a, r.dir, r.name);
         const d = decl.find(r.rule) orelse decl.find(any_rule) orelse {
             diagnostic.report(diag, "plugin \"{s}\" returned {s}, a {s} target, but does not declare rule \"{s}\"", .{ plugin, label, r.rule, r.rule });
-            return error.InvalidResolverOutput;
+            return error.InvalidSyncPluginOutput;
         };
         if (skipped(skips, r.rule, r.dir)) {
             diagnostic.report(diag, "plugin \"{s}\" returned {s}, a {s} target, but rule \"{s}\" is skipped there", .{ plugin, label, r.rule, r.rule });
-            return error.InvalidResolverOutput;
+            return error.InvalidSyncPluginOutput;
         }
         r.existing_only = d.kind == .existing;
     }
@@ -288,7 +288,7 @@ const terraform_decl: Declaration = .{
 
 const all_rules: []const []const u8 = &.{ "terraform_apply", "terraform_module", "terraform_plan", "terraform_vendor" };
 
-fn tfSpec(skips: []const workspace_mod.SyncSkip, opts: []const workspace_mod.SyncOption) workspace_mod.SyncResolverSpec {
+fn tfSpec(skips: []const workspace_mod.SyncSkip, opts: []const workspace_mod.SyncOption) workspace_mod.SyncPluginSpec {
     return .{ .name = "terraform", .module = .{ .path = "tf.wasm" }, .include = &.{"**"}, .skips = skips, .options = opts };
 }
 
@@ -333,11 +333,11 @@ test "parseDeclareResponse rejects a malformed declaration, naming the plugin" {
         .{ .json = "{\"protocol\":3,\"files\":[],\"rules\":[],\"options\":[{\"name\":\"o\",\"type\":\"bool\",\"about\":\"a\"},{\"name\":\"o\",\"type\":\"bool\",\"about\":\"a\"}]}", .msg = "option \"o\" is declared twice" },
     };
     for (cases) |case| {
-        try testing.expectError(error.InvalidResolverOutput, parseDeclareResponse(a, "tf", case.json, &diag));
-        const want = try std.fmt.allocPrint(a, "resolver \"tf\" broke protocol 3: {s}", .{case.msg});
+        try testing.expectError(error.InvalidSyncPluginOutput, parseDeclareResponse(a, "tf", case.json, &diag));
+        const want = try std.fmt.allocPrint(a, "plugin \"tf\" broke protocol 3: {s}", .{case.msg});
         try testing.expectEqualStrings(want, diag.get().?);
     }
-    try testing.expectError(error.ResolverFailed, parseDeclareResponse(a, "tf", "{\"protocol\":3,\"error\":\"no\"}", &diag));
+    try testing.expectError(error.SyncPluginFailed, parseDeclareResponse(a, "tf", "{\"protocol\":3,\"error\":\"no\"}", &diag));
 }
 
 test "effective merges config skips by rule, and skips a missing default rule everywhere with one warning" {
@@ -435,18 +435,18 @@ test "verify rejects an undeclared rule and a skipped one, and marks existing-on
     defer diag.deinit();
     const skips: []const sync.Skip = &.{.{ .rule = "terraform_apply", .in = &.{"infra/modules/**"} }};
     var ok = [_]sync.Resolved{
-        .{ .resolver = "terraform", .dir = "infra/live", .rule = "terraform_apply", .name = "apply" },
-        .{ .resolver = "terraform", .dir = "infra/live", .rule = "terraform_vendor", .name = "vendor" },
+        .{ .plugin = "terraform", .dir = "infra/live", .rule = "terraform_apply", .name = "apply" },
+        .{ .plugin = "terraform", .dir = "infra/live", .rule = "terraform_vendor", .name = "vendor" },
     };
     try verify(a, "terraform", terraform_decl, skips, &ok, &diag);
     try testing.expect(!ok[0].existing_only);
     try testing.expect(ok[1].existing_only);
 
-    var skipped_target = [_]sync.Resolved{.{ .resolver = "terraform", .dir = "infra/modules", .rule = "terraform_apply", .name = "apply" }};
-    try testing.expectError(error.InvalidResolverOutput, verify(a, "terraform", terraform_decl, skips, &skipped_target, &diag));
+    var skipped_target = [_]sync.Resolved{.{ .plugin = "terraform", .dir = "infra/modules", .rule = "terraform_apply", .name = "apply" }};
+    try testing.expectError(error.InvalidSyncPluginOutput, verify(a, "terraform", terraform_decl, skips, &skipped_target, &diag));
     try testing.expectEqualStrings("plugin \"terraform\" returned //infra/modules:apply, a terraform_apply target, but rule \"terraform_apply\" is skipped there", diag.get().?);
 
-    var undeclared = [_]sync.Resolved{.{ .resolver = "terraform", .dir = "infra/live", .rule = "terraform_destroy", .name = "destroy" }};
-    try testing.expectError(error.InvalidResolverOutput, verify(a, "terraform", terraform_decl, skips, &undeclared, &diag));
+    var undeclared = [_]sync.Resolved{.{ .plugin = "terraform", .dir = "infra/live", .rule = "terraform_destroy", .name = "destroy" }};
+    try testing.expectError(error.InvalidSyncPluginOutput, verify(a, "terraform", terraform_decl, skips, &undeclared, &diag));
     try testing.expectEqualStrings("plugin \"terraform\" returned //infra/live:destroy, a terraform_destroy target, but does not declare rule \"terraform_destroy\"", diag.get().?);
 }

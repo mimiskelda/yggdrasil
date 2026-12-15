@@ -494,7 +494,7 @@ const Context = struct {
             ctx.selection = .{ .arena = .init(gpa), .labels = &.{} };
             return ctx;
         }
-        var builder: ResolverBuilder = undefined;
+        var builder: PluginBuilder = undefined;
         var affected = args.affected;
         if (affected) |*aff| {
             aff.plugins.store_root = ctx.store_root;
@@ -702,7 +702,7 @@ fn runQueryExpression(
     defer gpa.free(expression);
     var invocation: sindri.pipeline.InvocationActions = .init(gpa);
     defer invocation.deinit();
-    var builder: ResolverBuilder = .{
+    var builder: PluginBuilder = .{
         .io = io,
         .gpa = gpa,
         .workspace_root = workspace_root,
@@ -1177,7 +1177,7 @@ fn runSync(
     var build_profile: sindri.profile.Capture = .{};
     var invocation: sindri.pipeline.InvocationActions = .init(gpa);
     defer invocation.deinit();
-    var builder: ResolverBuilder = .{
+    var builder: PluginBuilder = .{
         .io = io,
         .gpa = gpa,
         .workspace_root = workspace_root,
@@ -1227,7 +1227,7 @@ fn runSync(
     return summary;
 }
 
-const ResolverBuilder = struct {
+const PluginBuilder = struct {
     io: Io,
     gpa: Allocator,
     workspace_root: []const u8,
@@ -1243,16 +1243,16 @@ const ResolverBuilder = struct {
     build_events: ?*sindri.build_events.Log,
     invocation: ?*sindri.pipeline.InvocationActions = null,
 
-    fn moduleBuilder(self: *ResolverBuilder) sindri.sync_runner.ModuleBuilder {
+    fn moduleBuilder(self: *PluginBuilder) sindri.sync_runner.ModuleBuilder {
         return .{ .ctx = self, .buildFn = build };
     }
 
-    fn storeAnalyzer(self: *ResolverBuilder) sindri.selection.StoreAnalyzer {
+    fn storeAnalyzer(self: *PluginBuilder) sindri.selection.StoreAnalyzer {
         return .{ .ctx = self, .analyzeFn = analyze };
     }
 
     fn analyze(ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*sindri.Diagnostic) anyerror![]const ?sindri.selection.StoreDef {
-        const self: *ResolverBuilder = @ptrCast(@alignCast(ctx));
+        const self: *PluginBuilder = @ptrCast(@alignCast(ctx));
         return sindri.pipeline.analyzeStores(self.io, self.gpa, a, .{
             .workspace_root = self.workspace_root,
             .store_root = self.store_root,
@@ -1269,7 +1269,7 @@ const ResolverBuilder = struct {
     }
 
     fn build(ctx: *anyopaque, a: Allocator, labels: []const []const u8, diag: ?*sindri.Diagnostic) anyerror![]const []const u8 {
-        const self: *ResolverBuilder = @ptrCast(@alignCast(ctx));
+        const self: *PluginBuilder = @ptrCast(@alignCast(ctx));
         var remote = self.remote;
         if (remote.download_outputs == .minimal) remote.download_outputs = .toplevel;
         return sindri.pipeline.buildWasmModules(self.io, self.gpa, a, .{

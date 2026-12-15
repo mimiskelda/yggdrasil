@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 const sync_runner = @import("sync_runner.zig");
-const fixture = @import("sync_fixture_resolver");
+const fixture = @import("sync_fixture_plugin");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
 const profile = @import("profile.zig");
 const trace = @import("trace.zig");
@@ -18,14 +18,14 @@ const Workspace = struct {
         const io = testing.io;
         var tmp = testing.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
-        try tmp.dir.createDirPath(io, "resolvers");
-        try tmp.dir.writeFile(io, .{ .sub_path = "resolvers/fixture.wasm", .data = fixture.wasm });
+        try tmp.dir.createDirPath(io, "plugins");
+        try tmp.dir.writeFile(io, .{ .sub_path = "plugins/fixture.wasm", .data = fixture.wasm });
         try tmp.dir.createDirPath(io, "rules");
         for (fixture_rules) |rule| try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&rule_path, "rules/{s}.zig", .{rule}), .data = "" });
         try tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data =
             \\workspace "t"
             \\rules_dir "rules"
-            \\plugin "fixture" wasm="resolvers/fixture.wasm" {
+            \\plugin "fixture" wasm="plugins/fixture.wasm" {
             \\    sync {
             \\        include "libs/**"
             \\        exclude "libs/vendor/**"
@@ -156,7 +156,7 @@ test "sync --check reports drift and writes nothing; sync fixes it; a second syn
     try testing.expectEqualStrings("", out.written());
 }
 
-test "sync writes one profile with its own phases and the resolver build's counters, and traces each plugin's phases" {
+test "sync writes one profile with its own phases and the plugin build's counters, and traces each plugin's phases" {
     const files = standardFiles();
     var ws = try Workspace.init(&files);
     defer ws.deinit();
@@ -208,7 +208,7 @@ test "sync writes one profile with its own phases and the resolver build's count
     try testing.expectEqualStrings("walk;build_plugins;load_plugins@fixture;resolve@fixture;read_sources@fixture;resolve@fixture;plan;write;", names.items);
 }
 
-test "files the workspace's .gitignore files ignore never reach the resolver" {
+test "files the workspace's .gitignore files ignore never reach the plugin" {
     const files = standardFiles();
     var ws = try Workspace.init(&files);
     defer ws.deinit();
@@ -251,8 +251,8 @@ test "sync patterns limit which targets are written" {
 
 test "a plugin's sync error or trap fails sync with its message and writes nothing" {
     const cases = [_]struct { contents: []const u8, err: anyerror, msg: []const u8 }{
-        .{ .contents = "error cannot parse d.fixture\n", .err = error.ResolverFailed, .msg = "resolver \"fixture\" failed: cannot parse d.fixture" },
-        .{ .contents = "crash out of cheese\n", .err = error.ResolverTrapped, .msg = "resolver \"fixture\" failed: out of cheese" },
+        .{ .contents = "error cannot parse d.fixture\n", .err = error.SyncPluginFailed, .msg = "plugin \"fixture\" failed: cannot parse d.fixture" },
+        .{ .contents = "crash out of cheese\n", .err = error.SyncPluginTrapped, .msg = "plugin \"fixture\" failed: out of cheese" },
     };
     for (cases) |case| {
         var ws = try Workspace.init(&.{
@@ -302,15 +302,15 @@ test "sync fails without a plugin with a sync capability, and builds every plugi
     defer diag.deinit();
 
     try write(ws.tmp.dir, "WORKSPACE.kdl", "workspace \"t\"\n");
-    try testing.expectError(error.NoResolvers, ws.sync(.{}, &out.writer, &diag));
+    try testing.expectError(error.NoSyncPlugins, ws.sync(.{}, &out.writer, &diag));
     try testing.expectEqualStrings("WORKSPACE.kdl declares no plugin with a `sync` capability (`plugin \"<name>\" wasm=\"...\" { sync { include \"...\" } }`)", diag.get().?);
 
     try write(ws.tmp.dir, "WORKSPACE.kdl",
         \\rules_dir "rules"
-        \\plugin "fixture" wasm="//tools:resolver" {
+        \\plugin "fixture" wasm="//tools:plugin" {
         \\    sync { include "libs/**"; }
         \\}
-        \\plugin "by-path" wasm="resolvers/fixture.wasm" {
+        \\plugin "by-path" wasm="plugins/fixture.wasm" {
         \\    sync { include "apps/**"; }
         \\}
         \\plugin "second" wasm="//tools:second" {
@@ -318,8 +318,8 @@ test "sync fails without a plugin with a sync capability, and builds every plugi
         \\}
         \\
     );
-    try testing.expectError(error.ResolverModuleMissing, ws.sync(.{}, &out.writer, &diag));
-    try testing.expectEqualStrings("plugin \"fixture\": cannot build //tools:resolver here", diag.get().?);
+    try testing.expectError(error.SyncPluginModuleMissing, ws.sync(.{}, &out.writer, &diag));
+    try testing.expectEqualStrings("plugin \"fixture\": cannot build //tools:plugin here", diag.get().?);
 
     const Builder = struct {
         calls: usize = 0,
@@ -330,7 +330,7 @@ test "sync fails without a plugin with a sync capability, and builds every plugi
             const paths = try a.alloc([]const u8, labels.len);
             for (labels, paths) |label, *path| {
                 try self.labels.print(testing.allocator, "{s};", .{label});
-                path.* = "resolvers/fixture.wasm";
+                path.* = "plugins/fixture.wasm";
             }
             return paths;
         }
@@ -339,12 +339,12 @@ test "sync fails without a plugin with a sync capability, and builds every plugi
     defer builder.labels.deinit(testing.allocator);
     const summary = try ws.sync(.{ .builder = .{ .ctx = &builder, .buildFn = Builder.build } }, &out.writer, &diag);
     try testing.expectEqual(1, builder.calls);
-    try testing.expectEqualStrings("//tools:resolver;//tools:second;", builder.labels.items);
+    try testing.expectEqualStrings("//tools:plugin;//tools:second;", builder.labels.items);
     try testing.expectEqual(1, summary.files);
     try ws.expectFile("libs/a/BUILD.kdl", a_synced);
 }
 
-test "a created target gets the resolver's attrs, and sync leaves them alone afterwards" {
+test "a created target gets the plugin's attrs, and sync leaves them alone afterwards" {
     var ws = try Workspace.init(&.{.{ "libs/a/a.fixture", "attr edition 2024\nattr mode strict\n" }});
     defer ws.deinit();
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -379,7 +379,7 @@ test "a plugin whose sindri_plugin offers no sync or another sync protocol fails
     for (cases) |case| {
         const module = try wat_fixture.pluginReplyWasm(testing.allocator, case.reply);
         defer testing.allocator.free(module);
-        try write(ws.tmp.dir, "resolvers/fixture.wasm", module);
+        try write(ws.tmp.dir, "plugins/fixture.wasm", module);
         out.clearRetainingCapacity();
         try testing.expectError(error.PluginCapabilityMissing, ws.sync(.{}, &out.writer, &diag));
         try testing.expectEqualStrings(case.msg, diag.get().?);
@@ -469,7 +469,7 @@ test "a plugin pinned by url and sha256 is fetched, verified and synced like the
     defer server.stop();
     var url_buf: [128]u8 = undefined;
     try pinPlugin(&ws, try server.url(&url_buf), &sha256Hex(fixture.wasm));
-    try ws.tmp.dir.deleteTree(testing.io, "resolvers");
+    try ws.tmp.dir.deleteTree(testing.io, "plugins");
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var diag = sync_runner.Diagnostic.init(testing.allocator);
@@ -586,7 +586,7 @@ fn writeSyncBlock(ws: *Workspace, extra: []const u8) !void {
     const src = try std.fmt.allocPrint(testing.allocator,
         \\workspace "t"
         \\rules_dir "rules"
-        \\plugin "fixture" wasm="resolvers/fixture.wasm" {{
+        \\plugin "fixture" wasm="plugins/fixture.wasm" {{
         \\    sync {{
         \\        include "libs/**"
         \\{s}
@@ -695,7 +695,7 @@ test "a required rule the workspace lacks fails sync, and so does a workspace wi
     try testing.expectError(error.MissingRule, run.sync(&ws, .{}));
     try testing.expectEqualStrings("plugin \"fixture\" cannot sync without rule \"fixture_lib\", which the workspace's rules do not provide; add it to the rules (or the rules overlay), or remove the plugin's `sync` block", run.diag.get().?);
 
-    try write(ws.tmp.dir, "WORKSPACE.kdl", "workspace \"t\"\nplugin \"fixture\" wasm=\"resolvers/fixture.wasm\" {\n    sync { include \"libs/**\"; }\n}\n");
+    try write(ws.tmp.dir, "WORKSPACE.kdl", "workspace \"t\"\nplugin \"fixture\" wasm=\"plugins/fixture.wasm\" {\n    sync { include \"libs/**\"; }\n}\n");
     try testing.expectError(error.NoRulesSource, run.sync(&ws, .{}));
     try testing.expectEqualStrings("sync checks each plugin's rules against the workspace's rules, and WORKSPACE.kdl names none: add `rules_dir \"<path>\"` or a `rules { http_archive ... }` block, or pass --rules-dir=<dir>", run.diag.get().?);
     try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
@@ -721,14 +721,14 @@ test "a plugin that returns an undeclared rule, or a skipped one, fails sync and
 
     var undeclared = try Workspace.init(&.{ .{ "libs/a/a.fixture", "" }, .{ "libs/b/b.fixture", "rule fixture_bin\n" } });
     defer undeclared.deinit();
-    try testing.expectError(error.InvalidResolverOutput, run.sync(&undeclared, .{}));
+    try testing.expectError(error.InvalidSyncPluginOutput, run.sync(&undeclared, .{}));
     try testing.expectEqualStrings("plugin \"fixture\" returned //libs/b:b, a fixture_bin target, but does not declare rule \"fixture_bin\"", run.diag.get().?);
     try testing.expectError(error.FileNotFound, undeclared.read("libs/a/BUILD.kdl"));
 
     var ignores = try Workspace.init(&.{ .{ "libs/a/a.fixture", "test\n" }, .{ "libs/b/b.fixture", "test\nignore-skip\n" } });
     defer ignores.deinit();
     try writeSyncBlock(&ignores, "        skip \"fixture_test\" in=\"libs/b\"");
-    try testing.expectError(error.InvalidResolverOutput, run.sync(&ignores, .{}));
+    try testing.expectError(error.InvalidSyncPluginOutput, run.sync(&ignores, .{}));
     try testing.expectEqualStrings("plugin \"fixture\" returned //libs/b:b-test, a fixture_test target, but rule \"fixture_test\" is skipped there", run.diag.get().?);
     try testing.expectError(error.FileNotFound, ignores.read("libs/a/BUILD.kdl"));
 }
@@ -738,7 +738,7 @@ test "a target of a rule the plugin only maintains is never created, and an exis
     defer ws.deinit();
     var run: Run = .{};
     defer run.deinit();
-    try testing.expectError(error.InvalidResolverOutput, run.sync(&ws, .{}));
+    try testing.expectError(error.InvalidSyncPluginOutput, run.sync(&ws, .{}));
     try testing.expectEqualStrings("plugin \"fixture\" returned //libs/a:a-extra, a fixture_extra target libs/a/BUILD.kdl lacks; the plugin declares that it only maintains existing fixture_extra targets", run.diag.get().?);
     try testing.expectError(error.FileNotFound, ws.read("libs/a/BUILD.kdl"));
 

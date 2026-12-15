@@ -91,20 +91,20 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
 
-    const fixture_resolver = b.addExecutable(.{
-        .name = "sync_fixture_resolver",
+    const fixture_plugin = b.addExecutable(.{
+        .name = "sync_fixture_plugin",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/testdata/sync_fixture_resolver.zig"),
+            .root_source_file = b.path("src/engine/testdata/sync_fixture_plugin.zig"),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
             .optimize = .ReleaseSmall,
         }),
     });
-    fixture_resolver.entry = .disabled;
-    fixture_resolver.rdynamic = true;
+    fixture_plugin.entry = .disabled;
+    fixture_plugin.rdynamic = true;
     const fixture_files = b.addWriteFiles();
-    _ = fixture_files.addCopyFile(fixture_resolver.getEmittedBin(), "sync_fixture_resolver.wasm");
+    _ = fixture_files.addCopyFile(fixture_plugin.getEmittedBin(), "sync_fixture_plugin.wasm");
     const fixture_mod = b.createModule(.{
-        .root_source_file = fixture_files.add("sync_fixture_resolver.zig", "pub const wasm = @embedFile(\"sync_fixture_resolver.wasm\");\n"),
+        .root_source_file = fixture_files.add("sync_fixture_plugin.zig", "pub const wasm = @embedFile(\"sync_fixture_plugin.wasm\");\n"),
     });
     const store_fixture = b.addExecutable(.{
         .name = "store_fixture_plugin",
@@ -144,7 +144,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "kdl", .module = kdl_mod },
             .{ .name = "wasmtime_c", .module = wasmtime_c_mod },
             .{ .name = "curl", .module = curl_mod },
-            .{ .name = "sync_fixture_resolver", .module = fixture_mod },
+            .{ .name = "sync_fixture_plugin", .module = fixture_mod },
             .{ .name = "store_fixture_plugin", .module = store_fixture_mod },
             .{ .name = "affected_fixture_plugin", .module = affected_fixture_mod },
         },
