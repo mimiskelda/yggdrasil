@@ -68,9 +68,9 @@ pub fn run(io: Io, gpa: Allocator, opts: Options) !Result {
 }
 
 pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !CapturedResult {
-    const own_group = supported and opts.timeout_s != null and
-        !(opts.stdio != .capture and (Io.File.stdin().isTty(io) catch false));
     const capture = opts.stdio == .capture;
+    const own_group = supported and (capture or (opts.timeout_s != null and
+        !(Io.File.stdin().isTty(io) catch false)));
     const tee: ?Tee = if (opts.stdio == .tee) opts.stdio.tee else null;
 
     var merged: ?[2]posix.fd_t = null;
@@ -86,7 +86,7 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
 
     const inherit_buf: [1]Io.File = .{.{ .handle = opts.inherit_fd orelse -1, .flags = .{ .nonblocking = true } }};
     const inherit: []const Io.File = if (opts.inherit_fd != null) &inherit_buf else &.{};
-    var child = std.process.spawn(io, .{
+    const spawned = if (capture and supported) spawnSession(gpa, opts) else std.process.spawn(io, .{
         .argv = opts.argv,
         .cwd = .{ .path = opts.cwd },
         .environ_map = opts.environ_map,
@@ -95,7 +95,8 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
         .stderr = out_stdio,
         .pgid = if (own_group) 0 else null,
         .inherit_files = inherit,
-    }) catch |err| {
+    });
+    var child = spawned catch |err| {
         if (opts.inherit_fd) |fd| closeFd(fd);
         if (merged) |fds| closeFd(fds[1]);
         return err;
@@ -156,6 +157,96 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     reaped = true;
     return .{ .term = term, .stdout = stdout, .stderr = stderr, .timed_out = timed_out.load(.acquire) };
 }
+
+fn spawnSession(gpa: Allocator, opts: Options) !std.process.Child {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const argv = try arena.allocSentinel(?[*:0]const u8, opts.argv.len, null);
+    for (opts.argv, argv) |arg, *p| p.* = (try arena.dupeSentinel(u8, arg, 0)).ptr;
+    const envp = try opts.environ_map.createPosixBlock(arena, .{ .zig_progress_fd = -1 });
+    const cwd = try arena.dupeSentinel(u8, opts.cwd, 0);
+    const s = try spawnInSession(argv.ptr, envp.slice.ptr, cwd.ptr, opts.inherit_fd);
+    return .{
+        .id = s.pid,
+        .thread_handle = {},
+        .stdin = null,
+        .stdout = .{ .handle = s.stdout, .flags = .{ .nonblocking = false } },
+        .stderr = .{ .handle = s.stderr, .flags = .{ .nonblocking = false } },
+        .request_resource_usage_statistics = false,
+    };
+}
+
+const SessionChild = struct {
+    pid: posix.pid_t,
+    stdout: posix.fd_t,
+    stderr: posix.fd_t,
+};
+
+const Argv = [*:null]const ?[*:0]const u8;
+
+fn spawnInSession(argv: Argv, envp: Argv, cwd: [*:0]const u8, inherit_fd: ?posix.fd_t) !SessionChild {
+    const out = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    errdefer for (out) |fd| closeFd(fd);
+    const err = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    errdefer for (err) |fd| closeFd(fd);
+
+    var actions: SpawnBuf = undefined;
+    try spawnCheck(posix_spawn_file_actions_init(&actions));
+    defer _ = posix_spawn_file_actions_destroy(&actions);
+    var attr: SpawnBuf = undefined;
+    try spawnCheck(posix_spawnattr_init(&attr));
+    defer _ = posix_spawnattr_destroy(&attr);
+
+    try spawnCheck(posix_spawn_file_actions_addchdir_np(&actions, cwd));
+    try spawnCheck(posix_spawn_file_actions_addopen(&actions, posix.STDIN_FILENO, "/dev/null", 0, 0));
+    try spawnCheck(posix_spawn_file_actions_adddup2(&actions, out[1], posix.STDOUT_FILENO));
+    try spawnCheck(posix_spawn_file_actions_adddup2(&actions, err[1], posix.STDERR_FILENO));
+    if (inherit_fd) |fd| {
+        const spare: posix.fd_t = if (fd == 3) 4 else 3;
+        try spawnCheck(posix_spawn_file_actions_adddup2(&actions, fd, spare));
+        try spawnCheck(posix_spawn_file_actions_adddup2(&actions, spare, fd));
+        try spawnCheck(posix_spawn_file_actions_addclose(&actions, spare));
+    }
+    try spawnCheck(posix_spawnattr_setflags(&attr, spawn_setsid));
+
+    var pid: posix.pid_t = undefined;
+    try spawnCheck(posix_spawnp(&pid, argv[0].?, &actions, &attr, argv, envp));
+    closeFd(out[1]);
+    closeFd(err[1]);
+    return .{ .pid = pid, .stdout = out[0], .stderr = err[0] };
+}
+
+fn spawnCheck(rc: c_int) std.process.SpawnError!void {
+    if (rc == 0) return;
+    return switch (@as(posix.E, @fromBackingInt(@intCast(rc)))) {
+        .NOENT => error.FileNotFound,
+        .NOTDIR => error.NotDir,
+        .ACCES, .PERM => error.AccessDenied,
+        .NOEXEC => error.InvalidExe,
+        .ISDIR => error.IsDir,
+        .TXTBSY => error.FileBusy,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NOMEM, .AGAIN => error.SystemResources,
+        .NAMETOOLONG => error.NameTooLong,
+        .LOOP => error.SymLinkLoop,
+        else => |e| posix.unexpectedErrno(e),
+    };
+}
+
+const SpawnBuf = extern struct { bytes: [64]u64 };
+const spawn_setsid: c_short = if (builtin.os.tag.isDarwin()) 0x400 else 0x80;
+extern "c" fn posix_spawn_file_actions_init(actions: *SpawnBuf) c_int;
+extern "c" fn posix_spawn_file_actions_destroy(actions: *SpawnBuf) c_int;
+extern "c" fn posix_spawn_file_actions_addchdir_np(actions: *SpawnBuf, path: [*:0]const u8) c_int;
+extern "c" fn posix_spawn_file_actions_addopen(actions: *SpawnBuf, fd: posix.fd_t, path: [*:0]const u8, oflag: c_int, mode: posix.mode_t) c_int;
+extern "c" fn posix_spawn_file_actions_adddup2(actions: *SpawnBuf, fd: posix.fd_t, newfd: posix.fd_t) c_int;
+extern "c" fn posix_spawn_file_actions_addclose(actions: *SpawnBuf, fd: posix.fd_t) c_int;
+extern "c" fn posix_spawnattr_init(attr: *SpawnBuf) c_int;
+extern "c" fn posix_spawnattr_destroy(attr: *SpawnBuf) c_int;
+extern "c" fn posix_spawnattr_setflags(attr: *SpawnBuf, flags: c_short) c_int;
+extern "c" fn posix_spawnp(pid: *posix.pid_t, file: [*:0]const u8, actions: *const SpawnBuf, attr: *const SpawnBuf, argv: Argv, envp: Argv) c_int;
 
 fn sameFile(io: Io, a: Io.File, b: Io.File) bool {
     if (a.handle == b.handle) return true;
@@ -473,6 +564,108 @@ test "run kills a group that ignores SIGTERM once the grace period passes" {
     try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, res.term);
     try std.testing.expectEqualStrings("stubborn\n", res.stdout);
 }
+
+test "runCaptured starts a captured action without a limit as the leader of its own group" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    var res = try run(io, gpa, .{
+        .argv = &.{ "/bin/sh", "-c", "echo $$; ps -o pgid= -p $$" },
+        .cwd = "/",
+        .environ_map = &env,
+    });
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    var lines = std.mem.tokenizeAny(u8, res.stdout, " \n");
+    const pid = lines.next().?;
+    try std.testing.expectEqualStrings(pid, lines.next().?);
+}
+
+test "runCaptured keeps the inherited descriptor open in the action" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer closeFd(fds[0]);
+    var script_buf: [64]u8 = undefined;
+    const script = try std.fmt.bufPrint(&script_buf, "echo through >/dev/fd/{d}", .{fds[1]});
+    var res = try run(io, gpa, .{
+        .argv = &.{ "/bin/sh", "-c", script },
+        .cwd = "/",
+        .environ_map = &env,
+        .inherit_fd = fds[1],
+    });
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    var buf: [64]u8 = undefined;
+    const n = posix.system.read(fds[0], &buf, buf.len);
+    try std.testing.expectEqualStrings("through\n", buf[0..@intCast(n)]);
+}
+
+test "a captured action cannot open the controlling terminal of the process that starts it" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const no_ctty: posix.O = .{ .ACCMODE = .RDWR, .NOCTTY = true };
+    const master = posix_openpt(@bitCast(no_ctty));
+    if (master < 0) return error.SkipZigTest;
+    defer closeFd(master);
+    if (grantpt(master) != 0 or unlockpt(master) != 0) return error.SkipZigTest;
+    const slave = try gpa.dupeSentinel(u8, std.mem.span(ptsname(master) orelse return error.SkipZigTest), 0);
+    defer gpa.free(slave);
+
+    const probe: [3:null]?[*:0]const u8 = .{ "/bin/sh", "-c", "exec 3</dev/tty" };
+    const envp: [1:null]?[*:0]const u8 = .{"PATH=/usr/bin:/bin"};
+    const pid = fork();
+    if (pid == 0) std.c._exit(probeTty(slave.ptr, &probe, &envp));
+    try std.testing.expect(pid > 0);
+    try std.testing.expectEqual(@as(u8, 0), exitCode(pid));
+}
+
+fn probeTty(slave: [*:0]const u8, probe: Argv, envp: Argv) u8 {
+    if (std.c.setsid() < 0) return 10;
+    const rw: posix.O = .{ .ACCMODE = .RDWR };
+    const tty = std.c.open(slave, rw);
+    if (tty < 0) return 11;
+    if (std.c.ioctl(tty, tiocsctty, @as(c_int, 0)) != 0) return 12;
+    const own = std.c.open("/dev/tty", rw);
+    if (own < 0) return 13;
+    _ = std.c.close(own);
+
+    var attached: posix.pid_t = undefined;
+    var empty: SpawnBuf = undefined;
+    var no_attr: SpawnBuf = undefined;
+    if (posix_spawn_file_actions_init(&empty) != 0 or posix_spawnattr_init(&no_attr) != 0) return 14;
+    if (posix_spawnp(&attached, probe[0].?, &empty, &no_attr, probe, envp) != 0) return 15;
+    if (exitCode(attached) != 0) return 16;
+
+    const detached = spawnInSession(probe, envp, "/", null) catch return 17;
+    const code = exitCode(detached.pid);
+    closeFd(detached.stdout);
+    closeFd(detached.stderr);
+    if (code == 0 or code == 255) return 18;
+    return 0;
+}
+
+fn exitCode(pid: posix.pid_t) u8 {
+    var status: c_int = 0;
+    if (std.c.waitpid(pid, &status, 0) != pid) return 255;
+    const s: u32 = @bitCast(status);
+    if (s & 0x7f != 0) return 255;
+    return @intCast((s >> 8) & 0xff);
+}
+
+const tiocsctty: c_int = if (builtin.os.tag.isDarwin()) 0x20007461 else 0x540E;
+extern "c" fn posix_openpt(flags: c_int) c_int;
+extern "c" fn grantpt(fd: c_int) c_int;
+extern "c" fn unlockpt(fd: c_int) c_int;
+extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
+extern "c" fn fork() posix.pid_t;
 
 test "waitExited returns once the child exits and leaves it for wait to reap" {
     if (!supported) return error.SkipZigTest;
