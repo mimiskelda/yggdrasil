@@ -1,5 +1,16 @@
 # Changelog
 
+## [5.0.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v4.1.0...sindri-rule-v5.0.0) (2026-12-15)
+
+
+### ⚠ BREAKING CHANGES
+
+* **build-rules:** terraform_fmt_check now also checks the files under a module's tests directory when they are among its inputs, which sync adds for modules with tests: badly formatted test files now fail the check. Run the module's fmt target to fix them. Overlay rules on sr.terraform: fmtCheckSteps gains the tests step.
+
+### Features
+
+* **build-rules:** terraform_test rule, written by plugin-terraform sync ([#200](https://github.com/mimiskelda/yggdrasil/issues/200)) ([fbdd321](https://github.com/mimiskelda/yggdrasil/commit/fbdd321d3f7aff823b93da4715a28b9197bb5b55))
+
 ## [4.1.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-rule-v4.0.0...sindri-rule-v4.1.0) (2026-12-14)
 
 
