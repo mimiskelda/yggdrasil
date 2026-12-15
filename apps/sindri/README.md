@@ -683,7 +683,7 @@ Notes:
 
 - Wildcard discovery is bounded by directory reads. A plain `find` over the same tree takes about 55 ms, nearly all of it system time.
 - The parse-only index of all 3,020 `BUILD.kdl` files takes about 40 ms in parallel and is dominated by reading the files. A tag index cached by `BUILD.kdl` content hash would still have to read every file to hash it, so it isn't implemented; a stat-keyed cache is possible follow-up work.
-- `git ls-files --others` (untracked files) accounts for most of the `--affected` floor (about 175 ms here).
+- `git ls-files --others` (untracked files) accounts for most of the `--affected` floor (about 175 ms here). `--affected` runs a fixed number of git processes however many files changed: `merge-base`, `diff`, one `ls-files -t` that lists the untracked files and, for the affected plugins, every working-tree file, and at most one `cat-file --batch` that reads every merge-base content it needs (a path with a carriage return or newline, which cannot be one line of its input, is read with `cat-file blob` on its own).
 
 ### Profiling
 

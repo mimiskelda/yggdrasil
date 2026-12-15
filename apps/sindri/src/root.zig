@@ -22,6 +22,7 @@ const execution_platform = @import("engine/execution_platform.zig");
 pub const diagnostic = @import("diagnostic/diagnostic.zig");
 const affected = @import("engine/affected.zig");
 const affected_plugin = @import("engine/affected_plugin.zig");
+const git_blobs = @import("engine/git_blobs.zig");
 const sync = @import("engine/sync.zig");
 pub const sync_runner = @import("engine/sync_runner.zig");
 pub const selection = @import("engine/selection.zig");
@@ -129,6 +130,7 @@ test {
     _ = @import("engine/plugin_sdk_e2e_test.zig");
     _ = affected;
     _ = affected_plugin;
+    _ = git_blobs;
     _ = sync;
     _ = sync_runner;
     _ = @import("engine/sync_rules.zig");

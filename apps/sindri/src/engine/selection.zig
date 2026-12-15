@@ -19,6 +19,7 @@ const rules_source = @import("rules_source.zig");
 const rule_file = @import("../loader/rule_file.zig");
 const plugin = @import("plugin.zig");
 const affected_plugin = @import("affected_plugin.zig");
+const git_blobs = @import("git_blobs.zig");
 const wasm_host = @import("../rule_host/wasm_host.zig");
 const rule_cache = @import("../rule_host/rule_cache.zig");
 const LocalCas = @import("../cas/local_cas.zig").LocalCas;
@@ -368,6 +369,8 @@ fn narrowToAffected(
 
     const base_ref = try a.dupe(u8, git_changes.base_ref);
     const merge_base = try a.dupe(u8, git_changes.merge_base);
+    var base = git_blobs.BlobReader.init(io, workspace_root, merge_base);
+    defer base.deinit();
     const changed = try a.alloc(affected_mod.ChangedFile, git_changes.changed.len);
     for (changed, git_changes.changed) |*dst, src| dst.* = .{ .path = try a.dupe(u8, src.path), .kind = src.kind };
 
@@ -397,7 +400,7 @@ fn narrowToAffected(
     if (global_input == null) {
         for (changed) |cf| {
             if (!std.mem.eql(u8, cf.path, path_mod.workspace_filename)) continue;
-            const old = try gitShowOptional(io, s, workspace_root, merge_base, path_mod.workspace_filename);
+            const old = try readBase(&base, s, path_mod.workspace_filename, diag);
             const new = if (cf.kind == .deleted) "" else try readWorkspaceFile(io, s, workspace_root, path_mod.workspace_filename, path_mod.max_kdl_bytes);
             if (try affected_mod.workspaceChangedIgnoringTags(s, old, new)) global_input = cf.path;
         }
@@ -466,7 +469,7 @@ fn narrowToAffected(
             const paths = try a.alloc([]const u8, files.len);
             for (paths, files) |*p, cf| p.* = try a.dupe(u8, cf.path);
             var input: PluginInput = .{ .plugin = try a.dupe(u8, spec.name), .files = paths };
-            const ctx: PluginCall = .{ .io = io, .gpa = gpa, .s = s, .workspace_root = workspace_root, .merge_base = merge_base, .plugins = plugins, .runtime = &runtime, .input = &input };
+            const ctx: PluginCall = .{ .io = io, .gpa = gpa, .s = s, .workspace_root = workspace_root, .base = &base, .head_paths = git_changes.head_paths, .plugins = plugins, .runtime = &runtime, .input = &input };
             switch (try runAffectedPlugin(ctx, spec, files, changed, index_targets)) {
                 .fallback => |why| input.fallback = try a.dupe(u8, why),
                 .narrowed => |n| {
@@ -488,7 +491,7 @@ fn narrowToAffected(
                 try owned.append(s, c);
                 const pkg = buildFilePackage(cf.path);
                 if (!loaded_pkgs.contains(pkg)) continue;
-                const old = try gitShowOptional(io, s, workspace_root, merge_base, cf.path);
+                const old = try readBase(&base, s, cf.path, diag);
                 const new = try readBuildFile(io, s, workspace_root, pkg);
                 try build_changes.append(s, .{ .package = pkg, .diff = try affected_mod.diffBuildFile(s, old, new) });
                 continue;
@@ -556,7 +559,8 @@ const PluginCall = struct {
     gpa: Allocator,
     s: Allocator,
     workspace_root: []const u8,
-    merge_base: []const u8,
+    base: *git_blobs.BlobReader,
+    head_paths: []const []const u8,
     plugins: AffectedPlugins,
     runtime: *?*PluginRuntime,
     input: *PluginInput,
@@ -655,13 +659,12 @@ fn runAffectedPluginInner(
         .fallback => |why| return .{ .fallback = why },
         .narrowed, .read => unreachable,
     };
-    const head_paths: []const []const u8 = if (globs.len == 0) &.{} else try listWorkspaceFiles(ctx.io, s, ctx.workspace_root, diag);
-    const refs = try affected_plugin.fileRefs(s, globs, head_paths, changed, claimed);
+    const refs = try affected_plugin.fileRefs(s, globs, ctx.head_paths, changed, claimed);
     const files = try s.alloc(affected_plugin.File, refs.len);
     for (files, refs) |*f, r| {
         f.* = .{ .path = r.path, .kind = r.kind };
         if (r.kind == .modified or r.kind == .deleted) {
-            const base = try gitShowOptional(ctx.io, s, ctx.workspace_root, ctx.merge_base, r.path) orelse {
+            const base = try readBase(ctx.base, s, r.path, diag) orelse {
                 diag.set("cannot read {s} at the merge base", .{r.path});
                 return error.MissingBaseContents;
             };
@@ -894,18 +897,6 @@ fn callAffected(s: Allocator, host: *wasm_host.WasmHost, module: *wasm_host.Modu
     };
 }
 
-fn listWorkspaceFiles(io: Io, a: Allocator, ws_root: []const u8, diag: *Diagnostic) ![]const []const u8 {
-    const out = try git(io, a, ws_root, &.{ "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).sindri", ":(exclude)sindri-out" }, diag);
-    const missing_out = try git(io, a, ws_root, &.{ "ls-files", "--deleted", "-z", "--", ".", ":(exclude).sindri", ":(exclude)sindri-out" }, diag);
-    var missing: std.StringHashMapUnmanaged(void) = .empty;
-    for (try affected_mod.parseNulPathsZ(a, missing_out, .deleted)) |m| try missing.put(a, m.path, {});
-    var paths: std.ArrayList([]const u8) = .empty;
-    for (try affected_mod.parseNulPathsZ(a, out, .added)) |l| {
-        if (!missing.contains(l.path)) try paths.append(a, l.path);
-    }
-    return paths.items;
-}
-
 const OverlayChange = union(enum) { none, rule: []const u8, global };
 
 fn overlayChange(overlay_dir: []const u8, path: []const u8) OverlayChange {
@@ -960,6 +951,7 @@ const GitChanges = struct {
     base_ref: []const u8 = "",
     merge_base: []const u8 = "",
     changed: []const affected_mod.ChangedFile = &.{},
+    head_paths: []const []const u8 = &.{},
     err: ?anyerror = null,
     message: []const u8 = "",
 
@@ -987,9 +979,11 @@ fn collectGitChangesInner(io: Io, out: *GitChanges, ws_root: []const u8, base_re
     out.merge_base = std.mem.trim(u8, mb_out, " \t\r\n");
 
     const diff_out = try git(io, a, ws_root, &.{ "diff", "--name-status", "--no-renames", "--relative", "-z", out.merge_base }, diag);
-    const untracked_out = try git(io, a, ws_root, &.{ "ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":(exclude).sindri", ":(exclude)sindri-out" }, diag);
+    const files_out = try git(io, a, ws_root, &.{ "ls-files", "-t", "--cached", "--others", "--deleted", "--exclude-standard", "-z", "--", ".", ":(exclude).sindri", ":(exclude)sindri-out" }, diag);
+    const listing = try affected_mod.parseTaggedFilesZ(a, files_out);
+    out.head_paths = listing.head;
     const tracked = try affected_mod.parseNameStatusZ(a, diff_out);
-    const untracked = try affected_mod.parseNulPathsZ(a, untracked_out, .added);
+    const untracked = listing.untracked;
     const merged = try affected_mod.mergeChanges(a, &.{ tracked, untracked });
     var kept: std.ArrayList(affected_mod.ChangedFile) = .empty;
     for (merged) |cf| {
@@ -1219,14 +1213,15 @@ fn git(io: Io, a: Allocator, cwd: []const u8, args: []const []const u8, diag: ?*
     return res.stdout;
 }
 
-fn gitShowOptional(io: Io, a: Allocator, cwd: []const u8, rev: []const u8, rel: []const u8) !?[]const u8 {
-    const spec = try std.fmt.allocPrint(a, "{s}:./{s}", .{ rev, rel });
-    const res = std.process.run(a, io, .{ .argv = &.{ "git", "-C", cwd, "show", spec } }) catch |err| switch (err) {
-        error.FileNotFound => return error.GitNotFound,
-        else => return err,
+fn readBase(base: *git_blobs.BlobReader, a: Allocator, path: []const u8, diag: ?*Diagnostic) !?[]const u8 {
+    return base.read(a, path) catch |err| {
+        switch (err) {
+            error.GitNotFound => diagnostic.report(diag, "--affected needs git, but `git` was not found on PATH", .{}),
+            error.GitFailed => diagnostic.report(diag, "--affected: `git cat-file --batch` failed to read {s} at the merge base {s}", .{ path, base.rev }),
+            error.OutOfMemory => {},
+        }
+        return err;
     };
-    if (!res.term.success()) return null;
-    return res.stdout;
 }
 
 fn joinAlloc(a: Allocator, parts: []const []const u8) ![]const u8 {
