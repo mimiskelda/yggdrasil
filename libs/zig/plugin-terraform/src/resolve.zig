@@ -22,27 +22,11 @@ pub const File = struct {
     contents: []const u8,
 };
 
-pub const Dep = union(enum) {
-    import: []const u8,
-    target: struct { dir: []const u8, name: []const u8 },
-};
+pub const Dep = sync.Dep;
 
-pub const Attr = struct {
-    key: []const u8,
-    value: []const u8,
-};
+pub const Attr = sync.Attr;
 
-pub const Package = struct {
-    dir: []const u8,
-    rule: []const u8 = rule,
-    name: []const u8,
-    srcs: []const []const u8 = &.{},
-    globs: []const []const u8 = &.{},
-    files: ?[]const []const u8 = null,
-    provides: []const []const u8 = &.{},
-    deps: []const Dep,
-    attrs: []const Attr = &.{},
-};
+pub const Package = sync.Target;
 
 pub const Error = error{InvalidInput} || Allocator.Error;
 
@@ -205,7 +189,7 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
         var targets: std.ArrayList(Dep) = .empty;
         for (m.calls) |dir| try targets.append(a, .{ .target = .{ .dir = dir, .name = by_dir.get(dir).?.name } });
         const srcs: []const []const u8 = if (locks.contains(m.dir)) &.{lock_name} else &.{};
-        try out.append(a, .{ .dir = m.dir, .name = m.name, .srcs = srcs, .globs = globs, .files = names, .deps = targets.items });
+        try out.append(a, .{ .dir = m.dir, .rule = rule, .name = m.name, .srcs = srcs, .globs = globs, .files = names, .deps = targets.items });
 
         var taken: std.StringHashMapUnmanaged(void) = .empty;
         for (m.targets) |t| try taken.put(a, t.name, {});

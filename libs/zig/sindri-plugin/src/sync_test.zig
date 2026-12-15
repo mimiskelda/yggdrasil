@@ -50,3 +50,28 @@ test "a resolve request's skip list parses into Skips" {
     try std.testing.expect(skips.has("go_vet", "libs/a"));
     try std.testing.expect(!skips.has("go_vet", "apps/a"));
 }
+
+test "packages groups consecutive targets by directory and writes files and attrs only when set" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const got = try sync.packages(arena.allocator(), &.{
+        .{ .dir = "", .rule = "cargo_workspace", .name = "ws", .srcs = &.{"Cargo.toml"}, .files = &.{} },
+        .{ .dir = "infra", .rule = "terraform_module", .name = "infra", .globs = &.{"*.tf"}, .files = &.{"main.tf"}, .provides = &.{"infra"}, .deps = &.{ .{ .import = "pkg" }, .{ .target = .{ .dir = "", .name = "ws" } } } },
+        .{ .dir = "infra", .rule = "terraform_validate", .name = "validate", .attrs = &.{.{ .key = "modules", .value = "vendor" }} },
+    });
+    try std.testing.expectEqualStrings(
+        "{\"protocol\":3,\"packages\":[" ++
+            "{\"dir\":\"\",\"targets\":[{\"rule\":\"cargo_workspace\",\"name\":\"ws\",\"srcs\":[\"Cargo.toml\"],\"globs\":[],\"files\":[],\"provides\":[],\"deps\":[]}]}," ++
+            "{\"dir\":\"infra\",\"targets\":[" ++
+            "{\"rule\":\"terraform_module\",\"name\":\"infra\",\"srcs\":[],\"globs\":[\"*.tf\"],\"files\":[\"main.tf\"],\"provides\":[\"infra\"],\"deps\":[{\"import\":\"pkg\"},{\"dir\":\"\",\"name\":\"ws\"}]}," ++
+            "{\"rule\":\"terraform_validate\",\"name\":\"validate\",\"srcs\":[],\"globs\":[],\"provides\":[],\"deps\":[],\"attrs\":{\"modules\":\"vendor\"}}" ++
+            "]}]}",
+        got,
+    );
+}
+
+test "packages answers an empty resolve with no packages" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("{\"protocol\":3,\"packages\":[]}", try sync.packages(arena.allocator(), &.{}));
+}
