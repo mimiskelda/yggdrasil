@@ -38,15 +38,32 @@ pub fn parseNameStatusZ(allocator: Allocator, out: []const u8) (GitOutputError |
     return list.toOwnedSlice(allocator);
 }
 
-pub fn parseNulPathsZ(allocator: Allocator, out: []const u8, kind: ChangeKind) Allocator.Error![]ChangedFile {
-    var list: std.ArrayList(ChangedFile) = .empty;
-    errdefer list.deinit(allocator);
+pub const FileListing = struct {
+    head: []const []const u8,
+    untracked: []const ChangedFile,
+};
+
+pub fn parseTaggedFilesZ(allocator: Allocator, out: []const u8) (GitOutputError || Allocator.Error)!FileListing {
+    var deleted: std.StringHashMapUnmanaged(void) = .empty;
+    defer deleted.deinit(allocator);
     var it = std.mem.splitScalar(u8, out, 0);
-    while (it.next()) |path| {
-        if (path.len == 0) continue;
-        try list.append(allocator, .{ .path = path, .kind = kind });
+    while (it.next()) |entry| {
+        if (entry.len == 0) continue;
+        if (entry.len < 3 or entry[1] != ' ') return error.InvalidGitOutput;
+        if (entry[0] == 'R') try deleted.put(allocator, entry[2..], {});
     }
-    return list.toOwnedSlice(allocator);
+    var head: std.ArrayList([]const u8) = .empty;
+    errdefer head.deinit(allocator);
+    var untracked: std.ArrayList(ChangedFile) = .empty;
+    errdefer untracked.deinit(allocator);
+    it.reset();
+    while (it.next()) |entry| {
+        if (entry.len == 0 or entry[0] == 'R') continue;
+        const path = entry[2..];
+        if (entry[0] == '?') try untracked.append(allocator, .{ .path = path, .kind = .added });
+        if (!deleted.contains(path)) try head.append(allocator, path);
+    }
+    return .{ .head = try head.toOwnedSlice(allocator), .untracked = try untracked.toOwnedSlice(allocator) };
 }
 
 fn combineKinds(a: ChangeKind, b: ChangeKind) ChangeKind {
@@ -700,14 +717,22 @@ test "parseNameStatusZ maps git status letters and borrows paths" {
     try testing.expectError(error.InvalidGitOutput, parseNameStatusZ(a, "X\x00path\x00"));
 }
 
-test "parseNulPathsZ reads untracked paths" {
+test "parseTaggedFilesZ lists the working tree's files without deleted ones, and the untracked ones as added" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const files = try parseNulPathsZ(arena.allocator(), "a.txt\x00dir/b c.zig\x00", .added);
-    try testing.expectEqual(@as(usize, 2), files.len);
-    try testing.expectEqualStrings("dir/b c.zig", files[1].path);
-    try testing.expectEqual(ChangeKind.added, files[1].kind);
-    try testing.expectEqual(@as(usize, 0), (try parseNulPathsZ(arena.allocator(), "", .added)).len);
+    const a = arena.allocator();
+    const listing = try parseTaggedFilesZ(a, "? new file.txt\x00H a.txt\x00H gone\x00S sparse\x00H dir/b c.zig\x00R gone\x00");
+    try testing.expectEqual(@as(usize, 4), listing.head.len);
+    try testing.expectEqualStrings("new file.txt", listing.head[0]);
+    try testing.expectEqualStrings("a.txt", listing.head[1]);
+    try testing.expectEqualStrings("sparse", listing.head[2]);
+    try testing.expectEqualStrings("dir/b c.zig", listing.head[3]);
+    try testing.expectEqual(@as(usize, 1), listing.untracked.len);
+    try testing.expectEqualStrings("new file.txt", listing.untracked[0].path);
+    try testing.expectEqual(ChangeKind.added, listing.untracked[0].kind);
+    const empty = try parseTaggedFilesZ(a, "");
+    try testing.expectEqual(@as(usize, 0), empty.head.len + empty.untracked.len);
+    try testing.expectError(error.InvalidGitOutput, parseTaggedFilesZ(a, "Hx\x00"));
 }
 
 test "mergeChanges dedupes by path, combines kinds, and sorts" {
