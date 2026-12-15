@@ -624,6 +624,7 @@ const StepMode = enum { run, @"test" };
 
 const StepSlot = struct {
     step: RunStep,
+    diag: Diagnostic,
     alone: bool = false,
     terminal: bool = false,
     locks: []const []const u8 = &.{},
@@ -667,10 +668,13 @@ const Steps = struct {
     }
 
     fn deinit(self: *Steps) void {
-        for (self.slots) |*slot| if (slot.outcome) |outcome| if (outcome) |r| {
-            var owned = r;
-            owned.deinit(self.gpa);
-        } else |_| {};
+        for (self.slots) |*slot| {
+            slot.diag.deinit();
+            if (slot.outcome) |outcome| if (outcome) |r| {
+                var owned = r;
+                owned.deinit(self.gpa);
+            } else |_| {};
+        }
         self.gpa.free(self.slots);
         self.gpa.free(self.order);
         self.blocked.deinit(self.gpa);
@@ -686,9 +690,14 @@ const Steps = struct {
     }
 
     fn firstError(self: *const Steps) !void {
-        for (self.slots) |slot| {
-            if (slot.err) |err| return err;
-            if (slot.outcome) |outcome| _ = outcome catch |err| return err;
+        for (self.slots) |*slot| {
+            const err = slot.err orelse blk: {
+                const outcome = slot.outcome orelse continue;
+                _ = outcome catch |e| break :blk e;
+                continue;
+            };
+            if (slot.diag.get()) |msg| diagnostic.report(self.opts.diagnostic, "{s}", .{msg});
+            return err;
         }
     }
 
@@ -713,7 +722,7 @@ const Steps = struct {
             try checkBehaviours(gpa, self.order, running, &state.rule_outputs, self.opts.dry_run, self.opts.diagnostic);
         }
         self.slots = try gpa.alloc(StepSlot, self.order.len);
-        for (self.order, self.slots) |step, *slot| slot.* = .{ .step = step };
+        for (self.order, self.slots) |step, *slot| slot.* = .{ .step = step, .diag = .init(gpa) };
         const a = state.arena.allocator();
         self.first = nodes.items.len;
         var index: std.StringHashMapUnmanaged(usize) = .empty;
@@ -832,7 +841,8 @@ const Steps = struct {
         const opts = self.opts;
         const label = slot.step.label;
         const run_spec = self.state.rule_outputs.get(label).?.run_spec.?;
-        const step_opts = stepOptions(opts.*, self.state, slot.step);
+        var step_opts = stepOptions(opts.*, self.state, slot.step);
+        step_opts.diagnostic = &slot.diag;
         const timeout_s = self.state.target_timeouts.get(label).?;
         const timed = opts.trace != null or opts.build_events != null;
         if (slot.terminal) {
@@ -909,6 +919,7 @@ const Steps = struct {
         const result: ?*test_report.Result = if (tr.index.get(step.label)) |k| &tr.results[k] else null;
         const run_spec = state.rule_outputs.get(step.label).?.run_spec.?;
         var step_opts = opts.*;
+        step_opts.diagnostic = &slot.diag;
         step_opts.capture_output = true;
         if (!step.is_root) step_opts.extra_args = &.{};
         const attempts = if (result != null) state.test_attempts.get(step.label) orelse 1 else 1;
