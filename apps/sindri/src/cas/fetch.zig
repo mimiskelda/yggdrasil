@@ -507,6 +507,7 @@ const LinkLocalGuard = struct {
         const g: *LinkLocalGuard = @ptrCast(@alignCast(clientp orelse return curl.CURL_PREREQFUNC_ABORT));
         if (primary_ip == null) return curl.CURL_PREREQFUNC_ABORT;
         if (g.refuses(peerIp(std.mem.span(primary_ip), primary_port))) return curl.CURL_PREREQFUNC_ABORT;
+        g.refused_len = 0;
         return curl.CURL_PREREQFUNC_OK;
     }
 };
