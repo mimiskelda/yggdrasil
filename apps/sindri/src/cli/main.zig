@@ -749,7 +749,7 @@ fn runQueryExpression(
             if (result.labels.len == 0) {
                 try stdout_writer.writeAll("{\"root\":null,\"roots\":[],\"targets\":[]}\n");
             } else {
-                var resolved = try sindri.graph.loadTargetGraphRootsWith(io, gpa, workspace_root, result.labels, &cfg, .{ .diagnostic = diag, .check_visibility = false });
+                var resolved = try result.labelGraph(io, gpa, workspace_root, &cfg, diag);
                 defer resolved.deinit();
                 try resolved.writeJson(stdout_writer, .{ .whitespace = .indent_2 });
                 try stdout_writer.writeByte('\n');
@@ -2889,6 +2889,50 @@ test "runQuery --affected writes the same graph and dot as querying the affected
         const out = try runQueryForTest(io, gpa, &(.{ "sindri", "query", "--cwd", root, "--affected=HEAD", "--allow-empty", e[0] } ++ universe));
         defer gpa.free(out);
         try std.testing.expectEqualStrings(e[1], out);
+    }
+}
+
+test "an expression's --output=graph matches the graph of its labels queried directly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try gitWorkspaceForTest(io, gpa, &tmp, &.{
+        .{ "WORKSPACE.kdl", "" },
+        .{ "libs/a/BUILD.kdl", "zig_library \"a\" {\n    srcs \"a.zig\"\n}\n" },
+        .{ "libs/a/a.zig", "" },
+        .{ "libs/d/BUILD.kdl", "zig_library \"d\" {\n    srcs \"d.zig\"\n}\n" },
+        .{ "libs/d/d.zig", "" },
+        .{ "apps/b/BUILD.kdl", "zig_binary \"b\" {\n    srcs \"b.zig\"\n    deps \"//libs/a:a\"\n}\n" },
+        .{ "apps/b/b.zig", "" },
+        .{ "apps/c/BUILD.kdl", "zig_binary \"c\" {\n    srcs \"c.zig\"\n    deps \"//libs/d:d\"\n}\n" },
+        .{ "apps/c/c.zig", "" },
+    });
+    defer gpa.free(root);
+    try tmp.dir.writeFile(io, .{ .sub_path = "libs/a/a.zig", .data = "pub const x = 1;\n" });
+
+    const expressions = [_][]const u8{
+        "affected(HEAD)",
+        "affected(HEAD) + //apps/c:c",
+        "affected(HEAD) - //libs/...",
+        "rdeps(//..., //libs/a:a) + //libs/d/...",
+        "//apps/... + //libs/d:all",
+    };
+    for (expressions) |e| {
+        const labels = try runQueryForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, e });
+        defer gpa.free(labels);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(gpa);
+        try argv.appendSlice(gpa, &.{ "sindri", "query", "--cwd", root, "--output=graph" });
+        var it = std.mem.tokenizeScalar(u8, labels, '\n');
+        while (it.next()) |l| try argv.append(gpa, l);
+        const direct = try runQueryForTest(io, gpa, argv.items);
+        defer gpa.free(direct);
+        const graph = try runQueryForTest(io, gpa, &.{ "sindri", "query", "--cwd", root, "--output=graph", e });
+        defer gpa.free(graph);
+        errdefer std.debug.print("query {s}\n", .{e});
+        try std.testing.expectEqualStrings(direct, graph);
     }
 }
 
