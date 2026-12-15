@@ -51,6 +51,29 @@ const files: Record<string, string> = {
   }),
   'vendored/terraform_modules/label/main.tf': 'variable "name" {\n  type = string\n}\n\noutput "id" {\n  value = "acme-${var.name}"\n}\n',
   'vendored/terraform_modules/label/.terraform.lock.hcl': '',
+  'tested/main.tf': 'variable "name" {\n  type    = string\n  default = "hello"\n}\n\noutput "greeting" {\n  value = var.name\n}\n',
+  'tested/BUILD.kdl': 'terraform_module "tested" {\n    srcs {\n        glob "*.tf"\n    }\n}\n\nterraform_fmt_check "fmt-check" {\n    deps ":tested"\n}\n',
+  'tested/tests/x.tftest.hcl': [
+    'run "helper" {',
+    '  module {',
+    '    source = "./tests/helper"',
+    '  }',
+    '',
+    '  assert {',
+    '    condition     = output.seed == "seed"',
+    '    error_message = "the helper module did not run"',
+    '  }',
+    '}',
+    '',
+    'run "greeting" {',
+    '  assert {',
+    '    condition     = output.greeting == "hello"',
+    '    error_message = "greeting is not hello"',
+    '  }',
+    '}',
+    '',
+  ].join('\n'),
+  'tested/tests/helper/main.tf': 'resource "terraform_data" "seed" {\n  input = "seed"\n}\n\noutput "seed" {\n  value = terraform_data.seed.output\n}\n',
 };
 
 let dir = '';
@@ -92,6 +115,10 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   expect(drift.out).toContain('//vendored:validate: + terraform_validate target');
   expect(drift.out).toContain('//vendored:modules-vendor: + terraform_modules_vendor target');
   expect(drift.out).not.toContain('//vendored/terraform_modules');
+  expect(drift.out).toContain('//tested:test: + terraform_test target');
+  expect(drift.out).toContain('//tested:fmt-check: + glob tests/**/*.tf\n');
+  expect(drift.out).toContain('//tested:fmt-check: + glob tests/**/*.tftest.hcl\n');
+  expect(drift.out).not.toContain('//tested/tests');
 
   expect(sindri('sync').code).toBe(0);
   const live = readFileSync(join(dir, 'live/BUILD.kdl'), 'utf8');
@@ -123,6 +150,15 @@ test('sync --check reports drifted Terraform modules, and sync creates and fixes
   expect(vendored).toContain('terraform_modules_vendor "modules-vendor" {\n    deps ":vendored"\n}\n');
   expect(existsSync(join(dir, 'vendored/terraform_modules/BUILD.kdl'))).toBe(false);
   expect(existsSync(join(dir, 'vendored/terraform_modules/label/BUILD.kdl'))).toBe(false);
+  const tested = readFileSync(join(dir, 'tested/BUILD.kdl'), 'utf8');
+  expect(tested).toContain(
+    'terraform_fmt_check "fmt-check" {\n    deps ":tested"\n    srcs {\n        glob "tests/**/*.tf" "tests/**/*.tftest.hcl"\n    }\n}\n',
+  );
+  expect(tested).toContain('terraform_test "test" {\n    srcs {\n        glob "tests/**"\n    }\n    deps ":tested"\n}\n');
+  expect(tested).toContain('terraform_validate "validate" {\n    deps ":tested"\n}\n');
+  expect(tested).toContain('terraform_plan "plan" {\n    deps ":tested"\n}\n');
+  expect(existsSync(join(dir, 'tested/tests/BUILD.kdl'))).toBe(false);
+  expect(existsSync(join(dir, 'tested/tests/helper/BUILD.kdl'))).toBe(false);
 
   const clean = sindri('sync', '--check');
   expect(clean.out).not.toContain('out of date');
@@ -142,7 +178,19 @@ test(
     expect(check.out).toContain('//live:fmt-check');
     expect(check.out).toContain('//modules/network:validate');
     expect(check.out).toContain('//vendored:validate');
+    expect(check.out).toContain('//tested:fmt-check');
     expect(check.code).toBe(0);
+  },
+  15 * 60_000,
+);
+
+test(
+  "the created terraform_test runs the module's tests offline, with its helper module under tests/",
+  () => {
+    const run = sindri('test', '//tested:test');
+    expect(run.out).toContain('Success! 2 passed, 0 failed.');
+    expect(run.out).toContain('//tested:test  PASSED');
+    expect(run.code).toBe(0);
   },
   15 * 60_000,
 );

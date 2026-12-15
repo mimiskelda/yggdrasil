@@ -17,7 +17,7 @@ const module_input: sr.Input = .{ .pkg = "infra/live", .name = "fmt-check", .dep
     .{ .name = "TerraformModuleInfo", .fields = &.{.{ .key = "dir", .value = .{ .string = "infra/live" } }} },
 } }} };
 
-test "fmt-check is a cached check of the module's formatting" {
+test "fmt-check is a cached check of the module's formatting and its tests directory's" {
     var t = testing.Fixture.init();
     defer t.deinit();
     const out = try t.run(@This(), module_input);
@@ -26,7 +26,7 @@ test "fmt-check is a cached check of the module's formatting" {
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{
         "/bin/sh",
         "-c",
-        "set -eu\nexport TMPDIR=/tmp HOME=\"$PWD/.sindri-home\"\nmkdir -p \"$HOME\"\n'tofu' 'fmt' '-check' '-diff' 'infra/live'\nexec 'printf' '%s is formatted\\n' 'infra/live'",
+        "set -eu\nexport TMPDIR=/tmp HOME=\"$PWD/.sindri-home\"\nmkdir -p \"$HOME\"\n'tofu' 'fmt' '-check' '-diff' 'infra/live'\nif [ -d 'infra/live/tests' ]; then 'tofu' 'fmt' '-check' '-diff' '-recursive' 'infra/live/tests'; fi\n'printf' '%s is formatted\\n' 'infra/live'",
         "--",
     }), a.argv);
     try std.testing.expectEqual(@as(usize, 0), a.outputs.len);
@@ -37,7 +37,16 @@ test "fmt-check is a cached check of the module's formatting" {
     try std.testing.expectEqualStrings("CheckInfo", out.providers[1].name);
     const tf = try t.run(@This(), try t.withAttrs(module_input, &.{ .{ "toolchain", testing.str("terraform") }, .{ "binary", testing.str("terraform") } }));
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"terraform"}), tf.actions[0].toolchains);
-    try std.testing.expect(std.mem.indexOf(u8, tf.actions[0].argv[2], "'terraform' 'fmt' '-check' '-diff' 'infra/live'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tf.actions[0].argv[2], "'terraform' 'fmt' '-check' '-diff' 'infra/live'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tf.actions[0].argv[2], "if [ -d 'infra/live/tests' ]; then 'terraform' 'fmt' '-check' '-diff' '-recursive' 'infra/live/tests'; fi") != null);
+    var at_root = module_input;
+    at_root.pkg = "";
+    at_root.deps = &.{.{ .label = "//:root", .providers = &.{
+        .{ .name = "DefaultInfo", .fields = &.{.{ .key = "files", .value = .{ .depset = 4 } }} },
+        .{ .name = "TerraformModuleInfo", .fields = &.{.{ .key = "dir", .value = .{ .string = "." } }} },
+    } }};
+    const root = try t.run(@This(), at_root);
+    try std.testing.expect(std.mem.indexOf(u8, root.actions[0].argv[2], "if [ -d 'tests' ]; then 'tofu' 'fmt' '-check' '-diff' '-recursive' 'tests'; fi") != null);
 }
 
 test "fmt-check always checks and needs a module" {

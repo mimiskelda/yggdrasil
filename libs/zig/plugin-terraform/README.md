@@ -1,6 +1,6 @@
 # plugin-terraform
 
-The Terraform / OpenTofu [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 3), which finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, plan, apply, destroy and module vendoring targets next to it; and `store` (store protocol 4), which turns a `.terraform.lock.hcl` into an offline provider mirror ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md), [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md) and [decision `2026-12-10-terraform-roots-get-plan-apply-and-destroy`](../../../docs/decisions/2026-12-10-terraform-roots-get-plan-apply-and-destroy.md); the rules are in [`libs/zig/build-rules`](../build-rules/README.md#terraform--opentofu).
+The Terraform / OpenTofu [plugin](../../../apps/sindri/README.md#plugins). It is a Wasm module with two capabilities: `sync` (sync protocol 3), which finds Terraform and OpenTofu modules, creates a `terraform_module` target for each, derives each target's `srcs` and its deps on the local modules it calls, and creates the format, validate, test, plan, apply, destroy and module vendoring targets next to it; and `store` (store protocol 4), which turns a `.terraform.lock.hcl` into an offline provider mirror ([Store](#store)). It is pure: Sindri reads the files and passes them in, and the plugin has no disk, network, clock or environment. Design and rejected alternatives: [decision 0229](../../../docs/decisions/0229-terraform-sync-resolver.md), [decision `2026-12-07-terraform-resolver-creates-check-and-plan-targets`](../../../docs/decisions/2026-12-07-terraform-resolver-creates-check-and-plan-targets.md) and [decision `2026-12-10-terraform-roots-get-plan-apply-and-destroy`](../../../docs/decisions/2026-12-10-terraform-roots-get-plan-apply-and-destroy.md); the rules are in [`libs/zig/build-rules`](../build-rules/README.md#terraform--opentofu).
 
 ```kdl
 // WORKSPACE.kdl
@@ -30,15 +30,15 @@ To move it to another release, run `sindri pin plugin terraform <version> --from
 
 ## What it reads
 
-`.tf`, `.tofu`, `.tf.json` and `.tofu.json` files (module calls and the providers a module needs), `BUILD.kdl` files (for the names and kinds of existing targets, and the `dir` of a `terraform_modules_vendor`), `.terraform.lock.hcl` files, only to see that a module has one (below), and `modules.json` files, only to see that a module's remote modules are vendored ([Remote modules](#remote-modules)). Variable files (`.tfvars`) and templates are not read. Sindri never enters hidden directories, so the `.terraform` directory of downloaded modules is never seen. A vendored tree, `<module>/terraform_modules/` (or the vendor target's `dir`), is third-party code: no file in it makes a module, a target, a lock or a dep. Only a directory with Terraform files owns one: a `BUILD.kdl` in a directory without them (the workspace root of a repository whose modules sit below it) hides nothing.
+`.tf`, `.tofu`, `.tf.json` and `.tofu.json` files (module calls and the providers a module needs), `.tftest.hcl` and `.tftest.json` files, only to see where a module's tests are ([Tests](#tests)), `BUILD.kdl` files (for the names and kinds of existing targets, and the `dir` of a `terraform_modules_vendor`), `.terraform.lock.hcl` files, only to see that a module has one (below), and `modules.json` files, only to see that a module's remote modules are vendored ([Remote modules](#remote-modules)). Variable files (`.tfvars`) and templates are not read. Sindri never enters hidden directories, so the `.terraform` directory of downloaded modules is never seen. A vendored tree, `<module>/terraform_modules/` (or the vendor target's `dir`), is third-party code: no file in it makes a module, a target, a lock or a dep. Only a directory with Terraform files owns one: a `BUILD.kdl` in a directory without them (the workspace root of a repository whose modules sit below it) hides nothing.
 
 ## Modules and targets
 
-- **A module** is a directory that holds at least one `.tf`, `.tofu`, `.tf.json` or `.tofu.json` file, as Terraform defines it. Subdirectories are modules of their own. Root and child modules are not told apart.
+- **A module** is a directory that holds at least one `.tf`, `.tofu`, `.tf.json` or `.tofu.json` file, as Terraform defines it. Subdirectories are modules of their own, except those at or below the module's `tests` directory ([Tests](#tests)). Root and child modules are not told apart.
 - **One `terraform_module` per module.** It is the `terraform_module` in that directory's `BUILD.kdl` named after the directory, else the first `terraform_module` there. If there is none, `sync` creates `terraform_module "<directory name>"` (`"root"` at the workspace root) with one `glob` per extension the module uses (`*.tf`, `*.tofu`, `*.tf.json`, `*.tofu.json`). If another rule's target already has that name, `sync` fails with a conflict, as for the other resolvers: add a `terraform_module` with another name to the `BUILD.kdl` and `sync` keeps it.
 - **`sync` keeps its `srcs` in line** with the module's files, as for the other resolvers. A module's own lock file, `.terraform.lock.hcl` in its directory, is one of them, as a literal (`srcs ".terraform.lock.hcl" { glob "*.tf" }`), so the cached actions of its targets see it and run again when it changes, and the `terraform_module` defines the plugin's provider store from it ([Store](#store)); a lock file in a directory with no module files belongs to no target. A file the module reads that is not Terraform (a `templatefile` template, a policy JSON) is marked `(keep)`: `srcs (keep)"templates/user-data.sh"`.
 
-## Format, validate, plan, apply and destroy targets
+## Format, validate, test, plan, apply and destroy targets
 
 Next to each `terraform_module` the resolver returns the targets of the [Terraform rules](../build-rules/README.md#terraform--opentofu), each with only `deps ":<module>"`, and `modules` on a `validate` whose module's remote modules are vendored (below; [decision `2026-12-10-terraform-roots-get-plan-apply-and-destroy`](../../../docs/decisions/2026-12-10-terraform-roots-get-plan-apply-and-destroy.md)):
 
@@ -69,6 +69,7 @@ terraform_destroy "destroy" {
 |:--|:--|:--|
 | `terraform_fmt_check "fmt-check"`, `terraform_fmt "fmt"` | every module | the next `sync` creates it again |
 | `terraform_validate "validate"` | a module that, with every local module it calls, needs nothing downloaded, or needs only providers pinned by the module's own lock file and remote modules vendored in its directory (below) | created again while that holds |
+| `terraform_test "test"` | a module that gets `validate` and has a test file in `tests/` ([Tests](#tests)) | created again while that holds |
 | `terraform_plan "plan"`, `terraform_apply "apply"`, `terraform_destroy "destroy"` | a root: a module no other module in scope calls | created again while it is a root; to keep one away, [skip](#declared-rules-and-skips) its rule |
 | `terraform_modules_vendor "modules-vendor"` | a root that, with every local module it calls, calls a remote module, and calls no unresolvable or computed `source` ([Remote modules](#remote-modules)) | created again while that holds |
 
@@ -88,9 +89,9 @@ terraform_destroy "destroy" {
   ```
 
   A lock covers the whole configuration, so a module whose local child modules need providers is covered by its own lock. A module that needs providers and has no lock file of its own gets no `validate` (a child module is covered only through its callers' locks, which do not validate it on its own), nor does one that calls a remote module, directly or through a local module, without `<module>/terraform_modules/modules.json`, and neither does one that calls an unresolvable or computed `source`, calls itself or sits in a call cycle, lock file or vendored tree or not. `modules` is written only when `sync` creates the target; on an existing `validate` it is left as it is. A module needs a download when it uses a provider other than the built-in `terraform` one, found from: the type of each top-level `resource`, `data` and `ephemeral` block (its prefix up to the first `_`: `aws_s3_bucket` needs `aws`, `terraform_data` needs nothing), each `provider "<name>"` block, each entry of `terraform { required_providers { ... } }` (except `terraform` with no object or with `source = "terraform.io/builtin/terraform"`), and each `data` block inside a `check` block. It also needs one when it calls a remote module (a registry, git, HTTP or S3 `source`, any literal that does not start with `./` or `../`), or a module that needs a download; that one is vendored. A call that is neither a remote module nor a local module in scope (a non-literal `source`, a path outside the workspace or the `include`, a directory with no module files), a call of itself and a call cycle cannot be validated at all. A `validate` that exists for a module that later gains a provider stays, and fails in `sindri check` until the module has a lock file of its own: run `tofu providers lock` in the module, commit `.terraform.lock.hcl` and run `sync`, which adds it to the module's `srcs`.
-- **Names.** Per kind, the resolver uses the target of that kind named after the default (`fmt-check`, `fmt`, `validate`, `plan`, `apply`, `destroy`, `modules-vendor`), else the first target of that kind in the `BUILD.kdl`, and keeps its `deps` in line (mark a hand-written dep `(keep)`). Only with none does it create one with the default name, and only if no other target there has that name (a `genrule "fmt"`, or the module itself in a directory called `plan`); otherwise it creates none of that kind and `sync` does not fail.
+- **Names.** Per kind, the resolver uses the target of that kind named after the default (`fmt-check`, `fmt`, `validate`, `test`, `plan`, `apply`, `destroy`, `modules-vendor`), else the first target of that kind in the `BUILD.kdl`, and keeps its `deps` in line (mark a hand-written dep `(keep)`). Only with none does it create one with the default name, and only if no other target there has that name (a `genrule "fmt"`, or the module itself in a directory called `plan`); otherwise it creates none of that kind and `sync` does not fail.
 - **No `toolchain` or `binary`.** The targets use the rules' defaults (`opentofu`, `tofu`). A workspace on HashiCorp Terraform adds `toolchain "terraform"` and `binary "terraform"` to them by hand; `sync` keeps only `srcs` and `deps` in line and leaves other attributes alone. A workspace that replaces `terraform_plan`, `terraform_apply` or `terraform_destroy` with a rule of its own under the same name gets the same targets.
-- **Wildcards.** `sindri check //...` runs every `fmt-check` and `validate`. `sindri run //...` runs every `fmt` and `plan` (which needs the backend's credentials); `apply` and `destroy` declare `PublishInfo`, so a wildcard skips them, and `sindri run --dry-run //infra/live:destroy` runs `plan -destroy`.
+- **Wildcards.** `sindri check //...` runs every `fmt-check` and `validate`, and `sindri test //...` every `test`. `sindri run //...` runs every `fmt` and `plan` (which needs the backend's credentials); `apply` and `destroy` declare `PublishInfo`, so a wildcard skips them, and `sindri run --dry-run //infra/live:destroy` runs `plan -destroy`.
 
 ## Declared rules and skips
 
@@ -102,6 +103,7 @@ The plugin answers Sindri's `declare` request with the rules it can emit ([decis
 | `terraform_fmt_check` | default | `fmt-check` | every directory with Terraform files |
 | `terraform_fmt` | default | `fmt` | every directory with Terraform files |
 | `terraform_validate` | default | `validate` | a module whose local module calls all resolve, whose providers are pinned by its own lock file and whose remote modules are vendored |
+| `terraform_test` | default | `test` | a module with a test file in its tests directory for which terraform_validate is created |
 | `terraform_plan` | default | `plan` | a root module: one no other module in scope calls |
 | `terraform_apply` | default | `apply` | as `terraform_plan` |
 | `terraform_destroy` | default | `destroy` | as `terraform_plan` |
@@ -123,6 +125,38 @@ plugin "terraform" wasm="//libs/zig/plugin-terraform:wasm" {
 - The plugin returns no target of a skipped rule in a directory the skip covers, neither a new one nor one the `BUILD.kdl` already has. An existing target of a skipped rule is left alone, not removed: `sync` treats it as hand-written and no longer keeps its `deps` in line. Delete it by hand to remove it.
 - A workspace that does not want destroy targets writes `skip "terraform_destroy"`; one that wants them only for some roots adds `in=`.
 - `terraform_module` cannot be skipped: use `exclude` to keep the plugin out of directories.
+
+## Tests
+
+OpenTofu runs a module's `tests/*.tftest.hcl` (and `*.tftest.json`) with `tofu test`, and loads helper modules a `run` block names (`module { source = "./tests/helper" }`). The resolver treats the module's `tests` directory as part of the module's tests ([decision `2026-12-15-terraform-test-rule-and-test-only-directories`](../../../docs/decisions/2026-12-15-terraform-test-rule-and-test-only-directories.md)):
+
+```kdl
+// infra/modules/kms-key/BUILD.kdl, a module with tests/key.tftest.hcl and tests/evaluator/main.tf
+terraform_module "kms-key" {
+    srcs ".terraform.lock.hcl" {
+        glob "*.tf"
+    }
+}
+terraform_fmt_check "fmt-check" {
+    srcs {
+        glob "tests/**/*.tf" "tests/**/*.tftest.hcl"
+    }
+    deps ":kms-key"
+}
+terraform_validate "validate" {
+    deps ":kms-key"
+}
+terraform_test "test" {
+    srcs {
+        glob "tests/**"
+    }
+    deps ":kms-key"
+}
+```
+
+- **Test-only directories.** Every directory at or below `<module>/tests` belongs to the module's tests: no `terraform_module` or other target is created there, its module calls (a helper's `source = "../.."`) make no dep and do not make the module a called one, and a lock file there defines nothing. Fixtures may be `.tf` files. A `tests` directory whose parent has no Terraform files is an ordinary module. `sync` never deletes targets, so a `BUILD.kdl` an older `sync` wrote under `tests/` stays until it is deleted by hand.
+- **`test`.** Created, with `srcs { glob "tests/**" }` and `deps ":<module>"`, for a module with at least one `*.tftest.hcl` or `*.tftest.json` directly in `tests/` that gets `validate`: its tests need the same offline `init`, and `mock_provider` needs the real provider from the module's own lock file. It gets `modules` when `validate` does. Test files beside the module's `.tf` files are not read; put them in `tests/`. `srcs` are written when the target is created and left alone afterwards.
+- **`fmt-check`.** For a module with `.tf`, `.tofu` or `.tftest.hcl` files under `tests/`, `sync` keeps them in the `fmt-check` target's `srcs`, as one `glob "tests/**/*<ext>"` per extension, so its check covers them ([`terraform_fmt_check`](../build-rules/README.md#terraform--opentofu)). The `srcs` of a module's `fmt-check` without such files are left as they are.
 
 ## Remote modules
 

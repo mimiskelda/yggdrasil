@@ -1,0 +1,1 @@
+{"error":"attribute 'providers' was removed: terraform_test takes the providers from its terraform_module's store, defined by the module's own .terraform.lock.hcl"}

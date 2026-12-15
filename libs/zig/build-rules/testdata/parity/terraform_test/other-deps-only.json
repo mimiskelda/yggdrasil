@@ -1,0 +1,1 @@
+{"label":"//p:test","package":"p","name":"test","rule":"terraform_test","srcs":[],"src_artifact_ids":[],"deps":[{"label":"//:other","providers":[{"name":"DefaultInfo","fields":[{"key":"files","value":{"type":"depset","value":1}}]}]}],"attrs":{},"externals":{},"depset_files":{}}

@@ -1,0 +1,23 @@
+terraform_module "tested" {
+    srcs {
+        glob "*.tf"
+    }
+}
+
+terraform_fmt "fmt" {
+    deps ":tested"
+}
+
+terraform_fmt_check "fmt-check" {
+    deps ":tested"
+    srcs {
+        glob "tests/**/*.tftest.hcl" "tests/**/*.tf"
+    }
+}
+
+terraform_test "test" {
+    deps ":tested"
+    srcs {
+        glob "tests/**"
+    }
+}
