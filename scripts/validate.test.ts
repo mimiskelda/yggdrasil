@@ -12,19 +12,25 @@ import { awakeCommand, lockedCommand, parseArgs, probeCommand, summary, validati
 const commands = (argv: readonly string[], platform = 'darwin', sindriTestAffected = false) =>
   validationSteps(parseArgs(argv), platform, 'arm64', sindriTestAffected).map((s) => s.argv.join(' '));
 
-const MACOS = './sindri run //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox';
+const MACOS = './sindri run //apps/sindri:toolchain-test';
 
 test('the default suite checks sync and the comment ratchet, then the affected tests and checks', () => {
   expect(commands([])).toEqual([
     './sindri sync --check',
     'bun scripts/comment-ratchet.ts',
-    './sindri test --affected --allow-empty //...',
+    './sindri test --affected --allow-empty //... -//apps/sindri:toolchain-test',
     './sindri check --affected --allow-empty //...',
   ]);
 });
 
 test('--all runs every test and check instead of the affected ones, and the macOS toolchain tests on darwin', () => {
-  expect(commands(['--all'])).toEqual(['./sindri sync --check', 'bun scripts/comment-ratchet.ts', './sindri test //...', './sindri check //...', MACOS]);
+  expect(commands(['--all'])).toEqual([
+    './sindri sync --check',
+    'bun scripts/comment-ratchet.ts',
+    './sindri test //... -//apps/sindri:toolchain-test',
+    './sindri check //...',
+    MACOS,
+  ]);
   expect(commands(['--all'], 'linux')).not.toContain(MACOS);
 });
 
@@ -61,7 +67,7 @@ test('the summary reports a failed step and the overall result', () => {
     false,
   );
   expect(text).toContain('Local validation: FAILED');
-  expect(text).toContain('| `./sindri test --affected --allow-empty //...` | fail (exit 2) | 1m 1s |');
+  expect(text).toContain('| `./sindri test --affected --allow-empty //... -//apps/sindri:toolchain-test` | fail (exit 2) | 1m 1s |');
   expect(text).toContain('4m 4s');
   expect(text).not.toContain('uncommitted');
 });
@@ -128,7 +134,7 @@ test.skipIf(!hasLockTool)('the CLI runs every step and exits 1 when one fails', 
   const run = cli((git) => git('update-ref', 'refs/remotes/origin/main', 'HEAD'));
   expect(run.status).toBe(1);
   expect(run.stdout).toContain('| `./sindri sync --check` | pass |');
-  expect(run.stdout).toContain('| `./sindri test --affected --allow-empty //...` | fail (exit 3) |');
+  expect(run.stdout).toContain('| `./sindri test --affected --allow-empty //... -//apps/sindri:toolchain-test` | fail (exit 3) |');
   expect(run.stdout).toContain('| `./sindri check --affected --allow-empty //...` | pass |');
 });
 

@@ -1,7 +1,8 @@
 name: Toolchains (macOS)
 # Lean macOS check of Sindri's pinned toolchains and action sandbox: the
-# toolchain and sandbox Zig tests, run uncached. on-push-main.yaml calls it on
-# every push to main; workers run the same command locally (decision 0231).
+# toolchain, sandbox and process-group Zig tests (//apps/sindri:toolchain-test),
+# run uncached without the full test action. on-push-main.yaml calls it on
+# every push to main (decision 0231).
 on:
   workflow_call:
     secrets:
@@ -39,7 +40,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/sindri-events" "$RUNNER_TEMP/sindri-profile"
-          SINDRI_PROFILE_JSON="$RUNNER_TEMP/sindri-profile/1-run.json" ./sindri run --build-event-file "$RUNNER_TEMP/sindri-events/toolchain.ndjson" //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox
+          SINDRI_PROFILE_JSON="$RUNNER_TEMP/sindri-profile/1-run.json" ./sindri run --build-event-file "$RUNNER_TEMP/sindri-events/toolchain.ndjson" //apps/sindri:toolchain-test
       - name: Sindri failures
         if: always()
         uses: ./.github/actions/sindri-build-events

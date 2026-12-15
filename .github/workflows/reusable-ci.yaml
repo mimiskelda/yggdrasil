@@ -71,7 +71,7 @@ jobs:
     env:
       SINDRI_PROFILE: '1'
       SINDRI_LAUNCHER_OPTIMIZE: ${{ inputs.launcher-optimize }}
-      SKIP_TESTS: ${{ inputs.launcher-optimize == 'Debug' && '-//apps/sindri:smoke-help -//apps/sindri:smoke-unknown-command' || '' }}
+      SKIP_TESTS: ${{ inputs.launcher-optimize == 'Debug' && '-//apps/sindri:toolchain-test -//apps/sindri:smoke-help -//apps/sindri:smoke-unknown-command' || '-//apps/sindri:toolchain-test' }}
       # The checks `test` and `check` cannot select: their rules (run_binary,
       # release_asset) declare neither TestInfo nor CheckInfo. Remove the list
       # once they are test or check rules; such a check added meanwhile must

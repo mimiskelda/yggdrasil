@@ -32,7 +32,7 @@ pub const InstallSpec = struct { option: []const u8, outs: []const []const u8, a
 
 pub const Install = union(enum) { no_install, install: InstallSpec };
 
-pub const Spec = struct { step: []const u8, archive: []const u8, install: Install };
+pub const Spec = struct { step: []const u8, archive: []const u8, install: Install, flags: []const []const u8 = &.{} };
 
 pub const debug_tools: root.KeyValue = .{ .key = "ZIG_DEBUG_CMD", .value = "1" };
 
@@ -76,7 +76,9 @@ pub fn target(ctx: *Context, input: Input, spec: Spec) Error!Output {
     const cache_seeds = try seeds(ctx, input);
     const toolchain_args = try ctx.arena.alloc(Arg, options.len);
     for (options, toolchain_args) |o, *a| a.* = Arg.optEqOf(try ctx.print("-D{s}", .{o.option}), .{ .toolchain = o.tool });
-    const zig_build = try (try build(ctx, input.pkg, spec.step)).args(ctx, links);
+    const flag_args = try ctx.arena.alloc(Arg, spec.flags.len);
+    for (spec.flags, flag_args) |f, *a| a.* = .{ .lit = f };
+    const zig_build = try (try (try build(ctx, input.pkg, spec.step)).args(ctx, links)).args(ctx, flag_args);
     const run_cmd = try (try zig_build.args(ctx, toolchain_args)).rest(ctx);
     if (!hermetic) {
         return target_mod.runTarget(ctx, input, .{
