@@ -25,6 +25,7 @@ pub const Options = struct {
     timeout_s: ?u64 = null,
     grace_s: u64 = 10,
     inherit_fd: ?posix.fd_t = null,
+    bwrap_info: ?[2]posix.fd_t = null,
 };
 
 pub const Result = struct {
@@ -72,11 +73,20 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     const own_group = supported and (capture or (opts.timeout_s != null and
         !(Io.File.stdin().isTty(io) catch false)));
     const tee: ?Tee = if (opts.stdio == .tee) opts.stdio.tee else null;
+    const info_read: ?posix.fd_t = if (opts.bwrap_info) |fds| fds[0] else null;
+    defer if (info_read) |fd| closeFd(fd);
+    var inherit_fds: [2]posix.fd_t = undefined;
+    var inherit_len: usize = 0;
+    for ([_]?posix.fd_t{ opts.inherit_fd, if (opts.bwrap_info) |fds| fds[1] else null }) |fd| if (fd) |f| {
+        inherit_fds[inherit_len] = f;
+        inherit_len += 1;
+    };
+    const inherited = inherit_fds[0..inherit_len];
 
     var merged: ?[2]posix.fd_t = null;
     if (tee) |t| if (sameFile(io, t.stdout, t.stderr)) {
         merged = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
-            if (opts.inherit_fd) |fd| closeFd(fd);
+            for (inherited) |fd| closeFd(fd);
             return err;
         };
     };
@@ -84,9 +94,10 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     const merged_write: std.process.SpawnOptions.StdIo = if (merged) |fds| .{ .file = .{ .handle = fds[1], .flags = .{ .nonblocking = false } } } else .pipe;
     const out_stdio: std.process.SpawnOptions.StdIo = if (capture) .pipe else if (tee != null) merged_write else .inherit;
 
-    const inherit_buf: [1]Io.File = .{.{ .handle = opts.inherit_fd orelse -1, .flags = .{ .nonblocking = true } }};
-    const inherit: []const Io.File = if (opts.inherit_fd != null) &inherit_buf else &.{};
-    const spawned = if (capture and supported) spawnSession(gpa, opts) else std.process.spawn(io, .{
+    var inherit_buf: [2]Io.File = undefined;
+    for (inherited, inherit_buf[0..inherited.len]) |fd, *f| f.* = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    const inherit: []const Io.File = inherit_buf[0..inherited.len];
+    const spawned = if (capture and supported) spawnSession(gpa, opts, inherited) else std.process.spawn(io, .{
         .argv = opts.argv,
         .cwd = .{ .path = opts.cwd },
         .environ_map = opts.environ_map,
@@ -97,11 +108,11 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
         .inherit_files = inherit,
     });
     var child = spawned catch |err| {
-        if (opts.inherit_fd) |fd| closeFd(fd);
+        for (inherited) |fd| closeFd(fd);
         if (merged) |fds| closeFd(fds[1]);
         return err;
     };
-    if (opts.inherit_fd) |fd| closeFd(fd);
+    for (inherited) |fd| closeFd(fd);
     if (merged) |fds| closeFd(fds[1]);
     const pid = child.id.?;
     var slot: ?usize = if (own_group) register(pid) else null;
@@ -115,7 +126,7 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     var timed_out: std.atomic.Value(bool) = .init(false);
     var watchdog: ?Io.Future(void) = null;
     if (supported) if (opts.timeout_s) |secs| {
-        watchdog = try io.concurrent(watch, .{ io, pid, own_group, secs, opts.grace_s, &timed_out });
+        watchdog = try io.concurrent(watch, .{ io, pid, own_group, info_read, secs, opts.grace_s, &timed_out });
     };
     defer if (watchdog) |*w| w.cancel(io);
 
@@ -158,7 +169,7 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     return .{ .term = term, .stdout = stdout, .stderr = stderr, .timed_out = timed_out.load(.acquire) };
 }
 
-fn spawnSession(gpa: Allocator, opts: Options) !std.process.Child {
+fn spawnSession(gpa: Allocator, opts: Options, inherited: []const posix.fd_t) !std.process.Child {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -166,7 +177,7 @@ fn spawnSession(gpa: Allocator, opts: Options) !std.process.Child {
     for (opts.argv, argv) |arg, *p| p.* = (try arena.dupeSentinel(u8, arg, 0)).ptr;
     const envp = try opts.environ_map.createPosixBlock(arena, .{ .zig_progress_fd = -1 });
     const cwd = try arena.dupeSentinel(u8, opts.cwd, 0);
-    const s = try spawnInSession(argv.ptr, envp.slice.ptr, cwd.ptr, opts.inherit_fd);
+    const s = try spawnInSession(argv.ptr, envp.slice.ptr, cwd.ptr, inherited);
     return .{
         .id = s.pid,
         .thread_handle = {},
@@ -185,7 +196,7 @@ const SessionChild = struct {
 
 const Argv = [*:null]const ?[*:0]const u8;
 
-fn spawnInSession(argv: Argv, envp: Argv, cwd: [*:0]const u8, inherit_fd: ?posix.fd_t) !SessionChild {
+fn spawnInSession(argv: Argv, envp: Argv, cwd: [*:0]const u8, inherited: []const posix.fd_t) !SessionChild {
     const out = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
     errdefer for (out) |fd| closeFd(fd);
     const err = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
@@ -202,8 +213,9 @@ fn spawnInSession(argv: Argv, envp: Argv, cwd: [*:0]const u8, inherit_fd: ?posix
     try spawnCheck(posix_spawn_file_actions_addopen(&actions, posix.STDIN_FILENO, "/dev/null", 0, 0));
     try spawnCheck(posix_spawn_file_actions_adddup2(&actions, out[1], posix.STDOUT_FILENO));
     try spawnCheck(posix_spawn_file_actions_adddup2(&actions, err[1], posix.STDERR_FILENO));
-    if (inherit_fd) |fd| {
-        const spare: posix.fd_t = if (fd == 3) 4 else 3;
+    var spare: posix.fd_t = 3;
+    while (std.mem.indexOfScalar(posix.fd_t, inherited, spare) != null) spare += 1;
+    for (inherited) |fd| {
         try spawnCheck(posix_spawn_file_actions_adddup2(&actions, fd, spare));
         try spawnCheck(posix_spawn_file_actions_adddup2(&actions, spare, fd));
         try spawnCheck(posix_spawn_file_actions_addclose(&actions, spare));
@@ -401,12 +413,34 @@ pub fn closeFd(fd: posix.fd_t) void {
     if (supported) _ = posix.system.close(fd);
 }
 
-fn watch(io: Io, pid: posix.pid_t, group: bool, secs: u64, grace_s: u64, timed_out: *std.atomic.Value(bool)) void {
+fn watch(io: Io, pid: posix.pid_t, group: bool, bwrap_info: ?posix.fd_t, secs: u64, grace_s: u64, timed_out: *std.atomic.Value(bool)) void {
     io.sleep(.fromSeconds(@intCast(@min(secs, std.math.maxInt(i32)))), .awake) catch return;
     timed_out.store(true, .release);
-    signal(pid, group, .TERM);
+    const sandbox = if (group) if (bwrap_info) |fd| readSandboxPid(fd) else null else null;
+    signal(sandbox orelse pid, group, .TERM);
     io.sleep(.fromSeconds(@intCast(@min(grace_s, std.math.maxInt(i32)))), .awake) catch return;
     signal(pid, group, .KILL);
+    if (sandbox) |s| signal(s, true, .KILL);
+}
+
+fn readSandboxPid(fd: posix.fd_t) ?posix.pid_t {
+    if (!supported) return null;
+    var fds: [1]posix.pollfd = .{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+    const ready = posix.poll(&fds, 0) catch return null;
+    if (ready == 0) return null;
+    var buf: [256]u8 = undefined;
+    const n = posix.system.read(fd, &buf, buf.len);
+    if (n <= 0) return null;
+    return parseChildPid(buf[0..@intCast(n)]);
+}
+
+fn parseChildPid(info: []const u8) ?posix.pid_t {
+    const key = "\"child-pid\":";
+    const at = std.mem.indexOf(u8, info, key) orelse return null;
+    const rest = std.mem.trimStart(u8, info[at + key.len ..], " \t\n");
+    const end = std.mem.indexOfNone(u8, rest, "0123456789") orelse rest.len;
+    const pid = std.fmt.parseInt(posix.pid_t, rest[0..end], 10) catch return null;
+    return if (pid > 0) pid else null;
 }
 
 fn signal(pid: posix.pid_t, group: bool, sig: posix.SIG) void {
@@ -644,7 +678,7 @@ fn probeTty(slave: [*:0]const u8, probe: Argv, envp: Argv) u8 {
     if (posix_spawnp(&attached, probe[0].?, &empty, &no_attr, probe, envp) != 0) return 15;
     if (exitCode(attached) != 0) return 16;
 
-    const detached = spawnInSession(probe, envp, "/", null) catch return 17;
+    const detached = spawnInSession(probe, envp, "/", &.{}) catch return 17;
     const code = exitCode(detached.pid);
     closeFd(detached.stdout);
     closeFd(detached.stderr);
@@ -666,6 +700,13 @@ extern "c" fn grantpt(fd: c_int) c_int;
 extern "c" fn unlockpt(fd: c_int) c_int;
 extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
 extern "c" fn fork() posix.pid_t;
+
+test "parseChildPid reads the sandbox's pid from bwrap's info, even before the rest of it arrives" {
+    try std.testing.expectEqual(@as(?posix.pid_t, 4242), parseChildPid("{\n    \"child-pid\": 4242,\n    \"ipc-namespace\": 4026532\n}\n"));
+    try std.testing.expectEqual(@as(?posix.pid_t, 17), parseChildPid("{\n    \"child-pid\": 17"));
+    try std.testing.expectEqual(@as(?posix.pid_t, null), parseChildPid(""));
+    try std.testing.expectEqual(@as(?posix.pid_t, null), parseChildPid("{\n    \"child-pid\": 0"));
+}
 
 test "waitExited returns once the child exits and leaves it for wait to reap" {
     if (!supported) return error.SkipZigTest;
