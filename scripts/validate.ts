@@ -102,7 +102,10 @@ function output(argv: string[]): string {
 }
 
 function querySindriTestAffected(): boolean {
-  const query = spawnSync('./sindri', ['query', '--affected', '--allow-empty', MACOS_TOOLCHAIN_TEST], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  const query = spawnSync('./sindri', ['query', '--affected', '--allow-empty', MACOS_TOOLCHAIN_TEST], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
   return query.status !== 0 || query.stdout.split('\n').includes(MACOS_TOOLCHAIN_TEST);
 }
 
