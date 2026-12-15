@@ -239,6 +239,15 @@ pub const RemoteExecutor = struct {
         allocator: Allocator,
         req: ExecuteRequest,
     ) !?ActionResult {
+        return self.checkCacheInner(io, allocator, req) catch |err| return reportOversize(req.diag, err);
+    }
+
+    fn checkCacheInner(
+        self: *RemoteExecutor,
+        io: Io,
+        allocator: Allocator,
+        req: ExecuteRequest,
+    ) !?ActionResult {
         if (self.skip_cache_lookup or req.skip_cache_lookup) return null;
         if (req.action.argv.len == 0) return error.EmptyArgv;
         if (req.stages) |s| s.report(.cache_check, "");
@@ -261,6 +270,15 @@ pub const RemoteExecutor = struct {
     }
 
     pub fn execute(
+        self: *RemoteExecutor,
+        io: Io,
+        allocator: Allocator,
+        req: ExecuteRequest,
+    ) !ActionResult {
+        return self.executeInner(io, allocator, req) catch |err| return reportOversize(req.diag, err);
+    }
+
+    fn executeInner(
         self: *RemoteExecutor,
         io: Io,
         allocator: Allocator,
@@ -694,6 +712,11 @@ fn executeStatusError(code: i32) RemoteError {
         @backingInt(grpc.StatusCode.failed_precondition), @backingInt(grpc.StatusCode.not_found) => error.RemoteInputsMissing,
         else => error.RemoteExecutionFailed,
     };
+}
+
+fn reportOversize(diag: ?*diagnostic.Diagnostic, err: anytype) @TypeOf(err) {
+    if (err == error.ResponseTooLarge) diagnostic.report(diag, "ResponseTooLarge: {f}", .{&grpc.last_oversize});
+    return err;
 }
 
 fn reportStatus(diag: ?*diagnostic.Diagnostic, err: anyerror, code: i32, message: []const u8) void {
@@ -1409,6 +1432,7 @@ const StreamServer = struct {
     action_lookups: usize = 0,
     execute_rpc_status: ?proto.Status = null,
     execute_op_error: ?proto.Status = null,
+    execute_oversize: bool = false,
 
     fn transport(self: *StreamServer) Transport {
         return .{ .ptr = self, .vtable = &.{ .call = call } };
@@ -1457,6 +1481,10 @@ const StreamServer = struct {
             return ok(alloc, try (proto.BatchReadBlobsResponse{ .responses = resps }).encode(alloc));
         }
         if (std.mem.eql(u8, method, Methods.execute)) {
+            if (self.execute_oversize) {
+                grpc.Oversize.record(64 << 20, "grpc://executor.test");
+                return error.ResponseTooLarge;
+            }
             if (self.execute_rpc_status) |st| return .{
                 .allocator = alloc,
                 .http_status = 200,
@@ -1736,6 +1764,7 @@ test "a failed Execute maps its gRPC status to an error and keeps the status and
         .{ .server = .{ .execute_rpc_status = .{ .code = @backingInt(grpc.StatusCode.resource_exhausted), .message = "quota" } }, .err = error.RemoteRateLimited, .diag = "RemoteRateLimited: Execute returned gRPC status 8 (resource_exhausted): quota" },
         .{ .server = .{ .execute_rpc_status = .{ .code = @backingInt(grpc.StatusCode.unauthenticated) } }, .err = error.RemoteUnauthenticated, .diag = "RemoteUnauthenticated: Execute returned gRPC status 16 (unauthenticated)" },
         .{ .server = .{ .execute_op_error = .{ .code = @backingInt(grpc.StatusCode.internal), .message = "worker lost\x1b]52;c;x\x07" } }, .err = error.RemoteExecutionFailed, .diag = "RemoteExecutionFailed: Execute returned gRPC status 13 (internal): worker lost?]52;c;x?" },
+        .{ .server = .{ .execute_oversize = true }, .err = error.ResponseTooLarge, .diag = "ResponseTooLarge: a response from grpc://executor.test passed the 67108864-byte limit" },
     };
     for (cases) |c| {
         var server = c.server;

@@ -16,7 +16,29 @@ pub const GrpcError = error{
     Timeout,
     InvalidUrl,
     CleartextBearerToken,
+    ResponseTooLarge,
 } || Allocator.Error;
+
+pub const default_max_response_bytes: usize = 64 << 20;
+
+pub const Oversize = struct {
+    limit: usize = 0,
+    endpoint_buf: [256]u8 = undefined,
+    endpoint_len: usize = 0,
+
+    pub fn record(limit: usize, endpoint: []const u8) void {
+        const n = @min(endpoint.len, last_oversize.endpoint_buf.len);
+        @memcpy(last_oversize.endpoint_buf[0..n], endpoint[0..n]);
+        last_oversize.endpoint_len = n;
+        last_oversize.limit = limit;
+    }
+
+    pub fn format(self: *const Oversize, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("a response from {s} passed the {d}-byte limit", .{ self.endpoint_buf[0..self.endpoint_len], self.limit });
+    }
+};
+
+pub threadlocal var last_oversize: Oversize = .{};
 
 pub const StatusCode = enum(i32) {
     ok = 0,
@@ -111,6 +133,7 @@ pub const FrameDecoder = struct {
     payload_len: usize = 0,
     trailer_block: std.ArrayList(u8) = .empty,
     saw_trailers: bool = false,
+    max_message_bytes: usize = default_max_response_bytes,
 
     pub fn init(wire: Wire) FrameDecoder {
         return .{ .wire = wire };
@@ -139,6 +162,7 @@ pub const FrameDecoder = struct {
                 };
                 if (flags & ~allowed != 0) return error.UnknownFrameFlags;
                 self.payload_len = std.mem.readInt(u32, self.header[1..5], .big);
+                if (self.payload_len > self.max_message_bytes) return error.ResponseTooLarge;
                 self.payload.clearRetainingCapacity();
             }
             const n = @min(self.payload_len - self.payload.items.len, rest.len);
@@ -414,6 +438,7 @@ pub const ClientOptions = struct {
     extra_headers: []const Header = &.{},
     connect_timeout_ms: u32 = 0,
     timeout_ms: u32 = 0,
+    max_response_bytes: usize = default_max_response_bytes,
 };
 
 fn isHeaderToken(name: []const u8) bool {
@@ -437,6 +462,7 @@ pub const GrpcClient = struct {
     http_version: HttpVersion = .h2_prior_knowledge,
     connect_timeout_ms: u32 = 0,
     timeout_ms: u32 = 0,
+    max_response_bytes: usize = default_max_response_bytes,
     ca_bundle: ?[:0]const u8 = null,
     extra_header_lines: [][:0]u8 = &.{},
     authorization_line: ?[:0]u8 = null,
@@ -476,6 +502,7 @@ pub const GrpcClient = struct {
             },
             .connect_timeout_ms = options.connect_timeout_ms,
             .timeout_ms = options.timeout_ms,
+            .max_response_bytes = options.max_response_bytes,
             .ca_bundle = if (std.mem.startsWith(u8, trimmed, "https://")) curl_pool.systemCaBundle() else null,
             .extra_header_lines = lines,
             .authorization_line = auth,
@@ -579,6 +606,7 @@ pub const GrpcClient = struct {
 
         var resp_ctx = CallbackCtx{
             .allocator = allocator,
+            .max_body_bytes = self.max_response_bytes,
         };
         defer resp_ctx.deinitOnError();
 
@@ -593,6 +621,10 @@ pub const GrpcClient = struct {
 
         const outcome = req.perform();
         if (resp_ctx.oom) return error.OutOfMemory;
+        if (resp_ctx.too_large) {
+            Oversize.record(self.max_response_bytes, self.endpoint);
+            return error.ResponseTooLarge;
+        }
         const http_status = try checkOutcome(outcome);
 
         const raw_body = try resp_ctx.body.toOwnedSlice(allocator);
@@ -665,7 +697,7 @@ pub const GrpcClient = struct {
             .easy = req.easy,
             .source = source,
             .sink = sink,
-            .decoder = .init(self.wire),
+            .decoder = .{ .wire = self.wire, .max_message_bytes = self.max_response_bytes },
         };
         defer ctx.decoder.deinit(allocator);
 
@@ -676,7 +708,10 @@ pub const GrpcClient = struct {
         _ = curl.curl_easy_setopt(req.easy, curl.CURLOPT_WRITEDATA, &ctx);
 
         const outcome = req.perform();
-        if (ctx.err) |err| return err;
+        if (ctx.err) |err| {
+            if (err == error.ResponseTooLarge) Oversize.record(self.max_response_bytes, self.endpoint);
+            return err;
+        }
         if (hdr_ctx.oom) return error.OutOfMemory;
         const http_status = try checkOutcome(outcome);
 
@@ -702,6 +737,8 @@ pub const GrpcClient = struct {
 const CallbackCtx = struct {
     allocator: Allocator,
     body: std.ArrayList(u8) = .empty,
+    max_body_bytes: usize = default_max_response_bytes,
+    too_large: bool = false,
     grpc_status: ?i32 = null,
     grpc_message: std.ArrayList(u8) = .empty,
     oom: bool = false,
@@ -724,6 +761,10 @@ fn writeCallback(
     const ctx: *CallbackCtx = @ptrCast(@alignCast(userdata orelse return 0));
     const total = size * nmemb;
     if (total == 0) return 0;
+    if (total > ctx.max_body_bytes - ctx.body.items.len) {
+        ctx.too_large = true;
+        return 0;
+    }
     ctx.body.appendSlice(ctx.allocator, ptr[0..total]) catch {
         ctx.oom = true;
         return 0;
@@ -1042,7 +1083,7 @@ test "FrameDecoder allocates for the bytes that arrive, not the length a header 
     const a = fba.allocator();
     var collected: CollectingSink = .{ .gpa = std.testing.allocator };
     defer collected.deinit();
-    var dec: FrameDecoder = .init(.grpc);
+    var dec: FrameDecoder = .{ .wire = .grpc, .max_message_bytes = std.math.maxInt(u32) };
     defer dec.deinit(a);
     try dec.feed(a, &.{ 0, 0xff, 0xff, 0xff, 0xf0 }, collected.sink());
     try dec.feed(a, "partial", collected.sink());
@@ -1341,4 +1382,75 @@ test "a refused connection keeps the CURLcode and libcurl's text, never the bear
     try std.testing.expect(f.text().len > 0);
     try std.testing.expect(std.mem.find(u8, f.text(), token) == null);
     try std.testing.expect(std.ascii.findIgnoreCase(f.text(), "authorization") == null);
+}
+
+test "FrameDecoder refuses a frame whose length passes its limit before reading the payload" {
+    const gpa = std.testing.allocator;
+    var collected: CollectingSink = .{ .gpa = gpa };
+    defer collected.deinit();
+
+    var default: FrameDecoder = .init(.grpc);
+    defer default.deinit(gpa);
+    try std.testing.expectError(error.ResponseTooLarge, default.feed(gpa, &.{ 0, 0xff, 0xff, 0xff, 0xf0 }, collected.sink()));
+    try std.testing.expectEqual(@as(usize, 0), default.payload.capacity);
+
+    const at_limit = try encodeFrames(gpa, &.{ "12345678", "123456789" });
+    defer gpa.free(at_limit);
+    var small: FrameDecoder = .{ .wire = .grpc_web, .max_message_bytes = 8 };
+    defer small.deinit(gpa);
+    try std.testing.expectError(error.ResponseTooLarge, small.feed(gpa, at_limit, collected.sink()));
+    try std.testing.expectEqual(@as(usize, 1), collected.messages.items.len);
+    try std.testing.expectEqualStrings("12345678", collected.messages.items[0]);
+
+    var trailer: FrameDecoder = .{ .wire = .grpc_web, .max_message_bytes = 8 };
+    defer trailer.deinit(gpa);
+    try std.testing.expectError(error.ResponseTooLarge, trailer.feed(gpa, &.{ trailer_frame_flag, 0, 0, 0, 9 }, collected.sink()));
+}
+
+test "GrpcClient refuses a unary response body over its limit and names the limit and the server" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const endpoint = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    defer gpa.free(endpoint);
+
+    const payload: [4096]u8 = @splat('x');
+    const body = try testGrpcWebBody(gpa, &.{&payload}, "grpc-status: 0\r\n");
+    defer gpa.free(body);
+    const responses = [_]StubResponse{ .{ .body = body }, .{ .body = body } };
+    var requests: [responses.len]StubRequest = @splat(.{});
+    var stub: GrpcWebStub = .{ .server = server, .io = io, .responses = &responses, .requests = &requests };
+    const thread = try std.Thread.spawn(.{}, GrpcWebStub.serve, .{&stub});
+    var joined = false;
+    errdefer if (!joined) {
+        stub.wake();
+        thread.join();
+    };
+
+    const options: ClientOptions = .{ .wire = .grpc_web, .connect_timeout_ms = 5_000, .timeout_ms = 10_000 };
+    var tight_options = options;
+    tight_options.max_response_bytes = body.len - 1;
+    var tight = try GrpcClient.initWithOptions(gpa, endpoint, tight_options);
+    defer tight.deinit();
+    var exact_options = options;
+    exact_options.max_response_bytes = body.len;
+    var exact = try GrpcClient.initWithOptions(gpa, endpoint, exact_options);
+    defer exact.deinit();
+
+    last_oversize = .{};
+    try std.testing.expectError(error.ResponseTooLarge, tight.call(gpa, "/pkg.Service/Method", &.{"x"}));
+    var resp = try exact.call(gpa, "/pkg.Service/Method", &.{"x"});
+    defer resp.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(resp.isOk());
+    try std.testing.expectEqualStrings(&payload, resp.messages[0]);
+
+    var want_buf: [128]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "a response from {s} passed the {d}-byte limit", .{ endpoint, body.len - 1 });
+    var got_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(want, try std.fmt.bufPrint(&got_buf, "{f}", .{&last_oversize}));
 }
