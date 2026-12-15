@@ -1,5 +1,28 @@
 # Changelog
 
+## [7.2.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v7.1.0...sindri-v7.2.0) (2026-12-15)
+
+
+### Features
+
+* **sindri-plugin:** share the sync request handler, one error wording in every plugin ([#205](https://github.com/mimiskelda/yggdrasil/issues/205)) ([5bc0f70](https://github.com/mimiskelda/yggdrasil/commit/5bc0f700a1e178604d6e71de041ed5e9a54e50cf))
+
+
+### Bug Fixes
+
+* **sindri:** give each run and test step its own Diagnostic ([#212](https://github.com/mimiskelda/yggdrasil/issues/212)) ([6a69df6](https://github.com/mimiskelda/yggdrasil/commit/6a69df62afa8d7b439e6d65cfda7f6d4fd5f1270))
+* **sindri:** name the limit and server when an output download is too large ([#209](https://github.com/mimiskelda/yggdrasil/issues/209)) ([e9ae69c](https://github.com/mimiskelda/yggdrasil/commit/e9ae69c220423b372a33d2b1a6c5dc56cca9de21))
+* **sindri:** refuse link-local addresses for store plugin fetches ([#208](https://github.com/mimiskelda/yggdrasil/issues/208)) ([058c7b5](https://github.com/mimiskelda/yggdrasil/commit/058c7b5ad61d5ad13299962998ed5c314c13e872))
+* **sindri:** run captured actions in their own session, without the terminal ([#202](https://github.com/mimiskelda/yggdrasil/issues/202)) ([d3944fc](https://github.com/mimiskelda/yggdrasil/commit/d3944fca7843ea69a7445c49673dcf83fd2ff1b8))
+* **sindri:** stop gRPC responses at a 64 MiB limit ([#203](https://github.com/mimiskelda/yggdrasil/issues/203)) ([a93ab82](https://github.com/mimiskelda/yggdrasil/commit/a93ab8231113d58040de10cea477a951083a1eb6))
+* **sindri:** tear a bwrap sandbox down when Sindri dies, keeping the timeout's grace period ([#206](https://github.com/mimiskelda/yggdrasil/issues/206)) ([411bca3](https://github.com/mimiskelda/yggdrasil/commit/411bca38e1b8f0153aeb04aff374006620cfd3d8))
+
+
+### Performance Improvements
+
+* **sindri:** list files once and batch merge-base reads under --affected ([#207](https://github.com/mimiskelda/yggdrasil/issues/207)) ([ba25083](https://github.com/mimiskelda/yggdrasil/commit/ba2508386d552cc3a0f4b03cf4aeb0073b800a41))
+* **sindri:** share the package index and loaded graph across a query expression's selections ([#211](https://github.com/mimiskelda/yggdrasil/issues/211)) ([a3ca9d2](https://github.com/mimiskelda/yggdrasil/commit/a3ca9d2eaf2ca18f7a81bb77e0f1ba342f404ef7))
+
 ## [7.1.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v7.0.1...sindri-v7.1.0) (2026-12-14)
 
 
