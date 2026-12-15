@@ -108,8 +108,10 @@ pub fn respond(
         paths: ?[]const []const u8 = null,
         skip: []const Skip = &.{},
     };
-    const request = std.json.parseFromSliceLeaky(Request, a, input, .{ .ignore_unknown_fields = true }) catch
-        return failure(a, "malformed sync request");
+    const request = std.json.parseFromSliceLeaky(Request, a, input, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return failure(a, "malformed sync request"),
+    };
     if (request.protocol != protocol_version)
         return failure(a, try std.fmt.allocPrint(a, "unsupported sync protocol {d}", .{request.protocol}));
     if (std.mem.eql(u8, request.request, "declare")) return declare(a, declaration);
