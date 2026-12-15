@@ -233,14 +233,21 @@ pub const SandboxExecutor = struct {
             mount_args.deinit(allocator);
         }
 
+        var bwrap_info: ?[2]posix.fd_t = null;
+        defer if (bwrap_info) |fds| for (fds) |fd| closeFd(fd);
+        var info_buf: [16]u8 = undefined;
+
         if (builtin.os.tag == .linux) {
             if (choice.path) |bwrap| {
+                const info = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+                bwrap_info = info;
+                const info_fd = std.fmt.bufPrint(&info_buf, "{d}", .{info[1]}) catch unreachable;
                 var root_buf: [Io.Dir.max_path_bytes]u8 = undefined;
                 for (req.toolchains) |m| {
                     try mount_args.append(allocator, try allocator.dupe(u8, m.root_abs));
                     try mount_args.append(allocator, try allocator.dupe(u8, mountRoot(mount_ctx, m, &root_buf)));
                 }
-                try appendBwrapArgs(&spawn_argv, allocator, bwrap, sandbox_abs, mount_args.items, requiresNetwork(req.action), progress_fd, argv);
+                try appendBwrapArgs(&spawn_argv, allocator, bwrap, sandbox_abs, mount_args.items, requiresNetwork(req.action), progress_fd, info_fd, argv);
             } else {
                 self.warnFallbackOnce(choice.fallback_warning);
                 try spawn_argv.appendSlice(allocator, env_prefix);
@@ -254,12 +261,15 @@ pub const SandboxExecutor = struct {
 
         const inherit_fd = write_fd;
         write_fd = null;
+        const info = bwrap_info;
+        bwrap_info = null;
         var run_res = try process_group.runCaptured(io, allocator, .{
             .argv = spawn_argv.items,
             .cwd = sandbox_abs,
             .environ_map = &env_map,
             .timeout_s = req.timeout_s,
             .inherit_fd = inherit_fd,
+            .bwrap_info = info,
         }, .{ .dir = self.cas.tmp_dir });
         defer run_res.deinit(io, allocator);
 
@@ -623,7 +633,7 @@ fn chooseBwrap(io: Io, allocator: Allocator, candidates: []const []const u8, pro
 fn probeBwrap(io: Io, allocator: Allocator, bwrap_path: []const u8, probe_dir: []const u8) Allocator.Error!?[]u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
-    try appendBwrapArgs(&argv, allocator, bwrap_path, probe_dir, &.{}, false, null, &.{ "/bin/sh", "-c", ":" });
+    try appendBwrapArgs(&argv, allocator, bwrap_path, probe_dir, &.{}, false, null, null, &.{ "/bin/sh", "-c", ":" });
     const res = std.process.run(allocator, io, .{
         .argv = argv.items,
         .stdout_limit = .limited(4096),
@@ -689,6 +699,7 @@ fn appendBwrapArgs(
     ro_binds: []const []const u8,
     network: bool,
     progress_fd: ?[]const u8,
+    info_fd: ?[]const u8,
     action_argv: []const []const u8,
 ) Allocator.Error!void {
     try out.append(allocator, bwrap_path);
@@ -699,7 +710,10 @@ fn appendBwrapArgs(
     } else {
         try out.append(allocator, "--unshare-net");
     }
+    if (info_fd) |fd| try out.appendSlice(allocator, &.{ "--info-fd", fd });
     try out.appendSlice(allocator, &.{
+        "--die-with-parent",
+        "--new-session",
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
@@ -771,7 +785,7 @@ test "appendBwrapArgs unshares the network unless the action requires it" {
 
     var isolated: std.ArrayList([]const u8) = .empty;
     defer isolated.deinit(gpa);
-    try appendBwrapArgs(&isolated, gpa, "/usr/bin/bwrap", "/sb", &.{}, false, null, &.{"true"});
+    try appendBwrapArgs(&isolated, gpa, "/usr/bin/bwrap", "/sb", &.{}, false, null, null, &.{"true"});
     try std.testing.expectEqualStrings("/usr/bin/bwrap", isolated.items[0]);
     try std.testing.expect(has(isolated.items, &.{"--unshare-net"}));
     try std.testing.expect(!has(isolated.items, &.{"/etc/resolv.conf"}));
@@ -779,14 +793,16 @@ test "appendBwrapArgs unshares the network unless the action requires it" {
 
     var networked: std.ArrayList([]const u8) = .empty;
     defer networked.deinit(gpa);
-    try appendBwrapArgs(&networked, gpa, "/usr/bin/bwrap", "/sb", &.{}, true, "9", &.{"true"});
+    try appendBwrapArgs(&networked, gpa, "/usr/bin/bwrap", "/sb", &.{}, true, "9", "7", &.{"true"});
     try std.testing.expectEqualStrings("/usr/bin/bwrap", networked.items[0]);
     try std.testing.expect(!has(networked.items, &.{"--unshare-net"}));
     try std.testing.expect(has(networked.items, &.{ "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf" }));
     try std.testing.expect(has(networked.items, &.{ "--setenv", "ZIG_PROGRESS", "9", "--chdir", "/sb", "--", "true" }));
     try std.testing.expect(!has(isolated.items, &.{ "--setenv", "ZIG_PROGRESS" }));
+    try std.testing.expect(has(networked.items, &.{ "--info-fd", "7" }));
+    try std.testing.expect(!has(isolated.items, &.{"--info-fd"}));
     for ([_][]const []const u8{ isolated.items, networked.items }) |args| {
-        for ([_][]const u8{ "--unshare-pid", "--unshare-ipc", "--unshare-uts" }) |flag| {
+        for ([_][]const u8{ "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts" }) |flag| {
             try std.testing.expect(has(args, &.{flag}));
         }
     }
@@ -1584,6 +1600,101 @@ test "SandboxExecutor fails a timed-out action with its output so far and never 
     try std.testing.expectEqual(Termination{ .timed_out = 1 }, failure.term);
     try std.testing.expectEqualStrings("before-hang\n", failure.stdout.bytes);
     try std.testing.expect((try ac.get(io, gpa, &cas, digest)) == null);
+}
+
+fn skipUnlessBwrap(io: Io, sb: *const SandboxExecutor) !void {
+    const reason = try sb.unsandboxedReason(io) orelse return;
+    if (std.mem.eql(u8, std.testing.environ.getPosix(sandbox_env_key) orelse "", "bwrap")) {
+        std.debug.print("this test runs inside Sindri's bwrap sandbox, yet cannot create one: {s}\n", .{reason});
+        return error.NestedBwrapUnusable;
+    }
+    std.log.warn("skipping a bwrap sandbox test, the Linux sandbox is not exercised: {s}", .{std.mem.trimEnd(u8, try sb.fallbackWarning(io), "\n")});
+    return error.SkipZigTest;
+}
+
+test "SandboxExecutor gives a timed-out action under bwrap its grace period inside the sandbox" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    try skipUnlessBwrap(io, &sb);
+
+    var empty_tree = try merkle.buildTree(gpa, &.{});
+    defer empty_tree.deinit();
+    const empty_root = try empty_tree.storeInto(io, &cas);
+    const action: Action = .{
+        .argv = &.{ "/bin/sh", "-c", "trap 'sleep 1; echo graceful; exit 143' TERM; echo started; sleep 300 & wait" },
+        .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+        .input_depset = 0,
+        .outputs = &.{},
+        .platform_properties = &.{},
+    };
+    var failure: ActionFailure = .{};
+    defer failure.deinit();
+    try std.testing.expectError(error.ActionFailed, sb.execute(io, gpa, .{
+        .action = action,
+        .action_digest = try action_key.computeActionDigest(gpa, action, empty_root),
+        .input_root_digest = empty_root,
+        .failure = &failure,
+        .timeout_s = 1,
+    }));
+    try std.testing.expectEqual(Termination{ .timed_out = 1 }, failure.term);
+    try std.testing.expectEqualStrings("started\ngraceful\n", failure.stdout.bytes);
+}
+
+test "a sandboxed action dies with the process that started bwrap when that process is SIGKILLed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    try skipUnlessBwrap(io, &sb);
+    const bwrap = (try sb.probe.get(io, sb.sandbox_parent_abs)).path.?;
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(gpa);
+    try argv.appendSlice(gpa, &.{ "/bin/sh", "-c", "\"$@\" & wait", "sh" });
+    try appendBwrapArgs(&argv, gpa, bwrap, root, &.{}, false, null, null, &.{ "/bin/sh", "-c", "echo started; sleep 300" });
+    var parent = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var reaped = false;
+    defer if (!reaped) parent.kill(io);
+    const out = parent.stdout.?.handle;
+
+    var buf: [64]u8 = undefined;
+    const n = posix.system.read(out, &buf, buf.len);
+    try std.testing.expect(n > 0);
+    try std.testing.expectEqualStrings("started\n", buf[0..@intCast(n)]);
+
+    try posix.kill(parent.id.?, .KILL);
+    var fds: [1]posix.pollfd = .{.{ .fd = out, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try posix.poll(&fds, 10 * std.time.ms_per_s) == 1);
+    try std.testing.expectEqual(@as(isize, 0), posix.system.read(out, &buf, buf.len));
+    try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, try parent.wait(io));
+    reaped = true;
 }
 
 const MaterializeReader = struct {
