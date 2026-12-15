@@ -39,17 +39,35 @@ pub const Stats = struct {
 pub const Result = struct {
     arena: std.heap.ArenaAllocator,
     resolved: ?graph_mod.ResolvedGraph = null,
+    preloaded: ?graph_mod.ResolvedGraph = null,
     graph: *const qg.Graph,
     has_edges: bool,
     value: qe.Value,
     labels: []const []const u8,
     stats: Stats = .{},
     plugin_inputs: []const selection.PluginInput = &.{},
+    index: selection.IndexStats = .{},
 
     pub fn deinit(self: *Result) void {
         if (self.resolved) |*r| r.deinit();
+        if (self.preloaded) |*p| p.deinit();
         self.arena.deinit();
         self.* = undefined;
+    }
+
+    pub fn labelGraph(
+        self: *const Result,
+        io: Io,
+        gpa: Allocator,
+        workspace_root: []const u8,
+        config: *const select_mod.BuildConfig,
+        diag: ?*diagnostic.Diagnostic,
+    ) !graph_mod.ResolvedGraph {
+        const loaded = if (self.resolved) |*r| r else if (self.preloaded) |*p| p else null;
+        if (loaded) |g| {
+            if (g.subgraph(gpa, self.labels)) |sub| return sub else |err| if (err != error.TargetNotFound) return err;
+        }
+        return graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, self.labels, config, .{ .diagnostic = diag, .check_visibility = false });
     }
 };
 
@@ -105,12 +123,24 @@ pub fn run(
         }
     }
 
+    var scope: std.ArrayList([]const u8) = .empty;
+    try scope.appendSlice(a, needs.patterns.items);
+    if (needs.affected.items.len > 0) try scope.append(a, "//...");
+    var index: selection.PackageIndex = .init(gpa, workspace_root, scope.items);
+    defer index.deinit();
+    for (needs.affected.items, 0..) |ref, i| {
+        if (for (needs.affected.items[0..i]) |prev| {
+            if (std.mem.eql(u8, prev orelse "", ref orelse "")) break true;
+        } else false) continue;
+        try index.prefetchAffected(io, ref, env);
+    }
+
     var stats: Stats = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var pattern_labels: std.StringHashMapUnmanaged([]const []const u8) = .empty;
     for (needs.patterns.items) |p| {
         if (pattern_labels.contains(p)) continue;
-        const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, .{ .patterns = &.{p}, .allow_empty = true, .wildcard_providers = needs.provider_names.items }, diag);
+        const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, &index, .{ .patterns = &.{p}, .allow_empty = true, .wildcard_providers = needs.provider_names.items }, diag);
         stats.selections += 1;
         try pattern_labels.put(a, p, ls);
         try roots.appendSlice(a, ls);
@@ -126,6 +156,7 @@ pub fn run(
             .wildcard_providers = needs.provider_names.items,
             .check_visibility = false,
             .rules = rules,
+            .index = &index,
         }, diag);
         defer sel.deinit();
         const ls = try dupeStrings(a, sel.labels);
@@ -156,7 +187,7 @@ pub fn run(
             };
             try owner_files.put(a, raw, path);
             const pkg = try selection.ownerPackage(io, a, workspace_root, path) orelse continue;
-            const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, .{
+            const ls = try selectLabels(io, gpa, a, workspace_root, cwd_abs, config, env, rules, &index, .{
                 .patterns = &.{try std.fmt.allocPrint(a, "//{s}:all", .{pkg})},
                 .allow_empty = true,
                 .wildcard_providers = owner_providers,
@@ -172,10 +203,17 @@ pub fn run(
 
     var nodes: std.ArrayList(qg.Node) = .empty;
     if (needs.graph and roots.items.len > 0) {
-        resolved = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, roots.items, config, .{ .check_visibility = false }) catch |err| {
-            diagnostic.report(diag, "failed to load the dependency graph of the query ({s})", .{@errorName(err)});
-            return err;
+        if (index.graph) |*g| resolved = g.subgraph(gpa, roots.items) catch |err| switch (err) {
+            error.TargetNotFound => null,
+            else => |e| return e,
         };
+        if (resolved == null) {
+            resolved = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, roots.items, config, .{ .check_visibility = false }) catch |err| {
+                diagnostic.report(diag, "failed to load the dependency graph of the query ({s})", .{@errorName(err)});
+                return err;
+            };
+            index.stats.graph_loads += 1;
+        }
         const r = &resolved.?;
         stats.packages_loaded = r.parsed_packages.len;
         try nodes.ensureTotalCapacity(a, r.targets.len);
@@ -231,6 +269,8 @@ pub fn run(
     return .{
         .arena = arena,
         .resolved = resolved,
+        .preloaded = if (resolved == null) index.takeGraph() else null,
+        .index = index.stats,
         .graph = graph,
         .has_edges = has_edges,
         .value = value,
@@ -291,11 +331,13 @@ fn selectLabels(
     config: *const select_mod.BuildConfig,
     env: *const std.process.Environ.Map,
     rules: *rules_source.Resolver,
+    index: *selection.PackageIndex,
     req: selection.Request,
     diag: ?*diagnostic.Diagnostic,
 ) ![]const []const u8 {
     var with_rules = req;
     with_rules.rules = rules;
+    with_rules.index = index;
     with_rules.check_visibility = false;
     var sel = try selection.select(io, gpa, workspace_root, cwd_abs, config, env, with_rules, diag);
     defer sel.deinit();
@@ -564,5 +606,164 @@ test "a pattern query with --affected and an affected() expression both report t
         try std.testing.expectEqual(@as(usize, 1), r.plugin_inputs.len);
         try std.testing.expect(std.mem.find(u8, r.plugin_inputs[0].fallback.?, "cannot parse deps.lock") != null);
         try std.testing.expectEqual(@as(usize, 0), r.plugin_inputs[0].targets.len);
+    }
+}
+
+fn expectUnionOfParts(fx: *Fixture, cwd_rel: []const u8, expression: []const u8, parts: []const []const u8) !Result {
+    const gpa = std.testing.allocator;
+    var want: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer want.deinit(gpa);
+    var part_results: std.ArrayList(Result) = .empty;
+    defer {
+        for (part_results.items) |*r| r.deinit();
+        part_results.deinit(gpa);
+    }
+    for (parts) |part| {
+        try part_results.append(gpa, try fx.run(cwd_rel, .{ .expression = part, .allow_empty = true }, null));
+        for (part_results.items[part_results.items.len - 1].labels) |l| try want.put(gpa, l, {});
+    }
+    const keys = want.keys();
+    std.mem.sort([]const u8, keys, {}, path_mod.lessThanStr);
+    var r = try fx.run(cwd_rel, .{ .expression = expression }, null);
+    errdefer r.deinit();
+    try std.testing.expectEqual(keys.len, r.labels.len);
+    for (keys, r.labels) |e, l| try std.testing.expectEqualStrings(e, l);
+    return r;
+}
+
+test "an expression's patterns share the index: a pattern inside a wider one is not walked again and each BUILD.kdl is parsed once" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    {
+        var r = try expectUnionOfParts(&fx, "", "//apps/... + //libs/... + //libs/core:all + //apps/*:all + deps(//apps/y:y)", &.{ "//apps/...", "//libs/...", "//libs/core:all", "//apps/*:all", "deps(//apps/y:y)" });
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 2), r.index.walks);
+        try std.testing.expectEqual(@as(usize, 4), r.index.packages_parsed);
+        try std.testing.expectEqual(@as(usize, 1), r.index.graph_loads);
+        try std.testing.expectEqual(@as(usize, 5), r.stats.selections);
+    }
+    {
+        var r = try expectUnionOfParts(&fx, "", "//apps/x/... + //apps/... + rdeps(//..., //libs/core:core)", &.{ "//apps/x/...", "//apps/...", "rdeps(//..., //libs/core:core)" });
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r.index.walks);
+        try std.testing.expectEqual(@as(usize, 4), r.index.packages_parsed);
+    }
+    {
+        var r = try expectUnionOfParts(&fx, "libs", "core/... + //libs/... + base:all + //apps/y/...", &.{ "core/...", "//libs/...", "base:all", "//apps/y/..." });
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 2), r.index.walks);
+        try std.testing.expectEqual(@as(usize, 3), r.index.packages_parsed);
+    }
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "libs/base/BUILD.kdl", .data = "lib \"base\" {\n    srcs \"base.c\"\n}\npub \"release\" {\n    srcs \"base.c\"\n    deps \":base\"\n}\n" });
+    {
+        var r = try expectUnionOfParts(&fx, "", "//libs/... + owner(//libs/base/base.c)", &.{ "//libs/...", "owner(//libs/base/base.c)" });
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 2), r.index.packages_parsed);
+        try std.testing.expectEqual(@as(usize, 4), r.labels.len);
+    }
+    {
+        var r = try fx.run("", .{ .expression = "//libs/core:all" }, null);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 0), r.index.walks);
+        try std.testing.expectEqual(@as(usize, 1), r.index.packages_parsed);
+    }
+}
+
+test "the shared index reports a broken BUILD.kdl to every pattern that reaches it, and none other" {
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    try fx.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "apps/y/BUILD.kdl", .data = "bin \"y\" {\n" });
+    try fx.expect(.{ .expression = "//libs/... + //apps/x:all" }, &.{ "//apps/x:x", "//libs/base:base", "//libs/core:core", "//libs/core:core-test" });
+    var diag = diagnostic.Diagnostic.init(std.testing.allocator);
+    defer diag.deinit();
+    try std.testing.expectError(error.UnclosedChildrenBlock, fx.run("", .{ .expression = "//libs/... + //apps/..." }, &diag));
+    try std.testing.expect(std.mem.find(u8, diag.get().?, "apps/y") != null);
+}
+
+fn graphJson(g: *const graph_mod.ResolvedGraph) ![]u8 {
+    var out: Io.Writer.Allocating = .init(std.testing.allocator);
+    errdefer out.deinit();
+    try g.writeJson(&out.writer, .{ .whitespace = .indent_2 });
+    return out.toOwnedSlice();
+}
+
+fn expectLoadedGraph(fx: *Fixture, roots: []const []const u8, got: *const graph_mod.ResolvedGraph) !void {
+    const gpa = std.testing.allocator;
+    var want = try graph_mod.loadTargetGraphRootsWith(std.testing.io, gpa, fx.root, roots, &fx.cfg, .{ .check_visibility = false });
+    defer want.deinit();
+    const want_json = try graphJson(&want);
+    defer gpa.free(want_json);
+    const got_json = try graphJson(got);
+    defer gpa.free(got_json);
+    try std.testing.expectEqualStrings(want_json, got_json);
+    try std.testing.expectEqual(want.parsed_packages.len, got.parsed_packages.len);
+}
+
+test "affected() loads the graph once, and the query graph and --output=graph are subgraphs of it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const git = [_][]const []const u8{
+        &.{ "git", "init", "-q", "-b", "main" },
+        &.{ "git", "add", "-A" },
+        &.{ "git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "init" },
+    };
+    for (git) |argv| {
+        const res = std.process.run(gpa, io, .{ .argv = argv, .cwd = .{ .path = fx.root } }) catch return error.SkipZigTest;
+        gpa.free(res.stdout);
+        gpa.free(res.stderr);
+        if (!res.term.success()) return error.SkipZigTest;
+    }
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "libs/core/core.c", .data = "int core;\n" });
+
+    {
+        var r = try expectUnionOfParts(&fx, "", "affected(HEAD) + deps(//apps/x:x) + //libs/base:all + affected(HEAD)", &.{ "affected(HEAD)", "deps(//apps/x:x)", "//libs/base:all" });
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r.index.walks);
+        try std.testing.expectEqual(@as(usize, 4), r.index.packages_parsed);
+        try std.testing.expectEqual(@as(usize, 1), r.index.graph_loads);
+        try std.testing.expectEqual(@as(usize, 3), r.stats.selections);
+        try std.testing.expect(r.preloaded == null);
+        try expectLoadedGraph(&fx, r.resolved.?.roots, &r.resolved.?);
+        try std.testing.expectEqual(r.resolved.?.parsed_packages.len, r.stats.packages_loaded);
+
+        try fx.tmp.dir.deleteFile(io, "apps/y/BUILD.kdl");
+        defer fx.tmp.dir.writeFile(io, .{ .sub_path = "apps/y/BUILD.kdl", .data = "bin \"y\" {\n    deps \"//apps/x:x\"\n}\n" }) catch {};
+        var out = try r.labelGraph(io, gpa, fx.root, &fx.cfg, null);
+        defer out.deinit();
+        try std.testing.expectEqual(r.labels.len, out.roots.len);
+        for (r.labels, out.roots) |l, root| try std.testing.expectEqualStrings(l, root);
+    }
+    {
+        var r = try fx.run("", .{ .expression = "affected(HEAD) - //apps/y:y" }, null);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(usize, 1), r.index.graph_loads);
+        try std.testing.expect(r.resolved == null);
+        try std.testing.expect(r.preloaded != null);
+        var out = try r.labelGraph(io, gpa, fx.root, &fx.cfg, null);
+        defer out.deinit();
+        try expectLoadedGraph(&fx, r.labels, &out);
+    }
+    {
+        var diag = diagnostic.Diagnostic.init(gpa);
+        defer diag.deinit();
+        try std.testing.expectError(error.TargetNotFound, fx.run("", .{ .expression = "//apps/x:nope + affected(no-such-ref) + affected(HEAD)" }, &diag));
+        try std.testing.expectEqualStrings("target //apps/x:nope not found", diag.get().?);
+        var bad_ref = diagnostic.Diagnostic.init(gpa);
+        defer bad_ref.deinit();
+        if (fx.run("", .{ .expression = "//apps/x:x + affected(no-such-ref) + affected(HEAD)" }, &bad_ref)) |ok| {
+            var r = ok;
+            r.deinit();
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        try std.testing.expect(std.mem.find(u8, bad_ref.get().?, "no-such-ref") != null);
+    }
+    {
+        var r = try fx.run("", .{ .expression = "affected(HEAD) + //libs/base:release" }, null);
+        defer r.deinit();
+        var out = try r.labelGraph(io, gpa, fx.root, &fx.cfg, null);
+        defer out.deinit();
+        try expectLoadedGraph(&fx, r.labels, &out);
     }
 }

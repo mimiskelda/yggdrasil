@@ -54,6 +54,7 @@ pub const Request = struct {
     allow_empty: bool = false,
     check_visibility: bool = true,
     rules: ?*rules_source.Resolver = null,
+    index: ?*PackageIndex = null,
 };
 
 pub const AffectedInfo = struct {
@@ -99,6 +100,263 @@ pub const Selection = struct {
     }
 };
 
+pub const IndexStats = struct {
+    walks: usize = 0,
+    packages_parsed: usize = 0,
+    graph_loads: usize = 0,
+};
+
+pub const PackageIndex = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    workspace_root: []const u8,
+    ws_config: ?workspace_mod.WorkspaceConfig = null,
+    scope: []const []const u8,
+    walk_excludes: []const pattern_mod.Pattern = &.{},
+    pending: std.ArrayList(pattern_mod.Pattern) = .empty,
+    walked: std.ArrayList(pattern_mod.Pattern) = .empty,
+    scope_parsed: bool = false,
+    packages: std.StringArrayHashMapUnmanaged(void) = .empty,
+    indexed: std.StringHashMapUnmanaged(IndexedPackage) = .empty,
+    graph: ?graph_mod.ResolvedGraph = null,
+    graph_roots: []const []const u8 = &.{},
+    graph_visibility: bool = false,
+    git: std.ArrayList(GitPrefetch) = .empty,
+    stats: IndexStats = .{},
+
+    const GitPrefetch = struct {
+        io: Io,
+        base_ref: ?[]const u8,
+        future: ?Io.Future(GitChanges),
+    };
+
+    pub fn init(gpa: Allocator, workspace_root: []const u8, scope: []const []const u8) PackageIndex {
+        return .{ .gpa = gpa, .arena = .init(gpa), .workspace_root = workspace_root, .scope = scope };
+    }
+
+    pub fn deinit(self: *PackageIndex) void {
+        for (self.git.items) |*g| if (g.future) |*f| {
+            var c = f.cancel(g.io);
+            c.deinit();
+        };
+        if (self.graph) |*g| g.deinit();
+        if (self.ws_config) |*c| c.deinit();
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    pub fn prefetchAffected(self: *PackageIndex, io: Io, base_ref: ?[]const u8, env: *const std.process.Environ.Map) !void {
+        const a = self.arena.allocator();
+        const ref = if (base_ref) |r| try a.dupe(u8, r) else null;
+        try self.git.ensureUnusedCapacity(a, 1);
+        self.git.appendAssumeCapacity(.{ .io = io, .base_ref = ref, .future = io.async(collectGitChanges, .{ io, self.gpa, self.workspace_root, ref, baseRefEnv(env) }) });
+    }
+
+    fn takeGit(self: *PackageIndex, base_ref: ?[]const u8) ?Io.Future(GitChanges) {
+        for (self.git.items) |*g| {
+            const same = if (g.base_ref) |x| (if (base_ref) |y| std.mem.eql(u8, x, y) else false) else base_ref == null;
+            if (!same) continue;
+            const f = g.future orelse continue;
+            g.future = null;
+            return f;
+        }
+        return null;
+    }
+
+    pub fn takeGraph(self: *PackageIndex) ?graph_mod.ResolvedGraph {
+        const g = self.graph;
+        self.graph = null;
+        return g;
+    }
+
+    fn workspace(self: *PackageIndex, io: Io, diag: ?*Diagnostic) !*const workspace_mod.WorkspaceConfig {
+        if (self.ws_config == null) {
+            const a = self.arena.allocator();
+            const ws_source = try readWorkspaceFile(io, a, self.workspace_root, path_mod.workspace_filename, path_mod.max_kdl_bytes);
+            self.ws_config = try workspace_mod.parseReporting(self.gpa, ws_source, diag);
+        }
+        return &self.ws_config.?;
+    }
+
+    fn parseScope(self: *PackageIndex, cwd_pkg: []const u8) !void {
+        if (self.scope_parsed) return;
+        self.scope_parsed = true;
+        const a = self.arena.allocator();
+        for (self.scope) |raw| {
+            const p = pattern_mod.parse(a, raw, cwd_pkg) catch |err| switch (err) {
+                error.InvalidPattern => continue,
+                else => |e| return e,
+            };
+            if (p.exclude or try p.literalPackage(a) != null) continue;
+            try self.pending.append(a, p);
+        }
+    }
+
+    fn covered(self: *const PackageIndex, p: pattern_mod.Pattern) bool {
+        for (self.walked.items) |w| if (walkCovers(w, p)) return true;
+        return false;
+    }
+
+    fn ensureWalked(self: *PackageIndex, io: Io, root_dir: Io.Dir, cwd_pkg: []const u8, wildcard: []const pattern_mod.Pattern) !void {
+        try self.parseScope(cwd_pkg);
+        const a = self.arena.allocator();
+        var todo: std.ArrayList(pattern_mod.Pattern) = .empty;
+        for (wildcard) |p| {
+            if (self.covered(p)) continue;
+            var widest = p;
+            var widest_at: ?usize = null;
+            for (self.pending.items, 0..) |s, i| if (walkCovers(s, widest)) {
+                widest = s;
+                widest_at = i;
+            };
+            if (widest_at) |i| _ = self.pending.swapRemove(i);
+            try todo.append(a, widest);
+        }
+        if (todo.items.len == 0) return;
+        const counts = try a.alloc(usize, todo.items.len);
+        @memset(counts, 0);
+        try walk(io, self.gpa, a, root_dir, todo.items, self.walk_excludes, &self.packages, counts);
+        self.stats.walks += 1;
+        try self.walked.appendSlice(a, todo.items);
+    }
+
+    fn universe(
+        self: *PackageIndex,
+        io: Io,
+        a: Allocator,
+        cwd_pkg: []const u8,
+        includes: []const pattern_mod.Pattern,
+        excludes: []const pattern_mod.Pattern,
+        allow_empty: bool,
+        diag: ?*Diagnostic,
+    ) !std.ArrayList([]const u8) {
+        var found = std.StringArrayHashMapUnmanaged(void).empty;
+        var wildcard: std.ArrayList(pattern_mod.Pattern) = .empty;
+
+        var root_dir = try Io.Dir.openDirAbsolute(io, self.workspace_root, .{});
+        defer root_dir.close(io);
+
+        for (includes) |p| {
+            if (try p.literalPackage(a)) |pkg| {
+                if (!try hasBuildFile(io, a, root_dir, pkg)) {
+                    diagnostic.report(diag, "no BUILD.kdl for package '{s}' (pattern {s})", .{ pkg, p.raw });
+                    return error.PackageNotFound;
+                }
+                try found.put(a, pkg, {});
+            } else {
+                try wildcard.append(a, p);
+            }
+        }
+
+        if (wildcard.items.len > 0) {
+            try self.ensureWalked(io, root_dir, cwd_pkg, wildcard.items);
+            const matched_counts = try a.alloc(usize, wildcard.items.len);
+            @memset(matched_counts, 0);
+            for (self.packages.keys()) |pkg| {
+                if (underExcludedSubtree(excludes, pkg)) continue;
+                for (wildcard.items, 0..) |p, i| {
+                    if (p.matchesPackage(pkg)) {
+                        matched_counts[i] += 1;
+                        try found.put(a, pkg, {});
+                    }
+                }
+            }
+            if (!allow_empty) {
+                for (wildcard.items, matched_counts) |p, n| {
+                    if (n == 0) {
+                        diagnostic.report(diag, "pattern {s} matched no packages", .{p.raw});
+                        return error.PatternMatchedNothing;
+                    }
+                }
+            }
+        }
+
+        var out: std.ArrayList([]const u8) = .empty;
+        try out.appendSlice(a, found.keys());
+        return out;
+    }
+
+    fn ensureIndexed(self: *PackageIndex, io: Io, vocab: *const tags_mod.Vocabulary, pkgs: []const []const u8) !void {
+        const a = self.arena.allocator();
+        var missing: std.ArrayList([]const u8) = .empty;
+        defer missing.deinit(self.gpa);
+        for (pkgs) |pkg| if (!self.indexed.contains(pkg)) try missing.append(self.gpa, pkg);
+        if (missing.items.len == 0) return;
+        const slots = try self.gpa.alloc(IndexSlot, missing.items.len);
+        defer self.gpa.free(slots);
+        for (slots, missing.items) |*slot, pkg| slot.* = .{ .arena = .init(self.gpa), .pkg = pkg };
+        defer for (slots) |*slot| slot.arena.deinit();
+        {
+            var group: Io.Group = .init;
+            defer group.cancel(io);
+            for (slots) |*slot| group.async(io, indexWorker, .{ io, self.workspace_root, vocab, slot });
+            try group.await(io);
+        }
+        try self.indexed.ensureUnusedCapacity(a, @intCast(slots.len));
+        for (slots) |*slot| self.indexed.putAssumeCapacity(try a.dupe(u8, slot.pkg), try compactSlot(a, slot));
+        self.stats.packages_parsed += slots.len;
+    }
+
+    fn cachedGraph(self: *const PackageIndex, roots: []const []const u8, check_visibility: bool) ?*const graph_mod.ResolvedGraph {
+        const g = if (self.graph) |*g| g else return null;
+        if (self.graph_visibility != check_visibility or self.graph_roots.len != roots.len) return null;
+        for (self.graph_roots, roots) |x, y| if (!std.mem.eql(u8, x, y)) return null;
+        return g;
+    }
+
+    fn adoptGraph(self: *PackageIndex, g: graph_mod.ResolvedGraph, roots: []const []const u8, check_visibility: bool) !bool {
+        if (self.graph != null) return false;
+        const a = self.arena.allocator();
+        const owned = try a.alloc([]const u8, roots.len);
+        for (owned, roots) |*o, r| o.* = try a.dupe(u8, r);
+        self.graph = g;
+        self.graph_roots = owned;
+        self.graph_visibility = check_visibility;
+        return true;
+    }
+};
+
+const IndexedPackage = struct {
+    targets: []const build_file.IndexEntry = &.{},
+    tags: []const []const []const u8 = &.{},
+    err: ?anyerror = null,
+    bad_label: []const u8 = "",
+    bad_tag: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+};
+
+fn compactSlot(a: Allocator, slot: *const IndexSlot) Allocator.Error!IndexedPackage {
+    const targets = try a.alloc(build_file.IndexEntry, slot.targets.len);
+    for (targets, slot.targets) |*t, e| t.* = .{ .name = try a.dupe(u8, e.name), .label = try a.dupe(u8, e.label), .rule = try a.dupe(u8, e.rule), .tags = &.{} };
+    const tags = try a.alloc([]const []const u8, slot.tags.len);
+    for (tags, slot.tags) |*t, src| t.* = if (src.len == 0) &.{} else try dupeStrings(a, src);
+    return .{
+        .targets = targets,
+        .tags = tags,
+        .err = slot.err,
+        .bad_label = try a.dupe(u8, slot.bad_label),
+        .bad_tag = if (slot.bad_tag) |t| try a.dupe(u8, t) else null,
+        .message = if (slot.message) |m| try a.dupe(u8, m) else null,
+    };
+}
+
+fn walkCovers(walked: pattern_mod.Pattern, p: pattern_mod.Pattern) bool {
+    if (walked.segments.len > p.segments.len) return false;
+    if (!walked.recursive and (p.recursive or walked.segments.len != p.segments.len)) return false;
+    for (walked.segments, p.segments[0..walked.segments.len]) |w, s| if (!std.mem.eql(u8, w, s)) return false;
+    return true;
+}
+
+fn underExcludedSubtree(excludes: []const pattern_mod.Pattern, pkg: []const u8) bool {
+    if (excludes.len == 0) return false;
+    if (subtreeExcluded(excludes, "")) return true;
+    var i: usize = 0;
+    while (i < pkg.len) : (i += 1) {
+        if (pkg[i] == '/' and subtreeExcluded(excludes, pkg[0..i])) return true;
+    }
+    return pkg.len > 0 and subtreeExcluded(excludes, pkg);
+}
+
 pub fn requireRules(io: Io, rules: *rules_source.Resolver, ws_config: *const workspace_mod.WorkspaceConfig, diag: ?*Diagnostic) !rules_source.Root {
     return try rules.root(io, ws_config, diag) orelse {
         diagnostic.report(diag, "selecting targets by provider (--provides, provides(), sindri test) reads the rules' declarations, but WORKSPACE.kdl names no rules source (rules_dir or a rules block)", .{});
@@ -138,18 +396,18 @@ pub fn select(
     errdefer if (!arena_owned_by_result) arena.deinit();
     const a = arena.allocator();
 
-    const ws_source = try readWorkspaceFile(io, a, workspace_root, path_mod.workspace_filename, path_mod.max_kdl_bytes);
-    var ws_config = try workspace_mod.parseReporting(gpa, ws_source, diag);
-    defer ws_config.deinit();
+    var own_index: PackageIndex = .init(gpa, workspace_root, &.{});
+    defer own_index.deinit();
+    const index = req.index orelse &own_index;
+    const ws_config = try index.workspace(io, diag);
     var own_rules = rules_source.Resolver.init(gpa, workspace_root, null, null);
     defer own_rules.deinit();
     const rules = req.rules orelse &own_rules;
 
-    var git_future: ?Io.Future(GitChanges) = if (req.affected) |aff| io.async(collectGitChanges, .{ io, gpa, workspace_root, aff.base_ref, affected_mod.BaseRefEnv{
-        .github_base_ref = env.get("GITHUB_BASE_REF"),
-        .gitlab_target = env.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
-        .buildkite_base = env.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH"),
-    } }) else null;
+    var git_future: ?Io.Future(GitChanges) = if (req.affected) |aff|
+        (if (req.index) |ix| ix.takeGit(aff.base_ref) else null) orelse io.async(collectGitChanges, .{ io, gpa, workspace_root, aff.base_ref, baseRefEnv(env) })
+    else
+        null;
     var git_taken = false;
     defer if (git_future) |*f| {
         if (!git_taken) {
@@ -179,6 +437,7 @@ pub fn select(
     if (includes.items.len == 0) {
         try includes.append(a, try pattern_mod.parse(a, "//...", ""));
     }
+    if (req.index == null) own_index.walk_excludes = excludes.items;
 
     var clauses: std.ArrayList(tags_mod.Clause) = .empty;
     for (req.tag_filters) |raw| {
@@ -194,34 +453,25 @@ pub fn select(
         return err;
     };
 
-    const universe_pkgs = try discoverPackages(io, gpa, a, workspace_root, includes.items, excludes.items, req.allow_empty, diag);
+    const universe_pkgs = try index.universe(io, a, cwd_pkg, includes.items, excludes.items, req.allow_empty, diag);
     std.mem.sort([]const u8, universe_pkgs.items, {}, path_mod.lessThanStr);
 
     var stats: Stats = .{ .packages_indexed = universe_pkgs.items.len };
     var decls: ?rule_decls.Cache = null;
     defer if (decls) |*d| d.deinit();
     if (req.providers.len > 0 or req.only != null) {
-        decls = try rule_decls.Cache.openRoot(io, gpa, workspace_root, try requireRules(io, rules, &ws_config, diag), diag);
+        decls = try rule_decls.Cache.openRoot(io, gpa, workspace_root, try requireRules(io, rules, ws_config, diag), diag);
     } else if (anyWildcard(includes.items) or anyWildcard(excludes.items)) {
-        if (try rules.root(io, &ws_config, diag)) |root| decls = try rule_decls.Cache.openRoot(io, gpa, workspace_root, root, diag);
+        if (try rules.root(io, ws_config, diag)) |root| decls = try rule_decls.Cache.openRoot(io, gpa, workspace_root, root, diag);
     }
     const wildcard_behaviours = admittedBehaviours(req.providers, req.wildcard_providers);
     var candidates: std.ArrayList([]const u8) = .empty;
     var explicit_found = std.StringHashMapUnmanaged(void).empty;
 
     index_block: {
-        const slots = try a.alloc(IndexSlot, universe_pkgs.items.len);
-        for (slots, universe_pkgs.items) |*slot, pkg_path| slot.* = .{ .arena = .init(gpa), .pkg = pkg_path };
-        defer for (slots) |*slot| slot.arena.deinit();
-        {
-            var group: Io.Group = .init;
-            defer group.cancel(io);
-            for (slots) |*slot| group.async(io, indexWorker, .{ io, workspace_root, &ws_config.tags, slot });
-            try group.await(io);
-        }
-
-        for (slots) |*slot| {
-            const pkg_path = slot.pkg;
+        try index.ensureIndexed(io, &ws_config.tags, universe_pkgs.items);
+        for (universe_pkgs.items) |pkg_path| {
+            const slot = index.indexed.get(pkg_path).?;
             if (slot.err) |err| {
                 if (slot.bad_tag) |bad| {
                     diagnostic.report(diag, "target {s} has tag '{s}' that WORKSPACE.kdl does not declare (add it to the `tags` block)", .{ slot.bad_label, bad });
@@ -299,7 +549,7 @@ pub fn select(
             result.deinit();
             return err;
         }
-        narrowToAffected(io, gpa, &result, workspace_root, config, &ws_config, rules, &changes, &decls, req.check_visibility, req.affected.?.plugins, diag) catch |err| {
+        narrowToAffected(io, gpa, &result, workspace_root, config, ws_config, rules, &changes, &decls, req.check_visibility, req.affected.?.plugins, req.index, diag) catch |err| {
             result.deinit();
             return err;
         };
@@ -360,6 +610,7 @@ fn narrowToAffected(
     decls: *?rule_decls.Cache,
     check_visibility: bool,
     plugins: AffectedPlugins,
+    shared: ?*PackageIndex,
     diag: ?*Diagnostic,
 ) !void {
     const a = sel.arena.allocator();
@@ -416,12 +667,18 @@ fn narrowToAffected(
     var plugin_inputs: std.ArrayList(PluginInput) = .empty;
     var workspace_targets: std.ArrayList([]const u8) = .empty;
     if (global_input == null and sel.labels.len > 0) {
-        var g = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, sel.labels, config, .{ .diagnostic = diag, .check_visibility = check_visibility }) catch |err| {
-            if (err == error.VisibilityViolation) return err;
-            diagnostic.report(diag, "failed to load the dependency graph of the selected targets ({s})", .{@errorName(err)});
-            return err;
+        const roots = sel.labels;
+        var loaded: ?graph_mod.ResolvedGraph = null;
+        errdefer if (loaded) |*l| l.deinit();
+        const g: *const graph_mod.ResolvedGraph = if (if (shared) |ix| ix.cachedGraph(roots, check_visibility) else null) |cached| cached else blk: {
+            loaded = graph_mod.loadTargetGraphRootsWith(io, gpa, workspace_root, roots, config, .{ .diagnostic = diag, .check_visibility = check_visibility }) catch |err| {
+                if (err == error.VisibilityViolation) return err;
+                diagnostic.report(diag, "failed to load the dependency graph of the selected targets ({s})", .{@errorName(err)});
+                return err;
+            };
+            if (shared) |ix| ix.stats.graph_loads += 1;
+            break :blk &loaded.?;
         };
-        errdefer g.deinit();
         sel.stats.packages_loaded = g.parsed_packages.len;
 
         var loaded_pkgs = std.StringHashMapUnmanaged(void).empty;
@@ -505,7 +762,13 @@ fn narrowToAffected(
         try direct.appendSlice(s, workspace_targets.items);
         try direct.appendSlice(s, try affected_mod.directlyAffected(s, index_targets, owned.items, build_changes.items));
         sel.labels = try a.dupe([]const u8, try affected_mod.affectedAmong(s, index_targets, direct.items, sel.labels));
-        sel.graph = g;
+        if (loaded) |l| {
+            if (shared) |ix| {
+                if (try ix.adoptGraph(l, roots, check_visibility)) loaded = null;
+            }
+            if (loaded) |own| sel.graph = own;
+            loaded = null;
+        }
     }
 
     sel.affected = .{
@@ -960,6 +1223,14 @@ const GitChanges = struct {
     }
 };
 
+fn baseRefEnv(env: *const std.process.Environ.Map) affected_mod.BaseRefEnv {
+    return .{
+        .github_base_ref = env.get("GITHUB_BASE_REF"),
+        .gitlab_target = env.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME"),
+        .buildkite_base = env.get("BUILDKITE_PULL_REQUEST_BASE_BRANCH"),
+    };
+}
+
 fn collectGitChanges(io: Io, gpa: Allocator, ws_root: []const u8, base_ref_opt: ?[]const u8, ci_env: affected_mod.BaseRefEnv) GitChanges {
     var out: GitChanges = .{ .arena = .init(gpa) };
     var local_diag = Diagnostic.init(gpa);
@@ -991,53 +1262,6 @@ fn collectGitChangesInner(io: Io, out: *GitChanges, ws_root: []const u8, base_re
         try kept.append(a, cf);
     }
     out.changed = kept.items;
-}
-
-fn discoverPackages(
-    io: Io,
-    gpa: Allocator,
-    a: Allocator,
-    ws_root: []const u8,
-    includes: []const pattern_mod.Pattern,
-    excludes: []const pattern_mod.Pattern,
-    allow_empty: bool,
-    diag: ?*Diagnostic,
-) !std.ArrayList([]const u8) {
-    var found = std.StringArrayHashMapUnmanaged(void).empty;
-    var wildcard: std.ArrayList(pattern_mod.Pattern) = .empty;
-
-    var root_dir = try Io.Dir.openDirAbsolute(io, ws_root, .{});
-    defer root_dir.close(io);
-
-    for (includes) |p| {
-        if (try p.literalPackage(a)) |pkg| {
-            if (!try hasBuildFile(io, a, root_dir, pkg)) {
-                diagnostic.report(diag, "no BUILD.kdl for package '{s}' (pattern {s})", .{ pkg, p.raw });
-                return error.PackageNotFound;
-            }
-            try found.put(a, pkg, {});
-        } else {
-            try wildcard.append(a, p);
-        }
-    }
-
-    if (wildcard.items.len > 0) {
-        const matched_counts = try a.alloc(usize, wildcard.items.len);
-        @memset(matched_counts, 0);
-        try walk(io, gpa, a, root_dir, wildcard.items, excludes, &found, matched_counts);
-        if (!allow_empty) {
-            for (wildcard.items, matched_counts) |p, n| {
-                if (n == 0) {
-                    diagnostic.report(diag, "pattern {s} matched no packages", .{p.raw});
-                    return error.PatternMatchedNothing;
-                }
-            }
-        }
-    }
-
-    var out: std.ArrayList([]const u8) = .empty;
-    try out.appendSlice(a, found.keys());
-    return out;
 }
 
 const DirVisit = struct {
