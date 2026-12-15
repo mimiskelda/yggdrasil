@@ -13,8 +13,8 @@ pub const protocol_version = @import("plugin.zig").sync_protocol_version;
 pub const keep_annotation = "keep";
 
 pub const SyncError = error{
-    ResolverFailed,
-    InvalidResolverOutput,
+    SyncPluginFailed,
+    InvalidSyncPluginOutput,
     SyncConflict,
     InvalidBuildFile,
 } || Allocator.Error;
@@ -37,7 +37,7 @@ pub const Attr = struct {
 const reserved_attr_keys = [_][]const u8{ "rule", "name", "srcs", "glob", "globs", "files", "provides", "deps" };
 
 pub const Resolved = struct {
-    resolver: []const u8,
+    plugin: []const u8,
     dir: []const u8,
     rule: []const u8,
     name: []const u8,
@@ -169,76 +169,76 @@ fn writeRequest(jws: *std.json.Stringify, request: []const u8, input: ?ResolveIn
 
 pub fn parseResolveResponse(
     a: Allocator,
-    resolver: []const u8,
+    plugin: []const u8,
     json: []const u8,
     scope: Scope,
     diag: ?*Diagnostic,
 ) SyncError![]Resolved {
-    const root = try parseResponse(a, resolver, json, diag);
-    const packages = try array(root.get("packages"), resolver, "packages", diag);
+    const root = try parseResponse(a, plugin, json, diag);
+    const packages = try array(root.get("packages"), plugin, "packages", diag);
     var out: std.ArrayList(Resolved) = .empty;
     for (packages) |pkg_val| {
-        const pkg = try object(pkg_val, resolver, "a package", diag);
-        const dir = try string(pkg.get("dir"), resolver, "package \"dir\"", diag);
-        if (!path_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "package dir \"{s}\" is not a normalized workspace-relative path", .{dir});
-        if (!scope.coversPackage(dir)) return invalid(diag, resolver, "package dir \"{s}\" is outside the resolver's include/exclude", .{dir});
-        const targets = try array(pkg.get("targets"), resolver, "targets", diag);
+        const pkg = try object(pkg_val, plugin, "a package", diag);
+        const dir = try string(pkg.get("dir"), plugin, "package \"dir\"", diag);
+        if (!path_mod.isNormalizedDir(dir)) return invalid(diag, plugin, "package dir \"{s}\" is not a normalized workspace-relative path", .{dir});
+        if (!scope.coversPackage(dir)) return invalid(diag, plugin, "package dir \"{s}\" is outside the plugin's include/exclude", .{dir});
+        const targets = try array(pkg.get("targets"), plugin, "targets", diag);
         for (targets) |t_val| {
-            const t = try object(t_val, resolver, "a target", diag);
-            const rule = try string(t.get("rule"), resolver, "target \"rule\"", diag);
-            const name = try string(t.get("name"), resolver, "target \"name\"", diag);
-            if (!validRule(rule)) return invalid(diag, resolver, "rule \"{s}\" is not a bare KDL identifier", .{rule});
-            _ = labelOf(a, dir, name) catch return invalid(diag, resolver, "target name \"{s}\" is not a valid label name", .{name});
-            const deps_vals = try optionalArray(t.get("deps"), resolver, "deps", diag);
+            const t = try object(t_val, plugin, "a target", diag);
+            const rule = try string(t.get("rule"), plugin, "target \"rule\"", diag);
+            const name = try string(t.get("name"), plugin, "target \"name\"", diag);
+            if (!validRule(rule)) return invalid(diag, plugin, "rule \"{s}\" is not a bare KDL identifier", .{rule});
+            _ = labelOf(a, dir, name) catch return invalid(diag, plugin, "target name \"{s}\" is not a valid label name", .{name});
+            const deps_vals = try optionalArray(t.get("deps"), plugin, "deps", diag);
             const deps = try a.alloc(Dep, deps_vals.len);
-            for (deps_vals, deps) |d_val, *d| d.* = try parseDep(a, resolver, d_val, diag);
-            const files: ?[]const []const u8 = if (t.get("files")) |v| try stringArray(a, v, resolver, "files", diag) else null;
+            for (deps_vals, deps) |d_val, *d| d.* = try parseDep(a, plugin, d_val, diag);
+            const files: ?[]const []const u8 = if (t.get("files")) |v| try stringArray(a, v, plugin, "files", diag) else null;
             for (files orelse &.{}) |f| {
-                if (f.len == 0 or !path_mod.isNormalizedDir(f)) return invalid(diag, resolver, "file \"{s}\" is not a normalized package-relative path", .{f});
+                if (f.len == 0 or !path_mod.isNormalizedDir(f)) return invalid(diag, plugin, "file \"{s}\" is not a normalized package-relative path", .{f});
             }
             try out.append(a, .{
-                .resolver = resolver,
+                .plugin = plugin,
                 .dir = dir,
                 .rule = rule,
                 .name = name,
-                .srcs = try stringArray(a, t.get("srcs"), resolver, "srcs", diag),
-                .globs = try stringArray(a, t.get("globs"), resolver, "globs", diag),
+                .srcs = try stringArray(a, t.get("srcs"), plugin, "srcs", diag),
+                .globs = try stringArray(a, t.get("globs"), plugin, "globs", diag),
                 .files = files,
-                .provides = try stringArray(a, t.get("provides"), resolver, "provides", diag),
+                .provides = try stringArray(a, t.get("provides"), plugin, "provides", diag),
                 .deps = deps,
-                .attrs = try parseAttrs(a, resolver, t.get("attrs"), diag),
+                .attrs = try parseAttrs(a, plugin, t.get("attrs"), diag),
             });
         }
     }
     return out.toOwnedSlice(a);
 }
 
-fn parseAttrs(a: Allocator, resolver: []const u8, val: ?std.json.Value, diag: ?*Diagnostic) SyncError![]const Attr {
-    const obj = try object(val orelse return &.{}, resolver, "\"attrs\"", diag);
+fn parseAttrs(a: Allocator, plugin: []const u8, val: ?std.json.Value, diag: ?*Diagnostic) SyncError![]const Attr {
+    const obj = try object(val orelse return &.{}, plugin, "\"attrs\"", diag);
     const out = try a.alloc(Attr, obj.count());
     var it = obj.iterator();
     var i: usize = 0;
     while (it.next()) |entry| : (i += 1) {
         const key = entry.key_ptr.*;
-        if (!validRule(key)) return invalid(diag, resolver, "attr key \"{s}\" is not a bare KDL identifier", .{key});
-        if (path_mod.containsStr(&reserved_attr_keys, key)) return invalid(diag, resolver, "attr key \"{s}\" is reserved", .{key});
+        if (!validRule(key)) return invalid(diag, plugin, "attr key \"{s}\" is not a bare KDL identifier", .{key});
+        if (path_mod.containsStr(&reserved_attr_keys, key)) return invalid(diag, plugin, "attr key \"{s}\" is reserved", .{key});
         const what = try std.fmt.allocPrint(a, "attr \"{s}\"", .{key});
-        out[i] = .{ .key = key, .value = try string(entry.value_ptr.*, resolver, what, diag) };
+        out[i] = .{ .key = key, .value = try string(entry.value_ptr.*, plugin, what, diag) };
     }
     return out;
 }
 
-fn parseDep(a: Allocator, resolver: []const u8, val: std.json.Value, diag: ?*Diagnostic) SyncError!Dep {
-    const obj = try object(val, resolver, "a dep", diag);
+fn parseDep(a: Allocator, plugin: []const u8, val: std.json.Value, diag: ?*Diagnostic) SyncError!Dep {
+    const obj = try object(val, plugin, "a dep", diag);
     if (obj.get("import")) |key| {
-        if (obj.count() != 1) return invalid(diag, resolver, "an import dep has fields besides \"import\"", .{});
-        return .{ .import = try string(key, resolver, "dep \"import\"", diag) };
+        if (obj.count() != 1) return invalid(diag, plugin, "an import dep has fields besides \"import\"", .{});
+        return .{ .import = try string(key, plugin, "dep \"import\"", diag) };
     }
-    const dir = try string(obj.get("dir"), resolver, "dep \"dir\"", diag);
-    const name = try string(obj.get("name"), resolver, "dep \"name\"", diag);
-    if (obj.count() != 2) return invalid(diag, resolver, "a target dep has fields besides \"dir\" and \"name\"", .{});
-    if (!path_mod.isNormalizedDir(dir)) return invalid(diag, resolver, "dep dir \"{s}\" is not a normalized workspace-relative path", .{dir});
-    _ = labelOf(a, dir, name) catch return invalid(diag, resolver, "dep name \"{s}\" is not a valid label name", .{name});
+    const dir = try string(obj.get("dir"), plugin, "dep \"dir\"", diag);
+    const name = try string(obj.get("name"), plugin, "dep \"name\"", diag);
+    if (obj.count() != 2) return invalid(diag, plugin, "a target dep has fields besides \"dir\" and \"name\"", .{});
+    if (!path_mod.isNormalizedDir(dir)) return invalid(diag, plugin, "dep dir \"{s}\" is not a normalized workspace-relative path", .{dir});
+    _ = labelOf(a, dir, name) catch return invalid(diag, plugin, "dep name \"{s}\" is not a valid label name", .{name});
     return .{ .target = .{ .dir = dir, .name = name } };
 }
 
@@ -250,7 +250,7 @@ pub fn plan(a: Allocator, resolved: []const Resolved, diag: ?*Diagnostic) SyncEr
         l.* = try labelOf(a, r.dir, r.name);
         const gop = try by_label.getOrPut(a, l.*);
         if (gop.found_existing) {
-            diagnostic.report(diag, "resolvers \"{s}\" and \"{s}\" both return {s}", .{ resolved[gop.value_ptr.*].resolver, r.resolver, l.* });
+            diagnostic.report(diag, "plugins \"{s}\" and \"{s}\" both return {s}", .{ resolved[gop.value_ptr.*].plugin, r.plugin, l.* });
             return error.SyncConflict;
         }
         gop.value_ptr.* = i;
@@ -291,7 +291,7 @@ pub fn plan(a: Allocator, resolved: []const Resolved, diag: ?*Diagnostic) SyncEr
                 if (!path_mod.containsStr(deps.items, dep_label)) try deps.append(a, dep_label);
             }
             std.mem.sort([]const u8, deps.items, {}, path_mod.lessThanStr);
-            try targets.append(a, .{ .rule = r.rule, .name = r.name, .srcs = r.srcs, .globs = r.globs, .files = if (r.files) |f| try sortedUnique(a, f) else null, .attrs = r.attrs, .deps = deps.items, .existing_only = if (r.existing_only) r.resolver else null });
+            try targets.append(a, .{ .rule = r.rule, .name = r.name, .srcs = r.srcs, .globs = r.globs, .files = if (r.files) |f| try sortedUnique(a, f) else null, .attrs = r.attrs, .deps = deps.items, .existing_only = if (r.existing_only) r.plugin else null });
         }
         try packages.append(a, .{ .dir = dir, .targets = targets.items });
     }
@@ -357,7 +357,7 @@ pub fn rewrite(
         const node = findTarget(doc.nodes, want.name) orelse {
             if (want.existing_only) |plugin| {
                 diagnostic.report(diag, "plugin \"{s}\" returned {s}, a {s} target {s} lacks; the plugin declares that it only maintains existing {s} targets", .{ plugin, label, want.rule, buildPath(a, dir), want.rule });
-                return error.InvalidResolverOutput;
+                return error.InvalidSyncPluginOutput;
             }
             try writeTarget(&appended.writer, dir, want);
             try changes.append(a, .{ .kind = .create_target, .target = label, .detail = want.rule });
@@ -366,7 +366,7 @@ pub fn rewrite(
         };
         if (isKeep(node.type_annotation)) continue;
         if (!std.mem.eql(u8, node.name, want.rule)) {
-            diagnostic.report(diag, "{s} is a {s} target but resolvers derive a {s}; rename one or mark it (keep)", .{ label, node.name, want.rule });
+            diagnostic.report(diag, "{s} is a {s} target but sync plugins derive a {s}; rename one or mark it (keep)", .{ label, node.name, want.rule });
             return error.SyncConflict;
         }
         var new_children: std.ArrayList(NewChild) = .empty;
@@ -905,7 +905,7 @@ fn isKeep(annotation: ?[]const u8) bool {
 
 pub fn labelOf(a: Allocator, dir: []const u8, name: []const u8) SyncError![]const u8 {
     const s = try std.fmt.allocPrint(a, "//{s}:{s}", .{ dir, name });
-    _ = Label.parseCanonical(s) catch return error.InvalidResolverOutput;
+    _ = Label.parseCanonical(s) catch return error.InvalidSyncPluginOutput;
     return s;
 }
 
@@ -953,65 +953,65 @@ fn indexOfStr(list: []const []const u8, s: []const u8) ?usize {
     return null;
 }
 
-pub fn parseResponse(a: Allocator, resolver: []const u8, json: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {
+pub fn parseResponse(a: Allocator, plugin: []const u8, json: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {
     const value = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return invalid(diag, resolver, "response is not valid JSON", .{}),
+        else => return invalid(diag, plugin, "response is not valid JSON", .{}),
     };
-    const root = try object(value, resolver, "the response", diag);
+    const root = try object(value, plugin, "the response", diag);
     if (root.get("error")) |msg| {
-        if (msg != .string) return invalid(diag, resolver, "\"error\" is not a string", .{});
-        diagnostic.report(diag, "resolver \"{s}\" failed: {s}", .{ resolver, msg.string });
-        return error.ResolverFailed;
+        if (msg != .string) return invalid(diag, plugin, "\"error\" is not a string", .{});
+        diagnostic.report(diag, "plugin \"{s}\" failed: {s}", .{ plugin, msg.string });
+        return error.SyncPluginFailed;
     }
-    const version = root.get("protocol") orelse return invalid(diag, resolver, "response has no \"protocol\"", .{});
+    const version = root.get("protocol") orelse return invalid(diag, plugin, "response has no \"protocol\"", .{});
     if (version != .integer or version.integer != protocol_version) {
-        return invalid(diag, resolver, "response protocol is not {d}", .{protocol_version});
+        return invalid(diag, plugin, "response protocol is not {d}", .{protocol_version});
     }
     return root;
 }
 
-pub fn invalid(diag: ?*Diagnostic, resolver: []const u8, comptime fmt: []const u8, args: anytype) SyncError {
+pub fn invalid(diag: ?*Diagnostic, plugin: []const u8, comptime fmt: []const u8, args: anytype) SyncError {
     if (diag) |d| {
-        const detail = std.fmt.allocPrint(d.allocator, fmt, args) catch return error.InvalidResolverOutput;
+        const detail = std.fmt.allocPrint(d.allocator, fmt, args) catch return error.InvalidSyncPluginOutput;
         defer d.allocator.free(detail);
-        d.set("resolver \"{s}\" broke protocol {d}: {s}", .{ resolver, protocol_version, detail });
+        d.set("plugin \"{s}\" broke protocol {d}: {s}", .{ plugin, protocol_version, detail });
     }
-    return error.InvalidResolverOutput;
+    return error.InvalidSyncPluginOutput;
 }
 
-pub fn object(v: std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {
+pub fn object(v: std.json.Value, plugin: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError!std.json.ObjectMap {
     return switch (v) {
         .object => |o| o,
-        else => invalid(diag, resolver, "{s} is not an object", .{what}),
+        else => invalid(diag, plugin, "{s} is not an object", .{what}),
     };
 }
 
-pub fn array(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const std.json.Value {
-    const val = v orelse return invalid(diag, resolver, "\"{s}\" is missing", .{what});
+pub fn array(v: ?std.json.Value, plugin: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const std.json.Value {
+    const val = v orelse return invalid(diag, plugin, "\"{s}\" is missing", .{what});
     return switch (val) {
         .array => |x| x.items,
-        else => invalid(diag, resolver, "\"{s}\" is not an array", .{what}),
+        else => invalid(diag, plugin, "\"{s}\" is not an array", .{what}),
     };
 }
 
-pub fn optionalArray(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const std.json.Value {
+pub fn optionalArray(v: ?std.json.Value, plugin: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const std.json.Value {
     if (v == null) return &.{};
-    return array(v, resolver, what, diag);
+    return array(v, plugin, what, diag);
 }
 
-pub fn string(v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const u8 {
-    const val = v orelse return invalid(diag, resolver, "{s} is missing", .{what});
+pub fn string(v: ?std.json.Value, plugin: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const u8 {
+    const val = v orelse return invalid(diag, plugin, "{s} is missing", .{what});
     return switch (val) {
         .string => |s| s,
-        else => invalid(diag, resolver, "{s} is not a string", .{what}),
+        else => invalid(diag, plugin, "{s} is not a string", .{what}),
     };
 }
 
-pub fn stringArray(a: Allocator, v: ?std.json.Value, resolver: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const []const u8 {
-    const items = try optionalArray(v, resolver, what, diag);
+pub fn stringArray(a: Allocator, v: ?std.json.Value, plugin: []const u8, what: []const u8, diag: ?*Diagnostic) SyncError![]const []const u8 {
+    const items = try optionalArray(v, plugin, what, diag);
     const out = try a.alloc([]const u8, items.len);
-    for (items, out) |item, *o| o.* = try string(item, resolver, what, diag);
+    for (items, out) |item, *o| o.* = try string(item, plugin, what, diag);
     return out;
 }
 
@@ -1250,7 +1250,7 @@ test "rewrite adds a glob block to srcs, and a srcs child to a target without on
     );
 }
 
-test "rewrite leaves srcs alone when the resolver lists no files" {
+test "rewrite leaves srcs alone when the plugin lists no files" {
     const src = "ts_library \"a\" {\n    srcs \"x.lua\"\n}\n";
     _ = try expectRewrite("p", src, &.{.{ .rule = "ts_library", .name = "a", .globs = &.{"*.ts"} }}, src);
 }
@@ -1340,7 +1340,7 @@ test "parseResolveResponse reads files and rejects a path that is not package-re
     try testing.expectEqual(null, without[0].files);
     for ([_][]const u8{ "../x.ts", "/x.ts", "" }) |bad| {
         const json = try std.fmt.allocPrint(a, "{{\"protocol\":3,\"packages\":[{{\"dir\":\"a\",\"targets\":[{{\"rule\":\"lib\",\"name\":\"a\",\"files\":[\"{s}\"]}}]}}]}}", .{bad});
-        try testing.expectError(error.InvalidResolverOutput, parseResolveResponse(a, "r", json, scope, null));
+        try testing.expectError(error.InvalidSyncPluginOutput, parseResolveResponse(a, "r", json, scope, null));
     }
 }
 
@@ -1368,8 +1368,8 @@ test "parseResolveResponse reads attrs and rejects a bad key, a reserved key or 
     };
     for (cases) |case| {
         const json = try std.fmt.allocPrint(a, "{{\"protocol\":3,\"packages\":[{{\"dir\":\"a\",\"targets\":[{{\"rule\":\"lib\",\"name\":\"a\",\"attrs\":{s}}}]}}]}}", .{case.attrs});
-        try testing.expectError(error.InvalidResolverOutput, parseResolveResponse(a, "r", json, scope, &diag));
-        const want = try std.fmt.allocPrint(a, "resolver \"r\" broke protocol 3: {s}", .{case.msg});
+        try testing.expectError(error.InvalidSyncPluginOutput, parseResolveResponse(a, "r", json, scope, &diag));
+        const want = try std.fmt.allocPrint(a, "plugin \"r\" broke protocol 3: {s}", .{case.msg});
         try testing.expectEqualStrings(want, diag.get().?);
     }
 }
@@ -1447,7 +1447,7 @@ test "rewrite rejects a rule kind that differs, a bad sync marker and an unparsa
     defer diag.deinit();
     const want = [_]Desired{.{ .rule = "ts_library", .name = "a" }};
     try testing.expectError(error.SyncConflict, rewrite(a, "p", "genrule \"a\"\n", &want, &diag));
-    try testing.expectEqualStrings("//p:a is a genrule target but resolvers derive a ts_library; rename one or mark it (keep)", diag.get().?);
+    try testing.expectEqualStrings("//p:a is a genrule target but sync plugins derive a ts_library; rename one or mark it (keep)", diag.get().?);
     try testing.expectError(error.InvalidBuildFile, rewrite(a, "p", "package { sync \"no\" }\n", &want, &diag));
     try testing.expectError(error.InvalidBuildFile, rewrite(a, "p", "lib \"a\" {\n", &want, &diag));
     try testing.expectError(error.InvalidBuildFile, rewrite(a, "p", "ts_library \"a\" { deps (kep)\":x\" }\n", &want, &diag));
@@ -1499,15 +1499,15 @@ test "plan maps imports through provides, skips unknown imports and self deps, a
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const resolved = [_]Resolved{
-        .{ .resolver = "r", .dir = "libs/b", .rule = "lib", .name = "b", .provides = &.{"@x/b"}, .deps = &.{
+        .{ .plugin = "r", .dir = "libs/b", .rule = "lib", .name = "b", .provides = &.{"@x/b"}, .deps = &.{
             .{ .import = "@x/a" },
             .{ .import = "left-pad" },
             .{ .import = "@x/b" },
             .{ .target = .{ .dir = "", .name = "root" } },
             .{ .import = "@x/a" },
         } },
-        .{ .resolver = "r", .dir = "libs/a", .rule = "lib", .name = "a", .provides = &.{"@x/a"} },
-        .{ .resolver = "r", .dir = "libs/b", .rule = "test", .name = "t", .deps = &.{.{ .import = "@x/b" }} },
+        .{ .plugin = "r", .dir = "libs/a", .rule = "lib", .name = "a", .provides = &.{"@x/a"} },
+        .{ .plugin = "r", .dir = "libs/b", .rule = "test", .name = "t", .deps = &.{.{ .import = "@x/b" }} },
     };
     const pkgs = try plan(arena.allocator(), &resolved, null);
     try testing.expectEqual(2, pkgs.len);
@@ -1522,19 +1522,19 @@ test "plan maps imports through provides, skips unknown imports and self deps, a
     try testing.expectEqualStrings("//libs/b:b", pkgs[1].targets[1].deps[0]);
 }
 
-test "plan rejects one target from two resolvers and one key from two targets" {
+test "plan rejects one target from two plugins and one key from two targets" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var diag = Diagnostic.init(testing.allocator);
     defer diag.deinit();
     try testing.expectError(error.SyncConflict, plan(arena.allocator(), &.{
-        .{ .resolver = "r1", .dir = "a", .rule = "lib", .name = "a" },
-        .{ .resolver = "r2", .dir = "a", .rule = "lib", .name = "a" },
+        .{ .plugin = "r1", .dir = "a", .rule = "lib", .name = "a" },
+        .{ .plugin = "r2", .dir = "a", .rule = "lib", .name = "a" },
     }, &diag));
-    try testing.expectEqualStrings("resolvers \"r1\" and \"r2\" both return //a:a", diag.get().?);
+    try testing.expectEqualStrings("plugins \"r1\" and \"r2\" both return //a:a", diag.get().?);
     try testing.expectError(error.SyncConflict, plan(arena.allocator(), &.{
-        .{ .resolver = "r", .dir = "a", .rule = "lib", .name = "a", .provides = &.{"k"} },
-        .{ .resolver = "r", .dir = "b", .rule = "lib", .name = "b", .provides = &.{"k"} },
+        .{ .plugin = "r", .dir = "a", .rule = "lib", .name = "a", .provides = &.{"k"} },
+        .{ .plugin = "r", .dir = "b", .rule = "lib", .name = "b", .provides = &.{"k"} },
     }, &diag));
 }
 
@@ -1548,7 +1548,7 @@ test "a package dir is in scope when an include pattern covers it or names a fil
     try testing.expect(!scope.covers(""));
 }
 
-test "parseResolveResponse checks the protocol, the scope and the resolver's error" {
+test "parseResolveResponse checks the protocol, the scope and the plugin's error" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1562,19 +1562,19 @@ test "parseResolveResponse checks the protocol, the scope and the resolver's err
     try testing.expectEqualStrings("k", ok[0].deps[0].import);
     try testing.expectEqualStrings("libs/b", ok[0].deps[1].target.dir);
 
-    try testing.expectError(error.ResolverFailed, parseResolveResponse(a, "r", "{\"error\":\"cannot parse a.ts\"}", scope, &diag));
-    try testing.expectEqualStrings("resolver \"r\" failed: cannot parse a.ts", diag.get().?);
+    try testing.expectError(error.SyncPluginFailed, parseResolveResponse(a, "r", "{\"error\":\"cannot parse a.ts\"}", scope, &diag));
+    try testing.expectEqualStrings("plugin \"r\" failed: cannot parse a.ts", diag.get().?);
 
     const cases = [_]struct { json: []const u8, msg: []const u8 }{
         .{ .json = "{\"protocol\":1,\"packages\":[]}", .msg = "response protocol is not 3" },
-        .{ .json = "{\"protocol\":3,\"packages\":[{\"dir\":\"libs/vendor/x\",\"targets\":[]}]}", .msg = "package dir \"libs/vendor/x\" is outside the resolver's include/exclude" },
+        .{ .json = "{\"protocol\":3,\"packages\":[{\"dir\":\"libs/vendor/x\",\"targets\":[]}]}", .msg = "package dir \"libs/vendor/x\" is outside the plugin's include/exclude" },
         .{ .json = "{\"protocol\":3,\"packages\":[{\"dir\":\"libs/../x\",\"targets\":[]}]}", .msg = "package dir \"libs/../x\" is not a normalized workspace-relative path" },
         .{ .json = "{\"protocol\":3,\"packages\":[{\"dir\":\"libs/a\",\"targets\":[{\"rule\":\"a b\",\"name\":\"a\"}]}]}", .msg = "rule \"a b\" is not a bare KDL identifier" },
         .{ .json = "not json", .msg = "response is not valid JSON" },
     };
     for (cases) |case| {
-        try testing.expectError(error.InvalidResolverOutput, parseResolveResponse(a, "r", case.json, scope, &diag));
-        const want = try std.fmt.allocPrint(a, "resolver \"r\" broke protocol 3: {s}", .{case.msg});
+        try testing.expectError(error.InvalidSyncPluginOutput, parseResolveResponse(a, "r", case.json, scope, &diag));
+        const want = try std.fmt.allocPrint(a, "plugin \"r\" broke protocol 3: {s}", .{case.msg});
         try testing.expectEqualStrings(want, diag.get().?);
     }
 }
@@ -1599,7 +1599,7 @@ test "rewrite refuses to create a target the plugin may only maintain, and maint
     var diag = Diagnostic.init(testing.allocator);
     defer diag.deinit();
     const want: []const Desired = &.{.{ .rule = "bun_test", .name = "test", .deps = &.{"//q:q"}, .existing_only = "ts" }};
-    try testing.expectError(error.InvalidResolverOutput, rewrite(a, "p", "lib \"a\"\n", want, &diag));
+    try testing.expectError(error.InvalidSyncPluginOutput, rewrite(a, "p", "lib \"a\"\n", want, &diag));
     try testing.expectEqualStrings("plugin \"ts\" returned //p:test, a bun_test target p/BUILD.kdl lacks; the plugin declares that it only maintains existing bun_test targets", diag.get().?);
     const kept = try rewrite(a, "p", "bun_test \"test\"\n", want, &diag);
     try testing.expectEqualStrings("bun_test \"test\" {\n    deps \"//q:q\"\n}\n", kept.source);

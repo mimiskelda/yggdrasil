@@ -404,7 +404,7 @@ const Fill = struct {
 const testing = std.testing;
 
 const store_fixture = @import("store_fixture_plugin");
-const sync_fixture = @import("sync_fixture_resolver");
+const sync_fixture = @import("sync_fixture_plugin");
 const TestRegistry = package_store.TestRegistry;
 const TestWorkspace = package_store.TestWorkspace;
 const wat_fixture = @import("../rule_host/wat_fixture.zig");

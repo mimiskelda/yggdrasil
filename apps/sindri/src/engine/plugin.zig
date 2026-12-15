@@ -262,13 +262,13 @@ test "query refuses a module without sindri_plugin, and one missing its memory" 
     defer host.deinit();
     var diag = Diagnostic.init(std.testing.allocator);
     defer diag.deinit();
-    const resolver = try wasm_host.wat2wasm(a,
+    const legacy = try wasm_host.wat2wasm(a,
         \\(module (memory (export "memory") 1)
         \\  (func (export "sindri_alloc") (param i32) (result i32) (i32.const 1024))
         \\  (func (export "sindri_resolve") (param i32 i32) (result i64) (i64.const 0)))
     );
-    try std.testing.expectError(error.PluginCapabilityMissing, query(a, &host, try host.moduleFor(resolver, null), "resolver", &diag));
-    try std.testing.expectEqualStrings("plugin \"resolver\" does not export `sindri_plugin`, so it is not a Sindri plugin", diag.get().?);
+    try std.testing.expectError(error.PluginCapabilityMissing, query(a, &host, try host.moduleFor(legacy, null), "legacy", &diag));
+    try std.testing.expectEqualStrings("plugin \"legacy\" does not export `sindri_plugin`, so it is not a Sindri plugin", diag.get().?);
 
     const bare = try wasm_host.wat2wasm(a, "(module (func (export \"sindri_plugin\") (param i32 i32) (result i64) (i64.const 0)))");
     try std.testing.expectError(error.WasmMissingExport, query(a, &host, try host.moduleFor(bare, null), "bare", &diag));

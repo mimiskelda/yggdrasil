@@ -48,7 +48,7 @@ First event of every file.
 
 ### `targets_selected`
 
-The targets a build starts from, once loading is done. `sync` writes it for the resolver modules it builds.
+The targets a build starts from, once loading is done. `sync` writes it for the sync plugin modules it builds.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
