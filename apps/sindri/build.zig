@@ -91,49 +91,10 @@ pub fn build(b: *std.Build) void {
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
 
-    const fixture_plugin = b.addExecutable(.{
-        .name = "sync_fixture_plugin",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/testdata/sync_fixture_plugin.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
-            .optimize = .ReleaseSmall,
-        }),
-    });
-    fixture_plugin.entry = .disabled;
-    fixture_plugin.rdynamic = true;
     const fixture_files = b.addWriteFiles();
-    _ = fixture_files.addCopyFile(fixture_plugin.getEmittedBin(), "sync_fixture_plugin.wasm");
-    const fixture_mod = b.createModule(.{
-        .root_source_file = fixture_files.add("sync_fixture_plugin.zig", "pub const wasm = @embedFile(\"sync_fixture_plugin.wasm\");\n"),
-    });
-    const store_fixture = b.addExecutable(.{
-        .name = "store_fixture_plugin",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/testdata/store_fixture_plugin.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
-            .optimize = .ReleaseSmall,
-        }),
-    });
-    store_fixture.entry = .disabled;
-    store_fixture.rdynamic = true;
-    _ = fixture_files.addCopyFile(store_fixture.getEmittedBin(), "store_fixture_plugin.wasm");
-    const store_fixture_mod = b.createModule(.{
-        .root_source_file = fixture_files.add("store_fixture_plugin.zig", "pub const wasm = @embedFile(\"store_fixture_plugin.wasm\");\n"),
-    });
-    const affected_fixture = b.addExecutable(.{
-        .name = "affected_fixture_plugin",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/testdata/affected_fixture_plugin.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
-            .optimize = .ReleaseSmall,
-        }),
-    });
-    affected_fixture.entry = .disabled;
-    affected_fixture.rdynamic = true;
-    _ = fixture_files.addCopyFile(affected_fixture.getEmittedBin(), "affected_fixture_plugin.wasm");
-    const affected_fixture_mod = b.createModule(.{
-        .root_source_file = fixture_files.add("affected_fixture_plugin.zig", "pub const wasm = @embedFile(\"affected_fixture_plugin.wasm\");\n"),
-    });
+    const fixture_mod = fixturePlugin(b, fixture_files, "sync_fixture_plugin");
+    const store_fixture_mod = fixturePlugin(b, fixture_files, "store_fixture_plugin");
+    const affected_fixture_mod = fixturePlugin(b, fixture_files, "affected_fixture_plugin");
     const sindri_test_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -165,6 +126,26 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit and integration tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+}
+
+fn fixturePlugin(b: *std.Build, files: *std.Build.Step.WriteFile, comptime name: []const u8) *std.Build.Module {
+    const wasm_target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding });
+    const sdk = b.createModule(.{ .root_source_file = b.path("../../libs/zig/sindri-plugin/src/root.zig"), .target = wasm_target, .optimize = .ReleaseSmall });
+    const plugin = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/engine/testdata/" ++ name ++ ".zig"),
+            .target = wasm_target,
+            .optimize = .ReleaseSmall,
+            .imports = &.{.{ .name = "sindri_plugin", .module = sdk }},
+        }),
+    });
+    plugin.entry = .disabled;
+    plugin.rdynamic = true;
+    _ = files.addCopyFile(plugin.getEmittedBin(), name ++ ".wasm");
+    return b.createModule(.{
+        .root_source_file = files.add(name ++ ".zig", "pub const wasm = @embedFile(\"" ++ name ++ ".wasm\");\n"),
+    });
 }
 
 const WasmtimeSource = enum { option, platform_default };

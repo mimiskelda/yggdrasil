@@ -1,29 +1,26 @@
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const sdk = @import("sindri_plugin");
 
-const gpa = std.heap.wasm_allocator;
+pub const panic = sdk.wasm.panic;
 
-export fn sindri_alloc(len: i32) i32 {
-    const buf = gpa.alloc(u8, @intCast(len)) catch unreachable;
-    return @intCast(@intFromPtr(buf.ptr));
+comptime {
+    sdk.wasm.exportPlugin("store fixture", .{ .plugin = plugin, .store = store });
 }
 
-export fn sindri_plugin(_: i32, _: i32) i64 {
-    return pack("{\"protocol\":1,\"capabilities\":{\"store\":4}}");
+fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
+    return sdk.reply.handshake(a, input, .{ .store = protocol });
 }
 
-export fn sindri_store(ptr: i32, len: i32) i64 {
-    const input = @as([*]const u8, @ptrFromInt(@as(usize, @intCast(ptr))))[0..@intCast(len)];
-    const out = respond(input) catch |err| failure("fixture: {s}", .{@errorName(err)});
-    return pack(out);
+fn store(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
+    return respond(a, input) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => failure(a, "fixture: {s}", .{@errorName(err)}),
+    };
 }
 
-fn pack(out: []const u8) i64 {
-    return (@as(i64, @intCast(@intFromPtr(out.ptr))) << 32) | @as(i64, @intCast(out.len));
-}
-
-fn failure(comptime fmt: []const u8, args: anytype) []const u8 {
-    const msg = std.fmt.allocPrint(gpa, fmt, args) catch unreachable;
-    return std.json.Stringify.valueAlloc(gpa, .{ .protocol = protocol, .@"error" = msg }, .{}) catch unreachable;
+fn failure(a: Allocator, comptime fmt: []const u8, args: anytype) Allocator.Error![]const u8 {
+    return sdk.reply.json(a, .{ .protocol = protocol, .@"error" = try std.fmt.allocPrint(a, fmt, args) });
 }
 
 const protocol = 4;
@@ -43,8 +40,8 @@ const Pkg = struct {
         return p.kind == .file or p.kind == .checked_file;
     }
 
-    fn dest(p: Pkg) ![]const u8 {
-        return if (p.isFile()) std.fmt.allocPrint(gpa, "files/{s}", .{p.name}) else std.fmt.allocPrint(gpa, "pkgs/{s}", .{p.name});
+    fn dest(p: Pkg, a: Allocator) Allocator.Error![]const u8 {
+        return if (p.isFile()) std.fmt.allocPrint(a, "files/{s}", .{p.name}) else std.fmt.allocPrint(a, "pkgs/{s}", .{p.name});
     }
 };
 
@@ -53,7 +50,7 @@ const Lock = struct {
     modes: std.ArrayList([]const u8) = .empty,
     pkgs: std.ArrayList(Pkg) = .empty,
 
-    fn parse(lock: *Lock, text: []const u8) !void {
+    fn parse(lock: *Lock, a: Allocator, text: []const u8) !void {
         var lines = std.mem.splitScalar(u8, text, '\n');
         while (lines.next()) |raw| {
             var words = std.mem.tokenizeScalar(u8, raw, ' ');
@@ -62,11 +59,11 @@ const Lock = struct {
             if (std.mem.eql(u8, kind, "base")) {
                 lock.base = first;
             } else if (std.mem.eql(u8, kind, "mode")) {
-                try lock.modes.append(gpa, first);
+                try lock.modes.append(a, first);
             } else if (std.mem.eql(u8, kind, "pkg")) {
                 const pin = words.next() orelse return error.BadLockLine;
                 const pkg_kind: Kind = if (words.next()) |k| (std.meta.stringToEnum(Kind, k) orelse return error.BadLockLine) else .hashed;
-                try lock.pkgs.append(gpa, .{ .name = first, .sha256 = pin, .kind = pkg_kind });
+                try lock.pkgs.append(a, .{ .name = first, .sha256 = pin, .kind = pkg_kind });
             } else return error.BadLockLine;
         }
     }
@@ -90,52 +87,52 @@ const ArchiveOut = struct {
 
 const FileOut = struct { path: []const u8, contents: []const u8, executable: bool = false };
 
-fn respond(input: []const u8) ![]const u8 {
-    const request = (try std.json.parseFromSliceLeaky(std.json.Value, gpa, input, .{})).object;
+fn respond(a: Allocator, input: []const u8) ![]const u8 {
+    const request = (try std.json.parseFromSliceLeaky(std.json.Value, a, input, .{})).object;
     var lock: Lock = .{};
     var paths: std.ArrayList(u8) = .empty;
     for (request.get("lockfiles").?.array.items) |lf| {
-        try lock.parse(lf.object.get("contents").?.string);
-        try paths.print(gpa, "{s}\n", .{lf.object.get("path").?.string});
+        try lock.parse(a, lf.object.get("contents").?.string);
+        try paths.print(a, "{s}\n", .{lf.object.get("path").?.string});
     }
     const kind = request.get("request").?.string;
 
     if (std.mem.eql(u8, kind, "check")) {
-        if (lock.is("check-fails")) return failure("unpacked tree does not match the lock", .{});
+        if (lock.is("check-fails")) return failure(a, "unpacked tree does not match the lock", .{});
         const entries = request.get("listing").?.array.items;
         var verified: std.ArrayList([]const u8) = .empty;
         for (lock.pkgs.items) |p| {
-            const dest = try p.dest();
-            const prefix = try std.fmt.allocPrint(gpa, "{s}/", .{dest});
+            const dest = try p.dest(a);
+            const prefix = try std.fmt.allocPrint(a, "{s}/", .{dest});
             for (entries) |e| {
                 const path = e.object.get("path").?.string;
                 if (std.mem.eql(u8, path, dest) or std.mem.startsWith(u8, path, prefix)) break;
-            } else return failure("nothing unpacked for {s}", .{p.name});
-            if (p.isChecked() and !lock.is("unverified")) try verified.append(gpa, dest);
+            } else return failure(a, "nothing unpacked for {s}", .{p.name});
+            if (p.isChecked() and !lock.is("unverified")) try verified.append(a, dest);
         }
-        return std.json.Stringify.valueAlloc(gpa, .{ .protocol = protocol, .ok = true, .verified = verified.items }, .{});
+        return sdk.reply.json(a, .{ .protocol = protocol, .ok = true, .verified = verified.items });
     }
 
-    if (lock.is("error")) return failure("registry is down", .{});
-    if (lock.is("endless")) return "{\"protocol\":4,\"fetch\":[]}";
-    if (lock.is("file-url")) return "{\"protocol\":4,\"fetch\":[\"file:///etc/passwd\"]}";
+    if (lock.is("error")) return failure(a, "registry is down", .{});
+    if (lock.is("endless")) return sdk.reply.json(a, .{ .protocol = protocol, .fetch = &[_][]const u8{} });
+    if (lock.is("file-url")) return sdk.reply.json(a, .{ .protocol = protocol, .fetch = &[_][]const u8{"file:///etc/passwd"} });
     const round = request.get("round").?.integer;
     if (lock.is("too-many-urls")) {
         var urls: std.ArrayList([]const u8) = .empty;
-        for (0..65) |i| try urls.append(gpa, try std.fmt.allocPrint(gpa, "{s}/u{d}", .{ lock.base, i }));
-        return std.json.Stringify.valueAlloc(gpa, .{ .protocol = protocol, .fetch = urls.items }, .{});
+        for (0..65) |i| try urls.append(a, try std.fmt.allocPrint(a, "{s}/u{d}", .{ lock.base, i }));
+        return sdk.reply.json(a, .{ .protocol = protocol, .fetch = urls.items });
     }
     if (round == 0) {
-        const index = try std.fmt.allocPrint(gpa, "{s}/index.json", .{lock.base});
-        return std.json.Stringify.valueAlloc(gpa, .{ .protocol = protocol, .fetch = &[_][]const u8{index} }, .{});
+        const index = try std.fmt.allocPrint(a, "{s}/index.json", .{lock.base});
+        return sdk.reply.json(a, .{ .protocol = protocol, .fetch = &[_][]const u8{index} });
     }
 
     const response = request.get("responses").?.array.items[0].object;
     const status = response.get("status").?.integer;
-    if (status != 200) return failure("index.json returned HTTP {d}", .{status});
-    const index = (try std.json.parseFromSliceLeaky(std.json.Value, gpa, response.get("body").?.string, .{})).object;
+    if (status != 200) return failure(a, "index.json returned HTTP {d}", .{status});
+    const index = (try std.json.parseFromSliceLeaky(std.json.Value, a, response.get("body").?.string, .{})).object;
 
-    var out: std.Io.Writer.Allocating = .init(gpa);
+    var out: std.Io.Writer.Allocating = .init(a);
     var jws: std.json.Stringify = .{ .writer = &out.writer, .options = .{ .emit_null_optional_fields = false } };
     try jws.beginObject();
     try jws.objectField("protocol");
@@ -147,20 +144,20 @@ fn respond(input: []const u8) ![]const u8 {
     var names: std.ArrayList(u8) = .empty;
     var inside: std.ArrayList([]const u8) = .empty;
     for (lock.pkgs.items) |p| {
-        try names.print(gpa, "{s}\n", .{p.name});
+        try names.print(a, "{s}\n", .{p.name});
         const sri_prefix = "sha512-";
         const sha = if (!lock.is("unpinned-hash"))
             p.sha256
         else if (std.mem.startsWith(u8, p.sha256, sri_prefix)) blk: {
-            const other = try gpa.dupe(u8, p.sha256);
+            const other = try a.dupe(u8, p.sha256);
             other[sri_prefix.len] = if (other[sri_prefix.len] == 'A') 'B' else 'A';
             break :blk other;
         } else blk: {
-            const flipped = try gpa.dupe(u8, p.sha256);
+            const flipped = try a.dupe(u8, p.sha256);
             std.mem.reverse(u8, flipped);
             break :blk flipped;
         };
-        const dest = if (lock.is("escape-dest")) "../escape" else try p.dest();
+        const dest = if (lock.is("escape-dest")) "../escape" else try p.dest(a);
         const integrity = !p.isChecked() and std.mem.startsWith(u8, sha, sri_prefix);
         try jws.write(ArchiveOut{
             .url = index.get(p.name).?.string,
@@ -172,7 +169,7 @@ fn respond(input: []const u8) ![]const u8 {
             .dest = dest,
             .normalize = if (lock.is("normalize") or (p.isFile() and lock.is("file-normalize"))) true else null,
         });
-        if (p.isFile() and lock.is("file-inside")) try inside.append(gpa, try std.fmt.allocPrint(gpa, "{s}/x", .{dest}));
+        if (p.isFile() and lock.is("file-inside")) try inside.append(a, try std.fmt.allocPrint(a, "{s}/x", .{dest}));
     }
     try jws.endArray();
     try jws.objectField("files");
