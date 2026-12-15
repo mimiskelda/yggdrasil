@@ -21,7 +21,7 @@ The largest legitimate responses Sindri asks for:
 - A unary call stops reading once its whole response body would pass the limit.
 - A streaming call refuses a frame whose length prefix passes the limit, before it buffers any of its payload, so a stream holds at most one message of that size; the number of messages is not limited, since `ByteStream.Read` streams a blob of any size to a file.
 
-Either fails with `error.ResponseTooLarge`. `grpc.last_oversize` keeps the limit and the endpoint, and the remote cache warning and the `Execute` diagnostic name them: `ResponseTooLarge: a response from https://cache.example.com passed the 67108864-byte limit`.
+Either fails with `error.ResponseTooLarge`. `grpc.last_oversize` keeps the limit and the endpoint, and the remote cache warning and the remote executor's diagnostic (cache lookup, upload and `Execute`) name them: `ResponseTooLarge: a response from https://cache.example.com passed the 67108864-byte limit`.
 
 64 MiB is four times the largest batch Sindri requests and sixteen times the receive limit servers are built to respect, and it bounds memory per call.
 
