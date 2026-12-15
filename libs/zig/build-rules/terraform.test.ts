@@ -127,6 +127,47 @@ test('validate fails offline, saying why, when a module needs a downloaded provi
   assert.match(validate.output, /live: init failed offline\. terraform_validate runs in Sindri's sandbox without network/);
 });
 
+test('test runs tofu test offline in a cached test action, with a test-only helper module', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  const first = sindri(root, ['test', '//tested:test']);
+  assert.equal(first.status, 0, first.output);
+  assert.match(first.output, /Success! 2 passed, 0 failed\./);
+  assert.match(first.output, /- test\.tests\.main\.helper in tests\/helper\n/);
+  assert.ok(!fs.existsSync(path.join(root, 'tested', '.terraform')), 'test wrote into the workspace');
+
+  const again = sindri(root, ['test', '//tested:test']);
+  assert.equal(again.status, 0, again.output);
+  assert.match(again.output, /\/\/tested:test\s+PASSED \(cached\)/);
+  assert.match(again.output, /1 test: 1 passed \(1 cached\)/);
+
+  const tests = path.join(root, 'tested', 'tests', 'main.tftest.hcl');
+  fs.writeFileSync(tests, fs.readFileSync(tests, 'utf8').replace('output.message == "hello test"', 'output.message == "goodbye test"'));
+  const failing = sindri(root, ['test', '//tested:test']);
+  assert.notEqual(failing.status, 0, failing.output);
+  assert.match(failing.output, /the module greets by name/);
+  assert.match(failing.output, /Failure! 1 passed, 1 failed\./);
+  assert.doesNotMatch(failing.output, /^\s*tested: init failed offline/m);
+});
+
+test('fmt-check fails on a badly formatted test file and fmt rewrites it', { timeout: 15 * 60_000 }, (t) => {
+  const root = workspace(t);
+  const clean = sindri(root, ['build', '//tested:fmt-check']);
+  assert.equal(clean.status, 0, clean.output);
+  assert.match(clean.output, /tested is formatted/);
+
+  const tests = path.join(root, 'tested', 'tests', 'main.tftest.hcl');
+  fs.appendFileSync(tests, '\nrun "padded" {\n    command=plan\n  variables {\n    name = "padded"\n  }\n}\n');
+  const check = sindri(root, ['build', '//tested:fmt-check']);
+  assert.notEqual(check.status, 0, check.output);
+  assert.match(check.output, /command=plan/);
+
+  const fmt = sindri(root, ['run', '//tested:fmt']);
+  assert.equal(fmt.status, 0, fmt.output);
+  assert.match(fs.readFileSync(tests, 'utf8'), /\n {2}command = plan\n/);
+  const again = sindri(root, ['build', '//tested:fmt-check']);
+  assert.equal(again.status, 0, again.output);
+});
+
 test('plan, a dry-run apply, apply and destroy run the root module in the workspace with arguments after --', { timeout: 15 * 60_000 }, (t) => {
   const root = workspace(t);
   const plan = sindri(root, ['run', '//live:plan', '--', '-var=name=plan']);
@@ -315,6 +356,26 @@ test('validate installs a fake provider offline from the plugin store and gets a
   assert.notEqual(again.status, 0, again.output);
   assert.match(again.output, instantiationFailure);
   assert.equal(registry.requests.length, 3, registry.requests.join('\n'));
+});
+
+test('test installs a fake provider offline from the plugin store and gets as far as starting it', { timeout: 15 * 60_000 }, async (t) => {
+  const registry = await fakeRegistry(t);
+  const root = storeWorkspace(t);
+  writeModule(root, 'fake', {
+    'main.tf': requiring({ fake: registry.source }),
+    '.terraform.lock.hcl': lockFor(registry.source, [registry.h1, registry.zh]),
+  });
+  fs.mkdirSync(path.join(root, 'fake', 'tests'));
+  fs.writeFileSync(path.join(root, 'fake', 'tests', 'main.tftest.hcl'), 'run "plans" {\n  command = plan\n}\n');
+  fs.appendFileSync(path.join(root, 'fake', 'BUILD.kdl'), '\nterraform_test "test" {\n    deps ":fake"\n    srcs {\n        glob "tests/**"\n    }\n}\n');
+
+  const run = await sindriAsync(root, ['test', '//fake:test']);
+  assert.notEqual(run.status, 0, run.output);
+  assert.doesNotMatch(run.output, /^\s*fake: init failed offline/m);
+  assert.match(run.output, /OpenTofu has been successfully initialized!/);
+  assert.doesNotMatch(run.output, /not found in any of the search locations/);
+  assert.match(run.output, instantiationFailure);
+  assert.equal(registry.requests.filter((r) => r.startsWith('/files/')).length, 1, registry.requests.join('\n'));
 });
 
 test('validate fails with the store hint when the module requires a provider its lock does not pin', { timeout: 15 * 60_000 }, async (t) => {

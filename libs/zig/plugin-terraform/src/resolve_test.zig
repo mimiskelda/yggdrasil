@@ -63,12 +63,14 @@ fn expectResolved(files: []const File, skips: Skips, expected: []const []const u
     var out: std.ArrayList([]const u8) = .empty;
     for (try runWith(a, files, skips)) |p| {
         if (std.mem.eql(u8, p.rule, resolve.rule)) continue;
-        try testing.expect(p.files == null and p.srcs.len == 0 and p.globs.len == 0 and p.deps.len == 1);
+        try testing.expect(p.srcs.len == 0 and p.deps.len == 1);
         const d = p.deps[0].target;
         try testing.expectEqualStrings(p.dir, d.dir);
         var line: std.ArrayList(u8) = .empty;
         try line.print(a, "{s}:{s} {s} -> :{s}", .{ p.dir, p.name, p.rule, d.name });
         for (p.attrs) |attr| try line.print(a, " {s}={s}", .{ attr.key, attr.value });
+        if (p.globs.len > 0) try line.print(a, " globs={s}", .{try std.mem.join(a, ",", p.globs)});
+        if (p.files) |owned| try line.print(a, " files={s}", .{try std.mem.join(a, ",", owned)});
         try out.append(a, line.items);
     }
     try testing.expectEqualDeep(expected, out.items);
@@ -743,7 +745,7 @@ test "declare lists terraform_module as required and every companion as a defaul
         \\{"protocol":3,"request":"declare"}
     ), .{});
     try testing.expectEqual(3, got.protocol);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "**/BUILD.kdl", "**/.terraform.lock.hcl", "**/modules.json", "**/*.tf", "**/*.tofu", "**/*.tf.json", "**/*.tofu.json" }), got.files);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "**/BUILD.kdl", "**/.terraform.lock.hcl", "**/modules.json", "**/*.tf", "**/*.tofu", "**/*.tf.json", "**/*.tofu.json", "**/*.tftest.hcl", "**/*.tftest.json" }), got.files);
     try testing.expectEqual(0, got.options.len);
     var lines: std.ArrayList([]const u8) = .empty;
     for (got.rules) |r| {
@@ -755,6 +757,7 @@ test "declare lists terraform_module as required and every companion as a defaul
         "terraform_fmt_check default fmt-check",
         "terraform_fmt default fmt",
         "terraform_validate default validate",
+        "terraform_test default test",
         "terraform_plan default plan",
         "terraform_apply default apply",
         "terraform_destroy default destroy",
@@ -791,4 +794,126 @@ test "respond refuses another sync protocol, the protocol 1 files request and an
     try testing.expectEqualStrings(
         \\{"protocol":3,"error":"malformed request"}
     , try root.respond(a, "{\"request\":\"declare\"}"));
+}
+
+test "a module with a test file in tests/ gets test, and its fmt-check takes the formatted files under tests/" {
+    try expectTargets(&.{
+        .{ .path = "kms/.terraform.lock.hcl", .contents = "" },
+        .{ .path = "kms/main.tf", .contents = "resource \"aws_kms_key\" \"this\" {}\n" },
+        .{ .path = "kms/tests/key.tftest.hcl", .contents = "mock_provider \"aws\" {}\n" },
+        .{ .path = "kms/tests/policy.tftest.json", .contents = "{}" },
+        .{ .path = "kms/tests/evaluator/BUILD.kdl", .contents = "terraform_module \"evaluator\" {}\n" },
+        .{ .path = "kms/tests/evaluator/main.tf", .contents = "module \"kms\" {\n  source = \"../..\"\n}\n" },
+        .{ .path = "kms/tests/fixtures/data.tf.json", .contents = "{}" },
+        .{ .path = "kms/tests/fixtures/extra.tofu", .contents = "" },
+    }, &.{
+        "kms:fmt-check terraform_fmt_check -> :kms globs=tests/**/*.tf,tests/**/*.tftest.hcl,tests/**/*.tofu files=tests/evaluator/main.tf,tests/fixtures/extra.tofu,tests/key.tftest.hcl",
+        "kms:fmt terraform_fmt -> :kms",
+        "kms:validate terraform_validate -> :kms",
+        "kms:test terraform_test -> :kms globs=tests/**",
+        "kms:plan terraform_plan -> :kms",
+        "kms:apply terraform_apply -> :kms",
+        "kms:destroy terraform_destroy -> :kms",
+    });
+}
+
+test "a test file at the workspace root's tests/ belongs to the root module" {
+    try expectTargets(&.{
+        .{ .path = "main.tf", .contents = "resource \"terraform_data\" \"x\" {}\n" },
+        .{ .path = "tests/main.tftest.hcl", .contents = "" },
+    }, &.{
+        ":fmt-check terraform_fmt_check -> :root globs=tests/**/*.tftest.hcl files=tests/main.tftest.hcl",
+        ":fmt terraform_fmt -> :root",
+        ":validate terraform_validate -> :root",
+        ":test terraform_test -> :root globs=tests/**",
+        ":plan terraform_plan -> :root",
+        ":apply terraform_apply -> :root",
+        ":destroy terraform_destroy -> :root",
+    });
+}
+
+test "directories under a module's tests/ are not modules: their calls make no dep and no caller" {
+    try expectSummary(&.{
+        .{ .path = "kms/main.tf", .contents = "" },
+        .{ .path = "kms/tests/evaluator/main.tf", .contents = "module \"kms\" {\n  source = \"../..\"\n}\n" },
+        .{ .path = "kms/tests/.terraform.lock.hcl", .contents = "" },
+        .{ .path = "infra/tests/main.tf", .contents = "" },
+    }, &.{
+        "terraform_module infra/tests:tests globs=*.tf files=main.tf deps=",
+        "terraform_module kms:kms globs=*.tf files=main.tf deps=",
+    });
+}
+
+test "no test without a test file directly in tests/, nor without validate, nor under a taken name" {
+    try expectTargets(&.{
+        .{ .path = "fixtures-only/main.tf", .contents = "" },
+        .{ .path = "fixtures-only/tests/fixtures/main.tf", .contents = "" },
+        .{ .path = "fixtures-only/tests/nested/deep.tftest.hcl", .contents = "" },
+        .{ .path = "beside/main.tf", .contents = "" },
+        .{ .path = "beside/main.tftest.hcl", .contents = "" },
+        .{ .path = "unlocked/main.tf", .contents = "resource \"aws_vpc\" \"v\" {}\n" },
+        .{ .path = "unlocked/tests/a.tftest.hcl", .contents = "" },
+        .{ .path = "taken/BUILD.kdl", .contents = "terraform_module \"taken\" {}\nrun_test \"test\" {}\n" },
+        .{ .path = "taken/main.tf", .contents = "" },
+        .{ .path = "taken/tests/a.tftest.hcl", .contents = "" },
+        .{ .path = "kept/BUILD.kdl", .contents = "terraform_module \"kept\" {}\nterraform_test \"unit\" {}\n" },
+        .{ .path = "kept/main.tf", .contents = "resource \"aws_vpc\" \"v\" {}\n" },
+    }, &.{
+        "beside:fmt-check terraform_fmt_check -> :beside",
+        "beside:fmt terraform_fmt -> :beside",
+        "beside:validate terraform_validate -> :beside",
+        "beside:plan terraform_plan -> :beside",
+        "beside:apply terraform_apply -> :beside",
+        "beside:destroy terraform_destroy -> :beside",
+        "fixtures-only:fmt-check terraform_fmt_check -> :fixtures-only globs=tests/**/*.tf,tests/**/*.tftest.hcl files=tests/fixtures/main.tf,tests/nested/deep.tftest.hcl",
+        "fixtures-only:fmt terraform_fmt -> :fixtures-only",
+        "fixtures-only:validate terraform_validate -> :fixtures-only",
+        "fixtures-only:plan terraform_plan -> :fixtures-only",
+        "fixtures-only:apply terraform_apply -> :fixtures-only",
+        "fixtures-only:destroy terraform_destroy -> :fixtures-only",
+        "kept:fmt-check terraform_fmt_check -> :kept",
+        "kept:fmt terraform_fmt -> :kept",
+        "kept:unit terraform_test -> :kept globs=tests/**",
+        "kept:plan terraform_plan -> :kept",
+        "kept:apply terraform_apply -> :kept",
+        "kept:destroy terraform_destroy -> :kept",
+        "taken:fmt-check terraform_fmt_check -> :taken globs=tests/**/*.tftest.hcl files=tests/a.tftest.hcl",
+        "taken:fmt terraform_fmt -> :taken",
+        "taken:validate terraform_validate -> :taken",
+        "taken:plan terraform_plan -> :taken",
+        "taken:apply terraform_apply -> :taken",
+        "taken:destroy terraform_destroy -> :taken",
+        "unlocked:fmt-check terraform_fmt_check -> :unlocked globs=tests/**/*.tftest.hcl files=tests/a.tftest.hcl",
+        "unlocked:fmt terraform_fmt -> :unlocked",
+        "unlocked:plan terraform_plan -> :unlocked",
+        "unlocked:apply terraform_apply -> :unlocked",
+        "unlocked:destroy terraform_destroy -> :unlocked",
+    });
+}
+
+test "a vendored module's test takes modules, as its validate does, and skipping terraform_test removes it" {
+    const files = [_]File{
+        .{ .path = "live/main.tf", .contents = "module \"label\" {\n  source = \"cloudposse/label/null\"\n}\n" },
+        .{ .path = "live/terraform_modules/modules.json", .contents = "{}" },
+        .{ .path = "live/tests/a.tftest.hcl", .contents = "" },
+    };
+    try expectTargets(&files, &.{
+        "live:fmt-check terraform_fmt_check -> :live globs=tests/**/*.tftest.hcl files=tests/a.tftest.hcl",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live modules=terraform_modules",
+        "live:test terraform_test -> :live modules=terraform_modules globs=tests/**",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
+        "live:modules-vendor terraform_modules_vendor -> :live",
+    });
+    try expectSkipping(&files, .{ .list = &.{.{ .rule = "terraform_test", .in = &.{"**"} }} }, &.{
+        "live:fmt-check terraform_fmt_check -> :live globs=tests/**/*.tftest.hcl files=tests/a.tftest.hcl",
+        "live:fmt terraform_fmt -> :live",
+        "live:validate terraform_validate -> :live modules=terraform_modules",
+        "live:plan terraform_plan -> :live",
+        "live:apply terraform_apply -> :live",
+        "live:destroy terraform_destroy -> :live",
+        "live:modules-vendor terraform_modules_vendor -> :live",
+    });
 }

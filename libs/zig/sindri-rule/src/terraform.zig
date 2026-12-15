@@ -74,22 +74,43 @@ pub fn inModule(ctx: *Context, t: Tool, dir: []const u8, subcommand: []const u8)
     return (try Cmd.init(t.binary).arg(ctx, try ctx.print("-chdir={s}", .{dir}))).arg(ctx, subcommand);
 }
 
+pub const tests_dir = "tests";
+
+pub fn testsPath(ctx: *Context, dir: []const u8) Error![]const u8 {
+    return vendoredPath(ctx, dir, tests_dir);
+}
+
 pub fn fmtCmd(ctx: *Context, t: Tool, dir: []const u8) Error!Cmd {
     return (try (try Cmd.init(t.binary).arg(ctx, "fmt")).rest(ctx)).arg(ctx, dir);
 }
 
+pub fn fmtSteps(ctx: *Context, t: Tool, dir: []const u8) Error![]const Step {
+    const tests = try (try (try (try Cmd.init(t.binary).arg(ctx, "fmt")).rest(ctx)).flag(ctx, "-recursive")).arg(ctx, try testsPath(ctx, dir));
+    return ctx.list(Step, &.{ .{ .run = try fmtCmd(ctx, t, dir) }, try ifTests(ctx, dir, tests) });
+}
+
 pub fn fmtCheckSteps(ctx: *Context, t: Tool, dir: []const u8) Error![]const Step {
-    const check = try (try (try (try Cmd.init(t.binary).arg(ctx, "fmt")).flag(ctx, "-check")).flag(ctx, "-diff")).arg(ctx, dir);
+    const check = try (try (try Cmd.init(t.binary).arg(ctx, "fmt")).flag(ctx, "-check")).flag(ctx, "-diff");
+    const tests = try (try check.flag(ctx, "-recursive")).arg(ctx, try testsPath(ctx, dir));
     const done = try (try Cmd.init("printf").arg(ctx, "%s is formatted\\n")).arg(ctx, dir);
     return ctx.list(Step, &.{
         .{ .scratch = try ctx.list([]const u8, &.{"HOME"}) },
-        .{ .run = check },
+        .{ .run = try check.arg(ctx, dir) },
+        try ifTests(ctx, dir, tests),
         .{ .run = done },
     });
 }
 
+fn ifTests(ctx: *Context, dir: []const u8, cmd: Cmd) Error!Step {
+    return .{ .script = .{ .lines = try ctx.list([]const u8, &.{try ctx.print("if [ -d {s} ]; then {s}; fi", .{ try cmd_mod.shellQuote(ctx, try testsPath(ctx, dir)), try cmd.shellLine(ctx) })}) } };
+}
+
 pub fn rejectProviders(ctx: *Context, input: Input) Error!void {
-    try attr.reject(ctx, input, "providers", "attribute 'providers' was removed: terraform_validate takes the providers from its terraform_module's store, defined by the module's own " ++ lock_name);
+    try rejectProvidersFor(ctx, input, "terraform_validate");
+}
+
+pub fn rejectProvidersFor(ctx: *Context, input: Input, comptime rule_name: []const u8) Error!void {
+    try attr.reject(ctx, input, "providers", "attribute 'providers' was removed: " ++ rule_name ++ " takes the providers from its terraform_module's store, defined by the module's own " ++ lock_name);
 }
 
 pub fn validateStores(ctx: *Context, m: Module) Error![]const root.StoreRequest {
@@ -133,6 +154,20 @@ pub fn validateSteps(ctx: *Context, t: Tool, dir: []const u8) Error![]const Step
 
 pub fn validateStepsWith(ctx: *Context, t: Tool, module_info: Module, m: Modules) Error![]const Step {
     const dir = module_info.dir;
+    return ctx.concat(Step, &.{ try offlineInitSteps(ctx, t, module_info, m, "terraform_validate"), &.{
+        .{ .run = try (try inModule(ctx, t, dir, "validate")).flag(ctx, "-no-color") },
+        .{ .run = try (try Cmd.init("printf").arg(ctx, "%s is valid\\n")).arg(ctx, dir) },
+    } });
+}
+
+pub fn testStepsWith(ctx: *Context, t: Tool, module_info: Module, m: Modules) Error![]const Step {
+    return ctx.concat(Step, &.{ try offlineInitSteps(ctx, t, module_info, m, "terraform_test"), &.{
+        .{ .run = try (try inModule(ctx, t, module_info.dir, "test")).flag(ctx, "-no-color") },
+    } });
+}
+
+pub fn offlineInitSteps(ctx: *Context, t: Tool, module_info: Module, m: Modules, rule_name: []const u8) Error![]const Step {
+    const dir = module_info.dir;
     const plain_init = try (try (try (try inModule(ctx, t, dir, "init")).flag(ctx, "-backend=false")).flag(ctx, "-input=false")).flag(ctx, "-no-color");
     const init = switch (m) {
         .not_vendored => plain_init,
@@ -147,15 +182,15 @@ pub fn validateStepsWith(ctx: *Context, t: Tool, module_info: Module, m: Modules
         scratch = builtin_scratch;
         init_cmd = try builtinInit(ctx, init);
         hint = switch (m) {
-            .not_vendored => try offlineHint(ctx, dir),
-            .vendored => |v| try ctx.print("{s}: init failed offline. {s} {s}", .{ dir, builtin_sentence, try modulesSentence(ctx, dir, v) }),
+            .not_vendored => try offlineHint(ctx, dir, rule_name),
+            .vendored => |v| try ctx.print("{s}: init failed offline. {s} {s}", .{ dir, try builtinSentence(ctx, rule_name), try modulesSentence(ctx, dir, v) }),
         };
     } else {
         scratch = store_scratch;
         init_cmd = try storeInit(ctx, init);
         hint = switch (m) {
-            .not_vendored => try storeHint(ctx, dir, module_info.store),
-            .vendored => |v| try ctx.print("{s} {s}", .{ try storeHint(ctx, dir, module_info.store), try modulesSentence(ctx, dir, v) }),
+            .not_vendored => try storeHint(ctx, dir, module_info.store, rule_name),
+            .vendored => |v| try ctx.print("{s} {s}", .{ try storeHint(ctx, dir, module_info.store, rule_name), try modulesSentence(ctx, dir, v) }),
         };
     }
     var steps: std.ArrayList(Step) = .empty;
@@ -174,8 +209,6 @@ pub fn validateStepsWith(ctx: *Context, t: Tool, module_info: Module, m: Modules
         .lines = try ctx.list([]const u8, &.{try ctx.print("if ! {s}; then printf '%s\\n' \"$sindri_offline\" >&2; exit 1; fi", .{try init_cmd.shellLine(ctx)})}),
         .vars = try ctx.list(action.ScriptVar, &.{.{ .name = "sindri_offline", .value = .{ .lit = hint } }}),
     } });
-    try steps.append(ctx.arena, .{ .run = try (try inModule(ctx, t, dir, "validate")).flag(ctx, "-no-color") });
-    try steps.append(ctx.arena, .{ .run = try (try Cmd.init("printf").arg(ctx, "%s is valid\\n")).arg(ctx, dir) });
     return steps.items;
 }
 
@@ -245,9 +278,17 @@ pub fn cachedCheck(ctx: *Context, input: Input, t: Tool, steps: []const Step, en
 }
 
 pub fn cachedCheckWith(ctx: *Context, input: Input, toolchains: []const []const u8, stores: []const root.StoreRequest, steps: []const Step, env: []const EnvVar) Error!Output {
+    return target.asCheck(ctx, try cachedAction(ctx, input, toolchains, stores, steps, env));
+}
+
+pub fn cachedTestWith(ctx: *Context, input: Input, toolchains: []const []const u8, stores: []const root.StoreRequest, steps: []const Step, env: []const EnvVar) Error!Output {
+    return target.asTest(ctx, try cachedAction(ctx, input, toolchains, stores, steps, env));
+}
+
+fn cachedAction(ctx: *Context, input: Input, toolchains: []const []const u8, stores: []const root.StoreRequest, steps: []const Step, env: []const EnvVar) Error!Output {
     var a = try (try (try action.Action.init(0).steps(ctx, steps)).toolchains(ctx, toolchains)).stores(ctx, stores);
     for (env) |e| a = try a.env(ctx, e.key, e.value);
-    return target.asCheck(ctx, .{
+    return .{
         .depsets = try ctx.list(root.DepsetDecl, &.{ try target.inputsDepset(ctx, input), .{} }),
         .actions = try ctx.list(root.Action, &.{try a.build(ctx)}),
         .run_spec = .{
@@ -256,7 +297,7 @@ pub fn cachedCheckWith(ctx: *Context, input: Input, toolchains: []const []const 
             .input_depset = 1,
         },
         .providers = try ctx.list(Provider, &.{try target.defaultInfo(ctx, 1)}),
-    });
+    };
 }
 
 pub const Change = enum { plan, apply, destroy };
@@ -291,7 +332,9 @@ fn storeInit(ctx: *Context, init: Cmd) Error!Cmd {
     return (try init.flag(ctx, "-lockfile=readonly")).args(ctx, &.{Arg.optEqOf("-plugin-dir", .{ .toolchain = store_role })});
 }
 
-const builtin_sentence = "terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and does not download providers.";
+fn builtinSentence(ctx: *Context, rule_name: []const u8) Error![]const u8 {
+    return ctx.print("{s} runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and does not download providers.", .{rule_name});
+}
 
 fn modulesSentence(ctx: *Context, dir: []const u8, vendored: []const u8) Error![]const u8 {
     return ctx.print("It takes the module's remote modules from {s}, vendored by `sindri run {s}`; when tofu reports a module not installed or changed requirements, run it and commit the result.", .{ try vendoredPath(ctx, dir, vendored), try vendorLabel(ctx, dir) });
@@ -318,12 +361,12 @@ fn vendorDirError(comptime key: []const u8) []const u8 {
     return "attribute '" ++ key ++ "' must be a relative path inside the module directory: letters, digits, '.', '_', '-' and '/', with no empty components, none starting with '.' and none named node_modules or sindri-out, which Sindri skips";
 }
 
-fn offlineHint(ctx: *Context, dir: []const u8) Error![]const u8 {
-    return ctx.print("{s}: init failed offline. terraform_validate runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and local modules, and does not download providers or remote modules.", .{dir});
+fn offlineHint(ctx: *Context, dir: []const u8, rule_name: []const u8) Error![]const u8 {
+    return ctx.print("{s}: init failed offline. {s} runs in Sindri's sandbox without network: it supports built-in providers (such as terraform_data) and local modules, and does not download providers or remote modules.", .{ dir, rule_name });
 }
 
-fn storeHint(ctx: *Context, dir: []const u8, label: []const u8) Error![]const u8 {
-    return ctx.print("{s}: init failed offline. terraform_validate takes the module's providers from the store {s} defines from {s}; a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed.", .{ dir, label, try vendoredPath(ctx, dir, lock_name) });
+fn storeHint(ctx: *Context, dir: []const u8, label: []const u8, rule_name: []const u8) Error![]const u8 {
+    return ctx.print("{s}: init failed offline. {s} takes the module's providers from the store {s} defines from {s}; a lock that no longer matches required_providers must be updated with tofu init -upgrade or tofu providers lock and committed.", .{ dir, rule_name, label, try vendoredPath(ctx, dir, lock_name) });
 }
 
 fn planOnDryRun(ctx: *Context, plan: Cmd, change: Cmd) Error!Step {

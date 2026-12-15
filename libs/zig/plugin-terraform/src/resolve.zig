@@ -13,9 +13,15 @@ pub const vendor_rule = "terraform_modules_vendor";
 pub const default_vendor_dir = "terraform_modules";
 pub const manifest_name = "modules.json";
 
-pub const file_globs = [_][]const u8{ "**/BUILD.kdl", "**/" ++ lock_name, "**/" ++ manifest_name, "**/*.tf", "**/*.tofu", "**/*.tf.json", "**/*.tofu.json" };
+pub const tests_dir = "tests";
+
+pub const file_globs = [_][]const u8{ "**/BUILD.kdl", "**/" ++ lock_name, "**/" ++ manifest_name, "**/*.tf", "**/*.tofu", "**/*.tf.json", "**/*.tofu.json", "**/*" ++ test_extensions[0], "**/*" ++ test_extensions[1] };
 
 const extensions = [_][]const u8{ ".tf", ".tofu", ".tf.json", ".tofu.json" };
+
+const test_extensions = [_][]const u8{ ".tftest.hcl", ".tftest.json" };
+
+const formatted_extensions = [_][]const u8{ ".tf", ".tofu", ".tftest.hcl" };
 
 pub const File = struct {
     path: []const u8,
@@ -30,17 +36,20 @@ pub const Package = sync.Target;
 
 pub const Error = error{InvalidInput} || Allocator.Error;
 
-pub const When = enum { every, validate, root, vendor };
+pub const When = enum { every, validate, tests, root, vendor };
 
-pub const Companion = struct { rule: []const u8, name: []const u8, when: When, about: []const u8 };
+pub const TestSrcs = enum { none, formatted, all };
+
+pub const Companion = struct { rule: []const u8, name: []const u8, when: When, about: []const u8, test_srcs: TestSrcs = .none };
 
 const every_module = "every directory with Terraform files";
 const root_module = "a root module: one no other module in scope calls";
 
 pub const companions = [_]Companion{
-    .{ .rule = "terraform_fmt_check", .name = "fmt-check", .when = .every, .about = every_module },
+    .{ .rule = "terraform_fmt_check", .name = "fmt-check", .when = .every, .about = every_module, .test_srcs = .formatted },
     .{ .rule = "terraform_fmt", .name = "fmt", .when = .every, .about = every_module },
     .{ .rule = "terraform_validate", .name = "validate", .when = .validate, .about = "a module whose local module calls all resolve, whose providers are pinned by its own lock file and whose remote modules are vendored" },
+    .{ .rule = "terraform_test", .name = "test", .when = .tests, .about = "a module with a test file in its tests directory for which terraform_validate is created", .test_srcs = .all },
     .{ .rule = "terraform_plan", .name = "plan", .when = .root, .about = root_module },
     .{ .rule = "terraform_apply", .name = "apply", .when = .root, .about = root_module },
     .{ .rule = "terraform_destroy", .name = "destroy", .when = .root, .about = root_module },
@@ -61,6 +70,12 @@ const Target = struct { rule: []const u8, name: []const u8 };
 const State = enum { unknown, visiting, yes, no };
 
 const Closure = enum { local, providers, remote };
+
+const Tests = struct {
+    runnable: bool = false,
+    formatted: std.ArrayList([]const u8) = .empty,
+    globs: std.ArrayList([]const u8) = .empty,
+};
 
 const Build = struct {
     targets: []const Target = &.{},
@@ -99,7 +114,7 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
     var vendor_dirs: std.StringHashMapUnmanaged([]const u8) = .empty;
     var parsed: std.StringHashMapUnmanaged(Build) = .empty;
     for (order) |dir| {
-        if (vendorOwner(&vendor_dirs, dir) != null) continue;
+        if (vendorOwner(&vendor_dirs, dir) != null or testsOwner(&dirs, dir) != null) continue;
         const build = try readBuild(a, builds.get(dir), message);
         try parsed.put(a, dir, build);
         try vendor_dirs.put(a, try join(a, dir, build.vendor), dir);
@@ -108,10 +123,26 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
     var by_dir: std.StringArrayHashMapUnmanaged(*Module) = .empty;
     var locks: std.StringHashMapUnmanaged(void) = .empty;
     var vendored: std.StringHashMapUnmanaged(void) = .empty;
+    var tests_of: std.StringHashMapUnmanaged(*Tests) = .empty;
     for (files) |f| {
         const dir = dirname(f.path);
         if (vendorOwner(&vendor_dirs, dir) != null) {
             if (std.mem.eql(u8, basename(f.path), manifest_name)) if (vendor_dirs.get(dir)) |owner| try vendored.put(a, owner, {});
+            continue;
+        }
+        if (testsOwner(&dirs, dir)) |owner| {
+            const entry = try tests_of.getOrPut(a, owner);
+            if (!entry.found_existing) {
+                entry.value_ptr.* = try a.create(Tests);
+                entry.value_ptr.*.* = .{};
+            }
+            const tests = entry.value_ptr.*;
+            const own_tests = try join(a, owner, tests_dir);
+            if (testExtensionOf(f.path) != null and std.mem.eql(u8, dir, own_tests)) tests.runnable = true;
+            if (formattedExtensionOf(f.path)) |ext| {
+                try tests.formatted.append(a, f.path[if (owner.len == 0) 0 else owner.len + 1..]);
+                try tests.globs.append(a, try std.mem.concat(a, u8, &.{ tests_dir, "/**/*", ext }));
+            }
             continue;
         }
         if (std.mem.eql(u8, basename(f.path), lock_name)) {
@@ -199,12 +230,15 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
         const providers = local and closure(&by_dir, m, .providers);
         const remote = local and closure(&by_dir, m, .remote);
         const validate_attrs: []const Attr = if (remote) try a.dupe(Attr, &.{.{ .key = "modules", .value = m.vendor }}) else &.{};
+        const validates = local and (!providers or locks.contains(m.dir)) and (!remote or vendored.contains(m.dir));
+        const tests = tests_of.get(m.dir);
         for (companions) |c| {
             if (skips.has(c.rule, m.dir)) continue;
             const name = existing(m.targets, c.rule, c.name) orelse name: {
                 const wanted = switch (c.when) {
                     .every => true,
-                    .validate => local and (!providers or locks.contains(m.dir)) and (!remote or vendored.contains(m.dir)),
+                    .validate => validates,
+                    .tests => validates and tests != null and tests.?.runnable,
                     .root => !called.contains(m.dir),
                     .vendor => remote and !called.contains(m.dir),
                 };
@@ -212,8 +246,17 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
                 try taken.put(a, c.name, {});
                 break :name c.name;
             };
-            const attrs: []const Attr = if (c.when == .validate) validate_attrs else &.{};
-            try out.append(a, .{ .dir = m.dir, .rule = c.rule, .name = name, .deps = module_dep, .attrs = attrs });
+            const attrs: []const Attr = if (c.when == .validate or c.when == .tests) validate_attrs else &.{};
+            var package: Package = .{ .dir = m.dir, .rule = c.rule, .name = name, .deps = module_dep, .attrs = attrs };
+            switch (c.test_srcs) {
+                .none => {},
+                .all => package.globs = &.{tests_dir ++ "/**"},
+                .formatted => if (tests) |found| if (found.formatted.items.len > 0) {
+                    package.globs = try sortedUnique(a, found.globs.items);
+                    package.files = try sortedUnique(a, found.formatted.items);
+                },
+            }
+            try out.append(a, package);
         }
     }
     std.mem.sort(Package, out.items, {}, struct {
@@ -287,6 +330,19 @@ fn readBuild(a: Allocator, build: ?File, message: *[]const u8) Error!Build {
     return .{ .targets = out.items, .vendor = vendor orelse default_vendor_dir };
 }
 
+fn testsOwner(dirs: *const std.StringArrayHashMapUnmanaged(void), dir: []const u8) ?[]const u8 {
+    var start: usize = 0;
+    while (start <= dir.len) {
+        const end = std.mem.indexOfScalarPos(u8, dir, start, '/') orelse dir.len;
+        if (std.mem.eql(u8, dir[start..end], tests_dir)) {
+            const parent = if (start == 0) "" else dir[0 .. start - 1];
+            if (dirs.contains(parent)) return parent;
+        }
+        start = end + 1;
+    }
+    return null;
+}
+
 fn isVendorDir(path: []const u8) bool {
     for (path) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-/", c) == null) return false;
     var it = std.mem.splitScalar(u8, path, '/');
@@ -333,6 +389,18 @@ fn extensionOf(path: []const u8) ?[]const u8 {
         if (name.len > ext.len and std.mem.endsWith(u8, name, ext) and (found == null or ext.len > found.?.len)) found = ext;
     }
     return found;
+}
+
+fn testExtensionOf(path: []const u8) ?[]const u8 {
+    for (test_extensions) |ext| if (std.mem.endsWith(u8, basename(path), ext) and basename(path).len > ext.len) return ext;
+    return null;
+}
+
+fn formattedExtensionOf(path: []const u8) ?[]const u8 {
+    if (testExtensionOf(path)) |ext| return if (std.mem.eql(u8, ext, ".tftest.hcl")) ext else null;
+    const ext = extensionOf(path) orelse return null;
+    for (formatted_extensions) |f| if (std.mem.eql(u8, f, ext)) return ext;
+    return null;
 }
 
 fn fail(a: Allocator, message: *[]const u8, comptime fmt: []const u8, args: anytype) Error {
