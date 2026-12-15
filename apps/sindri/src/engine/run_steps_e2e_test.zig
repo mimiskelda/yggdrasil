@@ -5,6 +5,8 @@ const pipeline = @import("pipeline.zig");
 const build_events = @import("build_events.zig");
 const test_report = @import("test_report.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
+const toolchains_mod = @import("toolchains.zig");
+const fetch = @import("../cas/fetch.zig");
 
 fn withProvider(comptime template: []const u8, comptime name: []const u8) []const u8 {
     return template[0 .. template.len - 2] ++ ",{\"name\":\"" ++ name ++ "\",\"fields\":[]}]}";
@@ -260,4 +262,132 @@ test "a failed run step among several, or one killed by a signal, is named in th
     defer sig.deinit();
     try std.testing.expectEqual(@as(i32, -15), sig.exit_code);
     try std.testing.expectEqualStrings("run target //s:sig was killed by signal 15", fx.diag.get().?);
+}
+
+fn withToolchain(comptime template: []const u8, comptime name: []const u8) []const u8 {
+    const marker = "\"input_depset\":0}";
+    const at = std.mem.indexOf(u8, template, marker).?;
+    return template[0..at] ++ "\"input_depset\":0,\"toolchains\":[\"" ++ name ++ "\"]}" ++ template[at + marker.len ..];
+}
+
+const HeldFetches = struct {
+    server: Io.net.Server,
+    thread: std.Thread = undefined,
+    port: u16 = 0,
+    stopping: std.atomic.Value(bool) = .init(false),
+
+    const Conn = struct {
+        stream: Io.net.Stream,
+        recv_buf: [4096]u8,
+        send_buf: [4096]u8,
+        reader: Io.net.Stream.Reader,
+        writer: Io.net.Stream.Writer,
+        http: std.http.Server,
+        req: std.http.Server.Request,
+
+        fn accept(c: *Conn, server: *Io.net.Server) !void {
+            const io = std.testing.io;
+            c.stream = try server.accept(io);
+            errdefer c.stream.close(io);
+            c.reader = c.stream.reader(io, &c.recv_buf);
+            c.writer = c.stream.writer(io, &c.send_buf);
+            c.http = .init(&c.reader.interface, &c.writer.interface);
+            c.req = try c.http.receiveHead();
+        }
+
+        fn wants(c: *const Conn, path: []const u8) bool {
+            return std.mem.endsWith(u8, c.req.head.target, path);
+        }
+
+        fn notFound(c: *Conn) void {
+            c.req.respond("not found", .{ .status = .not_found, .keep_alive = false }) catch {};
+            c.stream.close(std.testing.io);
+        }
+    };
+
+    fn start(self: *HeldFetches) !void {
+        const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        self.* = .{ .server = try addr.listen(std.testing.io, .{ .reuse_address = true }) };
+        self.port = self.server.socket.address.getPort();
+        self.thread = try std.Thread.spawn(.{}, loop, .{self});
+    }
+
+    fn stop(self: *HeldFetches) void {
+        const io = std.testing.io;
+        self.stopping.store(true, .release);
+        if (Io.net.IpAddress.parseIp4("127.0.0.1", self.port)) |addr| {
+            if (addr.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+        } else |_| {}
+        self.thread.join();
+        self.server.deinit(io);
+    }
+
+    fn loop(self: *HeldFetches) void {
+        var first: [2]Conn = undefined;
+        first[0].accept(&self.server) catch return;
+        first[1].accept(&self.server) catch {
+            first[0].notFound();
+            return;
+        };
+        const a, const b = if (first[0].wants("/a.tgz")) .{ &first[0], &first[1] } else .{ &first[1], &first[0] };
+        a.notFound();
+        var a_fetches: usize = 1;
+        var b_held = true;
+        while (!self.stopping.load(.acquire)) {
+            if (b_held and a_fetches >= fetch.download_attempts) {
+                b.notFound();
+                b_held = false;
+            }
+            var c: Conn = undefined;
+            c.accept(&self.server) catch {
+                if (self.stopping.load(.acquire)) break;
+                continue;
+            };
+            if (c.wants("/a.tgz")) a_fetches += 1;
+            c.notFound();
+        }
+        if (b_held) b.notFound();
+    }
+};
+
+test "two run steps failing at once each report their own diagnostic, and the returned error's is kept" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{
+        .{ .rule = "fetch_a_test", .name = "a", .script = "exit 0" },
+        .{ .rule = "fetch_b_test", .name = "b", .script = "exit 0" },
+    });
+    defer fx.deinit();
+    const io = fx.io;
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/fetch_a_test.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withToolchain(test_run, "probe_a")) });
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "rules/fetch_b_test.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withToolchain(test_run, "probe_b")) });
+
+    var server: HeldFetches = undefined;
+    try server.start();
+    defer server.stop();
+    const host = toolchains_mod.Platform.host;
+    const ws = try std.fmt.allocPrint(fx.gpa,
+        \\workspace "steps"
+        \\rules_dir "rules"
+        \\toolchain "probe_a" version="1" strip_components=1 {{
+        \\    path "bin"
+        \\    platform os="{s}" arch="{s}" url="http://127.0.0.1:{d}/a.tgz" sha256="{s}"
+        \\}}
+        \\toolchain "probe_b" version="1" strip_components=1 {{
+        \\    path "bin"
+        \\    platform os="{s}" arch="{s}" url="http://127.0.0.1:{d}/b.tgz" sha256="{s}"
+        \\}}
+        \\
+    , .{ host.os, host.arch, server.port, &@as([64]u8, @splat('a')), host.os, host.arch, server.port, &@as([64]u8, @splat('b')) });
+    defer fx.gpa.free(ws);
+    try fx.tmp.dir.writeFile(io, .{ .sub_path = "WORKSPACE.kdl", .data = ws });
+
+    const result = fx.tests(&.{ "//s:a", "//s:b" }, 2);
+    if (result) |out| {
+        fx.gpa.free(out);
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.HttpFailed, err);
+    const msg = fx.diag.get().?;
+    try std.testing.expect(std.mem.find(u8, msg, "'probe_a'") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "/a.tgz") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "probe_b") == null);
 }
