@@ -49,21 +49,9 @@ pub const File = struct {
     contents: []const u8,
 };
 
-pub const Dep = union(enum) {
-    import: []const u8,
-    target: struct { dir: []const u8, name: []const u8 },
-};
+pub const Dep = sdk.sync.Dep;
 
-pub const Package = struct {
-    dir: []const u8,
-    rule: []const u8,
-    name: []const u8,
-    srcs: []const []const u8,
-    globs: []const []const u8,
-    files: []const []const u8,
-    provides: []const []const u8,
-    deps: []const Dep,
-};
+pub const Package = sdk.sync.Target;
 
 pub const Error = error{InvalidInput} || Allocator.Error;
 

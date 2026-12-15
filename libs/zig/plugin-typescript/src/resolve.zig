@@ -33,21 +33,9 @@ pub const File = struct {
     contents: []const u8,
 };
 
-pub const Dep = union(enum) {
-    import: []const u8,
-    target: struct { dir: []const u8, name: []const u8 },
-};
+pub const Dep = sdk.sync.Dep;
 
-pub const Package = struct {
-    dir: []const u8,
-    rule: []const u8 = rule,
-    name: []const u8,
-    srcs: []const []const u8,
-    globs: []const []const u8,
-    files: ?[]const []const u8 = null,
-    provides: []const []const u8,
-    deps: []const Dep,
-};
+pub const Package = sdk.sync.Target;
 
 const Library = struct {
     name: []const u8,
@@ -216,6 +204,7 @@ pub fn resolve(a: Allocator, files: []const File, skips: sync.Skips, message: *[
         for (c.sources.items) |f| try owned.append(a, relative(c.dir, f.path));
         try out.append(a, .{
             .dir = c.dir,
+            .rule = rule,
             .name = c.libraryName(),
             .srcs = srcs,
             .globs = globs,

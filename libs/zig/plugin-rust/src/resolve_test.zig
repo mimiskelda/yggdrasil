@@ -55,8 +55,8 @@ fn expectDeps(a: std.mem.Allocator, p: resolve.Package, expected: []const []cons
     try testing.expectEqualDeep(expected, @as([]const []const u8, got.items));
 }
 
-fn expectStrings(expected: []const []const u8, got: []const []const u8) !void {
-    try testing.expectEqualDeep(expected, got);
+fn expectStrings(expected: []const []const u8, got: ?[]const []const u8) !void {
+    try testing.expectEqualDeep(@as(?[]const []const u8, expected), got);
 }
 
 const workspace_manifest =

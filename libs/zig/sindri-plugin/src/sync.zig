@@ -41,6 +41,28 @@ pub const Skips = struct {
     }
 };
 
+pub const Dep = union(enum) {
+    import: []const u8,
+    target: struct { dir: []const u8, name: []const u8 },
+};
+
+pub const Attr = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+pub const Target = struct {
+    dir: []const u8,
+    rule: []const u8,
+    name: []const u8,
+    srcs: []const []const u8 = &.{},
+    globs: []const []const u8 = &.{},
+    files: ?[]const []const u8 = null,
+    provides: []const []const u8 = &.{},
+    deps: []const Dep = &.{},
+    attrs: []const Attr = &.{},
+};
+
 pub const Declaration = struct {
     files: []const []const u8,
     paths: ?[]const []const u8 = null,
@@ -60,4 +82,68 @@ pub fn declare(a: Allocator, declaration: Declaration) Allocator.Error![]const u
 
 pub fn failure(a: Allocator, message: []const u8) Allocator.Error![]const u8 {
     return reply.json(a, .{ .protocol = protocol_version, .@"error" = message });
+}
+
+pub fn packages(a: Allocator, targets: []const Target) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    var jws: std.json.Stringify = .{ .writer = &out.writer };
+    writePackages(&jws, targets) catch return error.OutOfMemory;
+    return out.written();
+}
+
+fn writePackages(jws: *std.json.Stringify, targets: []const Target) std.Io.Writer.Error!void {
+    try jws.beginObject();
+    try jws.objectField("protocol");
+    try jws.write(protocol_version);
+    try jws.objectField("packages");
+    try jws.beginArray();
+    var i: usize = 0;
+    while (i < targets.len) {
+        const dir = targets[i].dir;
+        try jws.beginObject();
+        try jws.objectField("dir");
+        try jws.write(dir);
+        try jws.objectField("targets");
+        try jws.beginArray();
+        while (i < targets.len and std.mem.eql(u8, targets[i].dir, dir)) : (i += 1) try writeTarget(jws, targets[i]);
+        try jws.endArray();
+        try jws.endObject();
+    }
+    try jws.endArray();
+    try jws.endObject();
+}
+
+fn writeTarget(jws: *std.json.Stringify, t: Target) std.Io.Writer.Error!void {
+    try jws.beginObject();
+    try jws.objectField("rule");
+    try jws.write(t.rule);
+    try jws.objectField("name");
+    try jws.write(t.name);
+    try jws.objectField("srcs");
+    try jws.write(t.srcs);
+    try jws.objectField("globs");
+    try jws.write(t.globs);
+    if (t.files) |files| {
+        try jws.objectField("files");
+        try jws.write(files);
+    }
+    try jws.objectField("provides");
+    try jws.write(t.provides);
+    try jws.objectField("deps");
+    try jws.beginArray();
+    for (t.deps) |d| switch (d) {
+        .import => |key| try jws.write(.{ .import = key }),
+        .target => |target| try jws.write(.{ .dir = target.dir, .name = target.name }),
+    };
+    try jws.endArray();
+    if (t.attrs.len > 0) {
+        try jws.objectField("attrs");
+        try jws.beginObject();
+        for (t.attrs) |attr| {
+            try jws.objectField(attr.key);
+            try jws.write(attr.value);
+        }
+        try jws.endObject();
+    }
+    try jws.endObject();
 }
