@@ -42,9 +42,9 @@ pub const BlobReader = struct {
             r.discardAll(object.size + 1) catch return self.fail();
             return null;
         }
-        const bytes = r.readAllocAll(a, object.size) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return self.fail(),
+        const bytes = r.readAllocAll(a, object.size) catch |err| {
+            self.reset();
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.GitFailed;
         };
         const end = r.takeByte() catch return self.fail();
         if (end != '\n') return self.fail();
@@ -69,10 +69,14 @@ pub const BlobReader = struct {
     }
 
     fn fail(self: *BlobReader) error{GitFailed} {
+        self.reset();
+        return error.GitFailed;
+    }
+
+    fn reset(self: *BlobReader) void {
         self.broken = true;
         if (self.child) |*c| c.kill(self.io);
         self.child = null;
-        return error.GitFailed;
     }
 
     fn readOne(self: *BlobReader, a: Allocator, path: []const u8) Error!?[]const u8 {
