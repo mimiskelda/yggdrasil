@@ -6,8 +6,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 const LOCKED = 'HODDMIMIR_VALIDATE_LOCKED';
 const LOCK_FILE = '/tmp/hoddmimir-validate.lock';
-const SINDRI_TEST = '//apps/sindri:test';
-const MACOS_TOOLCHAIN_TESTS = ['./sindri', 'run', SINDRI_TEST, '--', '-Dtest-filter=toolchain', '-Dtest-filter=Sandbox'];
+const MACOS_TOOLCHAIN_TEST = '//apps/sindri:toolchain-test';
+const MACOS_TOOLCHAIN_TESTS = ['./sindri', 'run', MACOS_TOOLCHAIN_TEST];
 
 export interface Options {
   all: boolean;
@@ -46,7 +46,7 @@ export function validationSteps(options: Options, platform: string, arch: string
   const steps: Step[] = [
     { name: 'BUILD.kdl deps in sync', argv: ['./sindri', 'sync', '--check'] },
     { name: 'Comment ratchet', argv: ['bun', 'scripts/comment-ratchet.ts'] },
-    { name: options.all ? 'Every test' : 'Affected tests', argv: ['./sindri', 'test', ...scope, '//...'] },
+    { name: options.all ? 'Every test' : 'Affected tests', argv: ['./sindri', 'test', ...scope, '//...', `-${MACOS_TOOLCHAIN_TEST}`] },
     { name: options.all ? 'Every check' : 'Affected checks', argv: ['./sindri', 'check', ...scope, '//...'] },
   ];
   if (runsMacosToolchainTests(options, platform, sindriTestAffected)) {
@@ -102,8 +102,11 @@ function output(argv: string[]): string {
 }
 
 function querySindriTestAffected(): boolean {
-  const query = spawnSync('./sindri', ['query', '--affected', '--allow-empty', SINDRI_TEST], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-  return query.status !== 0 || query.stdout.split('\n').includes(SINDRI_TEST);
+  const query = spawnSync('./sindri', ['query', '--affected', '--allow-empty', MACOS_TOOLCHAIN_TEST], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  return query.status !== 0 || query.stdout.split('\n').includes(MACOS_TOOLCHAIN_TEST);
 }
 
 function lockPath(): string {

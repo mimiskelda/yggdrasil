@@ -15,6 +15,17 @@ zig_test "test" {
     toolchain_options "wasmtime-prefix=wasmtime"
 }
 
+// The toolchain, sandbox and process-group tests alone, uncached in the
+// workspace, without building `:test` first: the macOS toolchain job's tests
+// (reusable-macos-toolchains.yaml). CI on Linux skips it; `:test` runs them.
+zig_test "toolchain-test" {
+    deps ":sindri" "//libs/zig/kdl:package" "//libs/zig/curl:zig-cache" "//libs/zig/curl:c-libs" (keep)"//libs/zig/build-rules:zig-rules" (keep)"//libs/zig/sindri-rule:lib" (keep)"//libs/zig/sindri-plugin:lib"
+    srcs "build.zig" "build.zig.zon"
+    toolchain_options "wasmtime-prefix=wasmtime"
+    hermetic #false
+    flags "-Dtest-filter=toolchain" "-Dtest-filter=Sandbox" "-Dtest-filter=process_group"
+}
+
 // Performance benchmark of a Sindri binary on a generated fixture; see README.md,
 // "Benchmarks". `./sindri run //apps/sindri:bench -- --sindri <binary>`.
 bun_run "bench" {

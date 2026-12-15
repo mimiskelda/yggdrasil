@@ -91,7 +91,7 @@ jobs:
           else
             gh issue create --title "$TITLE" --body "$body
 
-          Run the same tests locally on darwin arm64 with \`./sindri run //apps/sindri:test -- -Dtest-filter=toolchain -Dtest-filter=Sandbox\`, fix main, and close this issue (decision 0231)."
+          Run the same tests locally on darwin arm64 with \`./sindri run //apps/sindri:toolchain-test\`, fix main, and close this issue (decision 0231)."
           fi
 
   linux-arm64-sindri:
