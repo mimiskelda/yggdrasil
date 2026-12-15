@@ -657,8 +657,9 @@ pub const RemoteExecutor = struct {
         io: Io,
         allocator: Allocator,
         digests: []const CasDigest,
+        diag: ?*diagnostic.Diagnostic,
     ) !void {
-        try self.client.fetchIntoCas(io, allocator, self.cas, digests);
+        self.client.fetchIntoCas(io, allocator, self.cas, digests) catch |err| return reportOversize(diag, err);
     }
 
     pub fn batchable(self: *const RemoteExecutor, digest: CasDigest) bool {
@@ -666,6 +667,19 @@ pub const RemoteExecutor = struct {
     }
 
     pub fn downloadBlobToFile(
+        self: *RemoteExecutor,
+        io: Io,
+        allocator: Allocator,
+        digest: CasDigest,
+        dest_dir: Io.Dir,
+        rel_path: []const u8,
+        is_executable: bool,
+        diag: ?*diagnostic.Diagnostic,
+    ) !void {
+        return self.downloadBlobToFileInner(io, allocator, digest, dest_dir, rel_path, is_executable) catch |err| return reportOversize(diag, err);
+    }
+
+    fn downloadBlobToFileInner(
         self: *RemoteExecutor,
         io: Io,
         allocator: Allocator,
@@ -2275,12 +2289,12 @@ test "downloadBlobToFile refuses an output path that is absolute or leaves the o
     const escape = try std.fmt.allocPrint(gpa, "{s}/abs.txt", .{root});
     defer gpa.free(escape);
     for ([_][]const u8{ "../escape.txt", "a/../../escape.txt", escape }) |p| {
-        try std.testing.expectError(error.InvalidOutputPath, executor.downloadBlobToFile(io, gpa, d, out, p, false));
+        try std.testing.expectError(error.InvalidOutputPath, executor.downloadBlobToFile(io, gpa, d, out, p, false, null));
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "out/escape.txt", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "abs.txt", .{}));
 
-    try executor.downloadBlobToFile(io, gpa, d, out, "pkg/ok.txt", false);
+    try executor.downloadBlobToFile(io, gpa, d, out, "pkg/ok.txt", false, null);
     const body = try out.readFileAlloc(io, "pkg/ok.txt", gpa, .unlimited);
     defer gpa.free(body);
     try std.testing.expectEqualStrings("payload", body);

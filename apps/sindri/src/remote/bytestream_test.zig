@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const cache_client = @import("cache_client.zig");
+const diagnostic = @import("../diagnostic/diagnostic.zig");
+const executor = @import("executor.zig");
 const grpc = @import("grpc.zig");
 const proto = @import("proto.zig");
 const http_blobs_test = @import("http_blobs_test.zig");
@@ -453,4 +455,63 @@ test "native gRPC: a streamed ByteStream message over the response limit fails t
     const want = try std.fmt.bufPrint(&want_buf, "a response from {s} passed the {d}-byte limit", .{ h.endpoint, limit });
     var got_buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings(want, try std.fmt.bufPrint(&got_buf, "{f}", .{&grpc.last_oversize}));
+}
+
+test "native gRPC: output downloads over the response limit name the limit and the server in the diagnostic" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const plan = [_]ByteStreamStub.Reply{ .store, .store, .store };
+    var seen: [plan.len]ByteStreamStub.Seen = @splat(.{});
+    var h: Harness = undefined;
+    try h.start(gpa, &plan, &seen);
+    defer h.deinit(gpa);
+
+    var local: TestCas = undefined;
+    try local.init(gpa);
+    defer local.deinit();
+    const blob: [3 * ByteStreamStub.read_chunk]u8 = @splat('o');
+    const digest = try local.cas.putBytes(io, &blob);
+
+    var uploader = try CacheClient.init(gpa, h.grpc_client.transport(), .{ .batch_blob_threshold = 16 });
+    defer uploader.deinit();
+    try uploader.uploadBlobs(io, gpa, &local.cas, &.{}, &.{digest});
+
+    const limit = ByteStreamStub.read_chunk / 2;
+    var tight = try grpc.GrpcClient.initWithOptions(gpa, h.endpoint, .{
+        .wire = .grpc,
+        .http_version = .negotiate,
+        .bearer_token = token,
+        .connect_timeout_ms = 5_000,
+        .timeout_ms = 60_000,
+        .max_response_bytes = limit,
+    });
+    defer tight.deinit();
+
+    var fresh: TestCas = undefined;
+    try fresh.init(gpa);
+    defer fresh.deinit();
+    var remote = try executor.RemoteExecutor.init(gpa, tight.transport(), &fresh.cas, .{ .batch_blob_threshold = 16 });
+    defer remote.deinit();
+
+    var want_buf: [160]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "ResponseTooLarge: a response from {s} passed the {d}-byte limit", .{ h.endpoint, limit });
+
+    var prepare_diag = diagnostic.Diagnostic.init(gpa);
+    defer prepare_diag.deinit();
+    grpc.last_oversize = .{};
+    try std.testing.expectError(error.ResponseTooLarge, remote.ensureBlobsInLocalCas(io, gpa, &.{digest}, &prepare_diag));
+    try std.testing.expectEqualStrings(want, prepare_diag.get().?);
+
+    var out = std.testing.tmpDir(.{});
+    defer out.cleanup();
+    var materialize_diag = diagnostic.Diagnostic.init(gpa);
+    defer materialize_diag.deinit();
+    grpc.last_oversize = .{};
+    try std.testing.expectError(error.ResponseTooLarge, remote.downloadBlobToFile(io, gpa, digest, out.dir, "pkg/out.bin", false, &materialize_diag));
+    try std.testing.expectEqualStrings(want, materialize_diag.get().?);
+    h.join();
+
+    try std.testing.expect(!fresh.cas.contains(io, digest));
+    try std.testing.expectError(error.FileNotFound, out.dir.statFile(io, "pkg/out.bin", .{}));
 }
