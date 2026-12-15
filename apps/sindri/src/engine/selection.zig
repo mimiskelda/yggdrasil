@@ -213,9 +213,7 @@ pub const PackageIndex = struct {
             try todo.append(a, widest);
         }
         if (todo.items.len == 0) return;
-        const counts = try a.alloc(usize, todo.items.len);
-        @memset(counts, 0);
-        try walk(io, self.gpa, a, root_dir, todo.items, self.walk_excludes, &self.packages, counts);
+        try walk(io, self.gpa, a, root_dir, todo.items, self.walk_excludes, &self.packages);
         self.stats.walks += 1;
         try self.walked.appendSlice(a, todo.items);
     }
@@ -1280,7 +1278,6 @@ fn walk(
     patterns: []const pattern_mod.Pattern,
     excludes: []const pattern_mod.Pattern,
     found: *std.StringArrayHashMapUnmanaged(void),
-    matched_counts: []usize,
 ) !void {
     var frontier: std.ArrayList([]const u8) = .empty;
     if (!subtreeExcluded(excludes, "")) try frontier.append(a, "");
@@ -1300,10 +1297,10 @@ fn walk(
         for (visits) |*v| {
             if (v.err) |err| return err;
             if (v.has_build) {
-                for (patterns, 0..) |p, i| {
+                for (patterns) |p| {
                     if (p.matchesPackage(v.rel)) {
-                        matched_counts[i] += 1;
                         try found.put(a, try a.dupe(u8, v.rel), {});
+                        break;
                     }
                 }
             }
