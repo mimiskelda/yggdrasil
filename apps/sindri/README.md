@@ -1103,7 +1103,7 @@ A sync plugin is a Wasm module with no access to the disk, network, clock or env
 
 - **Exports:** `memory`; `sindri_alloc(len: i32) -> i32`, which returns a pointer to `len` writable bytes; and `sindri_resolve(ptr: i32, len: i32) -> i64`, which reads a UTF-8 JSON request at `[ptr, ptr + len)` and returns `(out_ptr << 32) | out_len` of a UTF-8 JSON response. It also exports `sindri_plugin` with the same ABI, listing `"sync": 3` among its capabilities ([Plugins](#plugins)).
 - **Imports:** only `sindri.rule_error(ptr: i32, len: i32)`, optional, called with a message just before trapping. Every other import traps when called.
-- **Errors:** any response may be `{"error": "<message>"}`. `sync` then fails with `plugin "<name>" failed: <message>`, and a trap after `rule_error` is reported the same way.
+- **Errors:** any response may be `{"protocol": 3, "error": "<message>"}`, the envelope of the other capabilities. Sindri still accepts it without `"protocol"`, which plugins released before this envelope send. `sync` then fails with `plugin "<name>" failed: <message>`, and a trap after `rule_error` is reported the same way.
 - **In Zig:** [sindri-plugin](../../libs/zig/sindri-plugin/README.md) exports these entry points from a plugin's handlers, answers `sindri_plugin`, and reports a panic through `rule_error`.
 
 Sindri calls `sindri_resolve` twice, each time on a fresh instance:

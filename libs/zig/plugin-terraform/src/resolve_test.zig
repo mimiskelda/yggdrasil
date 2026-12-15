@@ -792,7 +792,7 @@ test "respond refuses another sync protocol, the protocol 1 files request and an
         \\{"protocol":3,"error":"unknown request"}
     , try root.respond(a, "{\"protocol\":3,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
-        \\{"protocol":3,"error":"malformed request"}
+        \\{"protocol":3,"error":"malformed sync request"}
     , try root.respond(a, "{\"request\":\"declare\"}"));
 }
 

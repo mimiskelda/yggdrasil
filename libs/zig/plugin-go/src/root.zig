@@ -19,28 +19,12 @@ pub fn plugin(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
     return sdk.reply.handshake(a, input, .{ .sync = protocol_version, .store = store.protocol_version, .affected = affected.protocol_version });
 }
 
-const ResolveRequest = struct {
-    protocol: i64,
-    request: []const u8,
-    files: []const sync.File = &.{},
-    paths: ?[]const []const u8 = null,
-    skip: []const sdk.sync.Skip = &.{},
-};
-
 pub fn resolve(a: Allocator, input: []const u8) Allocator.Error![]const u8 {
-    const request = std.json.parseFromSliceLeaky(ResolveRequest, a, input, .{ .ignore_unknown_fields = true }) catch
-        return sdk.sync.failure(a, "malformed resolve request");
-    if (request.protocol != protocol_version)
-        return sdk.sync.failure(a, try std.fmt.allocPrint(a, "unsupported sync protocol {d}", .{request.protocol}));
-    if (std.mem.eql(u8, request.request, "declare")) return sdk.sync.declare(a, sync.declaration);
-    if (!std.mem.eql(u8, request.request, "resolve")) return sdk.sync.failure(a, "unknown request");
+    return sdk.sync.respond(a, input, sync.File, sync.declaration, resolveInput);
+}
 
-    var message: []const u8 = "";
-    const targets = sync.resolve(a, request.files, request.paths, .{ .list = request.skip }, &message) catch |err| switch (err) {
-        error.InvalidInput => return sdk.sync.failure(a, message),
-        error.OutOfMemory => return error.OutOfMemory,
-    };
-    return sdk.sync.packages(a, targets);
+fn resolveInput(a: Allocator, input: sdk.sync.Input(sync.File), message: *[]const u8) sdk.sync.Error![]const sdk.sync.Target {
+    return sync.resolve(a, input.files, input.paths, input.skips, message);
 }
 
 test {

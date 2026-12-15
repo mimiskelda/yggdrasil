@@ -344,7 +344,7 @@ test "a request of sync protocol 1, the old files request, an unknown request an
     const a = arena.allocator();
     try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"unsupported sync protocol 1\"}", try root.resolve(a, "{\"protocol\":1,\"request\":\"files\"}"));
     try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"unknown request\"}", try root.resolve(a, "{\"protocol\":3,\"request\":\"files\"}"));
-    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"malformed resolve request\"}", try root.resolve(a, "{"));
+    try testing.expectEqualStrings("{\"protocol\":3,\"error\":\"malformed sync request\"}", try root.resolve(a, "{"));
 }
 
 test "a rule skipped in the whole scope is never emitted" {
