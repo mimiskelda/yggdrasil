@@ -463,7 +463,7 @@ test "respond: sync protocol 1, the old files request and malformed JSON are ref
         \\{"protocol":3,"error":"unknown request"}
     , try root.respond(a, "{\"protocol\":3,\"request\":\"files\"}"));
     try testing.expectEqualStrings(
-        \\{"protocol":3,"error":"malformed request"}
+        \\{"protocol":3,"error":"malformed sync request"}
     , try root.respond(a, "{"));
 }
 

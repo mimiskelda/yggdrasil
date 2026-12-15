@@ -75,3 +75,41 @@ test "packages answers an empty resolve with no packages" {
     defer arena.deinit();
     try std.testing.expectEqualStrings("{\"protocol\":3,\"packages\":[]}", try sync.packages(arena.allocator(), &.{}));
 }
+
+const TestFile = struct { path: []const u8 };
+
+fn resolveTest(a: std.mem.Allocator, input: sync.Input(TestFile), message: *[]const u8) sync.Error![]const sync.Target {
+    if (input.files.len == 0) {
+        message.* = "no files";
+        return error.InvalidInput;
+    }
+    const targets = try a.alloc(sync.Target, input.files.len);
+    for (input.files, targets) |f, *t| t.* = .{
+        .dir = if (input.skips.has("lib", f.path)) "skipped" else f.path,
+        .rule = "lib",
+        .name = if (input.paths) |p| p[0] else "none",
+    };
+    return targets;
+}
+
+fn respondTest(a: std.mem.Allocator, input: []const u8) ![]const u8 {
+    return sync.respond(a, input, TestFile, .{ .files = &.{"*.x"}, .rules = &.{} }, resolveTest);
+}
+
+test "respond declares, resolves files, paths and skips, and answers every failure in the sync envelope" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { input: []const u8, want: []const u8 }{
+        .{ .input = "{\"protocol\":3,\"request\":\"declare\"}", .want = "{\"protocol\":3,\"files\":[\"*.x\"],\"rules\":[],\"options\":[]}" },
+        .{
+            .input = "{\"protocol\":3,\"request\":\"resolve\",\"files\":[{\"path\":\"a\"},{\"path\":\"b\"}],\"paths\":[\"p\"],\"skip\":[{\"rule\":\"lib\",\"in\":[\"b\"]}],\"other\":1}",
+            .want = "{\"protocol\":3,\"packages\":[{\"dir\":\"a\",\"targets\":[{\"rule\":\"lib\",\"name\":\"p\",\"srcs\":[],\"globs\":[],\"provides\":[],\"deps\":[]}]},{\"dir\":\"skipped\",\"targets\":[{\"rule\":\"lib\",\"name\":\"p\",\"srcs\":[],\"globs\":[],\"provides\":[],\"deps\":[]}]}]}",
+        },
+        .{ .input = "{\"protocol\":3,\"request\":\"resolve\"}", .want = "{\"protocol\":3,\"error\":\"no files\"}" },
+        .{ .input = "{\"protocol\":1,\"request\":\"files\"}", .want = "{\"protocol\":3,\"error\":\"unsupported sync protocol 1\"}" },
+        .{ .input = "{\"protocol\":3,\"request\":\"files\"}", .want = "{\"protocol\":3,\"error\":\"unknown request\"}" },
+        .{ .input = "{", .want = "{\"protocol\":3,\"error\":\"malformed sync request\"}" },
+    };
+    for (cases) |case| try std.testing.expectEqualStrings(case.want, try respondTest(a, case.input));
+}

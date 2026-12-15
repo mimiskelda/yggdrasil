@@ -1564,6 +1564,8 @@ test "parseResolveResponse checks the protocol, the scope and the plugin's error
 
     try testing.expectError(error.SyncPluginFailed, parseResolveResponse(a, "r", "{\"error\":\"cannot parse a.ts\"}", scope, &diag));
     try testing.expectEqualStrings("plugin \"r\" failed: cannot parse a.ts", diag.get().?);
+    try testing.expectError(error.SyncPluginFailed, parseResolveResponse(a, "r", "{\"protocol\":3,\"error\":\"malformed sync request\"}", scope, &diag));
+    try testing.expectEqualStrings("plugin \"r\" failed: malformed sync request", diag.get().?);
 
     const cases = [_]struct { json: []const u8, msg: []const u8 }{
         .{ .json = "{\"protocol\":1,\"packages\":[]}", .msg = "response protocol is not 3" },

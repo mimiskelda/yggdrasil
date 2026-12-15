@@ -84,6 +84,45 @@ pub fn failure(a: Allocator, message: []const u8) Allocator.Error![]const u8 {
     return reply.json(a, .{ .protocol = protocol_version, .@"error" = message });
 }
 
+pub const Error = error{InvalidInput} || Allocator.Error;
+
+pub fn Input(comptime File: type) type {
+    return struct {
+        files: []const File,
+        paths: ?[]const []const u8,
+        skips: Skips,
+    };
+}
+
+pub fn respond(
+    a: Allocator,
+    input: []const u8,
+    comptime File: type,
+    declaration: Declaration,
+    comptime resolve: fn (Allocator, Input(File), *[]const u8) Error![]const Target,
+) Allocator.Error![]const u8 {
+    const Request = struct {
+        protocol: i64,
+        request: []const u8,
+        files: []const File = &.{},
+        paths: ?[]const []const u8 = null,
+        skip: []const Skip = &.{},
+    };
+    const request = std.json.parseFromSliceLeaky(Request, a, input, .{ .ignore_unknown_fields = true }) catch
+        return failure(a, "malformed sync request");
+    if (request.protocol != protocol_version)
+        return failure(a, try std.fmt.allocPrint(a, "unsupported sync protocol {d}", .{request.protocol}));
+    if (std.mem.eql(u8, request.request, "declare")) return declare(a, declaration);
+    if (!std.mem.eql(u8, request.request, "resolve")) return failure(a, "unknown request");
+
+    var message: []const u8 = "";
+    const targets = resolve(a, .{ .files = request.files, .paths = request.paths, .skips = .{ .list = request.skip } }, &message) catch |err| switch (err) {
+        error.InvalidInput => return failure(a, message),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return packages(a, targets);
+}
+
 pub fn packages(a: Allocator, targets: []const Target) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     var jws: std.json.Stringify = .{ .writer = &out.writer };
