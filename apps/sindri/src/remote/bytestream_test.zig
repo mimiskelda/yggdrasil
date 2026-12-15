@@ -406,3 +406,51 @@ test "native gRPC: a local blob changed in place is refused before finish_write 
     try std.testing.expect(!h.stub.has_blob);
     try std.testing.expectEqual(@as(usize, 0), client.stats.blobs_uploaded_stream.load(.monotonic));
 }
+
+test "native gRPC: a streamed ByteStream message over the response limit fails the read and keeps nothing" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const plan = [_]ByteStreamStub.Reply{ .store, .store };
+    var seen: [plan.len]ByteStreamStub.Seen = @splat(.{});
+    var h: Harness = undefined;
+    try h.start(gpa, &plan, &seen);
+    defer h.deinit(gpa);
+
+    var local: TestCas = undefined;
+    try local.init(gpa);
+    defer local.deinit();
+    const blob: [3 * ByteStreamStub.read_chunk]u8 = @splat('b');
+    const digest = try local.cas.putBytes(io, &blob);
+
+    var uploader = try CacheClient.init(gpa, h.grpc_client.transport(), .{ .batch_blob_threshold = 16 });
+    defer uploader.deinit();
+    try uploader.uploadBlobs(io, gpa, &local.cas, &.{}, &.{digest});
+
+    const limit = ByteStreamStub.read_chunk / 2;
+    var tight = try grpc.GrpcClient.initWithOptions(gpa, h.endpoint, .{
+        .wire = .grpc,
+        .http_version = .negotiate,
+        .bearer_token = token,
+        .connect_timeout_ms = 5_000,
+        .timeout_ms = 60_000,
+        .max_response_bytes = limit,
+    });
+    defer tight.deinit();
+    var reader = try CacheClient.init(gpa, tight.transport(), .{ .batch_blob_threshold = 16 });
+    defer reader.deinit();
+
+    var fresh: TestCas = undefined;
+    try fresh.init(gpa);
+    defer fresh.deinit();
+    grpc.last_oversize = .{};
+    try std.testing.expectError(error.ResponseTooLarge, reader.fetchIntoCas(io, gpa, &fresh.cas, &.{digest}));
+    h.join();
+
+    try std.testing.expect(!fresh.cas.contains(io, digest));
+    try std.testing.expectEqual(@as(usize, 0), try fresh.cas.tmpCount(io));
+    var want_buf: [128]u8 = undefined;
+    const want = try std.fmt.bufPrint(&want_buf, "a response from {s} passed the {d}-byte limit", .{ h.endpoint, limit });
+    var got_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(want, try std.fmt.bufPrint(&got_buf, "{f}", .{&grpc.last_oversize}));
+}

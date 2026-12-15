@@ -578,7 +578,10 @@ pub const RemoteExecutor = struct {
         var request: grpc.SingleMessage = .{ .payload = req_bytes };
         var operations: ExecuteStream = .{ .allocator = allocator, .stages = stages };
         defer if (operations.done) |d| allocator.free(d);
-        var resp_rpc = try self.client.transport.stream(allocator, Methods.execute, request.source(), operations.sink());
+        var resp_rpc = self.client.transport.stream(allocator, Methods.execute, request.source(), operations.sink()) catch |err| {
+            if (err == error.ResponseTooLarge) diagnostic.report(diag, "ResponseTooLarge: Execute failed: {f}", .{&grpc.last_oversize});
+            return err;
+        };
         defer resp_rpc.deinit();
         if (!resp_rpc.isOk()) {
             const err: anyerror = switch (executeStatusError(resp_rpc.grpc_status)) {
@@ -1409,6 +1412,7 @@ const StreamServer = struct {
     action_lookups: usize = 0,
     execute_rpc_status: ?proto.Status = null,
     execute_op_error: ?proto.Status = null,
+    execute_oversize: bool = false,
 
     fn transport(self: *StreamServer) Transport {
         return .{ .ptr = self, .vtable = &.{ .call = call } };
@@ -1457,6 +1461,10 @@ const StreamServer = struct {
             return ok(alloc, try (proto.BatchReadBlobsResponse{ .responses = resps }).encode(alloc));
         }
         if (std.mem.eql(u8, method, Methods.execute)) {
+            if (self.execute_oversize) {
+                grpc.Oversize.record(64 << 20, "grpc://executor.test");
+                return error.ResponseTooLarge;
+            }
             if (self.execute_rpc_status) |st| return .{
                 .allocator = alloc,
                 .http_status = 200,
@@ -1736,6 +1744,7 @@ test "a failed Execute maps its gRPC status to an error and keeps the status and
         .{ .server = .{ .execute_rpc_status = .{ .code = @backingInt(grpc.StatusCode.resource_exhausted), .message = "quota" } }, .err = error.RemoteRateLimited, .diag = "RemoteRateLimited: Execute returned gRPC status 8 (resource_exhausted): quota" },
         .{ .server = .{ .execute_rpc_status = .{ .code = @backingInt(grpc.StatusCode.unauthenticated) } }, .err = error.RemoteUnauthenticated, .diag = "RemoteUnauthenticated: Execute returned gRPC status 16 (unauthenticated)" },
         .{ .server = .{ .execute_op_error = .{ .code = @backingInt(grpc.StatusCode.internal), .message = "worker lost\x1b]52;c;x\x07" } }, .err = error.RemoteExecutionFailed, .diag = "RemoteExecutionFailed: Execute returned gRPC status 13 (internal): worker lost?]52;c;x?" },
+        .{ .server = .{ .execute_oversize = true }, .err = error.ResponseTooLarge, .diag = "ResponseTooLarge: Execute failed: a response from grpc://executor.test passed the 67108864-byte limit" },
     };
     for (cases) |c| {
         var server = c.server;

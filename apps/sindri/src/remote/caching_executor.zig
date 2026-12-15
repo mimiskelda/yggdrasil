@@ -8,6 +8,7 @@ const executor_mod = @import("../engine/executor.zig");
 const toolchains_mod = @import("../engine/toolchain_key.zig");
 const cache_client = @import("cache_client.zig");
 const curl_pool = @import("../http/curl_pool.zig");
+const grpc = @import("grpc.zig");
 
 const CasDigest = digest_mod.Digest;
 const LocalCas = local_cas.LocalCas;
@@ -353,16 +354,22 @@ pub const Layered = struct {
 pub const FailureReason = struct {
     err: anyerror,
     curl_failure: ?curl_pool.CurlFailure = null,
+    oversize: ?grpc.Oversize = null,
 
     pub fn of(err: anyerror) FailureReason {
         const transport = err == error.CurlPerformFailed or err == error.RemoteHttpFailed;
         const last = curl_pool.last_curl_failure;
-        return .{ .err = err, .curl_failure = if (transport and last.code != 0) last else null };
+        return .{
+            .err = err,
+            .curl_failure = if (transport and last.code != 0) last else null,
+            .oversize = if (err == error.ResponseTooLarge) grpc.last_oversize else null,
+        };
     }
 
     pub fn format(self: FailureReason, w: *Io.Writer) Io.Writer.Error!void {
         try w.writeAll(@errorName(self.err));
         if (self.curl_failure) |*f| try w.print(": {f}", .{f});
+        if (self.oversize) |*o| try w.print(": {f}", .{o});
     }
 };
 
@@ -417,4 +424,15 @@ test "a failure warning names the CURLcode and libcurl's text only for a transpo
 
     curl_pool.last_curl_failure = .{};
     try std.testing.expectEqualStrings("RemoteHttpFailed", try std.fmt.bufPrint(&buf, "{f}", .{FailureReason.of(error.RemoteHttpFailed)}));
+}
+
+test "a failure warning for an oversized response names the limit and the server" {
+    var buf: [128]u8 = undefined;
+    grpc.Oversize.record(64 << 20, "https://cache.example.com");
+    defer grpc.last_oversize = .{};
+    try std.testing.expectEqualStrings(
+        "ResponseTooLarge: a response from https://cache.example.com passed the 67108864-byte limit",
+        try std.fmt.bufPrint(&buf, "{f}", .{FailureReason.of(error.ResponseTooLarge)}),
+    );
+    try std.testing.expectEqualStrings("Timeout", try std.fmt.bufPrint(&buf, "{f}", .{FailureReason.of(error.Timeout)}));
 }
