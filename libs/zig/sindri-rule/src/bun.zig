@@ -164,6 +164,7 @@ pub fn cachedTarget(ctx: *Context, input: Input, spec: CachedSpec) Error!Output 
         .pass_through_env = &pass_through_env,
         .input_depset = 1,
         .toolchains = &run_toolchains,
+        .stops_without_args = action.stopsWithoutArgs(replay),
     });
 }
 

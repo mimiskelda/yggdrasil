@@ -251,6 +251,7 @@ pub const RunOptions = struct {
     build_events: ?*build_events.Log = null,
     keep_going: bool = false,
     flaky_attempts: ?u32 = null,
+    always_run: bool = false,
     dry_run: bool = false,
     skip_incompatible: bool = false,
     invocation: ?*InvocationActions = null,
@@ -922,6 +923,17 @@ const Steps = struct {
         step_opts.diagnostic = &slot.diag;
         step_opts.capture_output = true;
         if (!step.is_root) step_opts.extra_args = &.{};
+        if (replaysCachedActions(run_spec, own, step_opts.extra_args, opts.always_run)) {
+            if (opts.build_events) |e| e.runStepSkipped(step.label, .cached);
+            if (result) |r| {
+                r.status = .passed;
+                r.cached = true;
+                r.replayed = true;
+                r.failed_attempts = &.{};
+                try emitTestResult(opts.build_events, a, r, null);
+            }
+            return true;
+        }
         const attempts = if (result != null) state.test_attempts.get(step.label) orelse 1 else 1;
         if (opts.progress) |p| p.stepStarted(slot_no, step.label);
         defer if (opts.progress) |p| p.stepFinished(slot_no);
@@ -984,6 +996,11 @@ const Steps = struct {
         return outcome.ok();
     }
 };
+
+fn replaysCachedActions(run_spec: ir.RunSpec, own: test_report.BuildState, extra_args: []const []const u8, always_run: bool) bool {
+    if (always_run or !run_spec.stops_without_args or extra_args.len > 0) return false;
+    return own.allCached() and own.failed_attempts.len == 0;
+}
 
 fn liveBuildState(arena: Allocator, state: *const HermeticState, label: []const u8, ctx: scheduler_mod.StepContext) Allocator.Error!test_report.BuildState {
     var s: test_report.BuildState = .{};

@@ -266,6 +266,10 @@ fn writeOutput(w: *Stringify, out: protocol.Output) Stringify.Error!void {
             try w.objectField("locks");
             try w.write(r.locks);
         }
+        if (r.stops_without_args) {
+            try w.objectField("stops_without_args");
+            try w.write(true);
+        }
         try w.endObject();
     } else try w.write(null);
     try w.objectField("providers");
@@ -442,6 +446,12 @@ test "the encoder writes the protocol's field order, omits exec for any and esca
     try std.testing.expectEqualStrings(
         "{\"depsets\":[],\"actions\":[],\"run_spec\":{\"entrypoint\":[\"sh\"],\"pass_through_env\":[],\"input_depset\":0,\"toolchains\":[],\"locks\":[\"bun-install\",\"workspace\"]},\"providers\":[],\"externals\":[]}",
         locked,
+    );
+    const stops = try encodeOutput(gpa, .{ .run_spec = .{ .entrypoint = &.{"sh"}, .stops_without_args = true } });
+    defer gpa.free(stops);
+    try std.testing.expectEqualStrings(
+        "{\"depsets\":[],\"actions\":[],\"run_spec\":{\"entrypoint\":[\"sh\"],\"pass_through_env\":[],\"input_depset\":0,\"toolchains\":[],\"stops_without_args\":true},\"providers\":[],\"externals\":[]}",
+        stops,
     );
     const empty = try encodeOutput(gpa, .{});
     defer gpa.free(empty);

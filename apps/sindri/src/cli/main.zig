@@ -38,6 +38,7 @@ const CliArgs = struct {
     jobs: ?usize = null,
     keep_going: bool = false,
     flaky_attempts: ?u32 = null,
+    always_run: bool = false,
     skip_incompatible: bool = false,
     dry_run: bool = false,
     remote_executor: ?[]const u8 = null,
@@ -112,6 +113,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, problem: *
     var skip_incompatible = false;
     var dry_run = false;
     var flaky_attempts: ?u32 = null;
+    var always_run = false;
     var remote_executor: ?[]const u8 = null;
     var remote_instance_name: []const u8 = "";
     var remote_platform: ?sindri.toolchains.Platform = null;
@@ -276,6 +278,9 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, problem: *
         } else if (std.mem.eql(u8, arg, "--skip-incompatible")) {
             if (cmd == .query or cmd == .sync) return error.UnknownFlag;
             skip_incompatible = true;
+        } else if (std.mem.eql(u8, arg, "--always-run")) {
+            if (cmd != .@"test") return error.UnknownFlag;
+            always_run = true;
         } else if (matchFlagValue(arg, "--flaky-attempts", argv, &i)) |v| {
             if (cmd != .@"test") return error.UnknownFlag;
             const val = v orelse return error.MissingFlagValue;
@@ -343,6 +348,7 @@ fn parseArgsReporting(allocator: Allocator, argv: []const []const u8, problem: *
         .skip_incompatible = skip_incompatible,
         .dry_run = dry_run,
         .flaky_attempts = flaky_attempts,
+        .always_run = always_run,
         .remote_executor = remote_executor,
         .remote_instance_name = remote_instance_name,
         .remote_platform = remote_platform,
@@ -1127,6 +1133,7 @@ fn runTest(
         .build_events = build_events,
         .action_output = if (args.no_action_output) null else shared_stderr,
         .flaky_attempts = args.flaky_attempts,
+        .always_run = args.always_run,
         .skip_incompatible = args.skip_incompatible,
         .invocation = &ctx.invocation,
     });
@@ -1911,7 +1918,7 @@ const usage_check =
 ;
 
 const usage_test =
-    \\  sindri test  [selectors...] [-j <N>|-j<N>|--jobs <N>] [--flaky-attempts=<N>] [--skip-incompatible] [remote flags] [config flags] [-- args...]
+    \\  sindri test  [selectors...] [-j <N>|-j<N>|--jobs <N>] [--flaky-attempts=<N>] [--always-run] [--skip-incompatible] [remote flags] [config flags] [-- args...]
     \\
 ;
 
@@ -2032,6 +2039,9 @@ const help_test =
     \\  test (PASSED, FAILED, TIMED OUT, or SKIPPED when a dependency failed; `(cached)` when
     \\  nothing ran) and the totals; the exit code is 1 when any test did not pass.
     \\  `-- args` go to every test's run step (a cached test then re-runs, uncached).
+    \\  A run step whose rule declares it does nothing without args (zig_test, bun_test,
+    \\  buf) is skipped when every action of its target was a cache hit and no args were
+    \\  given: the test prints `(cached, run step skipped)`. --always-run runs it anyway.
     \\  A failed or timed-out test action or run step runs again, past every cache, up to
     \\  the test's `flaky_attempts` (target child, else WORKSPACE.kdl per rule, else 1);
     \\  --flaky-attempts=<N> overrides it. A test that passes after a failed attempt is
@@ -2512,6 +2522,19 @@ test "parseArgs takes --flaky-attempts on test only" {
     }
     for ([_][]const u8{ "build", "run" }) |cmd| {
         try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", cmd, "//a:b", "--flaky-attempts=2" }));
+    }
+}
+
+test "parseArgs takes --always-run on test only" {
+    const gpa = std.testing.allocator;
+    var args = try parseArgs(gpa, &.{ "sindri", "test", "//a:b", "--always-run" });
+    defer args.deinit(gpa);
+    try std.testing.expect(args.always_run);
+    var default = try parseArgs(gpa, &.{ "sindri", "test", "//a:b" });
+    defer default.deinit(gpa);
+    try std.testing.expect(!default.always_run);
+    for ([_][]const u8{ "build", "run", "check" }) |cmd| {
+        try std.testing.expectError(error.UnknownFlag, parseArgs(gpa, &.{ "sindri", cmd, "//a:b", "--always-run" }));
     }
 }
 

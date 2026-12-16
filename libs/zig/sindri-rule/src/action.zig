@@ -147,6 +147,10 @@ pub fn outputs(ctx: *Context, list: []const Step) Error![]const []const u8 {
     return target.dedup(ctx, try cmd_mod.outputsOf(ctx, all.items));
 }
 
+pub fn stopsWithoutArgs(list: []const Step) bool {
+    return list.len > 0 and list[0] == .stop_unless_args;
+}
+
 pub fn render(ctx: *Context, list: []const Step, place: Place) Error![]const []const u8 {
     if (list.len == 1 and list[0] == .run) {
         if (try list[0].run.direct(ctx, place)) |argv| return argv;
@@ -384,6 +388,17 @@ test "stop_unless_args only stops in the workspace" {
     const replay = [_]Step{ .stop_unless_args, .{ .run = try (try (try zig(ctx)).arg(ctx, "test")).rest(ctx) } };
     try expectScript(&.{ "set -eu", "cd 'apps/sindri' && exec 'zig' 'build' 'test' \"$@\"" }, try render(ctx, &replay, .sandbox));
     try expectScript(&.{ "set -eu", "cd \"$SINDRI_WORKSPACE_ROOT\"", "[ \"$#\" -gt 0 ] || exit 0", "cd 'apps/sindri' && exec 'zig' 'build' 'test' \"$@\"" }, try render(ctx, &replay, .workspace));
+}
+
+test "a list stops without arguments only when it stops before any other step" {
+    var t = testing.Fixture.init();
+    defer t.deinit();
+    const ctx = &t.ctx;
+    const run = Step{ .run = try (try zig(ctx)).rest(ctx) };
+    try std.testing.expect(stopsWithoutArgs(&.{ .stop_unless_args, run }));
+    try std.testing.expect(!stopsWithoutArgs(&.{ .{ .copy_to_workspace = &.{"dist/app"} }, .stop_unless_args, run }));
+    try std.testing.expect(!stopsWithoutArgs(&.{run}));
+    try std.testing.expect(!stopsWithoutArgs(&.{}));
 }
 
 test "scratch, untar, runs and tar render in order" {

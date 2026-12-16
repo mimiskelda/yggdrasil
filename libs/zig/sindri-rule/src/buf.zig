@@ -103,11 +103,13 @@ pub fn cachedTarget(ctx: *Context, input: Input, steps: []const Step) Error!Outp
         .steps(ctx, steps))
         .toolchains(ctx, &toolchains))
         .build(ctx);
+    const replay = try ctx.concat(Step, &.{ &.{.stop_unless_args}, steps });
     return target.cachedOutput(ctx, input, act, .{
-        .entrypoint = try action.render(ctx, try ctx.concat(Step, &.{ &.{.stop_unless_args}, steps }), .workspace),
+        .entrypoint = try action.render(ctx, replay, .workspace),
         .pass_through_env = &pass_through_env,
         .input_depset = 1,
         .toolchains = &toolchains,
+        .stops_without_args = action.stopsWithoutArgs(replay),
     });
 }
 

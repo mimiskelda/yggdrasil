@@ -4,6 +4,7 @@ const select_mod = @import("../loader/select.zig");
 const pipeline = @import("pipeline.zig");
 const test_report = @import("test_report.zig");
 const wat_fixture = @import("../rule_host/wat_fixture.zig");
+const build_events = @import("build_events.zig");
 
 const test_info = ",{\"name\":\"TestInfo\",\"fields\":[]}]}";
 
@@ -283,4 +284,175 @@ test "a failed test's output past the spool limit goes to a log on disk and reac
     defer out.deinit();
     try test_report.writeFailureLogs(io, &out.writer, sum.results, sum.dependency_failures);
     try std.testing.expectEqualStrings(want.items, out.written());
+}
+
+const stops_run_spec = "\"run_spec\":{\"entrypoint\":\x01\"entrypoint\":\x02,\"pass_through_env\":\x01\"pass_through_env\":\x02,\"input_depset\":0,\"stops_without_args\":true}";
+
+fn withRunSpec(comptime template: []const u8, comptime spec: []const u8) []const u8 {
+    @setEvalBranchQuota(100_000);
+    const at = std.mem.indexOf(u8, template, "\"run_spec\":null").?;
+    return template[0..at] ++ spec ++ template[at + "\"run_spec\":null".len ..];
+}
+
+fn stopsWithoutArgs(comptime template: []const u8) []const u8 {
+    @setEvalBranchQuota(100_000);
+    const at = std.mem.indexOf(u8, template, ",\"input_depset\":0}").?;
+    return template[0..at] ++ ",\"input_depset\":0,\"stops_without_args\":true}" ++ template[at + ",\"input_depset\":0}".len ..];
+}
+
+fn replayTest(comptime rule: []const u8, comptime name: []const u8) []const u8 {
+    return rule ++ " \"" ++ name ++ "\" {\n    srcs \"src.txt\"\n    outs \"" ++ name ++ ".out\"\n    cmd \"echo built > t/" ++ name ++ ".out\"\n" ++
+        "    entrypoint \"/bin/sh\" \"-c\" \"echo ran >> \\\"$SINDRI_WORKSPACE_ROOT/" ++ name ++ ".ran\\\"\"\n    pass_through_env \"PATH\" \"HOME\"\n}\n";
+}
+
+const Replay = struct {
+    io: Io,
+    gpa: std.mem.Allocator,
+    tmp: std.testing.TmpDir,
+    root: [:0]const u8,
+    cfg: select_mod.BuildConfig,
+    compiler: wat_fixture.TemplateCompiler = .{},
+    warn: Io.Writer.Allocating,
+    host_env: std.process.Environ.Map,
+
+    fn init(r: *Replay) !void {
+        const gpa = std.testing.allocator;
+        const io = std.testing.io;
+        r.* = .{
+            .io = io,
+            .gpa = gpa,
+            .tmp = std.testing.tmpDir(.{ .iterate = true }),
+            .root = undefined,
+            .cfg = select_mod.BuildConfig.init(gpa, "linux", "x86_64"),
+            .warn = .init(gpa),
+            .host_env = std.process.Environ.Map.init(gpa),
+        };
+        r.root = try r.tmp.dir.realPathFileAlloc(io, ".", gpa);
+        try r.host_env.put("PATH", "/usr/bin:/bin");
+        try writeWorkspace(io, r.tmp.dir);
+        try r.tmp.dir.writeFile(io, .{ .sub_path = "rules/test_replay.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(withRunSpec(wat_fixture.genrule_template, stops_run_spec))) });
+        try r.tmp.dir.writeFile(io, .{ .sub_path = "rules/test_uncached.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(stopsWithoutArgs(wat_fixture.stack_run_template))) });
+        try r.tmp.dir.writeFile(io, .{ .sub_path = "rules/test_replays_nothing.zig", .data = comptime wat_fixture.declared("\"DefaultInfo\", \"TestInfo\"", withTestInfo(withRunSpec(wat_fixture.genrule_template, "\"run_spec\":{\"entrypoint\":\x01\"entrypoint\":\x02,\"pass_through_env\":\x01\"pass_through_env\":\x02,\"input_depset\":0}"))) });
+        try r.tmp.dir.writeFile(io, .{ .sub_path = "t/BUILD.kdl", .data = comptime replayTest("test_replay", "replay") ++ replayTest("test_replays_nothing", "always") ++
+            run("test_uncached", "uncached", "", "echo ran >> \\\"$SINDRI_WORKSPACE_ROOT/uncached.ran\\\"") });
+    }
+
+    fn deinit(r: *Replay) void {
+        r.host_env.deinit();
+        r.warn.deinit();
+        r.cfg.deinit();
+        r.gpa.free(r.root);
+        r.tmp.cleanup();
+    }
+
+    fn test_(r: *Replay, extra_args: []const []const u8, always_run: bool, replayed: bool, summary: []const u8) !void {
+        var events_out: Io.Writer.Allocating = .init(r.gpa);
+        defer events_out.deinit();
+        var log: build_events.Log = .init(r.io, r.gpa, 0, &events_out.writer);
+        defer log.deinit();
+        var sum = try pipeline.runTests(r.io, r.gpa, .{
+            .workspace_root = r.root,
+            .target_labels = &.{ "//t:always", "//t:replay", "//t:uncached" },
+            .config = &r.cfg,
+            .host_env = &r.host_env,
+            .extra_args = extra_args,
+            .always_run = always_run,
+            .rule_compiler = r.compiler.compiler(),
+            .warn_writer = &r.warn.writer,
+            .build_events = &log,
+        });
+        defer sum.deinit();
+        try log.finish();
+        try std.testing.expect(!sum.failed());
+        var out: Io.Writer.Allocating = .init(r.gpa);
+        defer out.deinit();
+        try test_report.writeSummary(&out.writer, sum.results);
+        try std.testing.expectEqualStrings(summary, out.written());
+        const events = events_out.written();
+        try std.testing.expectEqual(replayed, contains(events, "\"event\":\"run_step_skipped\",\"target\":\"//t:replay\",\"reason\":\"cached\""));
+        try std.testing.expectEqual(replayed, !contains(events, "\"event\":\"run_step_started\",\"target\":\"//t:replay\""));
+        try std.testing.expect(contains(events, "\"event\":\"run_step_started\",\"target\":\"//t:uncached\""));
+    }
+
+    fn runs(r: *Replay, name: []const u8) !usize {
+        const path = try std.fmt.allocPrint(r.gpa, "{s}.ran", .{name});
+        defer r.gpa.free(path);
+        const bytes = r.tmp.dir.readFileAlloc(r.io, path, r.gpa, .limited(4096)) catch |err| switch (err) {
+            error.FileNotFound => return 0,
+            else => return err,
+        };
+        defer r.gpa.free(bytes);
+        return std.mem.count(u8, bytes, "ran\n");
+    }
+
+    fn expectRuns(r: *Replay, replay: usize, always: usize, uncached: usize) !void {
+        try std.testing.expectEqual(replay, try r.runs("replay"));
+        try std.testing.expectEqual(always, try r.runs("always"));
+        try std.testing.expectEqual(uncached, try r.runs("uncached"));
+    }
+};
+
+test "a cached test whose run step stops without arguments is replayed, not run, unless given args or --always-run" {
+    var r: Replay = undefined;
+    try r.init();
+    defer r.deinit();
+
+    try r.test_(&.{}, false, false,
+        \\//t:always    PASSED
+        \\//t:replay    PASSED
+        \\//t:uncached  PASSED
+        \\3 tests: 3 passed
+        \\
+    );
+    try r.expectRuns(1, 1, 1);
+
+    try r.test_(&.{}, false, true,
+        \\//t:always    PASSED (cached)
+        \\//t:replay    PASSED (cached, run step skipped)
+        \\//t:uncached  PASSED
+        \\3 tests: 3 passed (2 cached)
+        \\
+    );
+    try r.expectRuns(1, 2, 2);
+
+    try r.test_(&.{"arg"}, false, false,
+        \\//t:always    PASSED
+        \\//t:replay    PASSED
+        \\//t:uncached  PASSED
+        \\3 tests: 3 passed
+        \\
+    );
+    try r.expectRuns(2, 3, 3);
+
+    try r.test_(&.{}, true, false,
+        \\//t:always    PASSED (cached)
+        \\//t:replay    PASSED (cached)
+        \\//t:uncached  PASSED
+        \\3 tests: 3 passed (2 cached)
+        \\
+    );
+    try r.expectRuns(3, 4, 4);
+}
+
+test "a failed action is never replayed: its test fails and its run step does not run" {
+    var r: Replay = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.tmp.dir.writeFile(r.io, .{ .sub_path = "t/BUILD.kdl", .data = "test_replay \"replay\" {\n    srcs \"src.txt\"\n    outs \"replay.out\"\n    cmd \"exit 6\"\n" ++
+        "    entrypoint \"/bin/sh\" \"-c\" \"echo ran >> \\\"$SINDRI_WORKSPACE_ROOT/replay.ran\\\"\"\n    pass_through_env \"PATH\" \"HOME\"\n}\n" });
+    for (0..2) |_| {
+        var sum = try pipeline.runTests(r.io, r.gpa, .{
+            .workspace_root = r.root,
+            .target_labels = &.{"//t:replay"},
+            .config = &r.cfg,
+            .host_env = &r.host_env,
+            .rule_compiler = r.compiler.compiler(),
+            .warn_writer = &r.warn.writer,
+        });
+        defer sum.deinit();
+        try std.testing.expect(sum.failed());
+        try std.testing.expectEqual(test_report.Status.failed, sum.results[0].status);
+        try std.testing.expect(!sum.results[0].cached);
+    }
+    try std.testing.expectEqual(@as(usize, 0), try r.runs("replay"));
 }

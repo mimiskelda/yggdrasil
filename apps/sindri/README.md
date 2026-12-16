@@ -610,10 +610,11 @@ Cost: every pattern is resolved like a plain selector. The dependency graph of t
 - It always keeps going, as `-k` does: a failure skips only what depends on it.
 - Each test then runs as `sindri run` would run it: its runnable dependencies first, then its run step, with its output captured. A run step starts as soon as its own dependencies have finished, beside the remaining actions and the other tests, within `-j` ([What runs concurrently](#what-runs-concurrently)). Arguments after `--` go to every test's run step, as with `sindri run`; a cached test then re-runs, uncached, in the workspace, and each test's run step then runs alone.
 - A test fails when one of its own actions fails or its run step exits non-zero, times out when either is killed at its [timeout](#timeouts), and is skipped when a target it depends on failed (its action or run step). It passes from the cache when every action it owns was an action cache hit (locally or remotely) and no `--` arguments were given.
+- A run step whose run spec says `stops_without_args` (it does nothing unless given arguments: the cached `zig_test`, `bun_test` and `buf` rules' re-runs) is not run at all when every action its target owns was a cache hit, no `--` arguments reach it and `--always-run` is not given: its result is its actions' cached pass, and the summary says `PASSED (cached, run step skipped)` (the build event log has `run_step_skipped` with reason `cached`). A target without an action (`hermetic #false`, a `smoke_test`), a miss, a flaky retry or `--` arguments still run the step ([decision](../../docs/decisions/2026-12-16-sindri-test-skips-no-op-run-steps-after-a-cache-hit.md)).
 - Sindri prints, on stderr, each failed action's report (as `build -k` does, with its log under `.sindri/logs/`) and the output of each failed or timed-out run step (stdout, then stderr), then, on stdout, one line per test in label order and the totals:
 
   ```text
-  //apps/sindri:test          PASSED (cached)
+  //apps/sindri:test          PASSED (cached, run step skipped)
   //apps/sindri:smoke         FAILED (exit code 1)
   //libs/ts/result:test       FAILED
   //libs/zig/kdl:test         TIMED OUT

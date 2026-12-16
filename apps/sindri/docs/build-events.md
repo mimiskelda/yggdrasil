@@ -141,7 +141,7 @@ A run step will not run.
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `target` | `string` | The target. |
-| `reason` | `enum(dependency_failed, incompatible)` | Why. |
+| `reason` | `enum(dependency_failed, incompatible, cached)` | Why: a target it depends on failed, it cannot run on the target platform, or (`sindri test`) its run spec does nothing without arguments and every action of its target was a cache hit, so the test passes from the cache. |
 
 ### `test_result`
 

@@ -99,11 +99,13 @@ pub fn target(ctx: *Context, input: Input, spec: Spec) Error!Output {
     if (spec.archive.len != 0) built = try built.env(ctx, rust.zig_cache_epoch.key, rust.zig_cache_epoch.value);
     var a = try built.build(ctx);
     if (network) a.platform_properties = try ctx.list(root.KeyValue, &.{.{ .key = "requires-network", .value = "true" }});
+    const replay = [_]Step{ .stop_unless_args, .{ .run = run_cmd } };
     var out = try target_mod.cachedOutput(ctx, input, a, if (builds_only) null else .{
-        .entrypoint = try action.render(ctx, &.{ .stop_unless_args, .{ .run = run_cmd } }, .workspace),
+        .entrypoint = try action.render(ctx, &replay, .workspace),
         .pass_through_env = &pass_through_env,
         .input_depset = 1,
         .toolchains = toolchains,
+        .stops_without_args = action.stopsWithoutArgs(&replay),
     });
     const cache_providers: []const Provider = if (spec.archive.len == 0) &.{} else try ctx.list(Provider, &.{try cacheInfo(ctx, spec.archive)});
     out.providers = try ctx.concat(Provider, &.{ out.providers, cache_providers, install.providers });
@@ -282,6 +284,7 @@ test "a hermetic zig build test runs in a cached action with a workspace re-run"
     const spec = out.run_spec.?;
     try std.testing.expectEqualDeep(try scriptArgv(ctx, &.{ "set -eu", "cd \"$SINDRI_WORKSPACE_ROOT\"", "[ \"$#\" -gt 0 ] || exit 0", "cd 'libs/zig/kdl' && exec 'zig' 'build' 'test' '--summary' 'all' \"$@\"" }), spec.entrypoint);
     try std.testing.expectEqual(@as(u64, 1), spec.input_depset);
+    try std.testing.expect(spec.stops_without_args);
     try std.testing.expect(root.contains(spec.pass_through_env, "SINDRI_*"));
     try std.testing.expectEqualDeep(@as([]const Provider, &.{defaultInfo(1)}), out.providers);
 }
@@ -296,6 +299,7 @@ test "hermetic false runs zig build in the workspace" {
     const spec = out.run_spec.?;
     try std.testing.expectEqualDeep(@as([]const []const u8, &.{"zig"}), spec.toolchains);
     try std.testing.expectEqual(@as(u64, 0), spec.input_depset);
+    try std.testing.expect(!spec.stops_without_args);
     try std.testing.expectEqualDeep(try scriptArgv(ctx, &.{ "set -eu", "cd \"$SINDRI_WORKSPACE_ROOT\"", "cd 'libs/zig/kdl' && exec 'zig' 'build' 'test' '--summary' 'all' \"$@\"" }), spec.entrypoint);
 }
 

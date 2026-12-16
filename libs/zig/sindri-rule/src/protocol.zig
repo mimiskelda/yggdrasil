@@ -68,6 +68,7 @@ pub const RunSpec = struct {
     stores: []const StoreRequest = &.{},
     exec: Exec = .any,
     locks: []const []const u8 = &.{},
+    stops_without_args: bool = false,
 };
 
 pub const Output = struct {

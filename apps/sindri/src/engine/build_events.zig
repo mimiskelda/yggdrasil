@@ -9,6 +9,8 @@ pub const schema_version = 1;
 
 pub const SkipReason = enum { dependency_failed, incompatible };
 
+pub const RunSkipReason = enum { dependency_failed, incompatible, cached };
+
 pub const Counts = struct {
     total: u64 = 0,
     cached: u64 = 0,
@@ -137,7 +139,7 @@ pub const Log = struct {
         self.emit("run_step_finished", fields);
     }
 
-    pub fn runStepSkipped(self: *Log, target: []const u8, reason: SkipReason) void {
+    pub fn runStepSkipped(self: *Log, target: []const u8, reason: RunSkipReason) void {
         self.emit("run_step_skipped", .{ .target = target, .reason = reason });
     }
 
