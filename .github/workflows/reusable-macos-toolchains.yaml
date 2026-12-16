@@ -31,6 +31,10 @@ jobs:
           compile-deps: always
           remote-cache-token: ${{ secrets.remote-cache-token }}
           remote-instance-name: yggdrasil
+      - uses: ./.github/actions/toolchain-archives
+        with:
+          toolchains: zig
+          save: 'true'
       - uses: ./.github/actions/sindri-compile-cache
         with:
           phase: zig

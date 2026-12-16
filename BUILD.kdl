@@ -92,7 +92,7 @@ bun_check_workspace "check" {
 bun_test "test-actions" {
     hermetic #false
     deps ":bun-workspace" (keep)":install"
-    srcs {
+    srcs "WORKSPACE.kdl" {
         glob ".github/actions/**/*.mjs" ".github/actions/**/*.ts" ".github/actions/**/*.json" ".github/actions/**/*.yml" ".github/actions/**/*.ndjson" ".github/actions/**/*.pathspec" "apps/sindri/src/engine/testdata/build_events/*.ndjson"
     }
     paths ".github/actions"
