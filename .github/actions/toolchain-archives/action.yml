@@ -1,0 +1,53 @@
+name: Toolchain archives
+description: >-
+  Restore the pinned archives of the named toolchains into Sindri's CAS
+  (.sindri/cas/blobs/<sha256>) from the GitHub Actions cache. Sindri looks an
+  archive up by its pinned sha256 before downloading it, so a restored
+  archive is extracted without a download; ziglang.org serves Zig at about
+  150 KB/s, minutes per job (decision 2026-12-16-ci-caches-the-zig-archive).
+  With `save: true` the archives are saved after a successful job when the
+  cache lacked them; a job that downloaded none only warns that the paths are
+  missing. Only runs on main should save: their caches are the ones every
+  branch can read.
+inputs:
+  toolchains:
+    description: Space-separated toolchain names from WORKSPACE.kdl, each with one url= archive per platform.
+    required: false
+    default: zig
+  save:
+    description: "'true' to save the archives at the end of the job when the cache lacked them."
+    required: false
+    default: 'false'
+outputs:
+  restored:
+    description: "'true' when the cache held the archives."
+    value: ${{ steps.save.outputs.cache-hit || steps.restore.outputs.cache-hit || 'false' }}
+runs:
+  using: composite
+  steps:
+    - name: Compute the toolchain archive cache key
+      id: plan
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        TOOLCHAINS: ${{ inputs.toolchains }}
+      run: |
+        set -euo pipefail
+        read -ra names <<< "$TOOLCHAINS"
+        bun "$GITHUB_ACTION_PATH/toolchain-archives.mjs" plan "${names[@]}"
+
+    - name: Restore the toolchain archives
+      id: restore
+      if: inputs.save != 'true'
+      uses: actions/cache/restore@v6
+      with:
+        key: ${{ steps.plan.outputs.key }}
+        path: ${{ steps.plan.outputs.paths }}
+
+    - name: Restore the toolchain archives, saving them after the job
+      id: save
+      if: inputs.save == 'true'
+      uses: actions/cache@v6
+      with:
+        key: ${{ steps.plan.outputs.key }}
+        path: ${{ steps.plan.outputs.paths }}

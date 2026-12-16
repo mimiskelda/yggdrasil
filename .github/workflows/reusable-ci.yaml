@@ -106,6 +106,10 @@ jobs:
         if: steps.setup.outputs.compile == 'true'
         with:
           phase: zig
+      - uses: ./.github/actions/toolchain-archives
+        with:
+          toolchains: zig
+          save: ${{ inputs.save-cache }}
       - uses: ./.github/actions/sync-cache
         id: sync-cache
         with:
