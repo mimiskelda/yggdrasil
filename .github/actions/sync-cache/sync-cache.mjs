@@ -11,6 +11,7 @@ export const EXTRA_KEY_FILES = [
   'apps/sindri/src/cas/action_cache.zig',
   'apps/sindri/src/cas/merkle.zig',
   'apps/sindri/src/engine/toolchains.zig',
+  'apps/sindri/src/ir/action_key.zig',
   'libs/zig/build-rules/genrule.zig',
   'libs/zig/build-rules/zig_library.zig',
 ];

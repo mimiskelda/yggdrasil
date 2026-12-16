@@ -116,6 +116,7 @@ pub const SchedulerOptions = struct {
     child_progress: ?*progress.Tree = null,
     incompatible: []const usize = &.{},
     steps: ?StepHook = null,
+    execution_platform: ?toolchains_mod.Platform = toolchains_mod.Platform.host,
 };
 
 pub const Scheduler = struct {
@@ -738,6 +739,7 @@ fn executeOne(
     const tc_digests: []const [32]u8 = if (tc_set) |set| try set.mountDigests(state.io, allocator, tc_names, tc_stores) else &.{};
     defer if (tc_set != null) allocator.free(tc_digests);
     const action_digest = try action_key.computeActionDigestWithToolchains(allocator, node.action, input_root_digest, tc_digests);
+    const local_key = action_key.localActionKey(node.action, action_digest, if (opts.execution_platform) |p| .{ .os = p.os, .arch = p.arch } else null);
 
     var mounts: []toolchains_mod.Mount = &.{};
     defer if (mounts.len > 0) allocator.free(mounts);
@@ -748,6 +750,7 @@ fn executeOne(
     var req = ExecuteRequest{
         .action = node.action,
         .action_digest = action_digest,
+        .local_key = local_key,
         .input_root_digest = input_root_digest,
         .failure = failure,
         .toolchains = mounts,
@@ -764,7 +767,7 @@ fn executeOne(
     const local_ok = (!opts.skip_local_action_cache or produced_here) and !retry;
     const local_first = opts.local_action_cache_first or state.scheduler.executor.vtable.check_cache == null;
     if (local_ok and local_first) {
-        if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, action_digest)) |cached| {
+        if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, local_key)) |cached| {
             return .{ .result = cached, .cache_hit = true, .cache = .local };
         }
     }
@@ -774,7 +777,7 @@ fn executeOne(
         return .{ .result = remote_cached, .cache_hit = true, .cache = .remote };
     };
     if (local_ok and !local_first) {
-        if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, action_digest)) |cached| {
+        if (try state.scheduler.action_cache.get(state.io, allocator, state.scheduler.cas, local_key)) |cached| {
             return .{ .result = cached, .cache_hit = true, .cache = .local };
         }
     }
@@ -1487,6 +1490,52 @@ test "a warning written while a large action output is replayed lands after the 
     try std.testing.expectEqualStrings("warning: fallback\n", text[header.len + content.len ..]);
 }
 
+test "a toolchain-less action's local cache entry is served only to a build on the same execution platform" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var sb = try executor_mod.SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+
+    var depsets = DepsetStore.init(gpa);
+    defer depsets.deinit();
+    const ds = try depsets.create(&.{}, &.{});
+    const env = [_]ir.EnvVar{.{ .key = "PATH", .value = "/usr/bin:/bin" }};
+    const nodes = [_]ScheduledAction{.{
+        .id = "//p:uname#0",
+        .action = .{ .argv = &.{ "/bin/sh", "-c", "uname > o" }, .env = &env, .input_depset = ds, .outputs = &.{"o"}, .platform_properties = &.{} },
+        .depends_on = &.{},
+    }};
+
+    const Run = struct { platform: ?toolchains_mod.Platform, executed: usize };
+    const runs = [_]Run{
+        .{ .platform = .{ .os = "linux", .arch = "x86_64" }, .executed = 1 },
+        .{ .platform = .{ .os = "linux", .arch = "x86_64" }, .executed = 0 },
+        .{ .platform = .{ .os = "macos", .arch = "aarch64" }, .executed = 1 },
+        .{ .platform = .{ .os = "linux", .arch = "aarch64" }, .executed = 1 },
+        .{ .platform = null, .executed = 1 },
+        .{ .platform = .{ .os = "macos", .arch = "aarch64" }, .executed = 0 },
+        .{ .platform = null, .executed = 0 },
+    };
+    for (runs) |r| {
+        var sched = Scheduler.init(gpa, &cas, &ac, sb.executor(), .{ .max_jobs = 1, .execution_platform = r.platform });
+        var artifacts = ArtifactRegistry.init(gpa);
+        defer artifacts.deinit();
+        var rep = try sched.run(io, &nodes, &depsets, &artifacts);
+        defer rep.deinit();
+        try std.testing.expectEqual(r.executed, rep.stats.executed);
+        try std.testing.expectEqual(1 - r.executed, rep.stats.cache_hits);
+    }
+}
+
 test "an action cache hit leaves the input tree's directory blobs out of the CAS, and an executor checking its own cache sees them" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -1514,7 +1563,7 @@ test "an action cache hit leaves the input tree's directory blobs out of the CAS
     defer tree.deinit();
     var cached = try ActionResult.create(gpa, &.{}, 0, try cas.putBytes(io, ""), Digest.empty);
     defer cached.deinit();
-    try ac.put(io, try action_key.computeActionDigest(gpa, action, tree.root_digest), &cached);
+    try ac.put(io, action_key.localActionKey(action, try action_key.computeActionDigest(gpa, action, tree.root_digest), .{ .os = toolchains_mod.Platform.host.os, .arch = toolchains_mod.Platform.host.arch }), &cached);
 
     const Probe = struct {
         cas: *const LocalCas,
