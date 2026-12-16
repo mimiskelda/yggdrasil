@@ -452,17 +452,17 @@ fn signal(pid: posix.pid_t, group: bool, sig: posix.SIG) void {
 
 const Groups = [256]std.atomic.Value(posix.pid_t);
 var local_groups: Groups = @splat(.init(0));
-var live_groups: *Groups = &local_groups;
+var live_groups: std.atomic.Value(*Groups) = .init(&local_groups);
 
 fn register(pgid: posix.pid_t) ?usize {
-    for (live_groups, 0..) |*s, i| {
+    for (live_groups.load(.acquire), 0..) |*s, i| {
         if (s.cmpxchgStrong(0, pgid, .acq_rel, .monotonic) == null) return i;
     }
     return null;
 }
 
 fn unregister(slot: usize) void {
-    live_groups[slot].store(0, .release);
+    live_groups.load(.acquire)[slot].store(0, .release);
 }
 
 pub fn installInterruptHandler() void {
@@ -486,27 +486,37 @@ fn onInterrupt(sig: posix.SIG) callconv(.c) void {
 }
 
 fn killLiveGroups() void {
-    for (live_groups) |*s| {
+    for (live_groups.load(.acquire)) |*s| {
         const pgid = s.load(.acquire);
         if (pgid != 0) signal(pgid, true, .KILL);
     }
 }
 
-var lifeline_state: std.atomic.Value(enum(u8) { off, armed, started }) = .init(.off);
+var lifeline_state: std.atomic.Value(enum(u8) { off, armed, starting, started }) = .init(.off);
 
-pub fn enableLifeline() !void {
-    if (!supported) return;
-    const page = try posix.mmap(null, @sizeOf(Groups), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
-    const shared: *Groups = @ptrCast(page.ptr);
-    for (shared, live_groups) |*to, *from| to.store(from.load(.acquire), .release);
-    live_groups = shared;
-    lifeline_state.store(.armed, .release);
+pub fn enableLifeline() void {
+    if (supported) lifeline_state.store(.armed, .release);
 }
 
 fn ensureLifeline() void {
-    if (lifeline_state.load(.acquire) != .armed) return;
-    if (lifeline_state.cmpxchgStrong(.armed, .started, .acq_rel, .monotonic) != null) return;
-    _ = forkLifeline() catch {};
+    switch (lifeline_state.load(.acquire)) {
+        .off, .started => return,
+        .armed, .starting => {},
+    }
+    if (lifeline_state.cmpxchgStrong(.armed, .starting, .acq_rel, .acquire) == null) {
+        _ = startLifeline() catch {};
+        lifeline_state.store(.started, .release);
+        return;
+    }
+    while (lifeline_state.load(.acquire) == .starting) std.Thread.yield() catch {};
+}
+
+fn startLifeline() !posix.pid_t {
+    const page = try posix.mmap(null, @sizeOf(Groups), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    const shared: *Groups = @ptrCast(page.ptr);
+    for (shared, live_groups.load(.acquire)) |*to, *from| to.store(from.load(.acquire), .release);
+    live_groups.store(shared, .release);
+    return forkLifeline();
 }
 
 fn forkLifeline() !posix.pid_t {
@@ -880,10 +890,12 @@ fn reapStarter(pid: posix.pid_t) void {
 }
 
 fn runStarter(dir: []const u8, mode: StarterMode, report: posix.fd_t) u8 {
-    enableLifeline() catch return 10;
     const lifeline_pid: posix.pid_t = switch (mode) {
-        .registered => 0,
-        .unregistered => forkLifeline() catch return 10,
+        .registered => blk: {
+            enableLifeline();
+            break :blk 0;
+        },
+        .unregistered => startLifeline() catch return 10,
     };
     if (posix.system.write(report, std.mem.asBytes(&lifeline_pid), @sizeOf(posix.pid_t)) != @sizeOf(posix.pid_t)) return 11;
     closeFd(report);
