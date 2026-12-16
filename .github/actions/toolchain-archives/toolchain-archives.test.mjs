@@ -63,7 +63,11 @@ test('plan writes the key and the CAS paths as step outputs', () => {
 
 test('the real WORKSPACE.kdl pins a zig archive for every runner platform CI uses', () => {
   const real = fs.readFileSync(new URL('../../../WORKSPACE.kdl', import.meta.url), 'utf8');
-  for (const [runnerOs, runnerArch] of [['Linux', 'X64'], ['Linux', 'ARM64'], ['macOS', 'ARM64']]) {
+  for (const [runnerOs, runnerArch] of [
+    ['Linux', 'X64'],
+    ['Linux', 'ARM64'],
+    ['macOS', 'ARM64'],
+  ]) {
     assert.match(archiveSha256(real, 'zig', platformOf(runnerOs, runnerArch)), /^[0-9a-f]{64}$/);
   }
   assert.match(archiveSha256(real, 'wasmtime', platformOf('macOS', 'ARM64')), /^[0-9a-f]{64}$/);
