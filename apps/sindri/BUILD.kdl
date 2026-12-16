@@ -23,7 +23,7 @@ zig_test "toolchain-test" {
     srcs "build.zig" "build.zig.zon"
     toolchain_options "wasmtime-prefix=wasmtime"
     hermetic #false
-    flags "-Dtest-filter=toolchain" "-Dtest-filter=Sandbox" "-Dtest-filter=process_group"
+    flags "-Dtest-filter=toolchain" "-Dtest-filter=Sandbox" "-Dtest-filter=process_group" "-Dtest-filter=materializeFile" "-Dtest-filter=cloneBlob" "-Dtest-filter=ingestOutput" "-Dtest-filter=peakRssBytes"
 }
 
 // Performance benchmark of a Sindri binary on a generated fixture; see README.md,

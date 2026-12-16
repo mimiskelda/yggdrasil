@@ -40,6 +40,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/sindri-events" "$RUNNER_TEMP/sindri-profile"
+          (while true; do date -u +%FT%TZ; ps -axww -o pid,ppid,pgid,etime,stat,command; sleep 20; done) > "$RUNNER_TEMP/sindri-profile/processes.log" 2>&1 &
+          sampler=$!
+          trap 'kill "$sampler" 2>/dev/null || true' EXIT
           SINDRI_PROFILE_JSON="$RUNNER_TEMP/sindri-profile/1-run.json" ./sindri run --build-event-file "$RUNNER_TEMP/sindri-events/toolchain.ndjson" //apps/sindri:toolchain-test
       - name: Sindri failures
         if: always()
