@@ -1892,6 +1892,27 @@ test "materializeFile gives a sandbox input its own inode, so writing it leaves 
     try std.testing.expectEqualStrings("input", blob);
 }
 
+test "cloneBlob clones a store blob with clonefileat on Darwin, keeping its bytes and giving it its own inode" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    const data = try cas.putBytes(io, "cloned input");
+    const hex = data.toHex();
+
+    try std.testing.expect(cloneBlob(&cas, &hex, tmp.dir, "clone.txt"));
+    const body = try tmp.dir.readFileAlloc(io, "clone.txt", gpa, .unlimited);
+    defer gpa.free(body);
+    try std.testing.expectEqualStrings("cloned input", body);
+    try std.testing.expect((try cas.blobs_dir.statFile(io, &hex, .{})).inode != (try tmp.dir.statFile(io, "clone.txt", .{})).inode);
+    try std.testing.expect(!cloneBlob(&cas, &hex, tmp.dir, "clone.txt"));
+}
+
 test "materializeFile refuses a path that is absolute or leaves the destination directory" {
     const io = std.testing.io;
     const gpa = std.testing.allocator;

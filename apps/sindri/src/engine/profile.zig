@@ -263,9 +263,16 @@ test "writeJson leaves execution_platform out when it is unknown" {
     try std.testing.expect(!parsed.value.object.contains("execution_platform"));
 }
 
-test "peakRssBytes reports this process's resident memory" {
+test "peakRssBytes reports this process's resident memory in bytes" {
     if (builtin.os.tag != .linux and !builtin.os.tag.isDarwin()) return error.SkipZigTest;
-    try std.testing.expect(peakRssBytes() > 1024 * 1024);
+    const touched = 64 * 1024 * 1024;
+    const buf = try std.heap.page_allocator.alloc(u8, touched);
+    defer std.heap.page_allocator.free(buf);
+    @memset(buf, 0xa5);
+    std.mem.doNotOptimizeAway(buf.ptr);
+    const peak = peakRssBytes();
+    try std.testing.expect(peak >= touched);
+    try std.testing.expect(peak < 16 * 1024 * 1024 * 1024);
 }
 
 test "a capturing sink keeps a build's counters and phases and writes nothing" {
