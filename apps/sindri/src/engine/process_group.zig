@@ -494,8 +494,12 @@ fn killLiveGroups() void {
 
 var lifeline_state: std.atomic.Value(enum(u8) { off, armed, starting, started }) = .init(.off);
 
+var lifeline_pipe: [2]posix.fd_t = .{ -1, -1 };
+
 pub fn enableLifeline() void {
-    if (supported) lifeline_state.store(.armed, .release);
+    if (!supported) return;
+    lifeline_pipe = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return;
+    lifeline_state.store(.armed, .release);
 }
 
 fn ensureLifeline() void {
@@ -520,7 +524,9 @@ fn startLifeline() !posix.pid_t {
 }
 
 fn forkLifeline() !posix.pid_t {
-    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const fds = lifeline_pipe;
+    if (fds[0] < 0) return error.LifelineNotEnabled;
+    lifeline_pipe = .{ -1, -1 };
     const pid = fork();
     if (pid == 0) lifeline(fds[0]);
     closeFd(fds[0]);
@@ -890,11 +896,9 @@ fn reapStarter(pid: posix.pid_t) void {
 }
 
 fn runStarter(dir: []const u8, mode: StarterMode, report: posix.fd_t) u8 {
+    enableLifeline();
     const lifeline_pid: posix.pid_t = switch (mode) {
-        .registered => blk: {
-            enableLifeline();
-            break :blk 0;
-        },
+        .registered => 0,
         .unregistered => startLifeline() catch return 10,
     };
     if (posix.system.write(report, std.mem.asBytes(&lifeline_pid), @sizeOf(posix.pid_t)) != @sizeOf(posix.pid_t)) return 11;
@@ -905,14 +909,14 @@ fn runStarter(dir: []const u8, mode: StarterMode, report: posix.fd_t) u8 {
     var env = std.process.Environ.Map.init(gpa);
     env.put("PATH", "/usr/bin:/bin") catch return 12;
     _ = std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "echo $$ > helper.tmp && mv helper.tmp helper.pid && exec sleep 300" },
+        .argv = &.{ "/bin/sh", "-c", "echo $$ > helper.tmp && mv helper.tmp helper.pid && exec sleep 60" },
         .cwd = .{ .path = dir },
         .environ_map = &env,
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
     }) catch return 13;
-    const script = "sleep 300 & echo $! > grandchild.pid; echo $$ > action.tmp && mv action.tmp action.pid; wait";
+    const script = "sleep 60 & echo $! > grandchild.pid; echo $$ > action.tmp && mv action.tmp action.pid; wait";
     switch (mode) {
         .registered => _ = runCaptured(io, gpa, .{ .argv = &.{ "/bin/sh", "-c", script }, .cwd = dir, .environ_map = &env }, null) catch return 14,
         .unregistered => {
