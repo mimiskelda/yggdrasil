@@ -1,5 +1,12 @@
 # Changelog
 
+## [11.0.1](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v11.0.0...build-rules-v11.0.1) (2026-12-16)
+
+
+### Performance Improvements
+
+* **sindri:** skip a cached test's no-op run step ([#214](https://github.com/mimiskelda/yggdrasil/issues/214)) ([5adf69a](https://github.com/mimiskelda/yggdrasil/commit/5adf69a5b74cda3c4731744399b90b6abb4ef2a0))
+
 ## [11.0.0](https://github.com/mimiskelda/yggdrasil/compare/build-rules-v10.1.0...build-rules-v11.0.0) (2026-12-15)
 
 
