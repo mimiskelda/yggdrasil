@@ -1603,6 +1603,7 @@ fn helpRequest(argv: []const []const u8) ?HelpRequest {
 }
 
 pub fn main(init: std.process.Init) !u8 {
+    sindri.process_group.enableLifeline() catch {};
     sindri.process_group.installInterruptHandler();
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
     return runCli(init.io, init.gpa, argv, init.environ_map, .stdout(), .stderr());

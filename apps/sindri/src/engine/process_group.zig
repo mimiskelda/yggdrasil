@@ -97,6 +97,7 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     var inherit_buf: [2]Io.File = undefined;
     for (inherited, inherit_buf[0..inherited.len]) |fd, *f| f.* = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     const inherit: []const Io.File = inherit_buf[0..inherited.len];
+    if (own_group) ensureLifeline();
     const spawned = if (capture and supported) spawnSession(gpa, opts, inherited) else std.process.spawn(io, .{
         .argv = opts.argv,
         .cwd = .{ .path = opts.cwd },
@@ -314,6 +315,7 @@ fn waitExited(io: Io, pid: posix.pid_t) !void {
 const P_PID = 1;
 const W_EXITED = 4;
 const W_NOWAIT = if (builtin.os.tag.isDarwin()) 0x20 else 0x01000000;
+extern "c" fn fork() posix.pid_t;
 extern "c" fn waitid(idtype: c_int, id: posix.pid_t, infop: *std.c.siginfo_t, options: c_int) c_int;
 
 fn drain(io: Io, files: []const Io.File, sinks: anytype) !void {
@@ -448,10 +450,12 @@ fn signal(pid: posix.pid_t, group: bool, sig: posix.SIG) void {
     posix.kill(if (group) -pid else pid, sig) catch {};
 }
 
-var live_groups: [256]std.atomic.Value(posix.pid_t) = @splat(.init(0));
+const Groups = [256]std.atomic.Value(posix.pid_t);
+var local_groups: Groups = @splat(.init(0));
+var live_groups: *Groups = &local_groups;
 
 fn register(pgid: posix.pid_t) ?usize {
-    for (&live_groups, 0..) |*s, i| {
+    for (live_groups, 0..) |*s, i| {
         if (s.cmpxchgStrong(0, pgid, .acq_rel, .monotonic) == null) return i;
     }
     return null;
@@ -482,10 +486,63 @@ fn onInterrupt(sig: posix.SIG) callconv(.c) void {
 }
 
 fn killLiveGroups() void {
-    for (&live_groups) |*s| {
+    for (live_groups) |*s| {
         const pgid = s.load(.acquire);
         if (pgid != 0) signal(pgid, true, .KILL);
     }
+}
+
+var lifeline_state: std.atomic.Value(enum(u8) { off, armed, started }) = .init(.off);
+
+pub fn enableLifeline() !void {
+    if (!supported) return;
+    const page = try posix.mmap(null, @sizeOf(Groups), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED, .ANONYMOUS = true }, -1, 0);
+    const shared: *Groups = @ptrCast(page.ptr);
+    for (shared, live_groups) |*to, *from| to.store(from.load(.acquire), .release);
+    live_groups = shared;
+    lifeline_state.store(.armed, .release);
+}
+
+fn ensureLifeline() void {
+    if (lifeline_state.load(.acquire) != .armed) return;
+    if (lifeline_state.cmpxchgStrong(.armed, .started, .acq_rel, .monotonic) != null) return;
+    _ = forkLifeline() catch {};
+}
+
+fn forkLifeline() !posix.pid_t {
+    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const pid = fork();
+    if (pid == 0) lifeline(fds[0]);
+    closeFd(fds[0]);
+    if (pid < 0) {
+        closeFd(fds[1]);
+        return error.SystemResources;
+    }
+    return pid;
+}
+
+fn lifeline(read_fd: posix.fd_t) noreturn {
+    _ = std.c.setsid();
+    const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+    for ([_]posix.SIG{ .INT, .TERM, .HUP, .QUIT, .PIPE }) |sig| posix.sigaction(sig, &ignore, null);
+    if (read_fd != 0 and std.c.dup2(read_fd, 0) != 0) std.c._exit(1);
+    closeFrom(1);
+    var buf: [64]u8 = undefined;
+    while (true) {
+        const n = posix.system.read(0, &buf, buf.len);
+        if (n == 0) break;
+        if (n < 0 and std.c.errno(n) != .INTR) std.c._exit(1);
+    }
+    killLiveGroups();
+    std.c._exit(0);
+}
+
+fn closeFrom(first: posix.fd_t) void {
+    if (builtin.os.tag == .linux and std.os.linux.close_range(first, std.math.maxInt(posix.fd_t), .{ .UNSHARE = false, .CLOEXEC = false }) == 0) return;
+    const limit = posix.getrlimit(.NOFILE) catch return;
+    const last: posix.fd_t = @intCast(@min(limit.cur, 65536));
+    var fd = first;
+    while (fd < last) : (fd += 1) _ = std.c.close(fd);
 }
 
 test "run captures output and exit status within the limit" {
@@ -699,7 +756,6 @@ extern "c" fn posix_openpt(flags: c_int) c_int;
 extern "c" fn grantpt(fd: c_int) c_int;
 extern "c" fn unlockpt(fd: c_int) c_int;
 extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
-extern "c" fn fork() posix.pid_t;
 
 test "parseChildPid reads the sandbox's pid from bwrap's info, even before the rest of it arrives" {
     try std.testing.expectEqual(@as(?posix.pid_t, 4242), parseChildPid("{\n    \"child-pid\": 4242,\n    \"ipc-namespace\": 4026532\n}\n"));
@@ -747,6 +803,143 @@ test "killLiveGroups kills every registered group, as the interrupt handler does
     for (&children) |*c| {
         try std.testing.expectEqual(std.process.Child.Term{ .signal = .KILL }, try c.wait(io));
     }
+}
+
+test "the lifeline SIGKILLs a captured action and its child once the process that started them is SIGKILLed" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+
+    const starter = try forkStarter(dir, .registered);
+    defer reapStarter(starter.pid);
+    const action = try readPidFile(io, gpa, tmp.dir, "action.pid");
+    defer signal(action, true, .KILL);
+    const grandchild = try readPidFile(io, gpa, tmp.dir, "grandchild.pid");
+    const helper = try readPidFile(io, gpa, tmp.dir, "helper.pid");
+    defer signal(helper, false, .KILL);
+
+    signal(starter.pid, false, .KILL);
+    try std.testing.expect(try goneWithin(io, gpa, action, 10));
+    try std.testing.expect(try goneWithin(io, gpa, grandchild, 10));
+    try std.testing.expect(!try goneWithin(io, gpa, helper, 0));
+}
+
+test "the lifeline sees its pipe close with Sindri's children still running, and holds none of Sindri's descriptors" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+
+    const starter = try forkStarter(dir, .unregistered);
+    defer reapStarter(starter.pid);
+    const action = try readPidFile(io, gpa, tmp.dir, "action.pid");
+    defer signal(action, true, .KILL);
+    const helper = try readPidFile(io, gpa, tmp.dir, "helper.pid");
+    defer signal(helper, false, .KILL);
+
+    signal(starter.pid, false, .KILL);
+    try std.testing.expect(try goneWithin(io, gpa, starter.lifeline, 10));
+    try std.testing.expect(!try goneWithin(io, gpa, action, 0));
+    try std.testing.expect(!try goneWithin(io, gpa, helper, 0));
+}
+
+const Starter = struct { pid: posix.pid_t, lifeline: posix.pid_t };
+const StarterMode = enum { registered, unregistered };
+
+fn forkStarter(dir: []const u8, mode: StarterMode) !Starter {
+    const report = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer closeFd(report[0]);
+    const pid = fork();
+    if (pid == 0) {
+        closeFd(report[0]);
+        std.c._exit(runStarter(dir, mode, report[1]));
+    }
+    closeFd(report[1]);
+    if (pid < 0) return error.SystemResources;
+    errdefer reapStarter(pid);
+    var lifeline_pid: posix.pid_t = 0;
+    const n = posix.system.read(report[0], std.mem.asBytes(&lifeline_pid), @sizeOf(posix.pid_t));
+    if (n != @sizeOf(posix.pid_t)) return error.StarterFailed;
+    var fds: [1]posix.pollfd = .{.{ .fd = report[0], .events = posix.POLL.IN, .revents = 0 }};
+    if (try posix.poll(&fds, 10_000) == 0) return error.ReportPipeHeldOpen;
+    var rest: [1]u8 = undefined;
+    if (posix.system.read(report[0], &rest, rest.len) != 0) return error.StarterFailed;
+    return .{ .pid = pid, .lifeline = lifeline_pid };
+}
+
+fn reapStarter(pid: posix.pid_t) void {
+    signal(pid, false, .KILL);
+    _ = exitCode(pid);
+}
+
+fn runStarter(dir: []const u8, mode: StarterMode, report: posix.fd_t) u8 {
+    enableLifeline() catch return 10;
+    const lifeline_pid: posix.pid_t = switch (mode) {
+        .registered => 0,
+        .unregistered => forkLifeline() catch return 10,
+    };
+    if (posix.system.write(report, std.mem.asBytes(&lifeline_pid), @sizeOf(posix.pid_t)) != @sizeOf(posix.pid_t)) return 11;
+    closeFd(report);
+    const gpa = std.heap.page_allocator;
+    var threaded: Io.Threaded = .init(gpa, .{});
+    const io = threaded.io();
+    var env = std.process.Environ.Map.init(gpa);
+    env.put("PATH", "/usr/bin:/bin") catch return 12;
+    _ = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "echo $$ > helper.tmp && mv helper.tmp helper.pid && exec sleep 300" },
+        .cwd = .{ .path = dir },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch return 13;
+    const script = "sleep 300 & echo $! > grandchild.pid; echo $$ > action.tmp && mv action.tmp action.pid; wait";
+    switch (mode) {
+        .registered => _ = runCaptured(io, gpa, .{ .argv = &.{ "/bin/sh", "-c", script }, .cwd = dir, .environ_map = &env }, null) catch return 14,
+        .unregistered => {
+            const argv: [3:null]?[*:0]const u8 = .{ "/bin/sh", "-c", script };
+            const envp: [1:null]?[*:0]const u8 = .{"PATH=/usr/bin:/bin"};
+            const cwd = gpa.dupeSentinel(u8, dir, 0) catch return 15;
+            _ = spawnInSession(&argv, &envp, cwd.ptr, &.{}) catch return 16;
+            while (true) io.sleep(.fromSeconds(60), .awake) catch return 17;
+        },
+    }
+    return 18;
+}
+
+fn readPidFile(io: Io, gpa: Allocator, dir: Io.Dir, name: []const u8) !posix.pid_t {
+    for (0..200) |_| {
+        const text = dir.readFileAlloc(io, name, gpa, .limited(32)) catch |err| switch (err) {
+            error.FileNotFound => {
+                try io.sleep(.fromMilliseconds(50), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        defer gpa.free(text);
+        return std.fmt.parseInt(posix.pid_t, std.mem.trim(u8, text, " \n"), 10);
+    }
+    return error.Timeout;
+}
+
+fn goneWithin(io: Io, gpa: Allocator, pid: posix.pid_t, secs: u64) !bool {
+    var tries = secs * 20 + 1;
+    while (tries > 0) : (tries -= 1) {
+        posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+            error.ProcessNotFound => return true,
+            else => return err,
+        };
+        if (isZombie(io, gpa, pid)) return true;
+        if (tries > 1) try io.sleep(.fromMilliseconds(50), .awake);
+    }
+    return false;
 }
 
 test "runCaptured spools tens of MiB on both streams in bounded memory and keeps all of it" {
