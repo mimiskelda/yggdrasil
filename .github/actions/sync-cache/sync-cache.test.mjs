@@ -21,6 +21,7 @@ const workspace = () => ({
   'apps/sindri/src/cas/action_cache.zig': 'key v1',
   'apps/sindri/src/cas/merkle.zig': 'merkle',
   'apps/sindri/src/engine/toolchains.zig': 'toolchains',
+  'apps/sindri/src/ir/action_key.zig': 'action key v1',
   'apps/sindri/src/cli/main.zig': 'main',
 });
 
@@ -48,6 +49,7 @@ test('the rules, the action key format, the Zig pin and the platform change the 
   assert.notEqual(keyOf({ ...ws, 'libs/zig/build-rules/zig_library.zig': 'zig_library 2' }), base);
   assert.notEqual(keyOf({ ...ws, 'libs/zig/sindri-rule/src/root.zig': 'pub const protocol_version = 5;' }), base);
   assert.notEqual(keyOf({ ...ws, 'apps/sindri/src/cas/action_cache.zig': 'key v2' }), base);
+  assert.notEqual(keyOf({ ...ws, 'apps/sindri/src/ir/action_key.zig': 'action key v2' }), base);
   assert.notEqual(keyOf(ws, { zigVersion: '0.17.2' }), base);
   assert.notEqual(keyOf(ws, { platform: 'linux-arm64' }), base);
 });

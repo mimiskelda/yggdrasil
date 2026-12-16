@@ -14,6 +14,7 @@ const http_blobs = @import("http_blobs.zig");
 const executor_e2e = @import("executor_e2e_test.zig");
 const action_cache = @import("../cas/action_cache.zig");
 const caching_executor = @import("caching_executor.zig");
+const action_key = @import("../ir/action_key.zig");
 const ir = @import("../ir/ir.zig");
 const sindri_diag = @import("../diagnostic/diagnostic.zig");
 
@@ -568,6 +569,47 @@ test "remote cache: results uploaded from one host platform are not served to an
     try std.testing.expectEqual(@as(usize, 6 + fixture_rules), server.result_updates);
 }
 
+test "a remote-cache hit made for another platform is never served to a host build from the local action cache" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const f = try Fixture.init(io, gpa);
+    defer f.deinit(gpa);
+    var server = InProcessCache.init(io, gpa);
+    defer server.deinit();
+    const other: caching_executor.Platform = .{ .os = "other", .arch = "other" };
+
+    var seeded = try f.build(io, gpa, .{ .transport = server.transport(), .upload = true, .platform = other });
+    seeded.deinit();
+    f.wipe(io);
+    var fetched = try f.build(io, gpa, .{ .transport = server.transport(), .platform = other });
+    defer fetched.deinit();
+    try std.testing.expectEqual(@as(usize, 0), fetched.stats.executed);
+    try std.testing.expectEqual(@as(usize, 3), fetched.remote_cache_hits);
+
+    var host = try f.build(io, gpa, .{});
+    defer host.deinit();
+    try std.testing.expectEqual(@as(usize, 3), host.stats.executed);
+    try f.expectOutput(io, gpa);
+}
+
+test "the local action key of a toolchain-less action names the execution platform, not the target platform" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const f = try Fixture.init(io, gpa);
+    defer f.deinit(gpa);
+
+    var cold = try f.build(io, gpa, .{});
+    defer cold.deinit();
+    try std.testing.expectEqual(@as(usize, 3), cold.stats.executed);
+
+    f.cfg.deinit();
+    f.cfg = BuildConfig.init(gpa, "other", "other");
+    var other_target = try f.build(io, gpa, .{});
+    defer other_target.deinit();
+    try std.testing.expectEqual(@as(usize, 0), other_target.stats.executed);
+    try std.testing.expectEqual(@as(usize, 3), other_target.stats.cache_hits);
+}
+
 test "remote cache over gRPC-web: blobs above the batch threshold round-trip through the HTTP blob path" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -893,7 +935,7 @@ const StreamHost = struct {
     }
 
     fn localEntry(self: *StreamHost, io: Io, gpa: Allocator) !?action_cache.ActionResult {
-        return self.ac.get(io, gpa, &self.cas, localDigest());
+        return self.ac.get(io, gpa, &self.cas, action_key.localActionKey(action, localDigest(), .{ .os = caching_executor.Platform.host.os, .arch = caching_executor.Platform.host.arch }));
     }
 };
 

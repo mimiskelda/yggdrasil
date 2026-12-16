@@ -5,12 +5,46 @@ const digest_mod = @import("../cas/digest.zig");
 const le_codec = @import("../cas/le_codec.zig");
 const path_mod = @import("../loader/path.zig");
 const ir = @import("ir.zig");
+const workspace_mod = @import("../loader/workspace.zig");
 
 const Digest = digest_mod.Digest;
 const Action = ir.Action;
 pub const ActionDigest = Digest;
 
 const action_digest_domain = "sindri-action-v1\x00";
+const local_key_domain = "sindri-local-action-v1\x00";
+
+pub const Platform = struct {
+    os: []const u8,
+    arch: []const u8,
+};
+
+pub fn keysOnPlatform(action: Action) bool {
+    if (action.stores.len > 0) return true;
+    for (action.toolchains) |name| {
+        if (!std.mem.eql(u8, name, workspace_mod.rule_scripts_mount)) return true;
+    }
+    return false;
+}
+
+pub fn localActionKey(action: Action, action_digest: ActionDigest, execution_platform: ?Platform) ActionDigest {
+    if (keysOnPlatform(action)) return action_digest;
+    var hasher = Sha256.init(.{});
+    var total_bytes: u64 = 0;
+    hashUpdate(&hasher, &total_bytes, local_key_domain);
+    if (execution_platform) |p| {
+        hashUpdate(&hasher, &total_bytes, "\x01");
+        hashUpdateBytes(&hasher, &total_bytes, p.os);
+        hashUpdateBytes(&hasher, &total_bytes, p.arch);
+    } else {
+        hashUpdate(&hasher, &total_bytes, "\x00");
+    }
+    hashUpdate(&hasher, &total_bytes, &action_digest.hash);
+    hashUpdateU64(&hasher, &total_bytes, action_digest.size_bytes);
+    var hash: [32]u8 = undefined;
+    hasher.final(&hash);
+    return .{ .hash = hash, .size_bytes = total_bytes };
+}
 
 pub fn computeActionDigest(
     allocator: Allocator,
@@ -268,4 +302,47 @@ test "computeActionDigest allocates only for fields that are not already sorted"
     unsorted.env = &.{ .{ .key = "Z", .value = "2" }, .{ .key = "A", .value = "1" } };
     try std.testing.expectError(error.OutOfMemory, computeActionDigest(no_memory.allocator(), unsorted, Digest.empty));
     try std.testing.expect(d.eql(try computeActionDigest(std.testing.allocator, unsorted, Digest.empty)));
+}
+
+test "a local key of an action without a platform-bound mount names its execution platform" {
+    const gpa = std.testing.allocator;
+    const root = Digest.fromBytes("tree");
+    const genrule: Action = .{ .argv = &.{ "/bin/sh", "-c", "uname > o" }, .env = &.{}, .input_depset = 0, .outputs = &.{"o"}, .platform_properties = &.{} };
+    var scripts_only = genrule;
+    scripts_only.toolchains = &.{"rule_scripts"};
+    const linux: Platform = .{ .os = "linux", .arch = "x86_64" };
+    const linux_arm: Platform = .{ .os = "linux", .arch = "aarch64" };
+    const mac: Platform = .{ .os = "macos", .arch = "aarch64" };
+
+    const d = try computeActionDigest(gpa, genrule, root);
+    try std.testing.expectEqualStrings("9f908e7bfae63ebf775b56e1ce4882e0fa5b86392595b551d0a693ba3e053669", &d.toHex());
+    const on_linux = localActionKey(genrule, d, linux);
+    try std.testing.expectEqualStrings("55037a4522f711848a45f83c0988329b166cf68e54a51ead14d08bb289eb5fbf", &on_linux.toHex());
+    try std.testing.expect(on_linux.eql(localActionKey(genrule, d, .{ .os = "linux", .arch = "x86_64" })));
+    try std.testing.expect(!on_linux.eql(d));
+    try std.testing.expect(!on_linux.eql(localActionKey(genrule, d, linux_arm)));
+    try std.testing.expect(!on_linux.eql(localActionKey(genrule, d, mac)));
+    try std.testing.expect(!on_linux.eql(localActionKey(genrule, d, null)));
+    try std.testing.expect(!localActionKey(genrule, d, .{ .os = "linuxx", .arch = "86_64" }).eql(on_linux));
+
+    const s = try computeActionDigestWithToolchains(gpa, scripts_only, root, &.{@as([32]u8, @splat(5))});
+    try std.testing.expect(!localActionKey(scripts_only, s, linux).eql(localActionKey(scripts_only, s, mac)));
+}
+
+test "a local key of an action with a toolchain or a store is its action digest, unchanged on every platform" {
+    const gpa = std.testing.allocator;
+    const root = Digest.fromBytes("tree");
+    const zig: Action = .{ .argv = &.{ "zig", "build" }, .env = &.{}, .input_depset = 0, .outputs = &.{"o"}, .platform_properties = &.{}, .toolchains = &.{ "zig", "rule_scripts" } };
+    const go: Action = .{ .argv = &.{ "go", "build" }, .env = &.{}, .input_depset = 0, .outputs = &.{"o"}, .platform_properties = &.{}, .stores = &.{.{ .role = "go_modules", .label = "//:go-workspace" }} };
+    const linux: Platform = .{ .os = "linux", .arch = "x86_64" };
+    const mac: Platform = .{ .os = "macos", .arch = "aarch64" };
+
+    const zd = try computeActionDigestWithToolchains(gpa, zig, root, &.{ @as([32]u8, @splat(1)), @as([32]u8, @splat(2)) });
+    try std.testing.expectEqualStrings("016f30cbec9fc1ea75f2db6d631c8e432e61809b021b26d57ab8594f594bf2eb", &zd.toHex());
+    const gd = try computeActionDigestWithToolchains(gpa, go, root, &.{@as([32]u8, @splat(3))});
+    try std.testing.expectEqualStrings("6a467b1210dab66a712be57d6e06b75c2e3f871f67715e9651baf54b7c24fd85", &gd.toHex());
+    for ([_]?Platform{ linux, mac, null }) |p| {
+        try std.testing.expect(localActionKey(zig, zd, p).eql(zd));
+        try std.testing.expect(localActionKey(go, gd, p).eql(gd));
+    }
 }

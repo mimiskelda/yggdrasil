@@ -2474,6 +2474,7 @@ fn executeHermeticPhaseWith(
         .child_progress = opts.progress,
         .incompatible = incompatible_nodes,
         .steps = if (steps) |st| st.hook() else null,
+        .execution_platform = out.toolchains.execution.platform(),
     });
     if (opts.progress) |p| p.setPhase(.execute, 0);
     const t_exec = trace_mod.now(io);

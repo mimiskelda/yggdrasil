@@ -31,6 +31,7 @@ pub const Termination = failure_report.Termination;
 pub const ExecuteRequest = struct {
     action: Action,
     action_digest: ActionDigest,
+    local_key: ?ActionDigest = null,
     input_root_digest: Digest,
     failure: ?*ActionFailure = null,
     toolchains: []const toolchains_mod.Mount = &.{},
@@ -39,6 +40,10 @@ pub const ExecuteRequest = struct {
     stages: ?events.StageReporter = null,
     progress: ?progress.ChildPipe = null,
     diag: ?*diagnostic.Diagnostic = null,
+
+    pub fn localKey(self: ExecuteRequest) ActionDigest {
+        return self.local_key orelse self.action_digest;
+    }
 };
 
 pub const Executor = struct {
@@ -309,7 +314,7 @@ pub const SandboxExecutor = struct {
         );
         errdefer result.deinit();
 
-        try self.action_cache.put(io, req.action_digest, &result);
+        try self.action_cache.put(io, req.localKey(), &result);
         return result;
     }
 

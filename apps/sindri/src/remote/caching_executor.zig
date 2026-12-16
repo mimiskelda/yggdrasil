@@ -6,6 +6,7 @@ const local_cas = @import("../cas/local_cas.zig");
 const action_cache = @import("../cas/action_cache.zig");
 const executor_mod = @import("../engine/executor.zig");
 const toolchains_mod = @import("../engine/toolchain_key.zig");
+const action_key = @import("../ir/action_key.zig");
 const cache_client = @import("cache_client.zig");
 const curl_pool = @import("../http/curl_pool.zig");
 const grpc = @import("grpc.zig");
@@ -155,7 +156,7 @@ pub const CachingExecutor = struct {
         };
 
         if (empty_stream) _ = try self.cas.putBytes(io, "");
-        try self.action_cache.put(io, req.action_digest, &remote);
+        try self.action_cache.put(io, action_key.localActionKey(req.action, req.action_digest, .{ .os = self.platform.os, .arch = self.platform.arch }), &remote);
         _ = self.stats.remote_hits.fetchAdd(1, .monotonic);
         return remote;
     }
