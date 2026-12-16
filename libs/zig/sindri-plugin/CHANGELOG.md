@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-plugin-v1.1.0...sindri-plugin-v1.2.0) (2026-12-15)
+
+
+### Features
+
+* **sindri-plugin:** share the sync request handler, one error wording in every plugin ([#205](https://github.com/mimiskelda/yggdrasil/issues/205)) ([5bc0f70](https://github.com/mimiskelda/yggdrasil/commit/5bc0f700a1e178604d6e71de041ed5e9a54e50cf))
+
 ## [1.1.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-plugin-v1.0.0...sindri-plugin-v1.1.0) (2026-12-14)
 
 
