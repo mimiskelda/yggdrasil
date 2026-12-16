@@ -103,6 +103,7 @@ pub const RunSpec = struct {
     stores: []const StoreRequest = &.{},
     exec: Exec = .any,
     locks: []const []const u8 = &.{},
+    stops_without_args: bool = false,
 
     pub fn jsonStringify(self: RunSpec, jws: anytype) !void {
         try jws.beginObject();
@@ -121,6 +122,10 @@ pub const RunSpec = struct {
         if (self.locks.len > 0) {
             try jws.objectField("locks");
             try jws.write(self.locks);
+        }
+        if (self.stops_without_args) {
+            try jws.objectField("stops_without_args");
+            try jws.write(true);
         }
         try jws.endObject();
     }
@@ -571,6 +576,18 @@ fn parseRunSpecJson(a: Allocator, val: std.json.Value, f: *ParseFailure) IrError
         .stores = try parseStores(a, obj, f),
         .exec = try parseExec(obj, f),
         .locks = try parseLocks(a, obj, f),
+        .stops_without_args = try optionalBool(obj, "stops_without_args", f),
+    };
+}
+
+fn optionalBool(obj: std.json.ObjectMap, key: []const u8, f: *ParseFailure) IrError!bool {
+    const v = obj.get(key) orelse return false;
+    return switch (v) {
+        .bool => |b| b,
+        else => {
+            _ = f.field(key);
+            return f.fail("must be a boolean");
+        },
     };
 }
 
@@ -789,6 +806,23 @@ test "a run spec's locks are optional, sorted and deduplicated, and an empty nam
     try std.testing.expectEqualStrings("workspace", locks[1]);
     try std.testing.expectError(error.InvalidRuleOutput, parseRuleOutputJson(gpa,
         \\{"run_spec":{"entrypoint":["sh"],"input_depset":0,"locks":[""]}}
+    ));
+}
+
+test "a run spec stops without arguments only when it says so, as a boolean" {
+    const gpa = std.testing.allocator;
+    var bare = try parseRuleOutputJson(gpa,
+        \\{"run_spec":{"entrypoint":["sh"],"input_depset":0}}
+    );
+    defer bare.deinit();
+    try std.testing.expect(!bare.run_spec.?.stops_without_args);
+    var stops = try parseRuleOutputJson(gpa,
+        \\{"run_spec":{"entrypoint":["sh"],"input_depset":0,"stops_without_args":true}}
+    );
+    defer stops.deinit();
+    try std.testing.expect(stops.run_spec.?.stops_without_args);
+    try std.testing.expectError(error.InvalidRuleOutput, parseRuleOutputJson(gpa,
+        \\{"run_spec":{"entrypoint":["sh"],"input_depset":0,"stops_without_args":"yes"}}
     ));
 }
 

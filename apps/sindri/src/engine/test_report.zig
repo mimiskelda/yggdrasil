@@ -30,6 +30,7 @@ pub const Result = struct {
     label: []const u8,
     status: Status,
     cached: bool = false,
+    replayed: bool = false,
     ran: bool = false,
     exit_code: ?i32 = null,
     output: Output = .none,
@@ -243,7 +244,9 @@ pub fn writeSummary(w: *Io.Writer, results: []const Result) Io.Writer.Error!void
         try w.print("{s}", .{r.label});
         try w.splatByteAll(' ', width - r.label.len + 2);
         try w.writeAll(r.status.heading());
-        if (r.cached) try w.writeAll(" (cached)");
+        if (r.replayed) {
+            try w.writeAll(" (cached, run step skipped)");
+        } else if (r.cached) try w.writeAll(" (cached)");
         if (r.status == .failed) if (r.exit_code) |code| try w.print(" (exit code {d})", .{code});
         if (r.status == .flaky) try w.print(" ({d} failed {s})", .{ r.failed_attempts.len, if (r.failed_attempts.len == 1) "attempt" else "attempts" });
         if (r.status == .skipped) try w.writeAll(" (a dependency failed)");
