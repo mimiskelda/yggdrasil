@@ -85,7 +85,7 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
 
     var merged: ?[2]posix.fd_t = null;
     if (tee) |t| if (sameFile(io, t.stdout, t.stderr)) {
-        merged = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
+        merged = pipeCloexec() catch |err| {
             for (inherited) |fd| closeFd(fd);
             return err;
         };
@@ -98,7 +98,7 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     for (inherited, inherit_buf[0..inherited.len]) |fd, *f| f.* = .{ .handle = fd, .flags = .{ .nonblocking = true } };
     const inherit: []const Io.File = inherit_buf[0..inherited.len];
     if (own_group) ensureLifeline();
-    const spawned = if (capture and supported) spawnSession(gpa, opts, inherited) else std.process.spawn(io, .{
+    const spawned = if (capture and supported) spawnSession(gpa, opts, inherited) else spawnStd(io, .{
         .argv = opts.argv,
         .cwd = .{ .path = opts.cwd },
         .environ_map = opts.environ_map,
@@ -170,6 +170,23 @@ pub fn runCaptured(io: Io, gpa: Allocator, opts: Options, spool: ?Spool) !Captur
     return .{ .term = term, .stdout = stdout, .stderr = stderr, .timed_out = timed_out.load(.acquire) };
 }
 
+const atomic_cloexec = !builtin.os.tag.isDarwin();
+var cloexec_window: std.c.pthread_mutex_t = .{};
+
+fn pipeCloexec() ![2]posix.fd_t {
+    if (atomic_cloexec) return Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.pthread_mutex_lock(&cloexec_window);
+    defer _ = std.c.pthread_mutex_unlock(&cloexec_window);
+    return Io.Threaded.pipe2(.{ .CLOEXEC = true });
+}
+
+fn spawnStd(io: Io, options: std.process.SpawnOptions) !std.process.Child {
+    if (atomic_cloexec) return std.process.spawn(io, options);
+    _ = std.c.pthread_mutex_lock(&cloexec_window);
+    defer _ = std.c.pthread_mutex_unlock(&cloexec_window);
+    return std.process.spawn(io, options);
+}
+
 fn spawnSession(gpa: Allocator, opts: Options, inherited: []const posix.fd_t) !std.process.Child {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -198,9 +215,9 @@ const SessionChild = struct {
 const Argv = [*:null]const ?[*:0]const u8;
 
 fn spawnInSession(argv: Argv, envp: Argv, cwd: [*:0]const u8, inherited: []const posix.fd_t) !SessionChild {
-    const out = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const out = try pipeCloexec();
     errdefer for (out) |fd| closeFd(fd);
-    const err = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const err = try pipeCloexec();
     errdefer for (err) |fd| closeFd(fd);
 
     var actions: SpawnBuf = undefined;
@@ -249,7 +266,7 @@ fn spawnCheck(rc: c_int) std.process.SpawnError!void {
 }
 
 const SpawnBuf = extern struct { bytes: [64]u64 };
-const spawn_setsid: c_short = if (builtin.os.tag.isDarwin()) 0x400 else 0x80;
+const spawn_setsid: c_short = if (builtin.os.tag.isDarwin()) 0x400 | 0x4000 else 0x80;
 extern "c" fn posix_spawn_file_actions_init(actions: *SpawnBuf) c_int;
 extern "c" fn posix_spawn_file_actions_destroy(actions: *SpawnBuf) c_int;
 extern "c" fn posix_spawn_file_actions_addchdir_np(actions: *SpawnBuf, path: [*:0]const u8) c_int;
@@ -498,7 +515,7 @@ var lifeline_pipe: [2]posix.fd_t = .{ -1, -1 };
 
 pub fn enableLifeline() void {
     if (!supported) return;
-    lifeline_pipe = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return;
+    lifeline_pipe = pipeCloexec() catch return;
     lifeline_state.store(.armed, .release);
 }
 
@@ -713,6 +730,28 @@ test "runCaptured keeps the inherited descriptor open in the action" {
     var buf: [64]u8 = undefined;
     const n = posix.system.read(fds[0], &buf, buf.len);
     try std.testing.expectEqualStrings("through\n", buf[0..@intCast(n)]);
+}
+
+test "a captured action on Darwin does not inherit a descriptor left without close-on-exec" {
+    if (!builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(gpa);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    var fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer for (fds) |fd| closeFd(fd);
+    var script_buf: [96]u8 = undefined;
+    const script = try std.fmt.bufPrint(&script_buf, "if (: >&{d}) 2>/dev/null; then echo inherited; else echo closed; fi", .{fds[1]});
+    var res = try run(io, gpa, .{
+        .argv = &.{ "/bin/sh", "-c", script },
+        .cwd = "/",
+        .environ_map = &env,
+    });
+    defer res.deinit(gpa);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, res.term);
+    try std.testing.expectEqualStrings("closed\n", res.stdout);
 }
 
 test "a captured action cannot open the controlling terminal of the process that starts it" {
