@@ -1,21 +1,21 @@
 {
-  "tag": "sindri-v7.2.0",
-  "hash": "a19f5d9a7d14cfd59606b1872c7eb1972dad83d018e4c504a5797a84c0cd9ac6",
+  "tag": "sindri-v7.2.1",
+  "hash": "8d6dd95fa3e2d41087347421be293e62b11c97c00b99490ec5f9c530a5b9b2cd",
   "assets": [
     {
       "platform": "darwin-arm64",
-      "sha256": "fa6b66539857a1ae5193ef235e509c4ad4a937f8827a834e7b26589abc64077f",
-      "url": "https://github.com/mimiskelda/yggdrasil/releases/download/sindri-v7.2.0/sindri-darwin-arm64"
+      "sha256": "b72f68df11fb17526d4300a39d71d924f9d20ec13712b726ea1c8dffc2830a32",
+      "url": "https://github.com/mimiskelda/yggdrasil/releases/download/sindri-v7.2.1/sindri-darwin-arm64"
     },
     {
       "platform": "linux-arm64",
-      "sha256": "3cd4bc9137ca384e335bd90741ac4070e76952246bf0d20b332451785414208b",
-      "url": "https://github.com/mimiskelda/yggdrasil/releases/download/sindri-v7.2.0/sindri-linux-arm64"
+      "sha256": "5128018ddf84c4565b088c6a8d3df05c81047f2858fdecb0a77ed9fe24ba6eae",
+      "url": "https://github.com/mimiskelda/yggdrasil/releases/download/sindri-v7.2.1/sindri-linux-arm64"
     },
     {
       "platform": "linux-x64",
-      "sha256": "2783d99f3ac87ce766705a351fa1cbbd31341ca1d91a3c5b10dea507d4710361",
-      "url": "https://github.com/mimiskelda/yggdrasil/releases/download/sindri-v7.2.0/sindri-linux-x64"
+      "sha256": "fe2dfe165955638be1890f6e0c31d663eb46af3f13df1540c848c533d875ee18",
+      "url": "https://github.com/mimiskelda/yggdrasil/releases/download/sindri-v7.2.1/sindri-linux-x64"
     }
   ]
 }
