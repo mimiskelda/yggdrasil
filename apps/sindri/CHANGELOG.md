@@ -1,5 +1,20 @@
 # Changelog
 
+## [7.2.1](https://github.com/mimiskelda/yggdrasil/compare/sindri-v7.2.0...sindri-v7.2.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **sindri:** keep other actions' pipes out of a captured action on Darwin ([#219](https://github.com/mimiskelda/yggdrasil/issues/219)) ([92f919e](https://github.com/mimiskelda/yggdrasil/commit/92f919e12e5e3d1d98ed1bf141ff79e936af208e))
+* **sindri:** key toolchain-less actions on the execution platform locally ([#215](https://github.com/mimiskelda/yggdrasil/issues/215)) ([94e9b12](https://github.com/mimiskelda/yggdrasil/commit/94e9b1297f78ba248b1aebdf39df2be1a1eebfb7))
+* **sindri:** kill captured actions through a lifeline when Sindri dies ([#216](https://github.com/mimiskelda/yggdrasil/issues/216)) ([392cc7b](https://github.com/mimiskelda/yggdrasil/commit/392cc7bba466db3dad55aa3daf781fdc78e96d8c))
+* **sindri:** run sandboxed actions on NixOS hosts ([#221](https://github.com/mimiskelda/yggdrasil/issues/221)) ([a8e6eab](https://github.com/mimiskelda/yggdrasil/commit/a8e6eab7370a9563bcd6e1d8a8706470ea045acb))
+
+
+### Performance Improvements
+
+* **sindri:** skip a cached test's no-op run step ([#214](https://github.com/mimiskelda/yggdrasil/issues/214)) ([5adf69a](https://github.com/mimiskelda/yggdrasil/commit/5adf69a5b74cda3c4731744399b90b6abb4ef2a0))
+
 ## [7.2.0](https://github.com/mimiskelda/yggdrasil/compare/sindri-v7.1.0...sindri-v7.2.0) (2026-12-15)
 
 
