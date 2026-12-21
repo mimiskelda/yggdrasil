@@ -1594,6 +1594,7 @@ fn prepareRun(
             return m.root_abs;
         }
     }.root);
+    try executor_mod.applyHostPath(gpa, &filtered_env, executor_mod.detectHost(io));
     const argv = try std.mem.concat(gpa, []const u8, &.{ run_spec.entrypoint, opts.extra_args });
     errdefer gpa.free(argv);
     const argv0 = try toolchains_mod.resolveArgv0(io, gpa, &filtered_env, run_abs, argv[0]);
