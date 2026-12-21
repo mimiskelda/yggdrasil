@@ -212,6 +212,7 @@ pub const SandboxExecutor = struct {
             try env_map.put(kv.key, kv.value);
         }
         try toolchains_mod.applyEnv(allocator, &env_map, req.toolchains, mount_ctx, mountRoot);
+        try applyActionHostPath(allocator, &env_map, choice.host, use_bwrap);
 
         var argv = try allocator.dupe([]const u8, req.action.argv);
         defer allocator.free(argv);
@@ -252,7 +253,7 @@ pub const SandboxExecutor = struct {
                     try mount_args.append(allocator, try allocator.dupe(u8, m.root_abs));
                     try mount_args.append(allocator, try allocator.dupe(u8, mountRoot(mount_ctx, m, &root_buf)));
                 }
-                try appendBwrapArgs(&spawn_argv, allocator, bwrap, sandbox_abs, mount_args.items, requiresNetwork(req.action), progress_fd, info_fd, argv);
+                try appendBwrapArgs(&spawn_argv, allocator, bwrap, choice.host, sandbox_abs, mount_args.items, requiresNetwork(req.action), progress_fd, info_fd, argv);
             } else {
                 self.warnFallbackOnce(choice.fallback_warning);
                 try spawn_argv.appendSlice(allocator, env_prefix);
@@ -569,10 +570,128 @@ const bwrap_candidates = [_][]const u8{
     "/usr/local/bin/bwrap",
 };
 
+pub const HostBase = struct {
+    tools_dir: ?[]const u8 = null,
+    lib: bool = true,
+    nix_store: bool = false,
+    nix_system: bool = false,
+    etc_static: bool = false,
+    store_shell: bool = false,
+};
+
+const base_tools = [_][]const u8{ "sh", "mkdir", "cat", "cp", "rm", "tar" };
+const nix_system_tools = "/run/current-system/sw/bin";
+const nix_system = "/run/current-system/sw";
+const nix_store = "/nix/store";
+const etc_static = "/etc/static";
+pub const bwrap_env_key = "SINDRI_BWRAP";
+
+fn providesBaseTools(ctx: anytype, exists: fn (@TypeOf(ctx), []const u8) bool, dirs: []const []const u8) bool {
+    var buf: [256]u8 = undefined;
+    tool: for (base_tools) |tool| {
+        for (dirs) |dir| {
+            const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, tool }) catch continue;
+            if (exists(ctx, path)) continue :tool;
+        }
+        return false;
+    }
+    return true;
+}
+
+fn detectHostBase(ctx: anytype, exists: fn (@TypeOf(ctx), []const u8) bool, shell_real: []const u8) HostBase {
+    const store = exists(ctx, nix_store);
+    return .{
+        .tools_dir = if (store and providesBaseTools(ctx, exists, &.{nix_system_tools})) nix_system_tools else null,
+        .lib = exists(ctx, "/lib"),
+        .nix_store = store,
+        .nix_system = store and exists(ctx, nix_system),
+        .etc_static = store and exists(ctx, etc_static),
+        .store_shell = store and std.mem.startsWith(u8, shell_real, nix_store ++ "/"),
+    };
+}
+
+pub fn detectHost(io: Io) HostBase {
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const n = Io.Dir.realPathFileAbsolute(io, "/bin/sh", &buf) catch 0;
+    return detectHostBase(io, hostPathExists, buf[0..n]);
+}
+
+fn applyActionHostPath(allocator: Allocator, env: *std.process.Environ.Map, host: HostBase, sandboxed: bool) Allocator.Error!void {
+    if (!sandboxed) return applyHostPath(allocator, env, host);
+    if (env.get("PATH") == null and host.store_shell) try env.put("PATH", "/usr/bin:/bin");
+}
+
+fn defaultHostPath(host: HostBase) ?[]const u8 {
+    if (host.tools_dir) |tools| return tools;
+    if (host.store_shell) return "/usr/bin:/bin";
+    return null;
+}
+
+pub fn applyHostPath(allocator: Allocator, env: *std.process.Environ.Map, host: HostBase) Allocator.Error!void {
+    const path = env.get("PATH") orelse {
+        if (defaultHostPath(host)) |p| try env.put("PATH", p);
+        return;
+    };
+    const amended = try hostToolsPath(allocator, path, host) orelse return;
+    defer allocator.free(amended);
+    try env.put("PATH", amended);
+}
+
+fn hostPathExists(io: Io, path: []const u8) bool {
+    Io.Dir.accessAbsolute(io, path, .{}) catch return false;
+    return true;
+}
+
+fn bwrapSearchList(allocator: Allocator, host: HostBase, override: ?[]const u8, path_env: []const u8) Allocator.Error![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (list.items) |p| allocator.free(p);
+        list.deinit(allocator);
+    }
+    try list.ensureUnusedCapacity(allocator, bwrap_candidates.len);
+    for (bwrap_candidates) |c| list.appendAssumeCapacity(try allocator.dupe(u8, c));
+    if (override) |p| if (p.len > 0 and p[0] == '/') try list.append(allocator, try allocator.dupe(u8, p));
+    var dirs: std.ArrayList([]const u8) = .empty;
+    defer dirs.deinit(allocator);
+    if (host.tools_dir) |d| try dirs.append(allocator, d);
+    var it = std.mem.splitScalar(u8, path_env, ':');
+    while (it.next()) |d| if (d.len > 0 and d[0] == '/') try dirs.append(allocator, std.mem.trimEnd(u8, d, "/"));
+    next: for (dirs.items) |d| {
+        const cand = try std.fmt.allocPrint(allocator, "{s}/bwrap", .{d});
+        for (list.items) |seen| if (std.mem.eql(u8, seen, cand)) {
+            allocator.free(cand);
+            continue :next;
+        };
+        list.append(allocator, cand) catch |err| {
+            allocator.free(cand);
+            return err;
+        };
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn freeSearchList(allocator: Allocator, list: [][]const u8) void {
+    for (list) |p| allocator.free(p);
+    allocator.free(list);
+}
+
+fn hostToolsPath(allocator: Allocator, action_path: []const u8, host: HostBase) Allocator.Error!?[]u8 {
+    const tools = host.tools_dir orelse return null;
+    var base = false;
+    var it = std.mem.splitScalar(u8, action_path, ':');
+    while (it.next()) |d| {
+        if (std.mem.eql(u8, d, tools)) return null;
+        if (std.mem.eql(u8, d, "/usr/bin") or std.mem.eql(u8, d, "/bin")) base = true;
+    }
+    if (!base) return null;
+    return try std.fmt.allocPrint(allocator, "{s}:{s}", .{ action_path, tools });
+}
+
 const BwrapChoice = struct {
     path: ?[]u8,
     fallback_warning: []u8,
     fallback_reason: []u8,
+    host: HostBase = .{},
 
     fn deinit(self: BwrapChoice, allocator: Allocator) void {
         if (self.path) |p| allocator.free(p);
@@ -584,6 +703,7 @@ const BwrapChoice = struct {
 pub const BwrapProbe = struct {
     allocator: Allocator,
     candidates: ?[]const []const u8 = null,
+    host: ?HostBase = null,
     mutex: Io.Mutex = .init,
     choice: ?BwrapChoice = null,
 
@@ -591,16 +711,22 @@ pub const BwrapProbe = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.choice) |*c| return c;
-        self.choice = if (self.candidates) |cands|
-            try chooseBwrap(io, self.allocator, cands, probe_dir)
-        else if (builtin.os.tag == .linux)
-            try chooseBwrap(io, self.allocator, &bwrap_candidates, probe_dir)
-        else
-            .{
-                .path = null,
-                .fallback_warning = try self.allocator.dupe(u8, "warning: " ++ macos_reason ++ "; executing action in isolated temp-dir sandbox\n"),
-                .fallback_reason = try self.allocator.dupe(u8, macos_reason),
-            };
+        const host = self.host orelse detectHost(io);
+        var choice = if (self.candidates) |cands|
+            try chooseBwrap(io, self.allocator, cands, host, probe_dir)
+        else if (builtin.os.tag == .linux) linux: {
+            const path_env: []const u8 = if (std.c.getenv("PATH")) |v| std.mem.span(v) else "";
+            const override: ?[]const u8 = if (std.c.getenv(bwrap_env_key)) |v| std.mem.span(v) else null;
+            const cands = try bwrapSearchList(self.allocator, host, override, path_env);
+            defer freeSearchList(self.allocator, cands);
+            break :linux try chooseBwrap(io, self.allocator, cands, host, probe_dir);
+        } else BwrapChoice{
+            .path = null,
+            .fallback_warning = try self.allocator.dupe(u8, "warning: " ++ macos_reason ++ "; executing action in isolated temp-dir sandbox\n"),
+            .fallback_reason = try self.allocator.dupe(u8, macos_reason),
+        };
+        choice.host = host;
+        self.choice = choice;
         return &self.choice.?;
     }
 
@@ -621,7 +747,7 @@ fn fallbackChoice(allocator: Allocator, reason: []u8) Allocator.Error!BwrapChoic
     return .{ .path = null, .fallback_warning = try std.fmt.allocPrint(allocator, "warning: {s}; " ++ fallback_consequence ++ "\n", .{reason}), .fallback_reason = reason };
 }
 
-fn chooseBwrap(io: Io, allocator: Allocator, candidates: []const []const u8, probe_dir: []const u8) Allocator.Error!BwrapChoice {
+fn chooseBwrap(io: Io, allocator: Allocator, candidates: []const []const u8, host: HostBase, probe_dir: []const u8) Allocator.Error!BwrapChoice {
     const found = for (candidates) |cand| {
         if (Io.Dir.accessAbsolute(io, cand, .{})) |_| break cand else |_| {}
     } else {
@@ -629,16 +755,33 @@ fn chooseBwrap(io: Io, allocator: Allocator, candidates: []const []const u8, pro
         defer allocator.free(looked);
         return fallbackChoice(allocator, try std.fmt.allocPrint(allocator, "`bwrap` not found on Linux (looked for {s})", .{looked}));
     };
-    const failure = try probeBwrap(io, allocator, found, probe_dir) orelse
-        return .{ .path = try allocator.dupe(u8, found), .fallback_warning = try allocator.dupe(u8, ""), .fallback_reason = try allocator.dupe(u8, "") };
+    const resolved = if (isFhsBwrap(found)) try allocator.dupe(u8, found) else try realBwrapPath(io, allocator, found);
+    errdefer allocator.free(resolved);
+    const failure = try probeBwrap(io, allocator, resolved, host, probe_dir) orelse
+        return .{ .path = resolved, .fallback_warning = try allocator.dupe(u8, ""), .fallback_reason = try allocator.dupe(u8, "") };
+    allocator.free(resolved);
     defer allocator.free(failure);
     return fallbackChoice(allocator, try std.fmt.allocPrint(allocator, "`{s}` cannot create a sandbox ({s})", .{ found, failure }));
 }
 
-fn probeBwrap(io: Io, allocator: Allocator, bwrap_path: []const u8, probe_dir: []const u8) Allocator.Error!?[]u8 {
+fn realBwrapPath(io: Io, allocator: Allocator, path: []const u8) Allocator.Error![]u8 {
+    const real = Io.Dir.cwd().realPathFileAlloc(io, path, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return allocator.dupe(u8, path),
+    };
+    defer allocator.free(real);
+    return allocator.dupe(u8, real);
+}
+
+fn isFhsBwrap(path: []const u8) bool {
+    for (bwrap_candidates) |c| if (std.mem.eql(u8, c, path)) return true;
+    return false;
+}
+
+fn probeBwrap(io: Io, allocator: Allocator, bwrap_path: []const u8, host: HostBase, probe_dir: []const u8) Allocator.Error!?[]u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(allocator);
-    try appendBwrapArgs(&argv, allocator, bwrap_path, probe_dir, &.{}, false, null, null, &.{ "/bin/sh", "-c", ":" });
+    try appendBwrapArgs(&argv, allocator, bwrap_path, host, probe_dir, &.{}, false, null, null, &.{ "/bin/sh", "-c", ":" });
     const res = std.process.run(allocator, io, .{
         .argv = argv.items,
         .stdout_limit = .limited(4096),
@@ -700,6 +843,7 @@ fn appendBwrapArgs(
     out: *std.ArrayList([]const u8),
     allocator: Allocator,
     bwrap_path: []const u8,
+    host: HostBase,
     sandbox_abs: []const u8,
     ro_binds: []const []const u8,
     network: bool,
@@ -712,6 +856,7 @@ fn appendBwrapArgs(
         for (network_ro_binds) |path| {
             try out.appendSlice(allocator, &.{ "--ro-bind-try", path, path });
         }
+        if (host.etc_static) try out.appendSlice(allocator, &.{ "--ro-bind-try", etc_static, etc_static });
     } else {
         try out.append(allocator, "--unshare-net");
     }
@@ -722,21 +867,18 @@ fn appendBwrapArgs(
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--ro-bind",
-        "/bin",
-        "/bin",
-        "--ro-bind",
-        "/lib",
-        "/lib",
-        "--ro-bind-try",
-        "/lib64",
-        "/lib64",
-        "--ro-bind-try",
-        "/etc/alternatives",
-        "/etc/alternatives",
+    });
+    if (host.tools_dir) |tools| {
+        try out.appendSlice(allocator, &.{ "--ro-bind", tools, "/usr/bin", "--ro-bind", tools, "/bin" });
+    } else {
+        try out.appendSlice(allocator, &.{ "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin" });
+    }
+    if (host.lib) try out.appendSlice(allocator, &.{ "--ro-bind", "/lib", "/lib" });
+    try out.appendSlice(allocator, &.{ "--ro-bind-try", "/lib64", "/lib64", "--ro-bind-try", "/etc/alternatives", "/etc/alternatives" });
+    if (host.nix_store) try out.appendSlice(allocator, &.{ "--ro-bind", nix_store, nix_store });
+    if (host.nix_system) try out.appendSlice(allocator, &.{ "--ro-bind", nix_system, nix_system });
+    if (!isFhsBwrap(bwrap_path)) try out.appendSlice(allocator, &.{ "--ro-bind", bwrap_path, bwrap_path });
+    try out.appendSlice(allocator, &.{
         "--proc",
         "/proc",
         "--dev",
@@ -752,6 +894,7 @@ fn appendBwrapArgs(
         try out.appendSlice(allocator, &.{ "--ro-bind", ro_binds[i], ro_binds[i + 1] });
     }
     try out.appendSlice(allocator, &.{ "--setenv", sandbox_env_key, "bwrap" });
+    if (!isFhsBwrap(bwrap_path)) try out.appendSlice(allocator, &.{ "--setenv", bwrap_env_key, bwrap_path });
     if (progress_fd) |fd| try out.appendSlice(allocator, &.{ "--setenv", "ZIG_PROGRESS", fd });
     try out.appendSlice(allocator, &.{ "--chdir", sandbox_abs, "--" });
     try out.appendSlice(allocator, action_argv);
@@ -790,7 +933,7 @@ test "appendBwrapArgs unshares the network unless the action requires it" {
 
     var isolated: std.ArrayList([]const u8) = .empty;
     defer isolated.deinit(gpa);
-    try appendBwrapArgs(&isolated, gpa, "/usr/bin/bwrap", "/sb", &.{}, false, null, null, &.{"true"});
+    try appendBwrapArgs(&isolated, gpa, "/usr/bin/bwrap", .{}, "/sb", &.{}, false, null, null, &.{"true"});
     try std.testing.expectEqualStrings("/usr/bin/bwrap", isolated.items[0]);
     try std.testing.expect(has(isolated.items, &.{"--unshare-net"}));
     try std.testing.expect(!has(isolated.items, &.{"/etc/resolv.conf"}));
@@ -798,7 +941,7 @@ test "appendBwrapArgs unshares the network unless the action requires it" {
 
     var networked: std.ArrayList([]const u8) = .empty;
     defer networked.deinit(gpa);
-    try appendBwrapArgs(&networked, gpa, "/usr/bin/bwrap", "/sb", &.{}, true, "9", "7", &.{"true"});
+    try appendBwrapArgs(&networked, gpa, "/usr/bin/bwrap", .{}, "/sb", &.{}, true, "9", "7", &.{"true"});
     try std.testing.expectEqualStrings("/usr/bin/bwrap", networked.items[0]);
     try std.testing.expect(!has(networked.items, &.{"--unshare-net"}));
     try std.testing.expect(has(networked.items, &.{ "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf" }));
@@ -810,6 +953,244 @@ test "appendBwrapArgs unshares the network unless the action requires it" {
         for ([_][]const u8{ "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts" }) |flag| {
             try std.testing.expect(has(args, &.{flag}));
         }
+    }
+}
+
+const nixos_host: HostBase = .{ .tools_dir = nix_system_tools, .lib = false, .nix_store = true, .nix_system = true, .etc_static = true, .store_shell = true };
+const nix_sh = "/nix/store/abc-bash-interactive-5.3/bin/bash";
+
+fn argsContain(args: []const []const u8, want: []const []const u8) bool {
+    if (want.len > args.len) return false;
+    var i: usize = 0;
+    while (i + want.len <= args.len) : (i += 1) {
+        var all = true;
+        for (want, 0..) |w, j| {
+            if (!std.mem.eql(u8, args[i + j], w)) all = false;
+        }
+        if (all) return true;
+    }
+    return false;
+}
+
+const FakeHost = struct {
+    paths: []const []const u8,
+
+    fn exists(self: FakeHost, path: []const u8) bool {
+        for (self.paths) |p| if (std.mem.eql(u8, p, path)) return true;
+        return false;
+    }
+};
+
+const nixos_paths = [_][]const u8{ "/usr/bin/env", "/bin/sh", "/lib64", "/nix/store", "/etc/static", "/run/current-system/sw", "/run/current-system/sw/bin/sh", "/run/current-system/sw/bin/mkdir", "/run/current-system/sw/bin/cat", "/run/current-system/sw/bin/cp", "/run/current-system/sw/bin/rm", "/run/current-system/sw/bin/tar" };
+const fhs_tool_paths = [_][]const u8{ "/usr/bin/sh", "/usr/bin/mkdir", "/usr/bin/cat", "/usr/bin/cp", "/usr/bin/rm", "/usr/bin/tar" };
+
+test "detectHostBase decides each bind from what the host's paths provide" {
+    const bare: FakeHost = .{ .paths = &nixos_paths };
+    try std.testing.expectEqualDeep(nixos_host, detectHostBase(bare, FakeHost.exists, nix_sh));
+
+    const stopgap: FakeHost = .{ .paths = &(nixos_paths ++ fhs_tool_paths) };
+    try std.testing.expectEqualDeep(nixos_host, detectHostBase(stopgap, FakeHost.exists, nix_sh));
+
+    const profile_without_tools: FakeHost = .{ .paths = &(fhs_tool_paths ++ [_][]const u8{ "/nix/store", "/run/current-system/sw", "/run/current-system/sw/bin/mkdir" }) };
+    const fallback = detectHostBase(profile_without_tools, FakeHost.exists, nix_sh);
+    try std.testing.expect(fallback.tools_dir == null);
+    try std.testing.expect(fallback.nix_store and fallback.nix_system and fallback.store_shell);
+
+    const nix_on_ubuntu: FakeHost = .{ .paths = &(fhs_tool_paths ++ [_][]const u8{ "/lib", "/nix/store" }) };
+    try std.testing.expectEqualDeep(HostBase{ .nix_store = true }, detectHostBase(nix_on_ubuntu, FakeHost.exists, "/usr/bin/dash"));
+
+    const ubuntu: FakeHost = .{ .paths = &(fhs_tool_paths ++ [_][]const u8{ "/lib", "/lib64" }) };
+    try std.testing.expectEqualDeep(HostBase{}, detectHostBase(ubuntu, FakeHost.exists, "/usr/bin/dash"));
+
+    const store_without_tools: FakeHost = .{ .paths = &.{ "/nix/store", "/usr/bin/env" } };
+    const found = detectHostBase(store_without_tools, FakeHost.exists, "/usr/bin/dash");
+    try std.testing.expect(found.tools_dir == null);
+    try std.testing.expect(found.nix_store);
+    try std.testing.expect(!found.store_shell);
+}
+
+test "bwrapSearchList tries the FHS paths, SINDRI_BWRAP, the host's tools, then absolute PATH entries, once each" {
+    const gpa = std.testing.allocator;
+    const path_env = "/nix/store/abc-bubblewrap/bin:bin:/usr/bin::/opt/tools/";
+
+    const fhs = try bwrapSearchList(gpa, .{}, null, path_env);
+    defer freeSearchList(gpa, fhs);
+    const fhs_want = [_][]const u8{ "/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap", "/nix/store/abc-bubblewrap/bin/bwrap", "/opt/tools/bwrap" };
+    try std.testing.expectEqual(fhs_want.len, fhs.len);
+    for (fhs_want, fhs) |w, got| try std.testing.expectEqualStrings(w, got);
+
+    const nix = try bwrapSearchList(gpa, nixos_host, "/nix/store/def-bubblewrap/bin/bwrap", path_env);
+    defer freeSearchList(gpa, nix);
+    try std.testing.expectEqualStrings("/nix/store/def-bubblewrap/bin/bwrap", nix[3]);
+    try std.testing.expectEqualStrings("/run/current-system/sw/bin/bwrap", nix[4]);
+    try std.testing.expectEqualStrings("/nix/store/abc-bubblewrap/bin/bwrap", nix[5]);
+
+    const empty = try bwrapSearchList(gpa, .{}, "relative/bwrap", "");
+    defer freeSearchList(gpa, empty);
+    try std.testing.expectEqual(bwrap_candidates.len, empty.len);
+}
+
+test "hostToolsPath appends the host's tools to an action PATH that names the base directories" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(try hostToolsPath(gpa, "/usr/bin:/bin", .{}) == null);
+
+    const amended = (try hostToolsPath(gpa, "/sb/.sindri/toolchains/zig:/usr/bin:/bin", nixos_host)).?;
+    defer gpa.free(amended);
+    try std.testing.expectEqualStrings("/sb/.sindri/toolchains/zig:/usr/bin:/bin:/run/current-system/sw/bin", amended);
+
+    try std.testing.expect(try hostToolsPath(gpa, "/opt/only", nixos_host) == null);
+    try std.testing.expect(try hostToolsPath(gpa, "/usr/bin:/run/current-system/sw/bin", nixos_host) == null);
+}
+
+test "applyHostPath gives a host process the host's tools on a non-FHS host only" {
+    const gpa = std.testing.allocator;
+    var bare = std.process.Environ.Map.init(gpa);
+    defer bare.deinit();
+    try applyHostPath(gpa, &bare, .{});
+    try std.testing.expect(bare.get("PATH") == null);
+    try applyHostPath(gpa, &bare, nixos_host);
+    try std.testing.expectEqualStrings("/run/current-system/sw/bin", bare.get("PATH").?);
+
+    var base = std.process.Environ.Map.init(gpa);
+    defer base.deinit();
+    try base.put("PATH", "/usr/bin:/bin");
+    try applyHostPath(gpa, &base, .{});
+    try std.testing.expectEqualStrings("/usr/bin:/bin", base.get("PATH").?);
+    try applyHostPath(gpa, &base, nixos_host);
+    try std.testing.expectEqualStrings("/usr/bin:/bin:/run/current-system/sw/bin", base.get("PATH").?);
+
+    var stopgap = std.process.Environ.Map.init(gpa);
+    defer stopgap.deinit();
+    try applyHostPath(gpa, &stopgap, .{ .lib = false, .nix_store = true, .store_shell = true });
+    try std.testing.expectEqualStrings("/usr/bin:/bin", stopgap.get("PATH").?);
+
+    var own = std.process.Environ.Map.init(gpa);
+    defer own.deinit();
+    try own.put("PATH", "/opt/bin");
+    try applyHostPath(gpa, &own, nixos_host);
+    try std.testing.expectEqualStrings("/opt/bin", own.get("PATH").?);
+}
+
+test "applyActionHostPath gives an action without PATH a working one only where Nix's shell would search nowhere" {
+    const gpa = std.testing.allocator;
+    const cases = [_]struct { host: HostBase, sandboxed: bool, want: ?[]const u8 }{
+        .{ .host = .{}, .sandboxed = true, .want = null },
+        .{ .host = .{}, .sandboxed = false, .want = null },
+        .{ .host = nixos_host, .sandboxed = true, .want = "/usr/bin:/bin" },
+        .{ .host = nixos_host, .sandboxed = false, .want = nix_system_tools },
+        .{ .host = .{ .lib = false, .nix_store = true, .store_shell = true }, .sandboxed = false, .want = "/usr/bin:/bin" },
+    };
+    for (cases) |c| {
+        var env = std.process.Environ.Map.init(gpa);
+        defer env.deinit();
+        try applyActionHostPath(gpa, &env, c.host, c.sandboxed);
+        if (c.want) |w| try std.testing.expectEqualStrings(w, env.get("PATH").?) else try std.testing.expect(env.get("PATH") == null);
+    }
+
+    var sandboxed = std.process.Environ.Map.init(gpa);
+    defer sandboxed.deinit();
+    try sandboxed.put("PATH", "/usr/bin:/bin");
+    try applyActionHostPath(gpa, &sandboxed, nixos_host, true);
+    try std.testing.expectEqualStrings("/usr/bin:/bin", sandboxed.get("PATH").?);
+}
+
+test "appendBwrapArgs on a NixOS host binds the system profile as the base system and keeps the isolation" {
+    const gpa = std.testing.allocator;
+    const store_bwrap = "/nix/store/abc-bubblewrap/bin/bwrap";
+
+    var isolated: std.ArrayList([]const u8) = .empty;
+    defer isolated.deinit(gpa);
+    try appendBwrapArgs(&isolated, gpa, store_bwrap, nixos_host, "/sb", &.{}, false, null, null, &.{"true"});
+    try std.testing.expect(argsContain(isolated.items, &.{ "--ro-bind", "/run/current-system/sw/bin", "/usr/bin" }));
+    try std.testing.expect(argsContain(isolated.items, &.{ "--ro-bind", "/run/current-system/sw/bin", "/bin" }));
+    try std.testing.expect(argsContain(isolated.items, &.{ "--ro-bind", "/nix/store", "/nix/store" }));
+    try std.testing.expect(argsContain(isolated.items, &.{ "--ro-bind", "/run/current-system/sw", "/run/current-system/sw" }));
+    try std.testing.expect(argsContain(isolated.items, &.{ "--ro-bind", store_bwrap, store_bwrap }));
+    try std.testing.expect(argsContain(isolated.items, &.{ "--setenv", "SINDRI_BWRAP", store_bwrap }));
+    try std.testing.expect(!argsContain(isolated.items, &.{"/lib"}));
+    try std.testing.expect(!argsContain(isolated.items, &.{"/usr"}));
+    try std.testing.expect(!argsContain(isolated.items, &.{"/run"}));
+    try std.testing.expect(!argsContain(isolated.items, &.{"/etc/static"}));
+    for ([_][]const u8{ "--unshare-net", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts" }) |flag| {
+        try std.testing.expect(argsContain(isolated.items, &.{flag}));
+    }
+    try std.testing.expect(argsContain(isolated.items, &.{ "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", "/sb", "/sb" }));
+
+    var stopgap: std.ArrayList([]const u8) = .empty;
+    defer stopgap.deinit(gpa);
+    var with_usr = nixos_host;
+    with_usr.tools_dir = null;
+    try appendBwrapArgs(&stopgap, gpa, store_bwrap, with_usr, "/sb", &.{}, true, null, null, &.{"true"});
+    try std.testing.expect(argsContain(stopgap.items, &.{ "--ro-bind", "/usr", "/usr", "--ro-bind", "/bin", "/bin", "--ro-bind-try", "/lib64" }));
+    try std.testing.expect(argsContain(stopgap.items, &.{ "--ro-bind", "/nix/store", "/nix/store" }));
+    try std.testing.expect(argsContain(stopgap.items, &.{ "--ro-bind-try", "/etc/static", "/etc/static" }));
+    try std.testing.expect(argsContain(stopgap.items, &.{ "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf" }));
+    try std.testing.expect(!argsContain(stopgap.items, &.{"/lib"}));
+}
+
+test "appendBwrapArgs on an FHS host passes exactly the binds it always has" {
+    const gpa = std.testing.allocator;
+    var args: std.ArrayList([]const u8) = .empty;
+    defer args.deinit(gpa);
+    try appendBwrapArgs(&args, gpa, "/usr/bin/bwrap", .{}, "/sb", &.{ "/store/zig", "/sindri/toolchains/zig" }, false, null, null, &.{"true"});
+    const want = [_][]const u8{
+        "/usr/bin/bwrap",    "--unshare-net", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc",          "--unshare-uts",
+        "--ro-bind",         "/usr",          "/usr",              "--ro-bind",     "/bin",          "/bin",                   "--ro-bind",
+        "/lib",              "/lib",          "--ro-bind-try",     "/lib64",        "/lib64",        "--ro-bind-try",          "/etc/alternatives",
+        "/etc/alternatives", "--proc",        "/proc",             "--dev",         "/dev",          "--tmpfs",                "/tmp",
+        "--bind",            "/sb",           "/sb",               "--ro-bind",     "/store/zig",    "/sindri/toolchains/zig", "--setenv",
+        "SINDRI_SANDBOX",    "bwrap",         "--chdir",           "/sb",           "--",            "true",
+    };
+    try std.testing.expectEqual(want.len, args.items.len);
+    for (want, args.items) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
+test "SandboxExecutor without bwrap finds the host's tools for an action PATH of /usr/bin:/bin" {
+    if (!Io.File.Permissions.has_executable_bit) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.createDirPath(io, "host-tools");
+    try tmp.dir.writeFile(io, .{ .sub_path = "host-tools/sindri-host-tool", .data = "#!/bin/sh\necho from-host-tools\n", .flags = .{ .permissions = .executable_file } });
+    const tools = try Io.Dir.path.join(gpa, &.{ root, "host-tools" });
+    defer gpa.free(tools);
+    const missing = try Io.Dir.path.join(gpa, &.{ root, "no-bwrap" });
+    defer gpa.free(missing);
+
+    var cas = try LocalCas.init(io, gpa, root);
+    defer cas.deinit(io);
+    var ac = try ActionCache.init(io, gpa, root);
+    defer ac.deinit(io);
+    var probe: BwrapProbe = .{ .allocator = gpa, .candidates = &.{missing}, .host = .{ .tools_dir = tools } };
+    defer probe.deinit();
+    var sb = try SandboxExecutor.init(io, gpa, root, &cas, &ac);
+    defer sb.deinit(io);
+    sb.probe = &probe;
+
+    var tree = try merkle.buildTree(gpa, &.{});
+    defer tree.deinit();
+    const input_root = try tree.storeInto(io, &cas);
+    for ([_][]const []const u8{ &.{ "/bin/sh", "-c", "sindri-host-tool" }, &.{"sindri-host-tool"} }) |argv| {
+        const action: Action = .{
+            .argv = argv,
+            .env = &.{.{ .key = "PATH", .value = "/usr/bin:/bin" }},
+            .input_depset = 0,
+            .outputs = &.{},
+            .platform_properties = &.{},
+        };
+        var res = try sb.executor().execute(io, gpa, .{
+            .action = action,
+            .action_digest = try action_key.computeActionDigest(gpa, action, input_root),
+            .input_root_digest = input_root,
+        });
+        defer res.deinit();
+        const out = try cas.getBytes(io, gpa, res.stdout_digest);
+        defer gpa.free(out);
+        try std.testing.expectEqualStrings("from-host-tools\n", out);
     }
 }
 
@@ -831,7 +1212,7 @@ test "chooseBwrap falls back with the reason when bwrap is missing or cannot cre
     const working = try Io.Dir.path.join(gpa, &.{ dir, "working" });
     defer gpa.free(working);
 
-    const none = try chooseBwrap(io, gpa, &.{missing}, dir);
+    const none = try chooseBwrap(io, gpa, &.{missing}, .{}, dir);
     defer gpa.free(none.fallback_warning);
     defer gpa.free(none.fallback_reason);
     try std.testing.expect(none.path == null);
@@ -839,7 +1220,7 @@ test "chooseBwrap falls back with the reason when bwrap is missing or cannot cre
     defer gpa.free(none_want);
     try std.testing.expectEqualStrings(none_want, none.fallback_warning);
 
-    const unusable = try chooseBwrap(io, gpa, &.{ missing, restricted, working }, dir);
+    const unusable = try chooseBwrap(io, gpa, &.{ missing, restricted, working }, .{}, dir);
     defer gpa.free(unusable.fallback_warning);
     defer gpa.free(unusable.fallback_reason);
     try std.testing.expect(unusable.path == null);
@@ -850,7 +1231,7 @@ test "chooseBwrap falls back with the reason when bwrap is missing or cannot cre
     defer gpa.free(unusable_reason);
     try std.testing.expectEqualStrings(unusable_reason, unusable.fallback_reason);
 
-    const usable = try chooseBwrap(io, gpa, &.{ missing, working }, dir);
+    const usable = try chooseBwrap(io, gpa, &.{ missing, working }, .{}, dir);
     defer gpa.free(usable.fallback_warning);
     defer gpa.free(usable.fallback_reason);
     defer if (usable.path) |p| gpa.free(p);
@@ -1678,7 +2059,7 @@ test "a sandboxed action dies with the process that started bwrap when that proc
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, &.{ "/bin/sh", "-c", "\"$@\" & wait", "sh" });
-    try appendBwrapArgs(&argv, gpa, bwrap, root, &.{}, false, null, null, &.{ "/bin/sh", "-c", "echo started; sleep 300" });
+    try appendBwrapArgs(&argv, gpa, bwrap, (try sb.probe.get(io, sb.sandbox_parent_abs)).host, root, &.{}, false, null, null, &.{ "/bin/sh", "-c", "echo started; sleep 300" });
     var parent = try std.process.spawn(io, .{
         .argv = argv.items,
         .stdin = .ignore,
